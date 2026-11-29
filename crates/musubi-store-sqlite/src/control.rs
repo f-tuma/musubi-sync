@@ -108,6 +108,93 @@ impl SqliteControl {
         })
     }
 
+    /// Tenants deleted by `delete_tenant` whose tombstone is still there (plan 3.4).
+    pub fn tombstones(&self) -> Result<Vec<TenantId>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT id FROM tenants WHERE deleted_at IS NOT NULL")?;
+            let ids = st.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+            Ok(ids
+                .map(|id| id.map(TenantId::from_bytes))
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Live tenants (without a tombstone).
+    pub fn tenants(&self) -> Result<Vec<TenantId>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT id FROM tenants WHERE deleted_at IS NULL")?;
+            let ids = st.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+            Ok(ids
+                .map(|id| id.map(TenantId::from_bytes))
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Whether `t` exists without a tombstone.
+    pub fn is_live(&self, t: TenantId) -> Result<bool, StoreError> {
+        self.read(|c| {
+            let mut st =
+                c.prepare_cached("SELECT 1 FROM tenants WHERE id = ?1 AND deleted_at IS NULL")?;
+            Ok(st.exists([t.to_bytes()])?)
+        })
+    }
+
+    /// Removes the tombstone of `t`, once no accept-log segment holds its
+    /// records. `NotFound` unless `t` is tombstoned.
+    pub fn drop_tombstone(&self, t: TenantId) -> Result<(), StoreError> {
+        self.write(|c| {
+            found(c.execute(
+                "DELETE FROM tenants WHERE id = ?1 AND deleted_at IS NOT NULL",
+                [t.to_bytes()],
+            )?)
+        })
+    }
+
+    /// `meta.accept_log_id` (`None` before the log exists) and
+    /// `meta.restored_at_pos` (0 if this node was never restored), plan 3.1 and 3.5.
+    pub fn accept_log(&self) -> Result<(Option<u64>, u64), StoreError> {
+        self.read(|c| {
+            let get = |k: &str| -> Result<Option<i64>> {
+                Ok(c.prepare_cached("SELECT v FROM meta WHERE k = ?1")?
+                    .query_row([k], |r| r.get(0))
+                    .optional()?)
+            };
+            // The id is a random u64 stored bit for bit in SQLite's i64.
+            let id = get("accept_log_id")?.map(|v| v as u64);
+            Ok((id, get("restored_at_pos")?.map_or(0, |v| v as u64)))
+        })
+    }
+
+    /// Sets `meta.accept_log_id`.
+    pub fn set_accept_log_id(&self, id: u64) -> Result<(), StoreError> {
+        self.set_meta("accept_log_id", id as i64)
+    }
+
+    /// Writes the restore marker (plan 3.5): `meta.restored_at_pos` and the id
+    /// of the log the node goes on with.
+    pub fn set_restore_marker(&self, restored_at_pos: u64, log_id: u64) -> Result<(), StoreError> {
+        let r = i64::try_from(restored_at_pos).map_err(|_| crate::corrupt("position over i64"))?;
+        self.write(|c| {
+            for (k, v) in [("restored_at_pos", r), ("accept_log_id", log_id as i64)] {
+                c.execute(
+                    "INSERT INTO meta VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2",
+                    params![k, v],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn set_meta(&self, k: &str, v: i64) -> Result<(), StoreError> {
+        self.write(|c| {
+            c.execute(
+                "INSERT INTO meta VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2",
+                params![k, v],
+            )?;
+            Ok(())
+        })
+    }
+
     fn read<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T, StoreError> {
         let mut c = lock(&self.reader);
         let tx = c.transaction().map_err(crate::Error::from)?;
@@ -286,7 +373,11 @@ impl ControlStore for SqliteControl {
     fn delete_tenant(&self, t: TenantId) -> Result<(), StoreError> {
         self.write(|c| {
             let id = t.to_bytes();
-            found(c.execute("DELETE FROM tenants WHERE id = ?1", [id])?)?;
+            // A tombstone, not a delete: the accept log may still hold the tenant's records (plan 3.4).
+            found(c.execute(
+                "UPDATE tenants SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+                params![id, us(jiff::Timestamp::now())],
+            )?)?;
             for table in ["api_keys", "accounts", "oauth_states", "jobs", "channels"] {
                 c.execute(&format!("DELETE FROM {table} WHERE tenant = ?1"), [id])?;
             }

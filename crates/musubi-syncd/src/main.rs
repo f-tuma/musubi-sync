@@ -3,7 +3,7 @@
 //! ```text
 //! musubi-syncd serve   --config <file>
 //! musubi-syncd backup  --config <file> --to <dir>     (node running)
-//! musubi-syncd restore --config <file> --from <dir>   (node stopped)
+//! musubi-syncd restore --config <file> --from <dir> [--discard-log]   (node stopped)
 //! ```
 //!
 //! `MUSUBI_LOG` sets the log level (`error` … `trace`, default `info`).
@@ -17,7 +17,7 @@ use musubi_syncd::config::Config;
 
 const USAGE: &str = "usage: musubi-syncd serve --config <file>
        musubi-syncd backup --config <file> --to <dir>
-       musubi-syncd restore --config <file> --from <dir>";
+       musubi-syncd restore --config <file> --from <dir> [--discard-log]";
 
 /// How long a stop signal waits for open requests and running work.
 const GRACE: Duration = Duration::from_secs(5);
@@ -43,8 +43,12 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().ok_or(USAGE)?;
-    let (mut config, mut dir) = (None, None);
+    let (mut config, mut dir, mut discard_log) = (None, None, false);
     while let Some(flag) = args.next() {
+        if (cmd.as_str(), flag.as_str()) == ("restore", "--discard-log") {
+            discard_log = true;
+            continue;
+        }
         let v = args.next().ok_or(USAGE)?;
         match (cmd.as_str(), flag.as_str()) {
             (_, "--config") => config = Some(PathBuf::from(v)),
@@ -68,7 +72,7 @@ fn run() -> Result<(), String> {
             r
         }
         ("backup", Some(to)) => rt()?.block_on(musubi_syncd::backup(&config, &to)),
-        ("restore", Some(from)) => musubi_syncd::restore(&config, &from),
+        ("restore", Some(from)) => musubi_syncd::restore(&config, &from, discard_log),
         _ => Err(USAGE.into()),
     }
 }

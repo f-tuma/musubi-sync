@@ -27,6 +27,12 @@ name = "accept_crash"
 # Named crash points of the accept log (plan K0).
 required-features = ["crash-points"]
 
+[[bench]]
+name = "acceptlog"
+# Z1 and Z4 (plan 12.2) count fdatasync calls through the probe.
+harness = false
+required-features = ["crash-points"]
+
 [dev-dependencies]
 # `hooks` for the progress handler that counts VM steps in a unit test.
 rusqlite = { workspace = true, features = ["hooks"] }

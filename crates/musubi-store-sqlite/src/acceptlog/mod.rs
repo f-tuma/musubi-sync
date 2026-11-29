@@ -16,8 +16,10 @@
 //! the log stops accepting and every unacknowledged command gets an error,
 //! because a retried write would leave garbage behind later valid writes.
 
+mod accept;
 mod format;
 mod recover;
+mod restore;
 #[cfg(test)]
 mod tests;
 mod writer;
@@ -26,14 +28,19 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use musubi_model::store::{Cmd, CmdKind, Pos};
 
+#[cfg(feature = "crash-points")]
+pub use accept::Hold;
+pub use accept::{Accepted, Acceptor, AcceptorOptions, Clock, DEDUP_WINDOW, HoldAt};
 use format::MAX_BATCH_BYTES;
 pub use recover::Record;
+use recover::Recovered;
+pub use restore::{RESTORE_GAP, Restore, RestoreMarker, restore_log};
 use writer::Writer;
 
 /// Default segment size limit (plan 3.3).
@@ -117,6 +124,92 @@ pub enum AcceptLogError {
     /// more is accepted.
     #[error("accept log stopped: {0}")]
     Failed(String),
+    /// An outbox or `control.db` failed.
+    #[error("accept log store: {0}")]
+    Store(#[from] musubi_model::error::StoreError),
+    /// `control.db` has no `meta.accept_log_id`, but the log directory has segments.
+    #[error("accept log {0} exists, but control.db does not name it")]
+    UnnamedLog(PathBuf),
+    /// A tenant's outbox applied more than the log holds (plan 3.2 point 6).
+    #[error("outbox of tenant {tenant} applied position {applied}, the log ends at {head}")]
+    OutboxAheadOfLog {
+        /// The tenant.
+        tenant: musubi_model::TenantId,
+        /// Its `meta.applied`.
+        applied: u64,
+        /// The log's head.
+        head: u64,
+    },
+    /// The log ends below the node's restore marker (plan 3.2 point 6, 3.5).
+    #[error("the log ends at {head}, below the restore marker {restored_at_pos}")]
+    LogBehindRestore {
+        /// The log's head.
+        head: u64,
+        /// `meta.restored_at_pos` of `control.db`.
+        restored_at_pos: u64,
+    },
+    /// The next position would not follow the log's head (plan 3.2 point 8).
+    #[error("next position {next} does not follow the log head {head}")]
+    PositionInvariant {
+        /// `max(head, restored_at_pos, applied of all outboxes) + 1`.
+        next: u64,
+        /// The log's head.
+        head: u64,
+    },
+    /// A record above the restore marker belongs to a tenant `control.db`
+    /// neither has nor has as deleted.
+    #[error("record {pos} belongs to unknown tenant {tenant}")]
+    UnknownTenant {
+        /// The tenant.
+        tenant: musubi_model::TenantId,
+        /// The record's position (0 for a new command).
+        pos: u64,
+    },
+    /// An idempotency key taken twice by records the tenant has not applied.
+    #[error("tenant {tenant}: idempotency key {key:?} at positions {first} and {second}")]
+    DuplicateIdemKey {
+        /// The tenant.
+        tenant: musubi_model::TenantId,
+        /// The key.
+        key: String,
+        /// The earlier position.
+        first: u64,
+        /// The later position.
+        second: u64,
+    },
+    /// A tenant's outbox applied less than the position before the oldest
+    /// segment: records it lacks are gone (plan 3.2 point 6).
+    #[error("outbox of tenant {tenant} applied position {applied}, the log starts at {first}")]
+    OutboxBehindLog {
+        /// The tenant.
+        tenant: musubi_model::TenantId,
+        /// Its `meta.applied`.
+        applied: u64,
+        /// First position of the oldest segment.
+        first: u64,
+    },
+    /// The idempotency key holds a mutation with another request hash (`422 idempotency_key_reused`).
+    #[error("idempotency key reused by position {} with another request", pos.0)]
+    IdemKeyReused {
+        /// Position of the mutation holding the key.
+        pos: Pos,
+    },
+    /// The idempotency key belongs to a mutation a restore lost (`410 lost_in_restore`).
+    #[error("idempotency key of position {}, lost in a restore", pos.0)]
+    LostInRestore {
+        /// Position of the lost mutation.
+        pos: Pos,
+    },
+    /// The log ends below what the backup or a restored outbox already has (plan 3.5).
+    #[error(
+        "the log ends at {head}, below position {needed} of the backup; pass --discard-log to set it aside"
+    )]
+    LogBehindBackup {
+        /// The log's head.
+        head: u64,
+        /// `max(backup_log_head, applied of the restored outboxes)`.
+        needed: u64,
+    },
 }
 
 /// How to open a log.
@@ -304,12 +397,16 @@ pub struct AcceptLog {
 
 struct Shared {
     front: Mutex<Front>,
+    /// Signalled when `Front::acked` grows or the writer fails.
+    acked_cv: Condvar,
     probe: Probe,
 }
 
 struct Front {
     /// Position of the next submitted command.
     next: u64,
+    /// Last position whose batch is durable.
+    acked: u64,
     /// `None` once closed or failed.
     tx: Option<Sender<Req>>,
     failed: Option<String>,
@@ -365,22 +462,56 @@ impl AcceptLog {
     /// tail, seal the last segment and start a new one, all durable) and starts
     /// the writer. Returns the valid records for replay. Fails closed: any
     /// damage the crash model does not explain is an error and nothing is cut.
-    // shortcut: every data record of the log is held in memory for replay; stream it when logs regularly span many segments.
     pub fn open(o: Options) -> Result<(AcceptLog, Vec<Record>), AcceptLogError> {
+        let (log, r) = Self::read(o)?.start(None)?;
+        Ok((log, r.records))
+    }
+
+    /// The first half of [`AcceptLog::open`]: takes the directory lock and
+    /// reads the log, writing nothing, so a caller can check what it found
+    /// (plan 3.2 point 6) before [`Opening::start`] cuts and seals.
+    // shortcut: every data record of the log is held in memory for replay; stream it when logs regularly span many segments.
+    fn read(o: Options) -> Result<Opening, AcceptLogError> {
         let lock = lock_dir(&o.dir)?;
+        let found = recover::read(&o.dir, o.log_id, o.first_pos.0)?;
+        Ok(Opening { o, lock, found })
+    }
+}
+
+/// A log read by [`AcceptLog::read`], its directory locked, not yet touched.
+struct Opening {
+    o: Options,
+    lock: File,
+    /// What recovery found.
+    found: recover::Found,
+}
+
+impl Opening {
+    /// Finishes recovery (cut, seal, new segment, all durable) and starts the
+    /// writer; with `feed` it hands every durable batch and every rotation to
+    /// the applier.
+    fn start(self, feed: Option<Sender<Fed>>) -> Result<(AcceptLog, Recovery), AcceptLogError> {
+        let Opening { o, lock, found } = self;
         let probe = Probe::new(&o);
-        let r = recover::read(&o.dir, o.log_id, o.first_pos.0)?.finish(&o.dir, o.log_id, &probe)?;
-        let next = r.head + 1;
+        let Recovered {
+            head,
+            records,
+            segments,
+            active,
+        } = found.finish(&o.dir, o.log_id, &probe)?;
+        let next = head + 1;
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             front: Mutex::new(Front {
                 next,
+                acked: head,
                 tx: Some(tx),
                 failed: None,
             }),
+            acked_cv: Condvar::new(),
             probe,
         });
-        let w = Writer::new(shared.clone(), r.active, next, &o);
+        let w = Writer::new(shared.clone(), active, next, feed, &o);
         let writer = std::thread::Builder::new()
             .name("accept-log".into())
             .spawn(move || w.run(rx))?;
@@ -390,10 +521,16 @@ impl AcceptLog {
                 writer: Some(writer),
                 _lock: lock,
             },
-            r.records,
+            Recovery {
+                head,
+                records,
+                segments,
+            },
         ))
     }
+}
 
+impl AcceptLog {
     /// Hands `cmd` to the writer and reserves its position. Positions follow
     /// the order of `submit` calls.
     pub fn submit(&self, cmd: Cmd) -> Result<Ticket, AcceptLogError> {
@@ -431,6 +568,35 @@ impl AcceptLog {
             rx,
             shared: self.shared.clone(),
         })
+    }
+
+    /// The last acknowledged position: every batch up to it is durable.
+    pub fn acked(&self) -> Pos {
+        Pos(self.shared.front().acked)
+    }
+
+    /// Blocks until the batch holding `pos` is durable; the writer's fatal
+    /// error if it stopped first. `pos` must have been submitted.
+    pub fn wait_acked(&self, pos: Pos) -> Result<(), AcceptLogError> {
+        let mut f = self.shared.front();
+        if pos.0 >= f.next {
+            return Err(AcceptLogError::Failed(format!(
+                "position {} was never submitted",
+                pos.0
+            )));
+        }
+        // The writer drains its queue before it exits, so `acked` reaches every submitted position or `failed` is set.
+        while f.acked < pos.0 {
+            if let Some(e) = &f.failed {
+                return Err(AcceptLogError::Failed(e.clone()));
+            }
+            f = self
+                .shared
+                .acked_cv
+                .wait(f)
+                .unwrap_or_else(|p| p.into_inner());
+        }
+        Ok(())
     }
 
     /// The writer's fatal error, once it stopped on one.
@@ -487,7 +653,25 @@ fn lock_dir(dir: &Path) -> Result<File, AcceptLogError> {
     Ok(f)
 }
 
+/// What recovery found, for the applier.
+pub(super) struct Recovery {
+    pub head: u64,
+    pub records: Vec<Record>,
+    /// First position and path of every segment, the new one last.
+    pub segments: Vec<(u64, PathBuf)>,
+}
+
+/// What the applier gets: from the writer in log order, and prune requests.
+pub(super) enum Fed {
+    /// A durable batch, before its replies go out.
+    Batch(Vec<Record>),
+    /// A new segment starting at this position; the one before it is sealed.
+    Rotated(u64),
+    /// Prune the outboxes now; the reply is the mutations pruned.
+    Prune(SyncSender<Result<usize, String>>),
+}
+
 /// `<dir>/seg-<first_pos:020>.log`.
-fn segment_path(dir: &Path, first_pos: u64) -> PathBuf {
+pub(super) fn segment_path(dir: &Path, first_pos: u64) -> PathBuf {
     dir.join(format!("seg-{first_pos:020}.log"))
 }

@@ -515,6 +515,18 @@ fn delete_tenant_cascades_and_survives_reopen() {
     let left = c.lease_due(Lane::Sync, t(0), 10, LEASE).unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].spec.tenant, T2);
+    // The tombstone keeps the id taken until the accept log drops it (plan 3.4).
+    assert_eq!(c.tombstones().unwrap(), [T1]);
+    assert!(matches!(
+        c.insert_tenant(T1),
+        Err(StoreError::AlreadyExists)
+    ));
+    drop(c);
+    let c = SqliteControl::open(&path).unwrap();
+    assert_eq!(c.tombstones().unwrap(), [T1], "durable across reopen");
+    assert!(matches!(c.drop_tombstone(T2), Err(StoreError::NotFound)));
+    c.drop_tombstone(T1).unwrap();
+    assert!(c.tombstones().unwrap().is_empty());
     c.insert_tenant(T1).unwrap();
 }
 
@@ -538,10 +550,10 @@ fn schema_version(path: &std::path::Path) -> u32 {
 }
 
 /// docs/plan/phase2.md 4.3: a phase-1 file (no `schema` key, `channels` from
-/// before pending channels) is adopted as version 1 and migrated to 2 with its
-/// rows; an empty file goes straight to 2.
+/// before pending channels) is adopted as version 1 and migrated to the last
+/// version with its rows; an empty file goes straight to it.
 #[test]
-fn phase1_control_db_migrates_to_version_2() {
+fn phase1_control_db_migrates_to_the_last_version() {
     let d = TempDir::new();
     let path = d.path().join("control.db");
     {
@@ -591,7 +603,7 @@ fn phase1_control_db_migrates_to_version_2() {
         assert_eq!(c.endpoint(A1).unwrap(), None);
         assert!(c.missing(A1).unwrap().is_empty());
         drop(c);
-        assert_eq!(schema_version(&path), 2);
+        assert_eq!(schema_version(&path), 3);
     }
     let lease: i64 = rusqlite::Connection::open(&path)
         .unwrap()
@@ -601,7 +613,59 @@ fn phase1_control_db_migrates_to_version_2() {
 
     let fresh = d.path().join("fresh.db");
     drop(SqliteControl::open(&fresh).unwrap());
-    assert_eq!(schema_version(&fresh), 2);
+    assert_eq!(schema_version(&fresh), 3);
+}
+
+/// docs/plan/phase3.md 3.4: a version-2 file (phase 2) gets the tombstone
+/// column; its tenants stay live and keep their accounts.
+#[test]
+fn version_2_control_db_migrates_to_version_3() {
+    let d = TempDir::new();
+    let path = d.path().join("control.db");
+    {
+        let mut c = rusqlite::Connection::open(&path).unwrap();
+        c.pragma_update(None, "journal_mode", "WAL").unwrap();
+        musubi_store_sqlite_v2_schema(&mut c);
+        c.execute("INSERT INTO tenants VALUES (?1)", [T1.to_bytes()])
+            .unwrap();
+        c.execute(
+            "INSERT INTO accounts(id, tenant, provider, subject, state)
+             VALUES (?1, ?2, 'google', 'me', 'active')",
+            (A1.to_bytes(), T1.to_bytes()),
+        )
+        .unwrap();
+    }
+    let c = SqliteControl::open(&path).unwrap();
+    assert_eq!(schema_version(&path), 3);
+    assert!(c.tombstones().unwrap().is_empty());
+    assert_eq!(c.accounts(T1).unwrap().len(), 1);
+    assert_eq!(c.accept_log().unwrap(), (None, 0));
+    c.delete_tenant(T1).unwrap();
+    assert_eq!(c.tombstones().unwrap(), [T1]);
+}
+
+/// The phase-2 schema: [`schema_version`] 2, as the phase-2 binary left it.
+fn musubi_store_sqlite_v2_schema(c: &mut rusqlite::Connection) {
+    let fresh = TempDir::new();
+    let p = fresh.path().join("v3.db");
+    drop(SqliteControl::open(&p).unwrap());
+    // Everything of version 3 but its one new column.
+    let v3: Vec<String> = rusqlite::Connection::open(&p)
+        .unwrap()
+        .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let tx = c.transaction().unwrap();
+    for sql in v3 {
+        tx.execute(&sql.replace(", deleted_at INTEGER", ""), [])
+            .unwrap();
+    }
+    tx.execute_batch("INSERT INTO meta VALUES ('schema', 2), ('lease', 0)")
+        .unwrap();
+    tx.commit().unwrap();
 }
 
 #[test]
@@ -611,7 +675,7 @@ fn newer_control_db_is_refused_untouched() {
     drop(SqliteControl::open(&path).unwrap());
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 3 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 4 WHERE k = 'schema'", [])
             .unwrap();
         c.pragma_update(None, "journal_mode", "DELETE").unwrap();
     }
@@ -619,8 +683,8 @@ fn newer_control_db_is_refused_untouched() {
     assert!(matches!(
         SqliteControl::open(&path),
         Err(StoreError::SchemaTooNew {
-            found: 3,
-            supported: 2
+            found: 4,
+            supported: 3
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -638,25 +702,25 @@ fn newer_wal_control_db_is_refused_untouched() {
     // A newer binary that closed cleanly: WAL mode, no -wal or -shm left.
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 3 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 4 WHERE k = 'schema'", [])
             .unwrap();
     }
     assert!(!wal.exists() && !shm.exists());
     let before = std::fs::read(&path).unwrap();
     assert!(matches!(
         SqliteControl::open(&path),
-        Err(StoreError::SchemaTooNew { found: 3, .. })
+        Err(StoreError::SchemaTooNew { found: 4, .. })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
     assert!(!wal.exists() && !shm.exists(), "no -wal or -shm left");
 
-    // A newer binary killed mid-run: version 4 lives only in the -wal frames.
+    // A newer binary killed mid-run: version 5 lives only in the -wal frames.
     let crashed = d.path().join("crashed.db");
     let crashed_wal = crashed.with_extension("db-wal");
     {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        c.execute("UPDATE meta SET v = 4 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
             .unwrap();
         std::fs::copy(&path, &crashed).unwrap();
         std::fs::copy(&wal, &crashed_wal).unwrap();
@@ -665,7 +729,7 @@ fn newer_wal_control_db_is_refused_untouched() {
     let before_wal = std::fs::read(&crashed_wal).unwrap();
     assert!(matches!(
         SqliteControl::open(&crashed),
-        Err(StoreError::SchemaTooNew { found: 4, .. })
+        Err(StoreError::SchemaTooNew { found: 5, .. })
     ));
     assert_eq!(std::fs::read(&crashed).unwrap(), before, "no checkpoint");
     assert_eq!(std::fs::read(&crashed_wal).unwrap(), before_wal);
