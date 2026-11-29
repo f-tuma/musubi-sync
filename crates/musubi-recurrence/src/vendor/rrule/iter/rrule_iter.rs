@@ -147,6 +147,7 @@ impl RRuleIter {
                             self.finished = true;
                             return true;
                         }
+                        // No time to emit, so this date would yield nothing anyway.
                         Err(_) => continue,
                     };
                     for time in &self.timeset {

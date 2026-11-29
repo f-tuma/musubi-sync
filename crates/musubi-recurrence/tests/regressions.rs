@@ -537,3 +537,20 @@ fn non_ascii_byday_is_invalid() {
         );
     }
 }
+
+/// A series that runs past 9999-12-31 ends in `OutOfRange`, never in a cut-off `Ok`
+/// (plain iteration and the BYSETPOS path are separate branches).
+#[test]
+fn past_year_9999_is_out_of_range() {
+    for rule in [
+        "FREQ=DAILY",
+        "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+    ] {
+        let s = series(date(9999, 12, 1).at(10, 0, 0, 0), None, &[rule]);
+        let got = expand(&s, ts("9999-11-01T00:00:00Z")..Timestamp::MAX, 1000);
+        assert!(
+            matches!(got, Err(RecurrenceError::OutOfRange(_))),
+            "{rule}: {got:?}"
+        );
+    }
+}

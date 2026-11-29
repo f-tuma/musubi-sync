@@ -571,7 +571,7 @@ impl<S> Display for RRule<S> {
         res.push(format!("FREQ={}", &self.freq));
 
         if let Some(until) = &self.until {
-            let maybe_zulu = "Z"; // musubi: the core is always civil-as-UTC
+            let maybe_zulu = "Z"; // musubi: the core sees plain civil time; UNTIL keeps the Z suffix
             res.push(format!(
                 "UNTIL={}{}",
                 until.strftime("%Y%m%dT%H%M%S"),

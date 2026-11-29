@@ -39,7 +39,7 @@ pub(crate) fn weekday_from_days(days: i64) -> u32 {
 /// `RecurrenceError::OutOfRange`.
 pub(crate) fn date_from_ordinal(ordinal: i64) -> Result<Date, jiff::Error> {
     let (year, month, day) = civil_from_days(ordinal);
-    // Saturating keeps the error a `year` range error for any input.
+    // Any year beyond i16 clamps to an out-of-range year, so the error stays a `year` range error.
     let year = i16::try_from(year).unwrap_or(i16::MAX);
     // `month` and `day` come from `civil_from_days`, so they are 1-12 and 1-31.
     Date::new(year, month as i8, day as i8)
