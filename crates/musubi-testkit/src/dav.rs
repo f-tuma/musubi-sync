@@ -28,7 +28,9 @@
 //!
 //! Methods: `PROPFIND` (Depth 0 and 1; `prop`, `allprop` or an empty body),
 //! `REPORT` (`D:sync-collection`, `C:calendar-query`, `C:calendar-multiget`,
-//! `CR:addressbook-multiget`), `GET`, `HEAD`, `OPTIONS`. Anything else is `405`.
+//! `CR:addressbook-multiget`), `GET`, `HEAD`, `OPTIONS`, and `PUT` and `DELETE`
+//! of objects with `If-Match` / `If-None-Match` as the [`Profile`] treats
+//! them. Anything else is `405`.
 //! Every request except well-known needs `Authorization: Basic` with the
 //! configured user and password, else `401` with `WWW-Authenticate: Basic`.
 //!
@@ -115,6 +117,17 @@ pub enum Profile {
     /// calendars); an initial `sync-collection` lists the collection itself
     /// (`200`, address books without the trailing slash); an
     /// `addressbook-multiget` naming the collection fails whole with `400`.
+    ///
+    /// Writes as T14 measured them (docs/research/phase3/live-t14.md):
+    /// calendars ignore `If-None-Match: *` and `If-Match: *` (a create
+    /// overwrites, an update of a missing object creates it); address books
+    /// answer `If-None-Match: *` on an existing card with `403` and
+    /// `If-Match: *` with `412` (existing) or `404` (missing). `If-Match` with
+    /// an ETag is enforced on `PUT` everywhere and on calendar `DELETE`; a
+    /// card `DELETE` ignores it and answers `204` even for a missing card. A
+    /// calendar `PUT` replaces every `VTIMEZONE` without `X-LIC-LOCATION` by
+    /// a longer one of its own, moved to the end; a card `201` has the body
+    /// `Created`.
     Icloud,
 }
 
@@ -220,6 +233,10 @@ pub enum Fault {
     DeleteBeforeMultiget,
     /// `207 Multi-Status` with a body that is not well-formed XML.
     Garbage,
+    /// The write is done, then the connection closes without an answer, as
+    /// a timeout after the server committed. Applies only to `PUT` and
+    /// `DELETE`.
+    TimeoutAfterCommit,
 }
 
 /// Which requests a [`Fault`] applies to.
@@ -252,6 +269,10 @@ pub struct Request {
     pub report: Option<String>,
     /// An `Authorization` header was present.
     pub auth: bool,
+    /// `If-Match` header.
+    pub if_match: Option<String>,
+    /// `If-None-Match` header.
+    pub if_none_match: Option<String>,
 }
 
 impl Request {
@@ -443,22 +464,11 @@ impl FakeDav {
     /// not version 3.0.
     pub fn put(&self, collection: &str, name: &str, body: &str) -> String {
         let mut s = self.inner.lock();
-        let v = s.bump();
-        let c = s
-            .collections
-            .get_mut(collection)
-            .expect("unknown collection");
+        let c = s.collections.get(collection).expect("unknown collection");
         if c.kind == Kind::AddressBook && self.inner.config.profile == Profile::Icloud {
             assert!(body.contains("VERSION:3.0"), "iCloud serves vCard 3.0 only");
         }
-        c.objects.insert(
-            name.to_owned(),
-            Obj {
-                body: Some(body.to_owned()),
-                version: v,
-            },
-        );
-        c.changed = v;
+        s.store(collection, name, body.to_owned());
         format!("{collection}{name}")
     }
 
@@ -570,6 +580,19 @@ impl State {
         );
     }
 
+    fn store(&mut self, col: &str, name: &str, body: String) {
+        let v = self.bump();
+        let c = self.collections.get_mut(col).expect("collection");
+        c.objects.insert(
+            name.to_owned(),
+            Obj {
+                body: Some(body),
+                version: v,
+            },
+        );
+        c.changed = v;
+    }
+
     fn tombstone(&mut self, col: &str, name: &str) {
         let v = self.bump();
         let c = self.collections.get_mut(col).expect("collection");
@@ -608,6 +631,7 @@ impl State {
                 Fault::ChangeBeforeMultiget | Fault::DeleteBeforeMultiget => {
                     report.is_some_and(|r| r.ends_with("-multiget"))
                 }
+                Fault::TimeoutAfterCommit => method == "PUT" || method == "DELETE",
                 _ => true,
             };
             *times > 0 && hit && applies
@@ -731,7 +755,8 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
         Ok(b) => b,
         Err(_) => return status(StatusCode::PAYLOAD_TOO_LARGE),
     };
-    let doc = if body.iter().all(u8::is_ascii_whitespace) {
+    let xml_body = method == "PROPFIND" || method == "REPORT";
+    let doc = if !xml_body || body.iter().all(u8::is_ascii_whitespace) {
         None
     } else {
         match std::str::from_utf8(&body)
@@ -759,12 +784,15 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
                 .map(str::to_owned),
             report: report.clone(),
             auth: headers.contains_key(header::AUTHORIZATION),
+            if_match: header_str(&headers, header::IF_MATCH).map(str::to_owned),
+            if_none_match: header_str(&headers, header::IF_NONE_MATCH).map(str::to_owned),
         });
         (s.latency, s.fault(&method, &path, report.as_deref()))
     };
     tokio::time::sleep(latency).await;
     let mut truncate = None;
     let mut before_multiget = None;
+    let mut lost = false;
     match fault {
         Some(Fault::Status {
             status: code,
@@ -801,6 +829,7 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
         Some(f @ (Fault::ChangeBeforeMultiget | Fault::DeleteBeforeMultiget)) => {
             before_multiget = Some(f)
         }
+        Some(Fault::TimeoutAfterCommit) => lost = true,
         None => {}
     }
     if host == Host::Outside {
@@ -836,7 +865,7 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
             );
             h.insert(
                 header::ALLOW,
-                "OPTIONS, GET, HEAD, PROPFIND, REPORT"
+                "OPTIONS, GET, HEAD, PROPFIND, REPORT, PUT, DELETE"
                     .parse()
                     .expect("valid"),
             );
@@ -856,8 +885,215 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
             }
             None => (StatusCode::BAD_REQUEST, "REPORT needs a body").into_response(),
         },
+        Method::PUT | Method::DELETE => {
+            let r = if parts.method == Method::PUT {
+                put(&cx, &mut s, &path, &headers, &body)
+            } else {
+                delete(&cx, &mut s, &path, &headers)
+            };
+            drop(s);
+            if lost {
+                // Ends the connection task without an answer; the panic hook
+                // (and its message) is skipped.
+                std::panic::resume_unwind(Box::new("answer lost after commit"));
+            }
+            r
+        }
         _ => status(StatusCode::METHOD_NOT_ALLOWED),
     }
+}
+
+fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// `If-Match` / `If-None-Match` of a write as the profile treats them: the
+/// error answer, or `None` to go ahead.
+fn precondition(
+    profile: Profile,
+    card: bool,
+    method: &Method,
+    headers: &HeaderMap,
+    current: Option<&str>,
+    exists: bool,
+) -> Option<Response> {
+    let if_match = header_str(headers, header::IF_MATCH);
+    let if_none = header_str(headers, header::IF_NONE_MATCH);
+    let matches = |m: &str| if m == "*" { exists } else { current == Some(m) };
+    let failed = || Some(status(StatusCode::PRECONDITION_FAILED));
+    match (profile, card) {
+        (Profile::Generic, _) => {
+            if if_none == Some("*") && exists || if_match.is_some_and(|m| !matches(m)) {
+                return failed();
+            }
+        }
+        // Stars mean nothing on iCloud CalDAV (K13b 4.2).
+        (Profile::Icloud, false) => {
+            if if_match.is_some_and(|m| m != "*" && !matches(m)) {
+                return failed();
+            }
+        }
+        // iCloud CardDAV `DELETE` ignores `If-Match` (T14 3.2).
+        (Profile::Icloud, true) if *method == Method::DELETE => {}
+        (Profile::Icloud, true) => {
+            if if_none == Some("*") && exists {
+                return Some((StatusCode::FORBIDDEN, "Forbidden").into_response());
+            }
+            match if_match {
+                Some("*") if exists => return failed(),
+                Some("*") => return Some(status(StatusCode::NOT_FOUND)),
+                Some(m) if !matches(m) => {
+                    return Some(
+                        (StatusCode::PRECONDITION_FAILED, "Persist Error").into_response(),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn put(cx: &Cx<'_>, s: &mut State, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+    let profile = cx.inner.config.profile;
+    let (col, name) = split_object(path);
+    let Some(c) = s.collections.get(col) else {
+        // RFC 4918 9.7.1: the parent collection is missing.
+        return status(StatusCode::CONFLICT);
+    };
+    if name.is_empty() {
+        return status(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let card = match c.kind {
+        Kind::Calendar(_) => false,
+        Kind::AddressBook => true,
+        _ => return status(StatusCode::FORBIDDEN),
+    };
+    let begin = if card {
+        "BEGIN:VCARD"
+    } else {
+        "BEGIN:VCALENDAR"
+    };
+    let Some(text) = std::str::from_utf8(body).ok().filter(|t| t.contains(begin)) else {
+        return status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    };
+    let existing = c.objects.get(name).filter(|o| o.body.is_some());
+    let exists = existing.is_some();
+    let current = existing.and_then(|o| c.etag(o));
+    if let Some(r) = precondition(
+        profile,
+        card,
+        &Method::PUT,
+        headers,
+        current.as_deref(),
+        exists,
+    ) {
+        return r;
+    }
+    let stored = if profile == Profile::Icloud && !card {
+        icloud_timezones(text)
+    } else {
+        text.to_owned()
+    };
+    s.store(col, name, stored);
+    let c = &s.collections[col];
+    let tag = c.etag(&c.objects[name]);
+    let mut r = match (exists, profile == Profile::Icloud && card) {
+        (true, _) => status(StatusCode::NO_CONTENT),
+        (false, true) => (StatusCode::CREATED, "Created").into_response(),
+        (false, false) => status(StatusCode::CREATED),
+    };
+    if let Some(e) = tag {
+        r.headers_mut()
+            .insert(header::ETAG, e.parse().expect("valid"));
+    }
+    r
+}
+
+fn delete(cx: &Cx<'_>, s: &mut State, path: &str, headers: &HeaderMap) -> Response {
+    let profile = cx.inner.config.profile;
+    let (col, name) = split_object(path);
+    let Some(c) = s.collections.get(col).filter(|_| !name.is_empty()) else {
+        return status(StatusCode::METHOD_NOT_ALLOWED);
+    };
+    let card = c.kind == Kind::AddressBook;
+    let existing = c.objects.get(name).filter(|o| o.body.is_some());
+    let exists = existing.is_some();
+    let current = existing.and_then(|o| c.etag(o));
+    if let Some(r) = precondition(
+        profile,
+        card,
+        &Method::DELETE,
+        headers,
+        current.as_deref(),
+        exists,
+    ) {
+        return r;
+    }
+    if exists {
+        s.tombstone(col, name);
+    } else if !(profile == Profile::Icloud && card) {
+        return status(StatusCode::NOT_FOUND);
+    }
+    status(StatusCode::NO_CONTENT)
+}
+
+/// iCloud's rewrite of a stored calendar (T14 4.2): every `VTIMEZONE`
+/// without `X-LIC-LOCATION` becomes a longer one with it (an extra
+/// historical `STANDARD`), moved to the end. Anything else stays byte for
+/// byte; a body without such a `VTIMEZONE` is unchanged.
+fn icloud_timezones(body: &str) -> String {
+    let mut kept = Vec::new();
+    let mut moved = Vec::new();
+    let mut block: Option<Vec<&str>> = None;
+    for line in body.lines() {
+        match &mut block {
+            Some(b) => {
+                b.push(line);
+                if line == "END:VTIMEZONE" {
+                    let b = block.take().expect("open block");
+                    if b.iter().any(|l| l.starts_with("X-LIC-LOCATION")) {
+                        kept.extend(b.into_iter().map(str::to_owned));
+                    } else {
+                        moved.push(b);
+                    }
+                }
+            }
+            None if line == "BEGIN:VTIMEZONE" => block = Some(vec![line]),
+            None => kept.push(line.to_owned()),
+        }
+    }
+    if moved.is_empty() {
+        return body.to_owned();
+    }
+    let end = kept
+        .iter()
+        .rposition(|l| l == "END:VCALENDAR")
+        .unwrap_or(kept.len());
+    let mut zones = Vec::new();
+    for b in moved {
+        for l in b {
+            zones.push(l.to_owned());
+            if let Some(id) = l.strip_prefix("TZID:") {
+                zones.push(format!("X-LIC-LOCATION:{id}"));
+                zones.extend(
+                    [
+                        "BEGIN:STANDARD",
+                        "DTSTART:18500101T000000",
+                        "TZOFFSETFROM:+0057",
+                        "TZOFFSETTO:+0057",
+                        "TZNAME:LMT",
+                        "END:STANDARD",
+                    ]
+                    .map(str::to_owned),
+                );
+            }
+        }
+    }
+    kept.splice(end..end, zones);
+    let mut out = kept.join("\r\n");
+    out.push_str("\r\n");
+    out
 }
 
 const BASIC: &str = "Basic realm=\"musubi-fake-dav\"";

@@ -46,6 +46,22 @@ impl Profile {
         }
     }
 
+    /// How the profile's server treats write preconditions
+    /// (docs/plan/phase3.md 5.3).
+    pub(crate) fn write(self) -> WriteRules {
+        match self {
+            Profile::Generic => WriteRules {
+                star_preconditions: true,
+                carddav_delete_conditional: true,
+            },
+            // T14 (docs/research/phase3/live-t14.md 3.2, 4.1) and K13b 4.2.
+            Profile::Icloud => WriteRules {
+                star_preconditions: false,
+                carddav_delete_conditional: false,
+            },
+        }
+    }
+
     /// What to tell the user when the server rejects the password (`401`,
     /// `ReauthRequired` with `Rejected`), if more than "wrong password".
     pub fn reauth_hint(self) -> Option<&'static str> {
@@ -65,6 +81,18 @@ impl Profile {
             && url.port().is_none()
             && url.host_str().is_some_and(icloud_host)
     }
+}
+
+/// Write preconditions of a profile. `If-Match` with an ETag on `PUT` is
+/// honoured by both profiles (T14 3.2), so it is no field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WriteRules {
+    /// `If-None-Match: *` on create (and `If-Match: *`) mean what RFC 7232
+    /// says. iCloud CalDAV swaps them and iCloud CardDAV answers `403`/`404`.
+    pub star_preconditions: bool,
+    /// CardDAV `DELETE` honours `If-Match`. iCloud deletes a card whatever
+    /// the ETag, so the adapter compares the current ETag first.
+    pub carddav_delete_conditional: bool,
 }
 
 /// `^(caldav|p[0-9]+-caldav)\.icloud\.com$` or the same with `contacts`.

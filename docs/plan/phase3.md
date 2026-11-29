@@ -341,7 +341,7 @@ Ochrana proti smyčce u jednoho umístění: ozvěna vlastního zápisu se pozn�
 | CalDAV, CardDAV (generic) | `locate` = `GET` deterministické URL; tělo porovnat s odeslaným (UID a průmět, ne bajty, protože server může tělo přepsat) | `GET`, porovnání validátoru a průmětu |
 | iCloud | jako generic. **Hvězdičkové podmínky profil `icloud` neposílá** (`If-None-Match: *` přepíše existující, `If-Match: *` vytvoří chybějící; live-k13.md 4.2). Ochranu proti přepsání dává jen nové jméno (id umístění); před opakovaným vytvořením po nejistotě vždy `GET` | `If-Match` s etagem funguje (`204`/`412`) u CalDAV; u CardDAV **(neověřeno)**, `403` z vdirsyncer #1145 (I1), T14 |
 
-Profil zápisu je data v `musubi-dav::profile` (`star_preconditions: bool`, `carddav_if_match: Verified | Forbidden | Unknown`), ne větev kódu a ne kontrakt.
+Profil zápisu je data v `musubi-dav::profile` (`WriteRules { star_preconditions: bool, carddav_delete_conditional: bool }`), ne větev kódu a ne kontrakt. `generic` má obojí `true`, `icloud` obojí `false`: T14 (live-t14.md 3.2) naměřila, že iCloud CardDAV `If-Match` u `PUT` dodržuje (`carddav_if_match` by měl jen hodnotu `Verified`, proto ho profil nemá), ale u `DELETE` ho ignoruje (smaže i se zastaralým etagem, chybějící kontakt `204`). Kontakty iCloudu proto hlásí `conditional_delete: None` a smazání dělá `GET` + porovnání validátoru těsně před nepodmíněným `DELETE`, s rizikem R5 (změna mezi `GET` a `DELETE` se ztratí). Stejnou cestu jde úprava i smazání objektu bez ETagu (syntetický validátor `musubi:sha256:…`).
 
 ### 5.4 Druhy mutací
 

@@ -256,7 +256,8 @@ impl<'a> Session<'a> {
         allowed(url, self.origins, self.net.profile)
     }
 
-    /// Sends one request, following redirects by the rules above.
+    /// Sends one XML request (`PROPFIND`, `REPORT`, …), following redirects
+    /// by the rules above.
     pub(crate) async fn send(
         &self,
         method: &str,
@@ -264,21 +265,35 @@ impl<'a> Session<'a> {
         depth: Option<&str>,
         body: String,
     ) -> Result<Reply, NetError> {
+        let headers: Vec<(&str, &str)> = depth.map(|d| ("Depth", d)).into_iter().collect();
+        let body =
+            (!body.is_empty()).then(|| ("application/xml; charset=utf-8", body.into_bytes()));
+        self.request(method, url, &headers, body).await
+    }
+
+    /// Sends one request with these extra headers and an optional body with
+    /// its content type, following redirects by the rules above. `307`/`308`
+    /// repeat it whole; `303` turns it into a plain `GET`.
+    pub(crate) async fn request(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: Option<(&str, Vec<u8>)>,
+    ) -> Result<Reply, NetError> {
         let mut method = Method::from_bytes(method.as_bytes()).expect("valid method");
-        let (mut url, mut depth, mut body) = (url.clone(), depth, body);
+        let (mut url, mut headers, mut body) = (url.clone(), headers, body);
         for _ in 0..=MAX_REDIRECTS {
             let client = self.net.client_for(&url, self.origins)?;
             self.cx.limiter.acquire().await;
             let mut req = client
                 .request(method.clone(), url.clone())
                 .basic_auth(self.user, Some(self.password.expose_secret()));
-            if !body.is_empty() {
-                req = req
-                    .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-                    .body(body.clone());
+            if let Some((ty, b)) = &body {
+                req = req.header(CONTENT_TYPE, *ty).body(b.clone());
             }
-            if let Some(d) = depth {
-                req = req.header("Depth", d);
+            for (k, v) in headers {
+                req = req.header(*k, *v);
             }
             let mut resp = req.send().await.map_err(classify)?;
             let status = resp.status().as_u16();
@@ -300,7 +315,7 @@ impl<'a> Session<'a> {
                     url = next;
                     if status == 303 {
                         // See Other: fetch the answer, do not repeat the request.
-                        (method, depth, body) = (Method::GET, None, String::new());
+                        (method, headers, body) = (Method::GET, &[], None);
                     }
                     continue;
                 }

@@ -343,9 +343,17 @@ conformance runner. This section lists where it knowingly differs from the
 RFCs or from real servers. `tests/dav_server.rs` pins every response shape
 listed here.
 
-- **Read-only over HTTP.** `PROPFIND`, `REPORT`, `GET`, `HEAD` and `OPTIONS`
-  only; `PUT`, `DELETE`, `MKCOL`, `PROPPATCH` and the rest answer `405`. Data
-  changes go through the Rust API (`put`, `delete`, `add_collection`, …).
+- **Writes are `PUT` and `DELETE` of objects only** (K6). `MKCOL`,
+  `PROPPATCH`, `MOVE` and the rest answer `405`; collections change through
+  the Rust API (`add_collection`, …). Profile `generic` follows RFC 7232:
+  `If-None-Match: *` on an existing object and a failed `If-Match` (ETag or
+  `*`) answer `412`. A `PUT` answers `201` or `204` with an `ETag` and no
+  body, and stores the body byte for byte; a body without `BEGIN:VCALENDAR`
+  / `BEGIN:VCARD` is `415`, a missing collection `409` (RFC 4918 9.7.1), the
+  inbox `403`. A `DELETE` of a missing object is `404`. Real servers differ
+  in how they check content (UID clashes, `valid-calendar-data`); the fake
+  checks none of it. `Fault::TimeoutAfterCommit` commits a write and drops
+  the connection without an answer.
 - **Every host serves the whole tree.** The partition and CardDAV hosts are
   separate listeners over one state. Only the principal's home sets differ
   per host, and the outside host always answers `404` (it only logs the
@@ -407,6 +415,16 @@ listed here.
     which the fake's root does too). Report sets match T11 (no
     `addressbook-query`); a calendar's components come from the seed, so the
     fixture decides whether VEVENT and VTODO are split as on iCloud.
-  - Not measured by T11, so the fake keeps its usual behaviour: `multiget`
-    size limits, `507` truncation, `PUT`/`If-Match`, deltas after a change.
+  - Writes follow T14 (`docs/research/phase3/live-t14.md`): calendars ignore
+    `If-None-Match: *` and `If-Match: *`; address books answer
+    `If-None-Match: *` on an existing card `403` and `If-Match: *` `412` or
+    `404`. An ETag in `If-Match` holds on `PUT` everywhere and on calendar
+    `DELETE`; a card `DELETE` ignores it and answers `204` even for a
+    missing card. A stale card `PUT` is `412` with the body `Persist Error`,
+    a new card `201` with `Created`. A calendar `PUT` replaces every
+    `VTIMEZONE` without `X-LIC-LOCATION` by a longer one with it (one extra
+    LMT `STANDARD`, not iCloud's full history) moved to the end; the ETag is
+    the rewritten body's. `MKCOL` is `405`, not T14's `403`.
+  - Not measured by T11 or T14, so the fake keeps its usual behaviour:
+    `multiget` size limits, `507` truncation, deltas after a change.
 - **Plain HTTP/1.1 on 127.0.0.1**, Basic auth only, no TLS, no gzip.

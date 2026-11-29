@@ -1,4 +1,4 @@
-//! `musubi-dav` against the pinned Radicale (plan, checkpoint K4). Needs
+//! `musubi-dav` against the pinned Radicale (plan, checkpoints K4 and K6). Needs
 //! `MUSUBI_RADICALE`; run by the CI job `conformance`.
 
 use std::num::NonZeroU32;
@@ -8,10 +8,11 @@ use jiff::Timestamp;
 use musubi_dav::{DavConfig, DavProvider, DavSetup, Principals};
 use musubi_model::capability::DeltaSupport;
 use musubi_model::provider::{Access, FetchHint, Pass, Start};
-use musubi_model::remote::RemoteRef;
+use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::{
-    AccountCx, AccountId, ChangePage, CollectionRef, Credential, Cursor, EntityKind, Provider,
-    RemoteKey, SyncError, TimeWindow,
+    AccountCx, AccountId, ApplyOutcome, ChangePage, CollectionRef, Credential, Cursor, EntityKind,
+    Located, Provider, Raw, RemoteKey, SyncError, TimeWindow, Validator, WriteBase, WriteOp,
+    WriteRequest,
 };
 use musubi_testkit::radicale::{PASSWORD, Radicale, USER};
 use secrecy::SecretString;
@@ -177,4 +178,122 @@ async fn generic_profile_against_radicale() {
     assert!(objs.iter().any(|o| o.kind == EntityKind::Contact));
     let pages = read(&p, &cx, &cal, Some(next), Start::Full).await.unwrap();
     assert_eq!(keys(&pages), [odd2]);
+}
+
+fn write_req(kind: EntityKind, op: WriteOp) -> WriteRequest {
+    WriteRequest::new(kind, op, Timestamp::now())
+}
+
+fn raw(media_type: MediaType, body: &str) -> Raw {
+    Raw {
+        media_type,
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn generic_writes_against_radicale() {
+    let r = Radicale::start().await;
+    let cal = r.calendar();
+    let book = r.addressbook();
+    let p = DavProvider::new(DavConfig {
+        allow_private: true,
+    })
+    .unwrap();
+    let setup = DavSetup {
+        server_url: Some(r.url()),
+        ..DavSetup::default()
+    };
+    let mut cx = musubi_testkit::account_cx(AccountId::from_u128(2), Timestamp::now());
+    cx.credential = Credential::Basic {
+        username: USER.into(),
+        password: SecretString::from(PASSWORD),
+    };
+    cx.endpoint = Some(setup.endpoint().unwrap());
+    let d = p.connect(&cx).await.unwrap();
+    cx.endpoint = d.endpoint.clone();
+    let w = p.writer().unwrap();
+    let card = |name: &str| {
+        raw(
+            MediaType::VCard,
+            &format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:w2\r\nFN:{name}\r\nEND:VCARD\r\n"),
+        )
+    };
+
+    for (kind, col, key, v1, v2) in [
+        (
+            EntityKind::Event,
+            &cal,
+            "w1",
+            raw(MediaType::Calendar, &event("w1", "20261120")),
+            raw(MediaType::Calendar, &event("w1", "20261121")),
+        ),
+        (EntityKind::Contact, &book, "w2", card("A"), card("B")),
+    ] {
+        let create = write_req(
+            kind,
+            WriteOp::create(
+                CollectionRef(col.clone()),
+                RemoteKey(key.into()),
+                v1.clone(),
+            ),
+        );
+        assert_eq!(w.locate(&cx, &create).await.unwrap(), Located::Absent);
+        let ApplyOutcome::Applied {
+            object: Some(o),
+            validator: Some(etag),
+            refetch: true,
+            ..
+        } = w.apply(&cx, &create).await.unwrap()
+        else {
+            panic!("create")
+        };
+        assert!(o.key.0.starts_with(col.as_str()));
+        // If-None-Match: * holds.
+        assert_eq!(
+            w.apply(&cx, &create).await.unwrap(),
+            ApplyOutcome::key_taken(None)
+        );
+        let Located::Found { object: stored, .. } = w.locate(&cx, &create).await.unwrap() else {
+            panic!("locate")
+        };
+        assert_eq!(stored.validator, etag);
+
+        let target = RemoteRef {
+            collection: CollectionRef(col.clone()),
+            key: stored.key.clone(),
+        };
+        let update = |base: &Validator| {
+            write_req(
+                kind,
+                WriteOp::update(
+                    target.clone(),
+                    WriteBase::new(base.clone(), stored.raw.clone()),
+                    v2.clone(),
+                ),
+            )
+        };
+        let ApplyOutcome::Applied {
+            validator: Some(etag2),
+            ..
+        } = w.apply(&cx, &update(&etag)).await.unwrap()
+        else {
+            panic!("update")
+        };
+        // If-Match with the old ETag: 412.
+        assert_eq!(
+            w.apply(&cx, &update(&etag)).await.unwrap(),
+            ApplyOutcome::conflict(None)
+        );
+        let del = |v: &Validator| write_req(kind, WriteOp::delete(target.clone(), v.clone()));
+        assert_eq!(
+            w.apply(&cx, &del(&etag)).await.unwrap(),
+            ApplyOutcome::conflict(None)
+        );
+        assert_eq!(
+            w.apply(&cx, &del(&etag2)).await.unwrap(),
+            ApplyOutcome::deleted()
+        );
+        assert_eq!(w.locate(&cx, &del(&etag2)).await.unwrap(), Located::Absent);
+    }
 }
