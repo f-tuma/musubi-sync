@@ -44,20 +44,23 @@ use crate::remote::{CollectionRef, Raw, RemoteKey, RemoteObject, RemoteRef, Vali
 pub trait ProviderWrite: Provider {
     /// Sends one write to the provider.
     ///
-    /// Updates and deletes are conditional on [`WriteBase::validator`] where
+    /// Updates and deletes are conditional on the stored validator where
     /// the kind supports it
     /// ([`crate::capability::KindCapabilities::conditional_update`] and
     /// `conditional_delete`); a create uses the client key as the remote id
     /// where the kind allows one ([`crate::capability::KindCapabilities::client_id`])
     /// and otherwise marks the object with it so that `locate` finds it.
     ///
-    /// When the request may have reached the provider and the reply is lost,
-    /// the result is `Ok(ApplyOutcome::Uncertain)`, never an error. An error
-    /// means the provider certainly did not apply the write; the engine never
+    /// Once the request has been sent, a lost or failed reply (timeout,
+    /// connection reset, any `5xx`) is `Ok(ApplyOutcome::Uncertain)`, never an
+    /// error: the provider may have applied the write. An error means the
+    /// provider certainly did not apply it, because the request never left or
+    /// the provider refused it with a definite status; the engine never
     /// records a second `Sent` for it (docs/plan/phase3.md 5.2):
     ///
-    /// - `RateLimited`, `Transient`: retried with back-off, `RateLimited`
-    ///   through the account's limiter.
+    /// - `RateLimited`: retried through the account's limiter.
+    /// - `Transient`: only for failures before the request was sent
+    ///   (connect, DNS, TLS); retried with back-off.
     /// - `Unauthorized`: the engine refreshes the token and retries once, as
     ///   for reads; a second one counts as `ReauthRequired`.
     /// - `ReauthRequired`: the delivery fails with `reauth_required` and the
@@ -83,9 +86,13 @@ pub trait ProviderWrite: Provider {
     /// it calls `locate` again with back-off while the answer is
     /// `NotVisibleYet` and never sends in the meantime.
     ///
-    /// Errors mean the answer is unknown and nothing was written: the engine
-    /// handles them as for [`ProviderWrite::apply`] and calls `locate` again
-    /// when it retries, never `apply`.
+    /// Errors mean the answer is unknown and nothing was written. Since the
+    /// earlier write may have taken effect, an error never fails or reverts
+    /// the delivery: it stays `sent` (or `uncertain`, where the application
+    /// decides) and the engine calls `locate` again, never `apply` — after
+    /// back-off for `RateLimited` and `Transient`, after a token refresh for
+    /// `Unauthorized`, and after the user signs in again or consents for
+    /// `ReauthRequired` and `MissingScope`.
     async fn locate(&self, cx: &AccountCx, req: &WriteRequest) -> Result<Located, SyncError>;
 }
 
@@ -156,7 +163,7 @@ pub enum WriteOp {
     Update {
         /// The object.
         target: RemoteRef,
-        /// The state the body was encoded over; its `raw` is always set.
+        /// The state the body was encoded over.
         base: WriteBase,
         /// The encoded object ([`CodecWrite::encode`] over `base.raw`).
         body: Raw,
@@ -166,8 +173,9 @@ pub enum WriteOp {
     Delete {
         /// The object.
         target: RemoteRef,
-        /// The last state the engine knows.
-        base: WriteBase,
+        /// Stored validator of the object, sent in `If-Match` unless it is
+        /// synthetic ([`Validator`] with the `musubi:` prefix).
+        validator: Validator,
     },
 }
 
@@ -186,13 +194,13 @@ impl WriteOp {
         WriteOp::Update { target, base, body }
     }
 
-    /// Deletes `target`, last seen as `base`.
-    pub fn delete(target: RemoteRef, base: WriteBase) -> Self {
-        WriteOp::Delete { target, base }
+    /// Deletes `target`, last seen with `validator`.
+    pub fn delete(target: RemoteRef, validator: Validator) -> Self {
+        WriteOp::Delete { target, validator }
     }
 }
 
-/// The last stored state of the written object: what a conditional write
+/// The last stored state of an updated object: what a conditional update
 /// sends back and what a partial update is computed against. Non-exhaustive:
 /// build it with [`WriteBase::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,15 +209,14 @@ pub struct WriteBase {
     /// Stored validator, sent in `If-Match` unless it is synthetic
     /// ([`Validator`] with the `musubi:` prefix).
     pub validator: Validator,
-    /// Stored raw content. The engine always sets it for an update, so that
-    /// adapters can send only changed fields (Google `events.patch`, People
-    /// `updatePersonFields`); a delete may leave it `None`.
-    pub raw: Option<Raw>,
+    /// Stored raw content, so that adapters can send only changed fields
+    /// (Google `events.patch`, People `updatePersonFields`).
+    pub raw: Raw,
 }
 
 impl WriteBase {
     /// A base with this validator and stored raw content.
-    pub fn new(validator: Validator, raw: Option<Raw>) -> Self {
+    pub fn new(validator: Validator, raw: Raw) -> Self {
         WriteBase { validator, raw }
     }
 }
@@ -236,7 +243,7 @@ pub enum ApplyOutcome {
         /// may have rewritten it (iCloud).
         refetch: bool,
     },
-    /// An update or delete met a different version than `base` (`412`;
+    /// An update or delete met a different version than the stored validator (`412`;
     /// People `400 failedPrecondition`), or its target no longer exists. The
     /// engine merges three ways and sends again (docs/plan/phase3.md 5.2).
     #[non_exhaustive]

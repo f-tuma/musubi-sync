@@ -199,7 +199,7 @@ fn fake_provider_writes_through_writer() {
             EntityKind::Event,
             WriteOp::update(
                 target.clone(),
-                WriteBase::new(validator.clone(), Some(created.raw.clone())),
+                WriteBase::new(validator.clone(), created.raw.clone()),
                 body.clone(),
             ),
             at,
@@ -220,7 +220,7 @@ fn fake_provider_writes_through_writer() {
 
     let delete = WriteRequest::new(
         EntityKind::Event,
-        WriteOp::delete(target.clone(), WriteBase::new(updated.validator, None)),
+        WriteOp::delete(target.clone(), updated.validator),
         at,
     );
     assert_eq!(

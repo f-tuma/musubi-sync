@@ -69,5 +69,6 @@ pub use store::{Storage, TenantStore};
 pub use task::CalendarTask;
 pub use time::TimeWindow;
 pub use write::{
-    ApplyOutcome, CodecWrite, KindWrite, Located, ProviderWrite, Rejection, WriteRequest,
+    ApplyOutcome, CodecWrite, KindWrite, Located, ProviderWrite, Rejection, SendUpdates, WriteBase,
+    WriteOp, WriteRequest,
 };

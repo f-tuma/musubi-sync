@@ -944,8 +944,10 @@ impl ProviderWrite for FakeProvider {
                 }
                 current => ApplyOutcome::conflict(current.map(|o| o.object.clone())),
             },
-            WriteOp::Delete { target, base, .. } => match c.objects.get(&target.key) {
-                Some(o) if o.object.validator == base.validator => {
+            WriteOp::Delete {
+                target, validator, ..
+            } => match c.objects.get(&target.key) {
+                Some(o) if o.object.validator == *validator => {
                     c.objects.remove(&target.key);
                     c.log.insert(target.key.clone(), v);
                     ApplyOutcome::deleted()

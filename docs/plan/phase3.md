@@ -298,12 +298,20 @@ Potvrzení předchází řádku v `outbox.db` i v `main.db` (kapitola 3.5 návrh
 
 | Výsledek adaptéru | Co engine udělá |
 | --- | --- |
-| `Applied { object }` | uloží surový stav a validátor z odpovědi (u DAV bez těla v odpovědi jedno `GET`, protože iCloud tělo po `PUT` přepisuje, live-k13.md 4.1); `delivered_hash` = průmět; ozvěna v deltě má shodný validátor a je no-op |
+| `Applied { object, validator, refetch }` | uloží surový stav a validátor z odpovědi (u DAV bez těla v odpovědi jedno `GET`, protože iCloud tělo po `PUT` přepisuje, live-k13.md 4.1: `refetch`, a `validator` z odpovědi se porovná s validátorem dočteného objektu; jiný = souběžná cizí změna, ne náš zápis); `delivered_hash` = průmět; ozvěna v deltě má shodný validátor a je no-op |
 | `Conflict { current }` | (`412`; People `400 failedPrecondition`) načte aktuální stav (`current`, jinak `fetch`), zpracuje ho jako příchozí změnu (kapitola 12.4 návrhu) a doručení přepočítá. Třícestně po polích: základ = průmět s `delivered_hash`, vzdálená změna = `lift` aktuálního stavu, naše = entita. Nepřekrývající se pole se sloučí a zápis se zopakuje; u překrývajících vyhrává příchozí změna a do `conflicts` se zapíše poražená hodnota. Nejvýš 3 kola, pak `conflict` s důvodem |
-| `Rejected { reason }` | trvalá chyba; jediné umístění → mutace se vrátí (entita se v `main.db` vrátí na revizi před mutací kompenzační projekcí se záznamem v žurnálu), stav `failed` |
-| `Uncertain` nebo `sent` po restartu | `locate`, ne nové odeslání (kapitola 5.3) |
-| `SyncError::RateLimited`/`Transient` před odesláním | opakování s back-offem; `Sent` se nezapisuje znovu |
+| `KeyTaken { current }` | vytvoření na obsazeném klientském klíči (Google `409` na `insert`): žádné třícestné sloučení (vytvoření nemá základ), ale `locate` a porovnání obsahu podle kapitoly 5.3; shoda → jako `Applied`, neshoda → `failed` `remote_id_collision` |
+| `Rejected { rejection }` | trvalá chyba s typovaným důvodem (`Rejection::RemoteIdCollision` → `remote_id_collision`, `Rejection::Other` s popisem); jediné umístění → mutace se vrátí (entita se v `main.db` vrátí na revizi před mutací kompenzační projekcí se záznamem v žurnálu), stav `failed` |
+| `Uncertain` nebo `sent` po restartu | `locate`, ne nové odeslání (kapitola 5.3). Po odeslání požadavku je `Uncertain` i timeout, přerušené spojení a každé `5xx`, protože zápis mohl projít |
+| `Located::NotVisibleYet` | výpis poskytovatele zápis ještě neukazuje (People, až 10 min; zpoždění zná adaptér): engine volá `locate` znovu s back-offem a mezitím nic neposílá |
+| `SyncError::RateLimited` | opakování přes omezovač účtu; `Sent` se nezapisuje znovu |
+| `SyncError::Transient` | jen selhání **před odesláním** (spojení, DNS, TLS): opakování s back-offem; `Sent` se nezapisuje znovu |
+| `SyncError::Unauthorized` | obnova tokenu a jedno opakování jako u čtení; druhé `Unauthorized` hned po obnově = `ReauthRequired` |
+| `SyncError::ReauthRequired` | doručení `failed` s `reauth_required`, účet vyžaduje přihlášení; nové přihlášení doručení obnoví |
 | `SyncError::MissingScope` | účet bez zápisových scope (připojený před #47): doručení `failed` s `missing_scope`, účet hlásí `missing`, opětovný souhlas doručení obnoví |
+| `SyncError::Rediscover` | cílová kolekce zmizela: discovery účtu; zůstane-li kolekce pryč, doručení `failed` |
+| `SyncError::Permanent` a ostatní | doručení `failed` jako `Rejected` s `Rejection::Other` |
+| chyba z `locate` (jakákoli) | odpověď neznámá, nic nezapsáno; zápis mohl projít, proto doručení **nikdy** neselže ani se nevrátí: zůstává `sent` (nebo `uncertain`, kde rozhoduje aplikace). Po back-offu, obnově tokenu, novém přihlášení nebo souhlasu engine pokračuje `locate`, nikdy `apply` |
 
 Ochrana proti smyčce u jednoho umístění: ozvěna vlastního zápisu se pozná podle validátoru; když poskytovatel validátor v deltě změní bez změny obsahu (iCloud po `PUT`), `lift` dá prázdnou záplatu a nic se nedoručuje.
 
@@ -356,9 +364,9 @@ Co přibude:
 | --- | --- | --- |
 | `Provider::writer(&self) -> Option<&dyn ProviderWrite> { None }` | `provider.rs` | nová výchozí metoda (stejný vzor jako `push()` a `oauth()`, plán fáze 2, 3.9) |
 | `trait ProviderWrite: Provider { async fn apply(&self, cx, req: &WriteRequest) -> Result<ApplyOutcome, SyncError>; async fn locate(&self, cx, req: &WriteRequest) -> Result<Located, SyncError>; }` | `write.rs` (nový) | nový trait |
-| `Located { Found(RemoteObject), Absent, Ambiguous(Vec<RemoteRef>) }` | `write.rs` | nový výčet, `#[non_exhaustive]`. `Option<RemoteObject>` by nejednoznačnou shodu Tasks (kapitola 5.3) neunesl |
-| `WriteRequest` (cíl: `RemoteRef` nebo kolekce + klientský klíč, operace `Create | Update | Delete`, základ `Option<Raw>` + `Validator`, tělo `RawWrite`, `sent_at`) | `write.rs` | nový typ, `#[non_exhaustive]` s konstruktorem. Jméno ne `Delivery`, protože `placement::Delivery` už existuje |
-| `ApplyOutcome { Applied, Conflict, Rejected, Uncertain }` | `write.rs` | nový výčet, `#[non_exhaustive]` |
+| `Located { Found { object }, Absent, Ambiguous { candidates }, NotVisibleYet }` | `write.rs` | nový výčet, `#[non_exhaustive]`, varianty s daty také, s konstruktory `found`, `ambiguous`. `Option<RemoteObject>` by nejednoznačnou shodu Tasks (kapitola 5.3) neunesl; význam `Found`/`Absent` závisí na operaci (po smazání je `Absent` úspěch) |
+| `WriteRequest { kind, op, sent_at, send_updates }` s `WriteOp { Create { collection, client_key, body }, Update { target, base: WriteBase { validator, raw }, body }, Delete { target, validator } }` a `SendUpdates { All, ExternalOnly }` | `write.rs` | nové typy, `#[non_exhaustive]` (i varianty `WriteOp`) s konstruktory. Tělo je `Raw`; úprava nese surový základ vždy (typ ho vynucuje). Jméno ne `Delivery`, protože `placement::Delivery` už existuje |
+| `ApplyOutcome { Applied { object, validator, refetch }, Conflict { current }, KeyTaken { current }, Rejected { rejection: Rejection }, Uncertain }` a `Rejection { RemoteIdCollision, Other(String) }` | `write.rs` | nové výčty, `#[non_exhaustive]` (i varianty s daty, s konstruktory). Význam výsledků a chyb `SyncError` z `apply` a `locate` je v kapitole 5.2 a v dokumentaci `ProviderWrite` |
 | `trait KindWrite: Kind { type Patch: … }` a záplaty `EventPatch`, `TaskPatch`, `ContactPatch` | `write.rs` | nový trait; `Kind` se nemění (přidaný asociovaný typ bez výchozí hodnoty by byl změnou existujícího traitu) |
 | `trait CodecWrite<K: KindWrite>: Codec<K> { fn encode(…); fn project(…); fn lift(…); }` | `write.rs` | nový trait (plán fáze 2, 3.8: `Codec` se nerozšiřuje) |
 | `RemoteCollection::scheduling: Option<SchedulingMode>` (CalDAV kolekce s plánováním na serveru) | `provider.rs` | nové pole se serde default u struktury s `#[non_exhaustive]` (stejný vzor jako `delta` a `push`) |
@@ -557,6 +565,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
   - Tasks: `insert` bez id, `patch`, `delete`; `locate` podle obsahu s `updatedMin`; dvě shodné kopie → `Located::Ambiguous` s oběma kandidáty (engine z toho udělá `uncertain` a sama nevybírá);
   - People: `createContact` s `clientData` značkou, `updateContact` s etagem a `updatePersonFields`, `400 failedPrecondition` → `Conflict`, `deleteContact`; souběžnost 1 na účet;
   - `403` zápisu bez scope → `MissingScope`; `429` → `RateLimited` bez zápisu `Sent` navíc;
+  - mapování chyb zápisu podle kapitoly 5.2: po odeslání požadavku je `5xx`, timeout i přerušené spojení `Uncertain`, ne `Transient` (dnešní mapování čtení `5xx` → `Transient` se pro zápis nepřebírá);
   - capabilities po T13; `sendUpdates` podle kapitoly 5.5 (nikdy `none` s účastníky);
   - zlaté fixtures `encode` pro každý druh.
 - **Závisí na:** K1, T13.
