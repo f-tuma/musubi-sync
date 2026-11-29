@@ -16,9 +16,10 @@ use musubi_model::remote::{Cursor, MediaType, Raw, RawHash, RemoteKey, Validator
 use musubi_model::store::{
     CanonicalJson, CheckpointInfo, CheckpointMode, CollectionError, CollectionState,
     CollectionStatus, Correlation, Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery,
-    EntityView, Include, ItemState, ItemView, ItemWrite, Mutation, OCCURRENCE_KINDS, OccurrenceRow,
-    OccurrenceView, OccurrenceWrite, PageWrite, PlacementView, Pos, ProjectionWrite, PruneInfo,
-    RangeCursor, RangePage, RangeQuery, SeriesRef, StoreStats, TenantStore,
+    EntityProjection, EntityView, Include, ItemState, ItemView, ItemWrite, Mutation,
+    OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView, OccurrenceWrite, PageWrite, PlacementView,
+    Pos, ProjectionState, ProjectionWrite, PruneInfo, RangeCursor, RangePage, RangeQuery,
+    SeriesRef, StoreStats, TenantStore,
 };
 use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
@@ -225,7 +226,10 @@ fn live_items(
     Ok(rows)
 }
 
-const UNSEEN: &str = "(seen IS NULL OR seen <> ?2)";
+/// Items the current full read has not seen. A provisional item (a projected
+/// create the provider has not echoed yet) is never unseen: a full read must
+/// not tombstone an acknowledged create.
+const UNSEEN: &str = "(seen IS NULL OR seen <> ?2) AND provisional = 0";
 
 struct ReadState {
     active: Option<i64>,
@@ -310,7 +314,7 @@ fn upsert(
             c.prepare_cached(
                 "UPDATE items SET kind = ?2, validator = ?3, raw_hash = ?4, schema_version = ?5,
                    mapping_version = ?6, observed = ?7, uid = ?8, recurrence_id = ?9,
-                   tombstone = 0, deleted_at = NULL, seen = coalesce(?10, seen)
+                   tombstone = 0, deleted_at = NULL, seen = coalesce(?10, seen), provisional = 0
                  WHERE id = ?1",
             )?
             .execute(params![
@@ -1141,7 +1145,7 @@ impl TenantStore for SqliteTenant {
             let ids = ids_page(
                 c,
                 "SELECT i.id FROM items i
-                 WHERE i.kind = ?1 AND i.tombstone = 0 AND i.id > ?2
+                 WHERE i.kind = ?1 AND i.tombstone = 0 AND i.provisional = 0 AND i.id > ?2
                    AND (i.schema_version <> ?4 OR i.mapping_version <> ?5)
                    AND i.collection IN ({cols})
                  ORDER BY i.id LIMIT ?3",
@@ -1456,29 +1460,225 @@ impl TenantStore for SqliteTenant {
         Ok(self.shared.checkpoint(mode)?)
     }
 
-    fn unprojected(&self, _after: Pos, _limit: u32) -> Result<Vec<Mutation>, StoreError> {
-        Err(outbox_pending("unprojected"))
+    fn projection(&self) -> Result<ProjectionState, StoreError> {
+        let projected = Pos(self.shared.read(|c| meta(c, "projected"))? as u64);
+        let m = self.shared.outbox(|o| o.meta())?;
+        Ok(ProjectionState {
+            projected,
+            applied: Pos(m.applied),
+            restored_at_pos: Pos(m.restored_at_pos),
+        })
     }
 
-    fn insert_deliveries(&mut self, _d: &[DeliveryWrite]) -> Result<(), StoreError> {
-        Err(outbox_pending("insert_deliveries"))
+    fn unprojected(&self, after: Pos, limit: u32) -> Result<Vec<Mutation>, StoreError> {
+        self.shared.outbox(|o| o.unprojected(after, limit))
     }
 
-    fn project(&mut self, _w: &ProjectionWrite) -> Result<Seq, StoreError> {
-        Err(outbox_pending("project"))
+    fn outstanding(&self, entity: EntityId) -> Result<Vec<Mutation>, StoreError> {
+        self.shared.outbox(|o| o.outstanding(entity))
     }
 
-    fn due_deliveries(&self, _limit: u32) -> Result<Vec<DueDelivery>, StoreError> {
-        Err(outbox_pending("due_deliveries"))
+    fn insert_deliveries(
+        &mut self,
+        recomputed: &[Pos],
+        d: &[DeliveryWrite],
+        stale: &[Pos],
+    ) -> Result<(), StoreError> {
+        let w = self.outbox_writer.as_ref().ok_or_else(|| {
+            StoreError::Backend("projection step 1 without the outbox writer".into())
+        })?;
+        w(self.tenant, recomputed, d, stale)
+    }
+
+    fn project(&mut self, w: &ProjectionWrite) -> Result<Seq, StoreError> {
+        let seq = self.shared.write(|c| project(c, w))?;
+        // `main.db` has the projection; the caller has not seen it yet.
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("project-committed", true);
+        Ok(seq)
+    }
+
+    fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError> {
+        let projected = Pos(self.shared.read(|c| meta(c, "projected"))? as u64);
+        self.shared.outbox(|o| o.due_deliveries(projected, limit))
     }
 }
 
-/// The error of an outbox operation this build does not implement.
-///
-/// shortcut: the outbox operations of docs/plan/phase3.md 4.3 fail with this
-/// until K3 implements them; nothing in the engine or `musubi-syncd` calls them yet.
-fn outbox_pending(op: &str) -> StoreError {
-    StoreError::Backend(format!("{op}: the outbox is not implemented in this build (K3)").into())
+/// [`TenantStore::project`] in the writer's transaction.
+fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
+    if let Some(t) = w.through
+        && t.0 <= meta(c, "projected")? as u64
+    {
+        return head(c);
+    }
+    let now = Timestamp::now();
+    let mut j = Journal::new(c)?;
+    for e in &w.entities {
+        project_entity(c, &mut j, e, w.through.is_some(), now)?;
+    }
+    let mut conflict = c.prepare_cached(
+        "UPDATE placements SET delivery = ?2 WHERE entity = ?1 AND delivery <> ?2 RETURNING id",
+    )?;
+    for e in &w.conflicts {
+        let changed = conflict
+            .query_map(
+                params![e.to_bytes(), enum_text(&Delivery::Conflict)?],
+                |r| r.get::<_, [u8; 16]>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for p in changed {
+            j.record(
+                ChangeTarget::Placement(PlacementId::from_bytes(p)),
+                ChangeOp::Updated,
+            );
+        }
+    }
+    if let Some(t) = w.through {
+        let t = i64::try_from(t.0).map_err(|_| corrupt(format!("position {} over i64", t.0)))?;
+        c.prepare_cached("UPDATE meta SET v = ?1 WHERE k = 'projected'")?
+            .execute([t])?;
+    }
+    let seq = j.flush(c, now)?;
+    // Everything of the projection is written but not committed.
+    #[cfg(feature = "crash-points")]
+    crate::crash::point("project", true);
+    Ok(seq)
+}
+
+/// One entity of a projection. `pending` marks its placements' delivery
+/// `pending` (a projection of new mutations, not a compensating one).
+fn project_entity(
+    c: &Connection,
+    j: &mut Journal,
+    e: &EntityProjection,
+    pending: bool,
+    now: Timestamp,
+) -> Result<()> {
+    let id = e.entity.to_bytes();
+    let kind = e.kind.as_str();
+    let rev = i64::try_from(e.rev).map_err(|_| corrupt(format!("revision {} over i64", e.rev)))?;
+    if let Some(p) = &e.created {
+        let doc = e
+            .canonical
+            .as_deref()
+            .ok_or_else(|| corrupt(format!("create of {} without a document", e.entity)))?;
+        let seq = j.record(ChangeTarget::Entity(e.entity), ChangeOp::Created);
+        c.prepare_cached("INSERT INTO entities(id, kind, rev, seq) VALUES (?1, ?2, ?3, ?4)")?
+            .execute(params![id, kind, rev, seq as i64])?;
+        c.prepare_cached("INSERT OR IGNORE INTO raw(hash, media_type, body) VALUES (?1, ?2, ?3)")?
+            .execute(params![
+                p.raw_hash.0,
+                enum_text(&p.raw.media_type)?,
+                p.raw.body
+            ])?;
+        // An event's series key is its own remote key, as ingest sets it.
+        let uid = (e.kind == EntityKind::Event).then_some(p.key.0.as_str());
+        let item = p.item.to_bytes();
+        c.prepare_cached(
+            "INSERT INTO items(id, collection, key, entity, kind, validator, raw_hash,
+               schema_version, mapping_version, observed, uid, provisional)
+             VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, 1)",
+        )?
+        .execute(params![
+            item,
+            p.collection.to_bytes(),
+            p.key.0,
+            id,
+            kind,
+            p.raw_hash.0,
+            p.schema_version,
+            p.mapping_version,
+            doc.get(),
+            uid
+        ])?;
+        c.prepare_cached(
+            "INSERT INTO placements(id, entity, item, collection, role, direction, projection,
+               origin, delivery)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?
+        .execute(params![
+            p.placement.to_bytes(),
+            id,
+            item,
+            p.collection.to_bytes(),
+            enum_text(&Role::Primary)?,
+            enum_text(&Direction::Both)?,
+            enum_text(&Projection::Full)?,
+            enum_text(&Origin::Manual)?,
+            enum_text(&Delivery::Pending)?
+        ])?;
+        j.record(ChangeTarget::Placement(p.placement), ChangeOp::Created);
+    } else {
+        let tombstone: bool = c
+            .prepare_cached("SELECT tombstone FROM entities WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        match e.canonical.as_deref() {
+            Some(doc) => {
+                let op = if tombstone {
+                    ChangeOp::Created
+                } else {
+                    ChangeOp::Updated
+                };
+                let seq = j.record(ChangeTarget::Entity(e.entity), op);
+                c.prepare_cached(
+                    "UPDATE entities SET kind = ?2, rev = ?3, seq = ?4, tombstone = 0, deleted_at = NULL
+                     WHERE id = ?1",
+                )?
+                .execute(params![id, kind, rev, seq as i64])?;
+                c.prepare_cached("UPDATE items SET observed = ?2 WHERE entity = ?1")?
+                    .execute(params![id, doc.get()])?;
+            }
+            None => {
+                let seq = j.record(ChangeTarget::Entity(e.entity), ChangeOp::Deleted);
+                c.prepare_cached(
+                    "UPDATE entities SET rev = ?2, seq = ?3, tombstone = 1, deleted_at = ?4
+                     WHERE id = ?1",
+                )?
+                .execute(params![id, rev, seq as i64, us(now)])?;
+            }
+        }
+        if pending {
+            let changed: Vec<[u8; 16]> = c
+                .prepare_cached(
+                    "UPDATE placements SET delivery = ?2
+                     WHERE entity = ?1 AND tombstone = 0 AND delivery <> ?2 RETURNING id",
+                )?
+                .query_map(params![id, enum_text(&Delivery::Pending)?], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for p in changed {
+                j.record(
+                    ChangeTarget::Placement(PlacementId::from_bytes(p)),
+                    ChangeOp::Updated,
+                );
+            }
+        }
+    }
+    c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
+        .execute([id])?;
+    let s = e.occurrences.series;
+    c.prepare_cached(
+        "UPDATE entities SET series_first = ?2, series_last = ?3, indexed_until = ?4 WHERE id = ?1",
+    )?
+    .execute(params![
+        id,
+        s.map(|s| us(s.first)),
+        s.and_then(|s| s.last).map(us),
+        s.map(|s| us(s.indexed_until))
+    ])?;
+    if e.canonical.is_none() || e.occurrences.rows.is_empty() {
+        return Ok(());
+    }
+    let (item, col): ([u8; 16], [u8; 16]) = c
+        .prepare_cached(
+            "SELECT item, collection FROM placements WHERE entity = ?1 AND tombstone = 0
+             ORDER BY role = 'primary' DESC LIMIT 1",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| corrupt(format!("entity {} without a placement", e.entity)))?;
+    insert_occurrences(c, id, item, col, &e.occurrences.rows)
 }
 
 #[cfg(test)]

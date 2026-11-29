@@ -37,6 +37,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::capability::ProviderId;
@@ -163,7 +164,8 @@ pub trait TenantStore: Send {
     /// [`ItemId`] order, starting after `after`, at most `limit`, each with its
     /// raw content. Input of the re-decode after a version change
     /// (docs/plan/phase2.md 10, point 1). Mapping versions are per provider,
-    /// so the caller passes the collections of one provider.
+    /// so the caller passes the collections of one provider. Provisional items
+    /// are left out: their raw content is ours, not the provider's.
     fn stale_items(
         &self,
         kind: EntityKind,
@@ -274,22 +276,43 @@ pub trait TenantStore: Send {
     /// Runs a WAL checkpoint (the store's own checkpointer, phase 0 condition 4).
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError>;
 
+    /// Where the projection of `outbox.db` into `main.db` stands.
+    fn projection(&self) -> Result<ProjectionState, StoreError>;
+
     /// Accepted mutations with a position above `after`, in position order, at
     /// most `limit` (reads `outbox.db`). The tenant writer projects them,
     /// starting after the stored projection watermark (`meta.projected`) when
     /// it opens the tenant (replay) and before the first page of ingest.
     fn unprojected(&self, after: Pos, limit: u32) -> Result<Vec<Mutation>, StoreError>;
 
-    /// Projection step 1 (docs/plan/phase3.md 4.1), through the outbox
-    /// writer: inserts deliveries, ignoring those whose (mutation, placement)
-    /// exists, so an existing delivery keeps its state and outcome.
-    fn insert_deliveries(&mut self, d: &[DeliveryWrite]) -> Result<(), StoreError>;
+    /// Accepted mutations of `entity` with a delivery that may still reach
+    /// the provider (`pending`, `sent` or `uncertain`), in position order
+    /// (reads `outbox.db`): what the entity holds on top of its raw layer,
+    /// replayed by a compensating projection.
+    fn outstanding(&self, entity: EntityId) -> Result<Vec<Mutation>, StoreError>;
+
+    /// Projection step 1 (docs/plan/phase3.md 4.1), through the outbox: the
+    /// deliveries of the mutations `recomputed` are `d`. Inserts those whose
+    /// (mutation, placement) does not exist, so an existing delivery keeps its
+    /// state and outcome, and cancels the `pending` deliveries of `recomputed`
+    /// that `d` no longer lists; one transaction. The deliveries in `d` of
+    /// the mutations in `stale` (accepted, but no longer applicable to the
+    /// entity) are inserted as `conflict`: the key stays taken and the loss
+    /// is visible. A delivery that was sent or has an outcome is never
+    /// changed.
+    fn insert_deliveries(
+        &mut self,
+        recomputed: &[Pos],
+        d: &[DeliveryWrite],
+        stale: &[Pos],
+    ) -> Result<(), StoreError>;
 
     /// Projection step 2 into `main.db`, in one transaction: revisions,
     /// journal, placements with provisional items, and the watermark
     /// `meta.projected = w.through`. A write whose `through` is not above the
     /// stored watermark was projected before (a replay after a crash) and
-    /// writes nothing. Returns the head.
+    /// writes nothing; one without `through` (a compensating projection)
+    /// always writes and keeps the watermark. Returns the head.
     fn project(&mut self, w: &ProjectionWrite) -> Result<Seq, StoreError>;
 
     /// Deliveries in state `pending`, `sent` or `uncertain` whose mutation is
@@ -298,10 +321,26 @@ pub trait TenantStore: Send {
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError>;
 }
 
+/// Where the projection of a tenant stands ([`TenantStore::projection`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProjectionState {
+    /// `main.db` `meta.projected`: every mutation at or below it is projected.
+    pub projected: Pos,
+    /// `outbox.db` `meta.applied`: every accept-log record of the tenant at
+    /// or below it is in the outbox.
+    pub applied: Pos,
+    /// `outbox.db` `meta.restored_at_pos`: positions at or below it are
+    /// settled by a restore (docs/plan/phase3.md 3.5).
+    pub restored_at_pos: Pos,
+}
+
 /// Position in the accept log, and the id of the mutation accepted there:
 /// global for the node, increasing, never reused, not even after rotation
 /// (docs/plan/phase3.md 4.1).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
 pub struct Pos(pub u64);
 
 /// An accepted mutation as `outbox.db` stores it.
@@ -320,12 +359,13 @@ pub struct Mutation {
     /// The [`crate::write::KindWrite::Patch`] of `kind` as canonical JSON:
     /// its `serde_json` text, keys sorted. `{}` for a delete.
     pub patch: CanonicalJson,
-    /// When the accept log took it.
+    /// When the accept path took it ([`AcceptBody::at`]).
     pub accepted_at: Timestamp,
 }
 
 /// What a [`Mutation`] does to its entity (docs/plan/phase3.md 5.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MutationOp {
     /// Creates the entity with one primary placement in `collection`.
     Create {
@@ -354,10 +394,15 @@ pub struct DeliveryWrite {
 /// Input of [`TenantStore::project`].
 #[derive(Debug, Clone)]
 pub struct ProjectionWrite {
-    /// The new watermark: every mutation at or below it is projected.
-    pub through: Pos,
+    /// The new watermark: every mutation at or below it is projected. `None`
+    /// for a compensating projection, which moves no watermark.
+    pub through: Option<Pos>,
     /// New state of every entity the mutations up to `through` changed.
     pub entities: Vec<EntityProjection>,
+    /// Entities whose placements' delivery becomes `conflict`, deleted ones
+    /// included: those of a mutation that no longer applies to its entity
+    /// (docs/plan/phase3.md 5.2).
+    pub conflicts: Vec<EntityId>,
 }
 
 /// One entity in a [`ProjectionWrite`].
@@ -382,8 +427,10 @@ pub struct EntityProjection {
 /// (`collection`, `key`) and replaces its raw content and validator.
 #[derive(Debug, Clone)]
 pub struct ProvisionalItem {
-    /// The placement, derived from (tenant, mutation, collection).
+    /// The placement, [`created_placement`].
     pub placement: PlacementId,
+    /// The item, [`created_item`].
+    pub item: ItemId,
     /// Target collection.
     pub collection: CollectionId,
     /// Reserved remote key.
@@ -400,7 +447,8 @@ pub struct ProvisionalItem {
 
 /// State of one delivery row in `outbox.db` (`deliveries.state`). Not
 /// [`Delivery`], the summary state of a placement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DeliveryState {
     /// Waits to be sent.
     Pending,
@@ -900,8 +948,8 @@ pub struct BackupInfo {
     pub head: Seq,
 }
 
-/// One command of the accept log. The body is opaque bytes here; its format
-/// belongs to the command's consumer (the outbox applier encodes a mutation from K3).
+/// One command of the accept log. The body is [`AcceptBody`], [`SentBody`]
+/// or [`OutcomeBody`] by kind; the log itself treats it as opaque bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cmd {
     /// Tenant the command belongs to.
@@ -927,4 +975,129 @@ pub enum CmdKind {
     Sent,
     /// The provider's outcome of a delivery.
     Outcome,
+}
+
+/// The placement of the entity a create at `pos` makes in `collection`
+/// (docs/plan/phase3.md 4.1), so the applier, the projection, a replay and
+/// the overlay derive the same one.
+pub fn created_placement(tenant: TenantId, pos: Pos, collection: CollectionId) -> PlacementId {
+    PlacementId::from_bytes(derive(b"musubi-placement", tenant, pos, collection))
+}
+
+/// The provisional item of [`created_placement`], derived the same way.
+pub fn created_item(tenant: TenantId, pos: Pos, collection: CollectionId) -> ItemId {
+    ItemId::from_bytes(derive(b"musubi-item", tenant, pos, collection))
+}
+
+/// The first 128 bits of SHA-256 over `domain` and the three ids.
+fn derive(domain: &[u8], tenant: TenantId, pos: Pos, collection: CollectionId) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(domain);
+    h.update(tenant.to_bytes());
+    h.update(pos.0.to_be_bytes());
+    h.update(collection.to_bytes());
+    let mut b = [0; 16];
+    b.copy_from_slice(&h.finalize()[..16]);
+    b
+}
+
+/// The remote key reserved for a created placement: its id in text form
+/// (26 characters of lowercase base32hex, Google's `ClientIdRule`).
+// shortcut: one key form for every provider; K6 maps it to the DAV resource name `<collection>/<id>.ics|.vcf`.
+pub fn reserved_key(placement: PlacementId) -> RemoteKey {
+    RemoteKey(placement.to_string())
+}
+
+fn encode_body<T: Serialize>(v: &T) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(v).map_err(|e| StoreError::Backend(Box::new(e)))
+}
+
+fn decode_body<'a, T: Deserialize<'a>>(what: &str, b: &'a [u8]) -> Result<T, StoreError> {
+    serde_json::from_slice(b).map_err(|e| StoreError::Corrupt(format!("{what} body: {e}")))
+}
+
+/// Body of a [`CmdKind::Accept`] record (JSON): the mutation without its
+/// position, which the log assigns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcceptBody {
+    /// The entity (a new id for a create).
+    pub entity: EntityId,
+    /// Its kind.
+    pub kind: EntityKind,
+    /// What the mutation does.
+    pub op: MutationOp,
+    /// Revision the client based it on; `None` for a create.
+    pub base_rev: Option<u64>,
+    /// [`Mutation::patch`].
+    pub patch: CanonicalJson,
+    /// The entity's placements to deliver to. A create lists none: its one
+    /// placement is [`created_placement`].
+    pub placements: Vec<PlacementId>,
+    /// When the accept path took it ([`Mutation::accepted_at`]): in the
+    /// record, so a replay stores the same time.
+    pub at: Timestamp,
+}
+
+impl AcceptBody {
+    /// The record body.
+    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        encode_body(self)
+    }
+
+    /// Parses a record body; `Corrupt` if it is not one.
+    pub fn decode(b: &[u8]) -> Result<Self, StoreError> {
+        decode_body("Accept", b)
+    }
+}
+
+/// Body of a [`CmdKind::Sent`] record (JSON): the delivery of `mutation` to
+/// `placement` was handed to the provider at `at`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentBody {
+    /// The mutation.
+    pub mutation: Pos,
+    /// The placement.
+    pub placement: PlacementId,
+    /// When it was sent.
+    pub at: Timestamp,
+}
+
+impl SentBody {
+    /// The record body.
+    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        encode_body(self)
+    }
+
+    /// Parses a record body; `Corrupt` if it is not one.
+    pub fn decode(b: &[u8]) -> Result<Self, StoreError> {
+        decode_body("Sent", b)
+    }
+}
+
+/// Body of a [`CmdKind::Outcome`] record (JSON): the delivery of `mutation`
+/// to `placement` ended in `state` (`synced`, `conflict`, `failed` or
+/// `uncertain`), with what the engine keeps of the provider's answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutcomeBody {
+    /// The mutation.
+    pub mutation: Pos,
+    /// The placement.
+    pub placement: PlacementId,
+    /// The delivery's new state.
+    pub state: DeliveryState,
+    /// Stored as `deliveries.outcome`.
+    pub outcome: Option<CanonicalJson>,
+}
+
+impl OutcomeBody {
+    /// The record body.
+    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        encode_body(self)
+    }
+
+    /// Parses a record body; `Corrupt` if it is not one.
+    pub fn decode(b: &[u8]) -> Result<Self, StoreError> {
+        decode_body("Outcome", b)
+    }
 }

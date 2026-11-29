@@ -32,11 +32,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use musubi_model::store::{Cmd, CmdKind, Pos};
+use musubi_model::TenantId;
+use musubi_model::error::StoreError;
+use musubi_model::store::{Cmd, CmdKind, DeliveryWrite, Pos};
 
 #[cfg(feature = "crash-points")]
 pub use accept::Hold;
-pub use accept::{Accepted, Acceptor, AcceptorOptions, Clock, DEDUP_WINDOW, HoldAt};
+pub use accept::{Accepted, Acceptor, AcceptorOptions, Clock, DEDUP_WINDOW, HoldAt, OnApplied};
 use format::MAX_BATCH_BYTES;
 pub use recover::Record;
 use recover::Recovered;
@@ -669,6 +671,14 @@ pub(super) enum Fed {
     Rotated(u64),
     /// Prune the outboxes now; the reply is the mutations pruned.
     Prune(SyncSender<Result<usize, String>>),
+    /// Projection step 1 of a tenant ([`crate::outbox::OutboxWriter`]).
+    Deliveries {
+        tenant: TenantId,
+        recomputed: Vec<Pos>,
+        deliveries: Vec<DeliveryWrite>,
+        stale: Vec<Pos>,
+        reply: SyncSender<Result<(), StoreError>>,
+    },
 }
 
 /// `<dir>/seg-<first_pos:020>.log`.
