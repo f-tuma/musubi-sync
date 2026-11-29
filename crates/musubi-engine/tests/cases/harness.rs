@@ -87,6 +87,8 @@ struct H {
     commits: Arc<Mutex<Vec<Seq>>>,
     config: Config,
     engine: TestEngine,
+    /// The tenant's outbox and its one writer, as the applier holds it.
+    outbox: Arc<Mutex<musubi_store_sqlite::outbox::Outbox>>,
     _dir: TempDir,
 }
 
@@ -117,6 +119,16 @@ impl H {
         let dir = TempDir::new();
         let storage = Arc::new(SqliteStorage::new(&dir.0.join("tenants"), 4).unwrap());
         storage.create_tenant(TENANT).unwrap();
+        // `SqliteStorage` keeps tenants in `tenants/` of the directory it is given.
+        let outbox = dir.0.join("tenants/tenants").join(TENANT.to_string()).join("outbox.db");
+        let outbox = Arc::new(Mutex::new(
+            musubi_store_sqlite::outbox::Outbox::open(&outbox).unwrap(),
+        ));
+        let writer = outbox.clone();
+        storage.set_outbox_writer(Arc::new(move |t, recomputed, d, stale| {
+            assert_eq!(t, TENANT);
+            writer.lock().unwrap().insert_deliveries(recomputed, d, stale)
+        }));
         let control = Arc::new(SqliteControl::open(&dir.0.join("control.db")).unwrap());
         control.insert_tenant(TENANT).unwrap();
         control
@@ -170,6 +182,7 @@ impl H {
             provider,
             commits,
             config,
+            outbox,
             _dir: dir,
         };
         h.engine = h.restart();

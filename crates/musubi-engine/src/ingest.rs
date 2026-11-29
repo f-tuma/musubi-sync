@@ -13,7 +13,7 @@ use musubi_model::store::{
     CanonicalJson, Correlation, ItemState, ItemView, ItemWrite, OccurrenceRow, Occurrences,
     SeriesSpan,
 };
-use musubi_model::{Decoded, EntityKind, Kind, RemoteKey, RemoteObject};
+use musubi_model::{CalendarTask, Decoded, EntityKind, Kind, RemoteKey, RemoteObject, StoreError};
 use musubi_recurrence::{
     Moment, Override, RecurrenceError, Series, expand, recurrence_id, resolve_tzid,
 };
@@ -153,6 +153,28 @@ fn item_write(
         correlation,
         occurrences,
     }
+}
+
+/// Occurrence index of an entity of `kind` whose canonical form is `doc`,
+/// as [`prepare`] computes it for a decoded item (the projection's index of
+/// a written entity). `rid` is the item's recurrence id if it is an
+/// exception of a series.
+pub(crate) fn occurrences(
+    kind: EntityKind,
+    key: &RemoteKey,
+    doc: &CanonicalJson,
+    rid: Option<Timestamp>,
+    index: Index,
+) -> Result<Occurrences, StoreError> {
+    let r = match kind {
+        EntityKind::Event => serde_json::from_str::<CalendarEvent>(doc.get())
+            .map(|ev| event_occurrences(key, &ev, rid, index, None)),
+        EntityKind::Task => serde_json::from_str::<CalendarTask>(doc.get())
+            .map(|t| task_index::task_occurrences(key, &t, index, None)),
+        _ => Ok(Occurrences::default()),
+    };
+    // `merge::apply_patch` produced `doc` in this kind's form.
+    r.map_err(|e| StoreError::Corrupt(format!("canonical form of {} not readable: {e}", key.0)))
 }
 
 /// The canonical form of `obj`; `None` keeps it in the raw layer only, where

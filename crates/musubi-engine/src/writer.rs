@@ -37,7 +37,7 @@ pub(crate) fn new<T>() -> Writer<T> {
 pub(crate) async fn run<T: TenantStore + 'static, R: Send + 'static>(
     writer: Arc<Writer<T>>,
     tenant: TenantId,
-    open: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+    open: impl FnOnce() -> Result<(T, Seq), StoreError> + Send + 'static,
     sink: CommitSink,
     f: impl FnOnce(&mut T) -> Result<R, StoreError> + Send + 'static,
 ) -> Result<R, EngineError> {
@@ -45,7 +45,12 @@ pub(crate) async fn run<T: TenantStore + 'static, R: Send + 'static>(
     crate::blocking(move || {
         let mut store = match st.store.take() {
             Some(s) => s,
-            None => open()?,
+            None => {
+                // `open` may write (the replay): its commits count as this write's.
+                let (s, head) = open()?;
+                st.notified.get_or_insert(head);
+                s
+            }
         };
         let notified = *st
             .notified
