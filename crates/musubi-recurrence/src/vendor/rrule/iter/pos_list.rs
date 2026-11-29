@@ -1,18 +1,19 @@
-use super::utils::{add_time_to_date, date_from_ordinal, pymod};
-use crate::vendor::rrule::core::Tz;
-use chrono::NaiveTime;
+use super::utils::{date_from_ordinal, pymod};
+use jiff::civil::{DateTime, Time};
 
+/// musubi: also returns the error of a selected date outside jiff's range. Such a date is later
+/// than every date in the list, so it is yielded after them.
 pub(crate) fn build_pos_list(
     by_set_pos: &[i32],
     dayset: &[usize],
-    timeset: &[NaiveTime],
+    timeset: &[Time],
     year_ordinal: i64,
-    tz: Tz,
-) -> Vec<chrono::DateTime<Tz>> {
+) -> (Vec<DateTime>, Option<jiff::Error>) {
     let mut pos_list = vec![];
+    let mut out_of_range = None;
 
     if timeset.is_empty() {
-        return vec![];
+        return (vec![], None);
     }
 
     let timeset_len = u32::try_from(timeset.len())
@@ -45,14 +46,16 @@ pub(crate) fn build_pos_list(
             .expect("dayset is controlled by us and all elements are within range of i64");
 
         // Get ordinal which is UTC
-        let date = date_from_ordinal(year_ordinal + day);
+        let date = match date_from_ordinal(year_ordinal + day) {
+            Ok(date) => date,
+            Err(e) => {
+                out_of_range.get_or_insert(e);
+                continue;
+            }
+        };
         // Create new Date + Time combination
         // Use Time from `timeset`.
-        let time = timeset[time_pos];
-        let res = match add_time_to_date(tz, date, time) {
-            Some(date) => date,
-            None => continue,
-        };
+        let res = date.to_datetime(timeset[time_pos]);
 
         if !pos_list.contains(&res) {
             pos_list.push(res);
@@ -61,5 +64,5 @@ pub(crate) fn build_pos_list(
 
     pos_list.sort();
 
-    pos_list
+    (pos_list, out_of_range)
 }

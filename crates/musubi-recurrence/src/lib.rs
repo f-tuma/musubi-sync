@@ -1,7 +1,7 @@
 //! Recurrence expansion over `jiff`: [`expand`]`(series, window, limit)`.
 //!
 //! The RFC 5545 rule arithmetic is the vendored `rrule` 0.14 core (`src/vendor/rrule`),
-//! which only ever sees civil time marked UTC. Everything that depends on a zone lives in
+//! which only ever sees civil time. Everything that depends on a zone lives in
 //! this edge (docs/research/phase0/recurrence.md, verdict and fixes 1-12):
 //!
 //! - **Keys.** Every occurrence is identified by a [`Timestamp`]. For a zoned series it is the
@@ -400,7 +400,7 @@ impl Edge<'_> {
         let (parsed, until) =
             vendor::rrule::parse_rule(rule).map_err(|e| invalid(e.to_string()))?;
         let until = until.map(|u| self.until(&u)).transpose()?;
-        let start = to_chrono(self.series.start)?;
+        let start = self.series.start;
         let parsed: RRule = parsed.validate(start).map_err(|e| invalid(e.to_string()))?;
         let count = parsed.get_count();
 
@@ -411,14 +411,18 @@ impl Edge<'_> {
             stop = stop.min(self.civil(until).saturating_add(1.day()));
         }
         let mut iter: RRuleIter = parsed.iter_with_ctx(start, true);
-        iter.stop_after = Some(to_chrono(stop)?.date_naive());
+        iter.stop_after = Some(stop.date());
 
         let mut out = Vec::new();
         let mut take = count.map_or(usize::MAX, |c| c as usize);
         let mut first = true;
         while take > 0 {
-            let Some(next) = iter.next() else { break };
-            let local = from_chrono(next)?;
+            let Some(local) = iter.next() else {
+                if let Some(e) = iter.out_of_range.take() {
+                    return Err(out_of_range(e));
+                }
+                break;
+            };
             if first && count_dtstart && local != self.series.start {
                 take -= 1; // DTSTART is the first of COUNT
                 if take == 0 {
@@ -471,27 +475,4 @@ impl Edge<'_> {
 
 fn out_of_range(e: jiff::Error) -> RecurrenceError {
     RecurrenceError::OutOfRange(e.to_string())
-}
-
-fn to_chrono(dt: DateTime) -> Result<chrono::DateTime<chrono::Utc>, RecurrenceError> {
-    chrono::NaiveDate::from_ymd_opt(dt.year().into(), dt.month() as u32, dt.day() as u32)
-        .and_then(|d| d.and_hms_opt(dt.hour() as u32, dt.minute() as u32, dt.second() as u32))
-        .map(|n| n.and_utc())
-        .ok_or_else(|| RecurrenceError::OutOfRange(dt.to_string()))
-}
-
-fn from_chrono(dt: chrono::DateTime<chrono::Utc>) -> Result<DateTime, RecurrenceError> {
-    use chrono::{Datelike, Timelike};
-    let year = i16::try_from(dt.year()).map_err(|_| RecurrenceError::OutOfRange(dt.to_string()))?;
-    // Values come from chrono, so month/day/hour/minute/second are in range.
-    DateTime::new(
-        year,
-        dt.month() as i8,
-        dt.day() as i8,
-        dt.hour() as i8,
-        dt.minute() as i8,
-        dt.second() as i8,
-        0,
-    )
-    .map_err(out_of_range)
 }

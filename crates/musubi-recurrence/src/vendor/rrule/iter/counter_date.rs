@@ -1,14 +1,15 @@
 use std::collections::HashSet;
 
-use chrono::{Datelike, TimeZone, Timelike, Utc, Weekday};
+use jiff::civil::{Date, DateTime, Weekday};
 
-use crate::vendor::rrule::{Frequency, RRule, RRuleError, Tz};
+use crate::vendor::rrule::core::weekday_num;
+use crate::vendor::rrule::{Frequency, RRule, RRuleError};
 
 use super::{
     checks,
     masks::MASKS,
     operation_errors::{checked_add_u32, checked_mul_u32},
-    utils::is_leap_year,
+    utils::{days_from_civil, is_leap_year, weekday_from_days},
 };
 
 const MINUTES_IN_A_DAY: u32 = 60 * 24;
@@ -29,13 +30,19 @@ impl DateTimeIter {
     /// musubi: true when every day of the period this counter stands for is after `stop`.
     /// Yearly and monthly periods span the whole year/month; a weekly period starts at most
     /// six days before the counter; shorter periods lie within the counter's day.
-    pub fn period_starts_after(&self, freq: Frequency, stop: chrono::NaiveDate) -> bool {
+    /// The counter's day is a valid date here: weekly and shorter frequencies keep it in its
+    /// month (`fix_day`).
+    pub fn period_starts_after(&self, freq: Frequency, stop: Date) -> bool {
+        let stop_year = i32::from(stop.year());
+        let stop_month = u32::from(stop.month().unsigned_abs());
         match freq {
-            Frequency::Yearly => self.year > stop.year(),
-            Frequency::Monthly => (self.year, self.month) > (stop.year(), stop.month()),
-            _ => chrono::NaiveDate::from_ymd_opt(self.year, self.month, self.day)
-                .and_then(|d| d.checked_sub_days(chrono::Days::new(7)))
-                .is_some_and(|d| d > stop),
+            Frequency::Yearly => self.year > stop_year,
+            Frequency::Monthly => (self.year, self.month) > (stop_year, stop_month),
+            _ => {
+                let stop_day = u32::from(stop.day().unsigned_abs());
+                days_from_civil(self.year, self.month, self.day) - 7
+                    > days_from_civil(stop_year, stop_month, stop_day)
+            }
         }
     }
 
@@ -103,19 +110,14 @@ impl DateTimeIter {
         };
         let year_day = u32::from(month_range_mask[self.month as usize - 1]) + self.day - 1;
         let year_day_mod = year_day % 7;
-        let year_start_weekday = Utc
-            .with_ymd_and_hms(self.year, 1, 1, 0, 0, 0)
-            // It should never fail, since there is always a 1st of January, is there?
-            .unwrap()
-            .weekday()
-            .num_days_from_monday();
+        let year_start_weekday = weekday_from_days(days_from_civil(self.year, 1, 1));
 
         (year_day_mod + year_start_weekday) % 7
     }
 
     fn increment_weekly(&mut self, interval: u16, week_start: Weekday) -> Result<(), RRuleError> {
         let weekday = self.get_weekday();
-        let option_week_start = week_start.num_days_from_monday();
+        let option_week_start = weekday_num(week_start);
         let interval = u32::from(interval);
         // Calculate the amount of day to move forward.
         let day_delta = if option_week_start > weekday {
@@ -318,32 +320,27 @@ impl DateTimeIter {
     }
 }
 
-impl From<&chrono::DateTime<Tz>> for DateTimeIter {
-    fn from(dt: &chrono::DateTime<Tz>) -> Self {
+impl From<&DateTime> for DateTimeIter {
+    fn from(dt: &DateTime) -> Self {
+        // Every civil field but the year is non-negative.
         Self {
-            year: dt.year(),
-            month: dt.month(),
-            day: dt.day(),
-            hour: dt.hour(),
-            minute: dt.minute(),
-            second: dt.second(),
+            year: i32::from(dt.year()),
+            month: u32::from(dt.month().unsigned_abs()),
+            day: u32::from(dt.day().unsigned_abs()),
+            hour: u32::from(dt.hour().unsigned_abs()),
+            minute: u32::from(dt.minute().unsigned_abs()),
+            second: u32::from(dt.second().unsigned_abs()),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::vendor::rrule::core::Tz;
-
     use super::*;
-    use chrono::TimeZone;
+    use jiff::civil::datetime;
 
-    const UTC: Tz = chrono::Utc;
-
-    fn ymd_hms(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> DateTimeIter {
-        let dt = UTC
-            .with_ymd_and_hms(year, month, day, hour, min, sec)
-            .unwrap();
+    fn ymd_hms(year: i16, month: i8, day: i8, hour: i8, min: i8, sec: i8) -> DateTimeIter {
+        let dt = datetime(year, month, day, hour, min, sec, 0);
         DateTimeIter::from(&dt)
     }
 
@@ -377,7 +374,7 @@ mod tests {
                 freq: Frequency::Yearly,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, false);
@@ -421,7 +418,7 @@ mod tests {
                 freq: Frequency::Monthly,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, false);
@@ -465,7 +462,7 @@ mod tests {
                 freq: Frequency::Weekly,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, false);
@@ -504,7 +501,7 @@ mod tests {
                 freq: Frequency::Daily,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, false);
@@ -560,7 +557,7 @@ mod tests {
                 by_hour,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, false);
@@ -609,7 +606,7 @@ mod tests {
                 freq: Frequency::Hourly,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, true);
@@ -648,7 +645,7 @@ mod tests {
                 freq: Frequency::Minutely,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, false);
@@ -682,7 +679,7 @@ mod tests {
                 freq: Frequency::Minutely,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, true);
@@ -721,7 +718,7 @@ mod tests {
                 freq: Frequency::Secondly,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, false);
@@ -755,7 +752,7 @@ mod tests {
                 freq: Frequency::Secondly,
                 ..Default::default()
             }
-            .validate(UTC.with_ymd_and_hms(1997, 1, 1, 1, 1, 1).unwrap())
+            .validate(datetime(1997, 1, 1, 1, 1, 1, 0))
             .unwrap();
 
             let res = counter_date.increment(&rrule, true);

@@ -1,8 +1,9 @@
 use super::counter_date::DateTimeIter;
+use super::utils::days_from_civil;
 use super::{monthinfo::MonthInfo, yearinfo::YearInfo};
-use crate::vendor::rrule::core::get_month;
-use crate::vendor::rrule::{Frequency, NWeekday, RRule, Tz};
-use chrono::{Datelike, NaiveTime, TimeZone};
+use crate::vendor::rrule::core::{get_month, weekday_num};
+use crate::vendor::rrule::{Frequency, NWeekday, RRule};
+use jiff::civil::{DateTime, Time};
 
 #[derive(Debug, Clone)]
 pub(crate) struct IterInfo {
@@ -12,8 +13,8 @@ pub(crate) struct IterInfo {
 }
 
 impl IterInfo {
-    pub fn new(rrule: &RRule, dt_start: &chrono::DateTime<Tz>) -> Self {
-        let year = dt_start.year();
+    pub fn new(rrule: &RRule, dt_start: &DateTime) -> Self {
+        let year = i32::from(dt_start.year());
         let month = get_month(dt_start);
 
         let year_info = YearInfo::new(year, rrule);
@@ -109,17 +110,11 @@ impl IterInfo {
     pub fn weekday_set(&self, year: i32, month: u32, day: u32) -> Vec<usize> {
         let set_len = usize::from(self.year_len() + 7);
 
-        let mut date_ordinal = usize::try_from(
-            chrono::Utc
-                .with_ymd_and_hms(year, month, day, 0, 0, 0)
-                .unwrap()
-                .ordinal0(),
-        )
-        .expect("target arch should have at least 32 bits");
+        let mut date_ordinal = Self::ordinal0(year, month, day);
 
         let mut set = vec![];
 
-        let week_start_num_days_from_monday = self.rrule.week_start.num_days_from_monday();
+        let week_start_num_days_from_monday = weekday_num(self.rrule.week_start);
 
         for _ in 0..7 {
             if date_ordinal >= set_len {
@@ -136,15 +131,16 @@ impl IterInfo {
     }
 
     pub fn day_dayset(year: i32, month: u32, day: u32) -> Vec<usize> {
-        let date_ordinal = chrono::Utc
-            .with_ymd_and_hms(year, month, day, 0, 0, 0)
-            .unwrap()
-            .ordinal0();
-
-        vec![usize::try_from(date_ordinal).expect("target arch should have at least 32 bits")]
+        vec![Self::ordinal0(year, month, day)]
     }
 
-    pub fn hour_timeset(&self, hour: u8) -> Vec<NaiveTime> {
+    /// musubi: zero-based day of the year of a valid date.
+    fn ordinal0(year: i32, month: u32, day: u32) -> usize {
+        usize::try_from(days_from_civil(year, month, day) - days_from_civil(year, 1, 1))
+            .expect("a day of its own year is 0-365")
+    }
+
+    pub fn hour_timeset(&self, hour: u8) -> Vec<Time> {
         self.rrule
             .by_minute
             .iter()
@@ -152,24 +148,16 @@ impl IterInfo {
             .collect()
     }
 
-    pub fn min_timeset(&self, hour: u8, minute: u8) -> Vec<NaiveTime> {
+    pub fn min_timeset(&self, hour: u8, minute: u8) -> Vec<Time> {
         self.rrule
             .by_second
             .iter()
-            .filter_map(|second| {
-                NaiveTime::from_hms_opt(u32::from(hour), u32::from(minute), u32::from(*second))
-            })
+            .filter_map(|second| time(hour, minute, *second))
             .collect()
     }
 
-    pub fn sec_timeset(hour: u8, minute: u8, second: u8) -> Vec<NaiveTime> {
-        if let Some(time) =
-            NaiveTime::from_hms_opt(u32::from(hour), u32::from(minute), u32::from(second))
-        {
-            vec![time]
-        } else {
-            vec![]
-        }
+    pub fn sec_timeset(hour: u8, minute: u8, second: u8) -> Vec<Time> {
+        time(hour, minute, second).into_iter().collect()
     }
 
     pub fn get_dayset(&self, freq: Frequency, year: i32, month: u32, day: u32) -> Vec<usize> {
@@ -192,7 +180,7 @@ impl IterInfo {
     /// This is usually called after calling the `increment_counter_date` where we know
     /// that we get a valid `DateTime` back, and there is no need to do any duplicate
     /// validation.
-    pub fn get_timeset_unchecked(&self, hour: u8, minute: u8, second: u8) -> Vec<NaiveTime> {
+    pub fn get_timeset_unchecked(&self, hour: u8, minute: u8, second: u8) -> Vec<Time> {
         match self.rrule.freq {
             Frequency::Hourly => self.hour_timeset(hour),
             Frequency::Minutely => self.min_timeset(hour, minute),
@@ -207,7 +195,7 @@ impl IterInfo {
     ///
     /// An empty set is returned if the hour, minute and second aren't valid,
     /// according to the `RRule`.
-    pub fn get_timeset(&self, hour: u8, minute: u8, second: u8) -> Vec<NaiveTime> {
+    pub fn get_timeset(&self, hour: u8, minute: u8, second: u8) -> Vec<Time> {
         match self.rrule.freq {
             Frequency::Hourly | Frequency::Minutely | Frequency::Secondly => {
                 let incorrect_hour = self.rrule.freq >= Frequency::Hourly
@@ -236,13 +224,10 @@ impl IterInfo {
                     .iter()
                     .flat_map(|hour| {
                         self.rrule.by_minute.iter().flat_map(move |minute| {
-                            self.rrule.by_second.iter().filter_map(move |second| {
-                                NaiveTime::from_hms_opt(
-                                    u32::from(*hour),
-                                    u32::from(*minute),
-                                    u32::from(*second),
-                                )
-                            })
+                            self.rrule
+                                .by_second
+                                .iter()
+                                .filter_map(move |second| time(*hour, *minute, *second))
                         })
                     })
                     .collect();
@@ -255,4 +240,10 @@ impl IterInfo {
     pub fn rrule(&self) -> &RRule {
         &self.rrule
     }
+}
+
+/// musubi: a whole-second time of day, `None` when a field is out of range.
+fn time(hour: u8, minute: u8, second: u8) -> Option<Time> {
+    let field = |v: u8| i8::try_from(v).ok();
+    Time::new(field(hour)?, field(minute)?, field(second)?, 0).ok()
 }

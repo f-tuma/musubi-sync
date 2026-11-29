@@ -1,3 +1,4 @@
+use crate::vendor::rrule::core::weekday_num;
 use crate::vendor::rrule::{NWeekday, RRule};
 
 use super::iterinfo::IterInfo;
@@ -43,7 +44,7 @@ fn is_filtered_by_weekday(ii: &IterInfo, current_day: usize, rrule: &RRule) -> b
         .iter()
         .filter_map(|by_weekday| match by_weekday {
             // Get only `Every` occurrences.
-            NWeekday::Every(weekday) => Some(weekday.num_days_from_monday()),
+            NWeekday::Every(weekday) => Some(weekday_num(*weekday)),
             NWeekday::Nth(_, _) => None,
         })
         .peekable();

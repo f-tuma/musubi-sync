@@ -1,17 +1,17 @@
 use super::ParseError;
 use crate::vendor::rrule::NWeekday;
-use chrono::Weekday;
+use jiff::civil::Weekday;
 
 /// Attempts to convert a `str` to a `Weekday`.
 pub(crate) fn str_to_weekday(d: &str) -> Result<Weekday, ParseError> {
     let day = match &d.to_uppercase()[..] {
-        "MO" => Weekday::Mon,
-        "TU" => Weekday::Tue,
-        "WE" => Weekday::Wed,
-        "TH" => Weekday::Thu,
-        "FR" => Weekday::Fri,
-        "SA" => Weekday::Sat,
-        "SU" => Weekday::Sun,
+        "MO" => Weekday::Monday,
+        "TU" => Weekday::Tuesday,
+        "WE" => Weekday::Wednesday,
+        "TH" => Weekday::Thursday,
+        "FR" => Weekday::Friday,
+        "SA" => Weekday::Saturday,
+        "SU" => Weekday::Sunday,
         _ => return Err(ParseError::InvalidWeekday(d.to_string())),
     };
     Ok(day)
@@ -38,19 +38,22 @@ mod tests {
     #[test]
     fn parses_valid_nweekdays() {
         let tests = [
-            ("SU", vec![NWeekday::Every(Weekday::Sun)]),
-            ("-12TU", vec![NWeekday::Nth(-12, Weekday::Tue)]),
+            ("SU", vec![NWeekday::Every(Weekday::Sunday)]),
+            ("-12TU", vec![NWeekday::Nth(-12, Weekday::Tuesday)]),
             (
                 "MO,WE",
-                vec![NWeekday::Every(Weekday::Mon), NWeekday::Every(Weekday::Wed)],
+                vec![
+                    NWeekday::Every(Weekday::Monday),
+                    NWeekday::Every(Weekday::Wednesday),
+                ],
             ),
             (
                 "MO,WE,3TU,-4SA",
                 vec![
-                    NWeekday::Every(Weekday::Mon),
-                    NWeekday::Every(Weekday::Wed),
-                    NWeekday::Nth(3, Weekday::Tue),
-                    NWeekday::Nth(-4, Weekday::Sat),
+                    NWeekday::Every(Weekday::Monday),
+                    NWeekday::Every(Weekday::Wednesday),
+                    NWeekday::Nth(3, Weekday::Tuesday),
+                    NWeekday::Nth(-4, Weekday::Saturday),
                 ],
             ),
         ];
@@ -74,13 +77,13 @@ mod tests {
     #[test]
     fn parses_valid_weekdays() {
         let tests = [
-            ("MO", Weekday::Mon),
-            ("TU", Weekday::Tue),
-            ("WE", Weekday::Wed),
-            ("TH", Weekday::Thu),
-            ("FR", Weekday::Fri),
-            ("SA", Weekday::Sat),
-            ("SU", Weekday::Sun),
+            ("MO", Weekday::Monday),
+            ("TU", Weekday::Tuesday),
+            ("WE", Weekday::Wednesday),
+            ("TH", Weekday::Thursday),
+            ("FR", Weekday::Friday),
+            ("SA", Weekday::Saturday),
+            ("SU", Weekday::Sunday),
         ];
 
         for (input, expected_output) in tests {

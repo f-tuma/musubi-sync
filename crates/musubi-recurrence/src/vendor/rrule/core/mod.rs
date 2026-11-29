@@ -2,12 +2,7 @@ mod datetime;
 mod rrule;
 
 pub use self::rrule::{Frequency, NWeekday, RRule};
-pub(crate) use datetime::{
-    duration_from_midnight, get_day, get_hour, get_minute, get_month, get_second,
-};
-/// musubi: the core only ever sees civil time marked UTC; zones are resolved by the jiff edge
-/// (replaces upstream's `Tz` enum over `chrono-tz` and the host's local zone).
-pub type Tz = chrono::Utc;
+pub(crate) use datetime::{get_day, get_hour, get_minute, get_month, get_second, weekday_num};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 /// An empty struct to keep the validated stage

@@ -1,20 +1,48 @@
 use std::ops;
 
-use crate::vendor::rrule::core::{Tz, duration_from_midnight};
-use chrono::{NaiveDate, NaiveTime, Utc};
+use jiff::civil::Date;
 
-const DAY_SECS: i64 = 24 * 60 * 60;
-
-/// Converts number of days since unix epoch to a (naive) date.
-pub(crate) fn date_from_ordinal(ordinal: i64) -> NaiveDate {
-    chrono::DateTime::<Utc>::from_timestamp(ordinal * DAY_SECS, 0)
-        .unwrap()
-        .date_naive()
+/// musubi: days since the Unix epoch of a proleptic Gregorian date, for any `i32` year. The
+/// core's years (`YEAR_RANGE`, plus one on either side) exceed jiff's `-9999..=9999`.
+pub(crate) fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let month = i64::from(month);
+    let year = i64::from(year) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
-/// Returns number of days since unix epoch (rounded down)
-pub(crate) fn days_since_unix_epoch(date: &chrono::DateTime<Utc>) -> i64 {
-    date.timestamp() / DAY_SECS
+/// musubi: the (year, month, day) `days` after the Unix epoch; inverse of [`days_from_civil`].
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = (shifted_month + 2) % 12 + 1;
+    (year_of_era + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// musubi: weekday (Monday = 0) of a day `days` after the Unix epoch, a Thursday.
+pub(crate) fn weekday_from_days(days: i64) -> u32 {
+    u32::try_from((days + 3).rem_euclid(7)).expect("0-6 is covered by u32")
+}
+
+/// Converts number of days since unix epoch to a (naive) date.
+///
+/// musubi: a date outside jiff's range is jiff's `year` range error; the edge reports it as
+/// `RecurrenceError::OutOfRange`.
+pub(crate) fn date_from_ordinal(ordinal: i64) -> Result<Date, jiff::Error> {
+    let (year, month, day) = civil_from_days(ordinal);
+    // Any year beyond i16 clamps to an out-of-range year, so the error stays a `year` range error.
+    let year = i16::try_from(year).unwrap_or(i16::MAX);
+    // `month` and `day` come from `civil_from_days`, so they are 1-12 and 1-31.
+    Date::new(year, month as i8, day as i8)
 }
 
 /// Returns true if given year is a leap year
@@ -64,41 +92,32 @@ where
     if T::different_sign(r, b) { r + b } else { r }
 }
 
-pub(crate) fn add_time_to_date(
-    tz: Tz,
-    date: NaiveDate,
-    time: NaiveTime,
-) -> Option<chrono::DateTime<Tz>> {
-    if let Some(dt) = date.and_time(time).and_local_timezone(tz).single() {
-        return Some(dt);
-    }
-    // If the day is a daylight saving time, the above code might not work, and we
-    // can try to get a valid datetime by adding the `time` as a duration instead.
-    let dt = date.and_hms_opt(0, 0, 0)?.and_local_timezone(tz).single()?;
-    let day_duration = duration_from_midnight(time);
-    dt.checked_add_signed(day_duration)
-}
-
 #[cfg(test)]
 mod test {
 
-    use chrono::TimeZone;
+    use jiff::ToSpan;
+    use jiff::civil::date;
 
     use super::*;
 
     #[test]
     fn naive_date_from_ordinal() {
         let tests = [
-            (-1, NaiveDate::from_ymd_opt(1969, 12, 31).unwrap()),
-            (0, NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()),
-            (1, NaiveDate::from_ymd_opt(1970, 1, 2).unwrap()),
-            (10, NaiveDate::from_ymd_opt(1970, 1, 11).unwrap()),
-            (365, NaiveDate::from_ymd_opt(1971, 1, 1).unwrap()),
-            (19877, NaiveDate::from_ymd_opt(2024, 6, 3).unwrap()),
+            (-1, date(1969, 12, 31)),
+            (0, date(1970, 1, 1)),
+            (1, date(1970, 1, 2)),
+            (10, date(1970, 1, 11)),
+            (365, date(1971, 1, 1)),
+            (19877, date(2024, 6, 3)),
         ];
 
         for (days, expected) in tests {
-            assert_eq!(date_from_ordinal(days), expected, "seconds: {}", days);
+            assert_eq!(
+                date_from_ordinal(days).unwrap(),
+                expected,
+                "seconds: {}",
+                days
+            );
         }
     }
 
@@ -147,18 +166,33 @@ mod test {
         }
     }
 
+    /// musubi: the calendar arithmetic agrees with jiff over its whole range, day by day.
     #[test]
-    fn adds_time_to_date() {
-        let tests = [(
-            chrono::Utc,
-            NaiveDate::from_ymd_opt(2017, 1, 1).unwrap(),
-            NaiveTime::from_hms_opt(1, 15, 30).unwrap(),
-            Some(chrono::Utc.with_ymd_and_hms(2017, 1, 1, 1, 15, 30).unwrap()),
-        )];
-
-        for (tz, date, time, expected_output) in tests {
-            let res = add_time_to_date(tz, date, time);
-            assert_eq!(res, expected_output);
+    fn civil_arithmetic_matches_jiff() {
+        let mut day = date(-9999, 1, 1);
+        let mut ordinal = days_from_civil(-9999, 1, 1);
+        loop {
+            let (y, m, d) = (i32::from(day.year()), day.month() as u32, day.day() as u32);
+            assert_eq!(days_from_civil(y, m, d), ordinal, "{day}");
+            assert_eq!(date_from_ordinal(ordinal).unwrap(), day);
+            assert_eq!(
+                weekday_from_days(ordinal),
+                day.weekday().to_monday_zero_offset() as u32
+            );
+            let Ok(next) = day.checked_add(1.day()) else {
+                break;
+            };
+            day = next;
+            ordinal += 1;
         }
+        assert_eq!(day, date(9999, 12, 31));
+        assert_eq!(ordinal, 2_932_896);
+        // Beyond jiff's range (the core's years reach -10_001 and 10_000).
+        assert_eq!(days_from_civil(10_000, 1, 1), ordinal + 1);
+        assert_eq!(weekday_from_days(ordinal + 1), 5); // 10000-01-01 is a Saturday
+        assert!(date_from_ordinal(ordinal + 1).is_err());
+        let minus_9999 = days_from_civil(-9999, 1, 1);
+        assert_eq!(days_from_civil(-10_000, 1, 1), minus_9999 - 366); // a leap year
+        assert_eq!(days_from_civil(-10_001, 1, 1), minus_9999 - 366 - 365);
     }
 }
