@@ -1039,7 +1039,7 @@ fn opts() -> Opts {
     // an explicit --syncd PATH is the caller's to keep current.
     if o.syncd == default_syncd {
         let release = cfg!(not(debug_assertions));
-        let status = std::process::Command::new(env!("CARGO"))
+        let status = std::process::Command::new("cargo")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .args(["build", "--locked", "-p", "musubi-syncd"])
             .args(release.then_some("--release"))
