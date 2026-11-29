@@ -51,12 +51,15 @@ impl Profile {
     pub(crate) fn write(self) -> WriteRules {
         match self {
             Profile::Generic => WriteRules {
-                star_preconditions: true,
+                caldav_create_star: true,
+                carddav_create_star: true,
                 carddav_delete_conditional: true,
             },
-            // T14 (docs/research/phase3/live-t14.md 3.2, 4.1) and K13b 4.2.
+            // T14 (docs/research/phase3/live-t14.md 3.2, 4.1) and K13b 4.2:
+            // calendars ignore `If-None-Match: *`, cards answer it with `403`.
             Profile::Icloud => WriteRules {
-                star_preconditions: false,
+                caldav_create_star: false,
+                carddav_create_star: true,
                 carddav_delete_conditional: false,
             },
         }
@@ -87,9 +90,12 @@ impl Profile {
 /// honoured by both profiles (T14 3.2), so it is no field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WriteRules {
-    /// `If-None-Match: *` on create (and `If-Match: *`) mean what RFC 7232
-    /// says. iCloud CalDAV swaps them and iCloud CardDAV answers `403`/`404`.
-    pub star_preconditions: bool,
+    /// CalDAV create sends `If-None-Match: *`: the server keeps an existing
+    /// object (`412`). iCloud CalDAV overwrites it instead.
+    pub caldav_create_star: bool,
+    /// CardDAV create sends `If-None-Match: *`. iCloud keeps an existing
+    /// card too, but answers `403` rather than `412`.
+    pub carddav_create_star: bool,
     /// CardDAV `DELETE` honours `If-Match`. iCloud deletes a card whatever
     /// the ETag, so the adapter compares the current ETag first.
     pub carddav_delete_conditional: bool,

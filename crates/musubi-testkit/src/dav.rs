@@ -1040,7 +1040,8 @@ fn delete(cx: &Cx<'_>, s: &mut State, path: &str, headers: &HeaderMap) -> Respon
 
 /// iCloud's rewrite of a stored calendar (T14 4.2): every `VTIMEZONE`
 /// without `X-LIC-LOCATION` becomes a longer one with it (an extra
-/// historical `STANDARD`), moved to the end. Anything else stays byte for
+/// historical `STANDARD` at the zone's first `TZOFFSETFROM`), moved to the
+/// end. Anything else stays byte for
 /// byte; a body without such a `VTIMEZONE` is unchanged.
 fn icloud_timezones(body: &str) -> String {
     let mut kept = Vec::new();
@@ -1072,21 +1073,23 @@ fn icloud_timezones(body: &str) -> String {
         .unwrap_or(kept.len());
     let mut zones = Vec::new();
     for b in moved {
+        let offset = b
+            .iter()
+            .find_map(|l| l.strip_prefix("TZOFFSETFROM:"))
+            .unwrap_or("+0000")
+            .to_owned();
         for l in b {
             zones.push(l.to_owned());
             if let Some(id) = l.strip_prefix("TZID:") {
                 zones.push(format!("X-LIC-LOCATION:{id}"));
-                zones.extend(
-                    [
-                        "BEGIN:STANDARD",
-                        "DTSTART:18500101T000000",
-                        "TZOFFSETFROM:+0057",
-                        "TZOFFSETTO:+0057",
-                        "TZNAME:LMT",
-                        "END:STANDARD",
-                    ]
-                    .map(str::to_owned),
-                );
+                zones.extend([
+                    "BEGIN:STANDARD".to_owned(),
+                    "DTSTART:18500101T000000".to_owned(),
+                    format!("TZOFFSETFROM:{offset}"),
+                    format!("TZOFFSETTO:{offset}"),
+                    "TZNAME:LMT".to_owned(),
+                    "END:STANDARD".to_owned(),
+                ]);
             }
         }
     }

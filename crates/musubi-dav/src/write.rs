@@ -4,15 +4,19 @@
 //!
 //! - A create goes to `{collection}/{client key}.ics|.vcf`, so the same
 //!   delivery always names the same resource and `locate` finds it again.
-//!   `If-None-Match: *` only where the profile's stars mean what RFC 7232
-//!   says ([`WriteRules::star_preconditions`]).
+//!   `If-None-Match: *` only where the server keeps an existing object
+//!   ([`WriteRules::caldav_create_star`], [`WriteRules::carddav_create_star`]).
+//! - An update or delete names a key inside its collection; any other key
+//!   fails before anything is sent.
 //! - An update or delete carries `If-Match` with the stored ETag. Where that
 //!   is not enforced (a synthetic validator: the server gave no ETag; iCloud
 //!   CardDAV `DELETE`), the adapter `GET`s the object first and compares.
 //! - A `PUT` answer carries no body we trust (iCloud rewrites foreign
 //!   `VTIMEZONE`s, T14 4.2): every applied write asks the engine to refetch.
-//! - Once a request is out, a lost answer (timeout, reset, `5xx`) is
-//!   [`ApplyOutcome::Uncertain`], never an error.
+//! - Once a request is out, a lost answer (timeout, reset) and every `5xx`
+//!   (`503` with `Retry-After` and `507` too) is [`ApplyOutcome::Uncertain`],
+//!   never an error (K1, `musubi_model::write`): only `locate` can tell
+//!   whether the write happened, and its `GET` backs off on its own.
 
 use musubi_model::remote::MediaType;
 use musubi_model::{
@@ -76,7 +80,15 @@ fn target(st: &State, req: &WriteRequest) -> Result<Target, SyncError> {
         }
         _ => return Err(SyncError::Permanent("unknown write operation".into())),
     };
-    let url = st.col(collection)?.url(&key)?;
+    let col = st.col(collection)?;
+    let url = col.url(&key)?;
+    // Checked on the parsed URL, so `..` segments cannot leave the collection.
+    let dir = format!("{}/", col.url(collection)?.path().trim_end_matches('/'));
+    if !url.path().starts_with(&dir) || url.path().len() == dir.len() {
+        return Err(SyncError::Permanent(
+            "write key is not inside its collection".into(),
+        ));
+    }
     Ok(Target { key, url })
 }
 
@@ -166,16 +178,12 @@ fn applied(t: &Target, kind: EntityKind, raw: &Raw, etag: Option<Validator>) -> 
 }
 
 /// The outcome of an answer every operation reads the same way.
+///
+/// Unlike reads ([`Reply::error`]), a `5xx` is never an error here: a gateway
+/// may answer `503` after the backend stored the write.
 fn common(s: &Session<'_>, method: &str, r: &Reply) -> Result<ApplyOutcome, SyncError> {
     match r.status {
         401 | 429 => Err(r.error(s.cx.clock.now())),
-        503 if r.headers.contains_key(reqwest::header::RETRY_AFTER) => {
-            Err(r.error(s.cx.clock.now()))
-        }
-        // Insufficient Storage: the server did not store it (RFC 4918 11.5).
-        507 => Err(SyncError::Transient(
-            format!("DAV {method} answered 507").into(),
-        )),
         500..=599 => Ok(ApplyOutcome::Uncertain),
         c => Ok(ApplyOutcome::rejected(Rejection::Other(format!(
             "DAV {method} answered {c}"
@@ -185,8 +193,12 @@ fn common(s: &Session<'_>, method: &str, r: &Reply) -> Result<ApplyOutcome, Sync
 
 /// When `If-Match` would not be enforced: compares the current validator
 /// with `expected` first. `Some` is the conflict to return instead of writing.
-// shortcut: a change between this GET and the write is overwritten (risk R5);
-// upgrade when the server enforces If-Match.
+///
+/// With a synthetic validator the comparison is of `body_validator` over the
+/// `GET` body against the one over the listed `calendar-data`; a server that
+/// serialises the two differently gives one false conflict, after which the
+/// engine stores the `GET` body it got back and the next attempt matches.
+// shortcut: a change between this GET and the write is overwritten (risk R5), upgrade when the server enforces If-Match.
 async fn precheck(
     s: &Session<'_>,
     t: &Target,
@@ -211,8 +223,13 @@ pub(crate) async fn apply(
     let (_, _, content_type) = format(req.kind)?;
     match &req.op {
         WriteOp::Create { body, .. } => {
+            let starred = if req.kind == EntityKind::Contact {
+                rules.carddav_create_star
+            } else {
+                rules.caldav_create_star
+            };
             let star = [("If-None-Match", "*")];
-            let headers: &[_] = if rules.star_preconditions { &star } else { &[] };
+            let headers: &[_] = if starred { &star } else { &[] };
             let sent = Some((content_type, body.body.clone()));
             let Some(r) = send(&s, "PUT", &t.url, headers, sent).await? else {
                 return Ok(ApplyOutcome::Uncertain);
@@ -220,6 +237,12 @@ pub(crate) async fn apply(
             match r.status {
                 200..=299 => Ok(applied(&t, req.kind, body, etag(&r))),
                 412 => Ok(ApplyOutcome::key_taken(None)),
+                // iCloud CardDAV refuses `If-None-Match: *` on an existing
+                // card with `403` (T14 3.2); any other `403` is a rejection.
+                403 if starred => match current(&s, &t, req.kind).await? {
+                    Some(now) => Ok(ApplyOutcome::key_taken(Some(now))),
+                    None => common(&s, "PUT", &r),
+                },
                 // The collection is gone (RFC 4918 9.7.1: 409 for a missing parent).
                 404 | 409 => Err(SyncError::Rediscover),
                 _ => common(&s, "PUT", &r),

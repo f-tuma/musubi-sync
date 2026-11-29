@@ -302,6 +302,25 @@ async fn generic_create_update_delete_with_preconditions() {
         assert!(matches!(e, SyncError::Permanent(_)), "{bad}: {e:?}");
     }
     assert_eq!(w.dav.count("PUT"), 0);
+
+    // Nor does an update or delete of a key outside its collection.
+    let inside = w.created(&w.cal, "in", event("in", "In")).await;
+    for key in [
+        format!("{}x.vcf", w.book),
+        format!("{}../card/x.vcf", w.cal),
+        format!("{}./../../card/x.vcf", w.cal),
+        w.cal.clone(),
+        "/elsewhere.ics".to_owned(),
+    ] {
+        let mut o = inside.clone();
+        o.key = RemoteKey(key.clone());
+        w.dav.clear_requests();
+        for r in [update(&o, &w.cal, event("in", "Out")), delete(&o, &w.cal)] {
+            let e = w.apply(&r).await.unwrap_err();
+            assert!(matches!(e, SyncError::Permanent(_)), "{key}: {e:?}");
+        }
+        assert!(w.dav.requests().is_empty(), "{key}");
+    }
 }
 
 #[tokio::test]
@@ -382,10 +401,28 @@ async fn icloud_card_delete_compares_the_etag_first() {
 
     let c = w.created(&w.book, "p2", card("p2", "Ann")).await;
     let put = w.last("PUT");
+    // Cards keep an existing one under If-None-Match: * (T14 3.2).
     assert_eq!(
-        (put.if_none_match, put.host),
-        (None, Host::CarddavPartition)
+        (put.if_none_match.as_deref(), put.host),
+        (Some("*"), Host::CarddavPartition)
     );
+    let again = create(&w.book, "p2", card("p2", "Other"));
+    assert_eq!(
+        w.apply(&again).await.unwrap(),
+        ApplyOutcome::key_taken(Some(c.clone()))
+    );
+    assert!(text(&w.fetch(&w.book, &c.key).await.raw).contains("FN:Ann"));
+    // A 403 for a card that is not there is a rejection.
+    w.dav.fail(
+        Req::Method("PUT"),
+        Fault::Status {
+            status: 403,
+            retry_after: None,
+        },
+        1,
+    );
+    let out = w.apply(&create(&w.book, "p9", card("p9", "Nob"))).await;
+    assert!(matches!(out, Ok(ApplyOutcome::Rejected { .. })), "{out:?}");
     let newer = w.dav.put(&w.book, "p2.vcf", text(&card("p2", "Bea")));
 
     // Stale: iCloud would delete anyway, so nothing is sent; the current
@@ -503,15 +540,15 @@ async fn statuses_after_sending_map_to_outcomes_and_errors() {
         (status(503, None), |r| {
             matches!(r, Ok(ApplyOutcome::Uncertain))
         }),
-        (
-            status(503, Some(7)),
-            |r| matches!(r, Err(SyncError::RateLimited { retry_after: Some(d) }) if d.as_secs() == 7),
-        ),
+        // After sending, a 5xx says nothing about the write (K1).
+        (status(503, Some(7)), |r| {
+            matches!(r, Ok(ApplyOutcome::Uncertain))
+        }),
         (status(429, None), |r| {
             matches!(r, Err(SyncError::RateLimited { .. }))
         }),
         (status(507, None), |r| {
-            matches!(r, Err(SyncError::Transient(_)))
+            matches!(r, Ok(ApplyOutcome::Uncertain))
         }),
         (status(401, None), |r| {
             matches!(

@@ -1631,7 +1631,8 @@ async fn icloud_put_moves_foreign_timezones_to_the_end_and_keeps_its_own() {
     assert_ne!(b, sent);
     assert!(b.find("END:VEVENT").unwrap() < b.find("BEGIN:VTIMEZONE").unwrap());
     assert!(b.contains("TZID:Europe/Prague\r\nX-LIC-LOCATION:Europe/Prague\r\n"));
-    assert!(b.contains("DTSTART:18500101T000000\r\n") && b.ends_with("END:VCALENDAR\r\n"));
+    assert!(b.contains("DTSTART:18500101T000000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0200\r\n"));
+    assert!(b.ends_with("END:VCALENDAR\r\n"));
     assert!(b.contains("BEGIN:VEVENT\r\nUID:z\r\nDTSTAMP:20261101T000000Z\r\n"));
 
     // Its own zone again: stored byte for byte.

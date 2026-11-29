@@ -366,7 +366,8 @@ impl Reply {
     }
 
     /// The run-time error for a status that is not the expected answer
-    /// (plan, chapter 5.3).
+    /// (plan, chapter 5.3). Writes take only `401` and `429` from here: after
+    /// a write is sent, every `5xx` is `Uncertain` (`write::common`).
     pub(crate) fn error(&self, now: jiff::Timestamp) -> SyncError {
         let what = || format!("DAV {} answered {}", self.url, self.status).into();
         match self.status {

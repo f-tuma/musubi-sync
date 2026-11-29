@@ -423,7 +423,8 @@ listed here.
     missing card. A stale card `PUT` is `412` with the body `Persist Error`,
     a new card `201` with `Created`. A calendar `PUT` replaces every
     `VTIMEZONE` without `X-LIC-LOCATION` by a longer one with it (one extra
-    LMT `STANDARD`, not iCloud's full history) moved to the end; the ETag is
+    LMT `STANDARD` at the zone's first `TZOFFSETFROM`, not iCloud's full
+    history) moved to the end; the ETag is
     the rewritten body's. `MKCOL` is `405`, not T14's `403`.
   - Not measured by T11 or T14, so the fake keeps its usual behaviour:
     `multiget` size limits, `507` truncation, deltas after a change.
