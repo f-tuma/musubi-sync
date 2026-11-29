@@ -10,13 +10,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::Result;
 
 /// `MAIN_MIGRATIONS[i]` takes a tenant file from version `i` to `i + 1`.
-pub(crate) const MAIN_MIGRATIONS: &[&str] = &[MAIN_V1, MAIN_V2, MAIN_V3];
+pub(crate) const MAIN_MIGRATIONS: &[&str] = &[MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4];
 
 /// Schema version this binary writes.
 pub(crate) const MAIN_VERSION: u32 = MAIN_MIGRATIONS.len() as u32;
 
 /// Version 1. `meta` holds `schema` and `oldest` (oldest `since` that `changes`
-/// accepts after a prune); `projected` is reserved for phase 3.
+/// accepts after a prune); `projected` arrives with [`MAIN_V4`].
 /// Occurrences longer than [`LONG_SPAN`] have their own partial index, so that
 /// one long event does not widen the time scan of every range query.
 /// `items.seen` is the full read that last saw the item (invariant 4).
@@ -85,6 +85,28 @@ CREATE INDEX occurrences_kind_time ON occurrences(kind, start, entity, rid);
 CREATE INDEX occurrences_kind_long ON occurrences(kind, end) WHERE end - start > 604800000000;
 UPDATE items SET schema_version = 0 WHERE kind = 'task' AND tombstone = 0;
 DELETE FROM meta WHERE k GLOB 'mapping:*:task:schema' OR k GLOB 'mapping:*:task:mapping';
+"#;
+
+/// Version 4 (docs/plan/phase3.md 4.2): writes.
+/// - `meta.projected`: the projection watermark, the last accept-log position
+///   whose mutation is in this file.
+/// - `items.provisional`: 1 for the item of a created entity until the
+///   provider confirms it (its raw layer is our encoded body).
+/// - `placements.delivered_hash`: SHA-256 of the canonical projection the
+///   provider last confirmed, the base of the three-way merge; NULL for a
+///   placement nothing was delivered to (every placement before phase 3).
+/// - `conflicts`: the losing value of each field a merge decided for the
+///   incoming change. `ours`, `theirs` and `base` are canonical JSON (NULL =
+///   absent); `at` is when the merge decided (µs since the epoch), `resolved`
+///   when the application resolved it (µs since the epoch, NULL while open).
+const MAIN_V4: &str = r#"
+INSERT INTO meta VALUES ('projected', 0);
+ALTER TABLE items ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE placements ADD COLUMN delivered_hash BLOB;
+CREATE TABLE conflicts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, entity BLOB NOT NULL, placement BLOB NOT NULL,
+  field TEXT NOT NULL, ours TEXT, theirs TEXT, base TEXT, at INTEGER NOT NULL, resolved INTEGER);
+CREATE INDEX conflicts_open ON conflicts(entity) WHERE resolved IS NULL;
 "#;
 
 /// Occurrences longer than this (7 days, µs) are found through `occurrences_long`
@@ -300,7 +322,7 @@ mod tests {
                ('mapping:google:event:mapping', 3);",
         )
         .unwrap();
-        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..3]).unwrap();
         assert_eq!(main_version(&c).unwrap(), 3);
         let versions: Vec<(String, i64)> = c
             .prepare("SELECT key, schema_version FROM items ORDER BY id")
@@ -366,16 +388,58 @@ mod tests {
             MAIN_V1,
             MAIN_V2,
             MAIN_V3,
+            MAIN_V4,
             "ALTER TABLE raw ADD COLUMN extra INTEGER NOT NULL DEFAULT 7",
         ];
         migrate(&mut c, &next).unwrap();
-        assert_eq!(main_version(&c).unwrap(), 4);
+        assert_eq!(main_version(&c).unwrap(), 5);
         let extra: i64 = c
             .query_row("SELECT extra FROM raw", [], |r| r.get(0))
             .unwrap();
         assert_eq!(extra, 7);
         migrate(&mut c, &next).unwrap(); // idempotent at the current version
         let err = migrate(&mut c, MAIN_MIGRATIONS).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 5,
+                supported: 4
+            }
+        ));
+    }
+
+    /// `MAIN_V4` keeps every row of a `MAIN_V3` file: existing items are not
+    /// provisional, existing placements have no delivered hash, nothing is
+    /// projected and no conflict is recorded. A binary that knows only
+    /// `MAIN_V3` refuses the result.
+    #[test]
+    fn v4_adds_write_state_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..3]).unwrap();
+        c.execute_batch(
+            "INSERT INTO items(id, collection, key, entity, kind, validator, raw_hash,
+               schema_version, mapping_version) VALUES
+               (x'01', x'c0', 'e', x'e1', 'event', 'v', x'00', 2, 3);
+             INSERT INTO placements(id, entity, item, collection, role, direction, projection,
+               origin, delivery) VALUES
+               (x'a1', x'e1', x'01', x'c0', 'primary', 'both', 'full', 'manual', 'synced');",
+        )
+        .unwrap();
+        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 4);
+        let one = |q: &str| -> rusqlite::types::Value { c.query_row(q, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT v FROM meta WHERE k = 'projected'"), 0.into());
+        assert_eq!(
+            one("SELECT provisional FROM items WHERE key = 'e'"),
+            0.into()
+        );
+        assert_eq!(
+            one("SELECT delivered_hash FROM placements"),
+            rusqlite::types::Value::Null
+        );
+        assert_eq!(one("SELECT count(*) FROM conflicts"), 0.into());
+        assert_eq!(one("SELECT validator FROM items"), "v".to_owned().into());
+        let err = migrate(&mut c, &MAIN_MIGRATIONS[..3]).unwrap_err();
         assert!(matches!(
             err.0,
             StoreError::SchemaTooNew {

@@ -22,6 +22,7 @@ use musubi_model::{
 };
 use musubi_store_sqlite::{SqliteControl, SqliteStorage};
 use musubi_testkit::{
+    canonical_span,
     CanonicalCodec, FakeObject, FakeProvider, ManualClock, MemoryVault, Op, event_object,
 };
 use secrecy::SecretString;
@@ -206,12 +207,12 @@ impl H {
     }
 
     fn put(&self, col: &str, key: &str, validator: &str, ev: &CalendarEvent, master: Option<&str>) {
-        let start = ev.start.to_zoned(TimeZone::UTC).unwrap().timestamp();
+        let object = event_object(key, validator, ev, master);
         self.fake.put(
             &cal(col),
             FakeObject {
-                object: event_object(key, validator, ev, master),
-                span: Some((start, start + SignedDuration::from_hours(1))),
+                span: canonical_span(&object.raw),
+                object,
             },
         );
     }

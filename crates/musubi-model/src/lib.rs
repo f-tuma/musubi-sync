@@ -19,9 +19,12 @@
 //!   ([`ContactGroupCard`]), JSContact profiles.
 //! - [`remote`]: what a provider sends: [`Raw`] content, [`Validator`], keys,
 //!   [`Cursor`] and [`RemoteObject`].
-//! - [`provider`]: the adapter contract: [`Provider`], [`PushSource`], [`Codec`],
-//!   [`TokenRefresh`], [`ChangePage`] and the account context ([`AccountCx`],
-//!   [`Credential`], [`Endpoint`]).
+//! - [`provider`]: the adapter contract, read side: [`Provider`], [`PushSource`],
+//!   [`Codec`], [`TokenRefresh`], [`ChangePage`] and the account context
+//!   ([`AccountCx`], [`Credential`], [`Endpoint`]).
+//! - [`write`]: the adapter contract, write side: [`ProviderWrite`],
+//!   [`CodecWrite`], [`KindWrite`] and their requests and outcomes.
+//! - [`mutation`]: errors of the mutation API ([`MutationError`]).
 //! - [`capability`]: [`ProviderDescriptor`] with the capabilities of proposal 6.2.
 //! - [`placement`]: how an entity is bound to an item (roles, delivery state).
 //! - [`journal`]: the change journal ([`Change`]).
@@ -39,12 +42,14 @@ pub mod event;
 pub mod id;
 pub mod journal;
 pub mod kind;
+pub mod mutation;
 pub mod placement;
 pub mod provider;
 pub mod remote;
 pub mod store;
 pub mod task;
 pub mod time;
+pub mod write;
 
 pub use capability::ProviderDescriptor;
 pub use contact::{ContactCard, ContactGroupCard};
@@ -54,6 +59,7 @@ pub use event::CalendarEvent;
 pub use id::{AccountId, CollectionId, EntityId, ItemId, PlacementId, ReadId, Seq, TenantId};
 pub use journal::Change;
 pub use kind::{Contact, ContactGroup, EntityKind, Event, Kind, Task};
+pub use mutation::MutationError;
 pub use provider::{
     AccountCx, ChangePage, Codec, Credential, Decoded, Endpoint, Provider, PushSource, Stub,
     TokenRefresh,
@@ -62,3 +68,7 @@ pub use remote::{CollectionRef, Cursor, Raw, RawHash, RemoteKey, RemoteObject, V
 pub use store::{Storage, TenantStore};
 pub use task::CalendarTask;
 pub use time::TimeWindow;
+pub use write::{
+    ApplyOutcome, CodecWrite, KindWrite, Located, ProviderWrite, Rejection, SendUpdates, WriteBase,
+    WriteOp, WriteRequest,
+};

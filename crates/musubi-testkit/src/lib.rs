@@ -1,6 +1,8 @@
 //! Test kit for musubi-sync. Dev-dependency only (`publish = false`).
 //!
-//! [`FakeProvider`] is an in-memory [`Provider`] and [`PushSource`] with
+//! [`FakeProvider`] is an in-memory [`Provider`], [`PushSource`] and
+//! [`ProviderWrite`] (conditional writes, lost replies through
+//! [`FakeProvider::lose_apply_reply`]) with
 //! paging, resumable cursors and a delta log, scripted failures
 //! ([`FakeProvider::fail`]), gates holding full reads
 //! ([`FakeProvider::hold_full_reads`]) and other calls ([`FakeProvider::hold`]), notifications and call counters
@@ -40,10 +42,11 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use futures_core::Stream;
 use http::{HeaderMap, HeaderValue, Uri};
+use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::capability::{
-    DeltaSupport, Fidelity, KindCapabilities, Limits, ProviderId, PushSupport, RecurrenceSupport,
-    ZoneSupport,
+    ClientIdCharset, ClientIdRule, ConditionalWrite, DeltaSupport, Fidelity, KindCapabilities,
+    Limits, ProviderId, PushSupport, RecurrenceSupport, ZoneSupport,
 };
 use musubi_model::control::Credentials;
 use musubi_model::provider::ChannelId;
@@ -54,6 +57,7 @@ use musubi_model::provider::{
 };
 use musubi_model::remote::MediaType;
 use musubi_model::remote::RemoteRef;
+use musubi_model::write::{ApplyOutcome, Located, ProviderWrite, Rejection, WriteOp, WriteRequest};
 use musubi_model::{
     AccountCx, AccountId, CalendarEvent, ChangePage, Codec, CollectionRef, Cursor, EntityKind,
     Event, Provider, ProviderDescriptor, PushRejected, PushSource, Raw, RemoteKey, RemoteObject,
@@ -104,6 +108,10 @@ pub enum Op {
     Subscribe,
     /// [`PushSource::unsubscribe`].
     Unsubscribe,
+    /// [`ProviderWrite::apply`].
+    Apply,
+    /// [`ProviderWrite::locate`].
+    Locate,
 }
 
 /// How many times each call reached the provider (failed ones included).
@@ -127,6 +135,10 @@ pub struct Calls {
     pub subscribe: u32,
     /// `unsubscribe` calls.
     pub unsubscribe: u32,
+    /// `apply` calls.
+    pub apply: u32,
+    /// `locate` calls.
+    pub locate: u32,
     /// Most `changes` streams open at the same time on one collection.
     pub max_open_reads: u32,
 }
@@ -147,6 +159,10 @@ struct State {
     channels: BTreeMap<ChannelId, CollectionRef>,
     /// Scripted lost `subscribe` replies (see [`FakeProvider::lose_subscribe_reply`]).
     lost_subscribe: VecDeque<SyncError>,
+    /// Scripted lost `apply` replies (see [`FakeProvider::lose_apply_reply`]).
+    lost_apply: u32,
+    /// Scripted `locate` answers (see [`FakeProvider::script_locate`]).
+    scripted_locate: VecDeque<Located>,
     /// `changes` streams not yet dropped, per collection.
     open_reads: BTreeMap<CollectionRef, u32>,
     /// Kinds `discover` reports as unauthorised.
@@ -271,6 +287,20 @@ impl FakeProvider {
         self.lock().lost_subscribe.push_back(err);
     }
 
+    /// The next `apply` writes as usual, then answers
+    /// [`ApplyOutcome::Uncertain`]: the reply is lost after the provider took
+    /// the write (queued: each call adds one).
+    pub fn lose_apply_reply(&self) {
+        self.lock().lost_apply += 1;
+    }
+
+    /// The next `locate` answers `l` without looking (queued): an ambiguous
+    /// content match ([`Located::Ambiguous`]) or a listing that does not show
+    /// the write yet ([`Located::NotVisibleYet`]).
+    pub fn script_locate(&self, l: Located) {
+        self.lock().scripted_locate.push_back(l);
+    }
+
     /// Call counters so far.
     pub fn calls(&self) -> Calls {
         self.lock().calls
@@ -391,6 +421,8 @@ impl FakeProvider {
             Op::Refresh => c.refresh += 1,
             Op::Subscribe => c.subscribe += 1,
             Op::Unsubscribe => c.unsubscribe += 1,
+            Op::Apply => c.apply += 1,
+            Op::Locate => c.locate += 1,
         }
         match s.failures.get_mut(&op).and_then(VecDeque::pop_front) {
             Some(e) => Err(e),
@@ -564,11 +596,15 @@ impl FakeProvider {
 
     fn describe(&self) -> Arc<ProviderDescriptor> {
         self.descriptor.clone().unwrap_or_else(|| {
-            let events = KindCapabilities::new(
+            let mut events = KindCapabilities::new(
                 EntityKind::Event,
                 DeltaSupport::SyncToken,
                 PushSupport::Webhook,
             );
+            events.write = true;
+            events.conditional_update = ConditionalWrite::StrongValidator;
+            events.conditional_delete = ConditionalWrite::StrongValidator;
+            events.client_id = Some(ClientIdRule::new(ClientIdCharset::Base32HexLower, 5, 1024));
             let mut d = ProviderDescriptor::new(
                 ProviderId("fake".into()),
                 vec![events],
@@ -841,6 +877,129 @@ impl Provider for FakeProvider {
     fn push(&self) -> Option<&dyn PushSource> {
         Some(self)
     }
+
+    fn writer(&self) -> Option<&dyn ProviderWrite> {
+        Some(self)
+    }
+}
+
+/// Writes like a provider with client-chosen ids and `If-Match`: a create
+/// stores the object under its client key, an update or delete applies only
+/// over the stored validator, and every write gets the validator `w<version>`.
+/// Written objects get the [`canonical_span`] of their body and show up in
+/// later reads like [`FakeProvider::put`] and [`FakeProvider::delete`]. A
+/// write to a collection the fake does not hold is `Rediscover` (`404`).
+#[async_trait]
+impl ProviderWrite for FakeProvider {
+    async fn apply(&self, _cx: &AccountCx, req: &WriteRequest) -> Result<ApplyOutcome, SyncError> {
+        self.enter(Op::Apply)?;
+        let mut s = self.lock();
+        let collection = match &req.op {
+            WriteOp::Create { collection, .. } => collection,
+            WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => &target.collection,
+            op => {
+                return Ok(ApplyOutcome::rejected(Rejection::Other(format!(
+                    "unsupported write: {op:?}"
+                ))));
+            }
+        };
+        if !s.collections.contains_key(collection) {
+            return Err(SyncError::Rediscover);
+        }
+        s.version += 1;
+        let v = s.version;
+        let validator = Validator(format!("w{v}"));
+        let lost = s.lost_apply > 0;
+        s.lost_apply = s.lost_apply.saturating_sub(1);
+        let c = s.collections.entry(collection.clone()).or_default();
+        let outcome = match &req.op {
+            WriteOp::Create {
+                client_key, body, ..
+            } => match c.objects.get(client_key) {
+                Some(o) => ApplyOutcome::key_taken(Some(o.object.clone())),
+                None => {
+                    let object =
+                        RemoteObject::new(client_key.clone(), req.kind, validator, body.clone());
+                    c.log.insert(client_key.clone(), v);
+                    c.objects.insert(
+                        client_key.clone(),
+                        FakeObject {
+                            span: canonical_span(body),
+                            object: object.clone(),
+                        },
+                    );
+                    ApplyOutcome::applied(object)
+                }
+            },
+            WriteOp::Update {
+                target, base, body, ..
+            } => match c.objects.get_mut(&target.key) {
+                Some(o) if o.object.validator == base.validator => {
+                    o.object.validator = validator;
+                    o.object.raw = body.clone();
+                    o.span = canonical_span(body);
+                    let object = o.object.clone();
+                    c.log.insert(target.key.clone(), v);
+                    ApplyOutcome::applied(object)
+                }
+                current => ApplyOutcome::conflict(current.map(|o| o.object.clone())),
+            },
+            WriteOp::Delete {
+                target, validator, ..
+            } => match c.objects.get(&target.key) {
+                Some(o) if o.object.validator == *validator => {
+                    c.objects.remove(&target.key);
+                    c.log.insert(target.key.clone(), v);
+                    ApplyOutcome::deleted()
+                }
+                current => ApplyOutcome::conflict(current.map(|o| o.object.clone())),
+            },
+            op => ApplyOutcome::rejected(Rejection::Other(format!("unsupported write: {op:?}"))),
+        };
+        Ok(if lost {
+            ApplyOutcome::Uncertain
+        } else {
+            outcome
+        })
+    }
+
+    /// A scripted answer ([`FakeProvider::script_locate`]) if one is queued,
+    /// else the object at the client key of a create or at the target of an
+    /// update or delete.
+    async fn locate(&self, _cx: &AccountCx, req: &WriteRequest) -> Result<Located, SyncError> {
+        self.enter(Op::Locate)?;
+        let mut s = self.lock();
+        if let Some(l) = s.scripted_locate.pop_front() {
+            return Ok(l);
+        }
+        let (collection, key) = match &req.op {
+            WriteOp::Create {
+                collection,
+                client_key,
+                ..
+            } => (collection, client_key),
+            WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => {
+                (&target.collection, &target.key)
+            }
+            op => {
+                return Err(SyncError::Permanent(
+                    format!("unsupported write: {op:?}").into(),
+                ));
+            }
+        };
+        let c = s.collections.get(collection).ok_or(SyncError::Rediscover)?;
+        Ok(c.objects
+            .get(key)
+            .map_or(Located::Absent, |o| Located::found(o.object.clone())))
+    }
+}
+
+/// The window-read span of a [`CanonicalCodec`] body: its start (as UTC) and
+/// one hour after; `None` for a body that is not a canonical event.
+pub fn canonical_span(raw: &Raw) -> Option<(Timestamp, Timestamp)> {
+    let ev: CalendarEvent = serde_json::from_slice(&raw.body).ok()?;
+    let start = ev.start.to_zoned(TimeZone::UTC).ok()?.timestamp();
+    Some((start, start + SignedDuration::from_hours(1)))
 }
 
 #[async_trait]
