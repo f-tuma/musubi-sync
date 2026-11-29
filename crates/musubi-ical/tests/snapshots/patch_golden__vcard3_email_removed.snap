@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard3_apple.vcf\", json! ({\"emails/1\": null}))"
+---
+@10
+-item2.EMAIL;type=INTERNET:jordan.home@example.net
+-item2.X-ABLabel:_$!<Other>!$_

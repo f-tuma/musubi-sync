@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/apple_reminder.ics\", json!\n({\"title\": \"Take out the recycling\"}))"
+---
+@10
+-SUMMARY:Take out the bins
++SUMMARY:Take out the recycling

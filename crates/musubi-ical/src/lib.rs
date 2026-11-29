@@ -1,7 +1,7 @@
 //! iCalendar and vCard codecs of musubi-sync over `calcard` (docs/plan/phase2.md,
 //! chapters 2 and 3.7).
 //!
-//! Pure functions without I/O, decode only (writes are phase 3):
+//! Pure functions without I/O:
 //!
 //! - [`kind_of`]: the kind of a resource without parsing it;
 //! - [`IcalCodec`]: VEVENT → [`musubi_model::CalendarEvent`], VTODO →
@@ -11,15 +11,20 @@
 //!   [`musubi_model::ContactGroupCard`] (`KIND:group`, Apple groups);
 //! - the zone chain (chapter 3.7): IANA name, `X-LIC-LOCATION`, Windows name
 //!   (CLDR), path prefix, VTIMEZONE as a POSIX TZ string, else an unresolved
-//!   `/<TZID>`.
+//!   `/<TZID>`;
+//! - writes (`CodecWrite`, docs/plan/phase3.md chapter 7): line-level patches
+//!   of the raw body, and [`diff`], the patch between two canonical items at
+//!   the granularity `lift` and the engine's merge share.
 //!
 //! The raw body is never re-serialized (`tests/no_reserialize.rs`).
 
 mod ical;
+mod patch;
 mod tz;
 mod vcard;
 
 pub use ical::IcalCodec;
+pub use patch::diff;
 pub use vcard::VCardCodec;
 
 use musubi_model::EntityKind;

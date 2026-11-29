@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard3_apple.vcf\", json!\n({\"notes/0\": \"Line one\\nline two; and three\"}))"
+---
+@22
+-NOTE:Synthetic Apple-style card.
++NOTE:Line one\nline two\; and three

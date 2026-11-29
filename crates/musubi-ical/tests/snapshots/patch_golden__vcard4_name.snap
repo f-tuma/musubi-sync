@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard4.vcf\", json! ({\"name/full\": \"Riley Q. Example\"}))"
+---
+@6
+-FN:Riley Example
++FN:Riley Q. Example

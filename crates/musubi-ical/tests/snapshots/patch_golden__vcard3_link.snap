@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard3_apple.vcf\", json!\n({\"links/0/uri\": \"https://example.com/~jordan\"}))"
+---
+@17
+-item5.URL;type=pref:https://example.com/jordan
++item5.URL;type=pref:https://example.com/~jordan

@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/timed.ics\", json! ({\"updated\": \"2026-11-20T08:00:00Z\"}))"
+---
+@25
+-LAST-MODIFIED:20261108T101500Z
++LAST-MODIFIED:20261120T080000Z

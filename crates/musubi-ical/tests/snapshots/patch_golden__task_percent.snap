@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/child.ics\", json! ({\"percentComplete\": 80}))"
+---
+@15
+-PERCENT-COMPLETE:40
++PERCENT-COMPLETE:80

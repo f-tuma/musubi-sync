@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/series.ics\", json!\n({\"recurrenceOverrides/2026-11-16T09:00:00/title\": \"Standup (moved again)\"}))"
+---
+@39
+-SUMMARY:Standup (moved)
++SUMMARY:Standup (moved again)

@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard4.vcf\", json! ({\"phones/0/number\": \"tel:+1-555-0143\"}))"
+---
+@10
+-TEL;VALUE=uri;TYPE="voice,cell";PREF=1:tel:+1-555-0142
++TEL;VALUE=uri;TYPE="voice,cell";PREF=1:tel:+1-555-0143

@@ -1,0 +1,9 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/series.ics\", json!\n({\"recurrenceOverrides/2026-11-16T09:00:00/start\": \"2026-11-16T11:00:00\"}))"
+---
+@40
+-DTSTART;TZID="W. Europe Standard Time":20261116T100000
+-DTEND;TZID="W. Europe Standard Time":20261116T103000
++DTSTART;TZID="W. Europe Standard Time":20261116T110000
++DTEND;TZID="W. Europe Standard Time":20261116T113000

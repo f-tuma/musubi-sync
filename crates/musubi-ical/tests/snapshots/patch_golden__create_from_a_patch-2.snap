@@ -1,0 +1,12 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "String::from_utf8(out.body).expect(\"utf-8\")"
+---
+BEGIN:VCARD
+VERSION:3.0
+PRODID:-//musubi-sync//musubi-ical//EN
+UID:new-card-1
+FN:Sam Example
+N:;;;;
+EMAIL;TYPE=INTERNET:sam@example.com
+END:VCARD

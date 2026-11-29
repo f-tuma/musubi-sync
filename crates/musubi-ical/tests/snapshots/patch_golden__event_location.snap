@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/timed.ics\", json! ({\"locations/location/name\": \"Room 5\"}))"
+---
+@29
+-LOCATION:Room 4
++LOCATION:Room 5

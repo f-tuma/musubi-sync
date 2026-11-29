@@ -1,0 +1,9 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+assertion_line: 120
+expression: "patched(\"events/series.ics\", json!\n({\"recurrenceOverrides/2026-11-30T09:00:00\": {\"title\": \"Standup (back)\"}}))"
+---
+@53
+-SUMMARY:Standup
+-STATUS:CANCELLED
++SUMMARY:Standup (back)

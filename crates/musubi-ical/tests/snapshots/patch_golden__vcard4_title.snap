@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard4.vcf\", json! ({\"titles/0\": \"Staff Engineer\"}))"
+---
+@13
+-TITLE:Engineer
++TITLE:Staff Engineer

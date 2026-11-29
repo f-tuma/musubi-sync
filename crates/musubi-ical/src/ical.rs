@@ -42,6 +42,8 @@ use serde_json::Value;
 
 use crate::tz::{self, Zone};
 
+mod write;
+
 /// `Codec<Event>` (VEVENT) and `Codec<Task>` (VTODO) for CalDAV resources.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IcalCodec;
@@ -95,36 +97,51 @@ fn decode<T: Item>(raw: &Raw) -> Res<T> {
     }
     let text = String::from_utf8_lossy(&raw.body);
     let cal = ICalendar::parse(&*text).map_err(|e| format!("not an iCalendar object: {e:?}"))?;
-    let mut cx = Cx {
-        cal: &cal,
-        zones: HashMap::new(),
-    };
+    fold(&cal)
+}
+
+/// Components of one item with their index in `cal.components`.
+type Parts<T> = Vec<(usize, Part<T>)>;
+
+/// The VEVENTs or VTODOs of `cal` with their index in `cal.components`, and
+/// the position of the base among them.
+fn parts<T: Item>(cx: &mut Cx<'_>) -> Res<(Parts<T>, usize)> {
     let mut parts = Vec::new();
-    for c in cal
-        .components
-        .iter()
-        .filter(|c| c.component_type == T::TYPE)
-    {
+    for (i, c) in cx.cal.components.iter().enumerate() {
+        if c.component_type != T::TYPE {
+            continue;
+        }
         // JSCalendar has no form for it, and the engine expands each override alone.
         if c.property(&ICalendarProperty::RecurrenceId)
             .is_some_and(|e| e.parameter(&ICalendarParameterName::Range).is_some())
         {
             return Err("RECURRENCE-ID;RANGE=THISANDFUTURE".into());
         }
-        parts.push(T::read(&mut cx, c)?);
+        parts.push((i, T::read(cx, c)?));
     }
     if parts.is_empty() {
         return Err(format!("no {:?} component", T::TYPE));
     }
-    if parts.iter().any(|p| p.uid != parts[0].uid) {
+    if parts.iter().any(|(_, p)| p.uid != parts[0].1.uid) {
         return Err("components with different UIDs".into());
     }
-    let masters = parts.iter().filter(|p| p.rid.is_none()).count();
+    let masters = parts.iter().filter(|(_, p)| p.rid.is_none()).count();
     let base = match masters {
         0 => earliest(&parts),
-        1 => parts.iter().position(|p| p.rid.is_none()).unwrap_or(0),
+        1 => parts.iter().position(|(_, p)| p.rid.is_none()).unwrap_or(0),
         _ => return Err("more than one component without RECURRENCE-ID".into()),
     };
+    Ok((parts, base))
+}
+
+/// The canonical item of the components of `T` in `cal`.
+fn fold<T: Item>(cal: &ICalendar) -> Res<T> {
+    let mut cx = Cx {
+        cal,
+        zones: HashMap::new(),
+    };
+    let (parts, base) = parts::<T>(&mut cx)?;
+    let mut parts: Vec<Part<T>> = parts.into_iter().map(|(_, p)| p).collect();
     let base = parts.swap_remove(base);
     let mut item = base.item;
     let base_json = json(&item)?;
@@ -172,10 +189,10 @@ fn decode<T: Item>(raw: &Raw) -> Res<T> {
 /// when the zone is known, else its wall time read as UTC). When every
 /// exception is cancelled, the earliest one: the item is then cancelled and
 /// shows no occurrence.
-fn earliest<T: Item>(parts: &[Part<T>]) -> usize {
+fn earliest<T: Item>(parts: &[(usize, Part<T>)]) -> usize {
     let at = |p: &Part<T>| p.rid.as_ref().map(Moment::instant_or_utc);
     (0..parts.len())
-        .min_by_key(|&i| (parts[i].item.cancelled(), at(&parts[i]), i))
+        .min_by_key(|&i| (parts[i].1.item.cancelled(), at(&parts[i].1), i))
         .unwrap_or(0)
 }
 

@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/timed.ics\", json! ({\"duration\": \"PT2H\"}))"
+---
+@31
+-DTEND;TZID=Europe/Prague:20261110T183000
++DTEND;TZID=Europe/Prague:20261110T190000

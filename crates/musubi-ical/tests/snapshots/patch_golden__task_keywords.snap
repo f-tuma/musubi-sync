@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/child.ics\", json! ({\"keywords\": [\"Writing\", \"Q1\"]}))"
+---
+@16
+-CATEGORIES:Writing,Q4
++CATEGORIES:Q1,Writing

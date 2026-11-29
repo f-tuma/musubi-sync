@@ -1,0 +1,8 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/timed.ics\", json!\n({\"participants/blake@example.com/participationStatus\": \"accepted\"}))"
+---
+@37
+-ATTENDEE;CN=Blake Sample;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:Blake@Example.com
++ATTENDEE;CN=Blake Sample;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:Blake@Example.c
++ om

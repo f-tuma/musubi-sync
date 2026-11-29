@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard3_apple.vcf\", json!\n({\"organizations/0/name\": \"Example Labs\"}))"
+---
+@7
+-ORG:Example Corp;Research
++ORG:Example Labs;Research

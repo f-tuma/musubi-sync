@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/child.ics\", json! ({\"progress\": \"needs-action\"}))"
+---
+@14
+-STATUS:IN-PROCESS
++STATUS:NEEDS-ACTION

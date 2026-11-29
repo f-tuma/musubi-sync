@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard3_apple.vcf\", json!\n({\"addresses/0/locality\": \"Shelbyville\"}))"
+---
+@15
+-item4.ADR;type=HOME;type=pref:;;1 Example Street;Springfield;IL;62701;USA
++item4.ADR;type=HOME;type=pref:;;1 Example Street;Shelbyville;IL;62701;USA
