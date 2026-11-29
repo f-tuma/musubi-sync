@@ -600,6 +600,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
   - režie jádra na doručení (Z7) v malém;
   - záplata vytvoření nese `updated` (a změna `updated`, pokud ji klient nedal): `CodecWrite::encode` nemá hodiny a iCalendar bez `DTSTAMP` odmítne s polem `updated` (K4); test, že engine razítko doplní z pevných hodin;
   - `musubi_ical::diff` je jediný zdroj záplaty mezi dvěma kanonickými položkami (`lift` kodeků i sloučení), po položkách jen u map s id (výjimky, účastníci, připomínky).
+  - první výjimka, připomínka nebo účastník položky, která žádné nemá, se posílá jako celý člen (`recurrenceOverrides`, `alerts`, `participants`), ne jako ukazatel `recurrenceOverrides/<klíč>`: kanonický JSON prázdné mapy vynechává a ukazatel do neexistujícího rodiče je podle RFC 8984 `invalidPatch` (K4 ho odmítne s ukazatelem); `diff` to tak už posílá
 - **Závisí na:** K1, K3.
 - **Souběžně:** K4, K5, K6. Dva pracovníci: doručování a nejistota (`deliver.rs`) a sloučení (`merge.rs`).
 
@@ -620,6 +621,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
   - `POST /v1/mutations/{id}/resolve` pro doručení `uncertain` s kandidáty (Tasks, kapitola 5.3): `adopt` = spárovat s vybranou kopií, `resend` = poslat znovu s rizikem duplicity. Jiné doručení než `uncertain` vrátí `409`;
   - stav doručení u umístění a souhrn u entity v `GET /v1/entities` a v proudu změn (záznam žurnálu `ChangeTarget` placement, už v modelu);
   - kontrola mutací: `participants/*/participationStatus` jen u vlastního `ATTENDEE` účtu (K8), jinak `422` s polem;
+  - dokumentace API: první výjimka, připomínka nebo účastník se posílá jako celý člen (prázdné mapy kanonický JSON vynechává, RFC 8984), ukazatel pod chybějícího rodiče vrátí `422` s ukazatelem;
   - `GET /v1/conflicts?entity=…` a `POST /v1/conflicts/{id}/resolve` (vrátit poraženou hodnotu = nová mutace);
   - `?after=<position>` u `range`, `changes` a výpisů (kapitola 4.4);
   - přijetí jen po skončení replaye tenanta (do té doby `503`).

@@ -322,6 +322,15 @@ fn edit<T: Writable>(
         }
         changes.push((last + 1, last + 1, added));
     }
+    if let Some((begin, end, lines)) = create::regenerated(doc, T::TEMPLATE.1, old, new)? {
+        let lines = lines.into_iter().map(|text| PLine {
+            text,
+            orig: None,
+            own: true,
+            entry: None,
+        });
+        changes.push((begin, end + 1, lines.collect()));
+    }
     Ok((doc.render(changes)?, kept))
 }
 

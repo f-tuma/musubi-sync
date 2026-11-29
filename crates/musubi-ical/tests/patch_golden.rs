@@ -411,65 +411,196 @@ fn create(patch: Value) -> Result<Raw, Unsupported> {
     <IcalCodec as CodecWrite<Event>>::encode(None, &EventPatch(object(patch)))
 }
 
-/// The VTIMEZONE of a create, renamed so that the decoder must read its
-/// rules (as a POSIX string), gives the tzdb offsets over the years (M4).
-fn assert_vtimezone_matches(zone: &str, start: &str, rules: bool) {
-    let mut patch = json!({
+fn text_of(raw: Raw) -> String {
+    String::from_utf8(raw.body).expect("utf-8")
+}
+
+fn ts(s: &str) -> jiff::Timestamp {
+    s.parse().expect("timestamp")
+}
+
+/// The offset the VTIMEZONE of `zone` in `text` gives at a time. Yearly
+/// rules go through the decoder under a renamed TZID (as a POSIX string),
+/// so it reads the rules, not the IANA name; explicit observances are read
+/// here: the last onset before the time.
+fn zone_offsets(text: &str, zone: &str) -> Box<dyn Fn(jiff::Timestamp) -> jiff::tz::Offset> {
+    if text.contains("RRULE:FREQ=YEARLY") {
+        let item = event_of(&body_raw(&text.replace(zone, "Musubi Renamed")));
+        assert_eq!(item.time_zone.as_deref(), Some("/Musubi Renamed"), "{text}");
+        let ours = jiff::tz::TimeZone::posix(&item.time_zones["/Musubi Renamed"]).expect("posix");
+        return Box::new(move |t| ours.to_offset(t));
+    }
+    let offset = |v: &str| {
+        let n: i32 = v[1..].parse().expect("offset");
+        let secs = (n / 100 * 3600 + n % 100 * 60) * if v.starts_with('-') { -1 } else { 1 };
+        jiff::tz::Offset::from_seconds(secs).expect("offset")
+    };
+    let mut onsets = Vec::new();
+    let (mut start, mut from) = (None, None);
+    for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+        if let Some(v) = line
+            .strip_prefix("DTSTART:")
+            .filter(|_| from.is_none() && start.is_none())
+        {
+            start = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", v).ok();
+        } else if let Some(v) = line.strip_prefix("TZOFFSETFROM:") {
+            from = Some(offset(v));
+        } else if let (Some(v), Some(s), Some(f)) = (line.strip_prefix("TZOFFSETTO:"), start, from)
+        {
+            onsets.push((f.to_timestamp(s).expect("onset"), offset(v)));
+            (start, from) = (None, None);
+        }
+    }
+    onsets.sort_by_key(|o| o.0);
+    Box::new(move |t| {
+        onsets
+            .iter()
+            .rev()
+            .find(|o| o.0 <= t)
+            .expect("an onset before")
+            .1
+    })
+}
+
+/// The VTIMEZONE of `zone` in `text` gives the tzdb offsets from `from` to
+/// `to`, checked every six hours (M4).
+fn assert_offsets(text: &str, zone: &str, from: &str, to: &str) {
+    assert!(text.contains(&format!("TZID:{zone}\r\n")), "{text}");
+    assert_eq!(event_of(&body_raw(text)).time_zone.as_deref(), Some(zone));
+    let ours = zone_offsets(text, zone);
+    let tzdb = jiff::tz::TimeZone::get(zone).expect("tzdb");
+    let (mut t, to) = (ts(from), ts(to));
+    while t <= to {
+        assert_eq!(ours(t), tzdb.to_offset(t), "{zone} at {t}: {text}");
+        t = t
+            .checked_add(jiff::SignedDuration::from_hours(6))
+            .expect("t");
+    }
+}
+
+fn zoned(zone: &str, start: &str) -> Value {
+    json!({
         "uid": "z@example.com",
         "start": start,
         "timeZone": zone,
         "duration": "PT1H",
         "updated": "2026-11-20T08:00:00Z",
-    });
-    if rules {
-        patch["recurrenceRules"] = json!(["FREQ=WEEKLY;COUNT=60"]);
-    }
-    let out = create(patch).unwrap_or_else(|e| panic!("{zone}: {e:?}"));
-    let text = String::from_utf8(out.body).expect("utf-8");
-    assert!(text.contains(&format!("TZID:{zone}\r\n")), "{text}");
-    assert_eq!(event_of(&body_raw(&text)).time_zone.as_deref(), Some(zone));
-    let renamed = body_raw(&text.replace(zone, "Musubi Renamed"));
-    let item = event_of(&renamed);
-    assert_eq!(item.time_zone.as_deref(), Some("/Musubi Renamed"), "{text}");
-    let posix = &item.time_zones["/Musubi Renamed"];
-    let ours = jiff::tz::TimeZone::posix(posix).expect("posix");
-    let tzdb = jiff::tz::TimeZone::get(zone).expect("tzdb");
-    let mut t: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().expect("t");
-    while t < "2031-01-01T00:00:00Z".parse().expect("t") {
-        assert_eq!(
-            ours.to_offset(t),
-            tzdb.to_offset(t),
-            "{zone} at {t}: {posix}"
-        );
-        t = t
-            .checked_add(jiff::SignedDuration::from_hours(24 * 7))
-            .expect("t");
-    }
+    })
 }
 
 #[test]
 fn a_create_in_a_zone_carries_its_vtimezone() {
-    assert_vtimezone_matches("Europe/Prague", "2026-12-01T10:00:00", true);
-    assert_vtimezone_matches("America/New_York", "2026-07-01T10:00:00", false);
-    assert_vtimezone_matches("Asia/Kolkata", "2026-12-01T10:00:00", true);
-    // Ramadan moves the transitions every year: no yearly rule fits.
-    let single = json!({
-        "uid": "c@example.com",
-        "start": "2027-02-10T10:00:00",
-        "timeZone": "Africa/Casablanca",
-        "duration": "PT1H",
-        "updated": "2026-11-20T08:00:00Z",
-    });
-    let out = create(single.clone()).expect("explicit transitions");
-    let text = String::from_utf8(out.body).expect("utf-8");
-    assert!(
-        text.contains("TZID:Africa/Casablanca") && !text.contains("RRULE:FREQ=YEARLY"),
-        "{text}"
+    for (zone, start, rules) in [
+        ("Europe/Prague", "2026-12-01T10:00:00", true),
+        ("America/New_York", "2026-07-01T10:00:00", false),
+        ("Asia/Kolkata", "2026-12-01T10:00:00", true),
+    ] {
+        let mut patch = zoned(zone, start);
+        if rules {
+            patch["recurrenceRules"] = json!(["FREQ=WEEKLY;COUNT=60"]);
+        }
+        let text = text_of(create(patch).unwrap_or_else(|e| panic!("{zone}: {e:?}")));
+        assert_offsets(&text, zone, "2026-01-01T00:00:00Z", "2031-01-01T00:00:00Z");
+    }
+    // Morocco's 2026 transitions (Ramadan, then a fixed +00 from 20
+    // September) follow no yearly rule: explicit observances.
+    let single = zoned("Africa/Casablanca", "2026-09-10T10:00:00");
+    let text = text_of(create(single.clone()).expect("explicit transitions"));
+    assert!(!text.contains("RRULE:FREQ=YEARLY"), "{text}");
+    assert_offsets(
+        &text,
+        "Africa/Casablanca",
+        "2026-09-10T09:00:00Z",
+        "2026-09-10T11:00:00Z",
     );
     let mut recurring = single;
     recurring["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
     let e = create(recurring).expect_err("open span");
     assert_eq!(e.fields, ["timeZone", "recurrenceRules"]);
+}
+
+/// A fixed observance starts before an item before 1970 (and 1601).
+#[test]
+fn a_create_before_1970_is_covered() {
+    for (zone, start) in [
+        ("Europe/Prague", "1965-06-01T10:00:00"),
+        ("Asia/Kolkata", "1960-03-01T10:00:00"),
+    ] {
+        let text = text_of(create(zoned(zone, start)).unwrap_or_else(|e| panic!("{zone}: {e:?}")));
+        assert!(!text.contains("DTSTART:1970"), "{text}");
+        let first = start.replace(['-', ':'], "");
+        let onsets: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.trim_end().strip_prefix("DTSTART:"))
+            .filter(|v| v.len() == 15)
+            .collect();
+        assert!(onsets.iter().all(|o| *o < first.as_str()), "{text}");
+        let day = &start[..10];
+        assert_offsets(
+            &text,
+            zone,
+            &format!("{day}T00:00:00Z"),
+            &format!("{day}T23:00:00Z"),
+        );
+    }
+}
+
+/// A VTIMEZONE this codec wrote follows the item's times: Paraguay left
+/// DST in October 2024, so a create in September and a move to November
+/// need other observances.
+#[test]
+fn a_moved_item_gets_its_vtimezone_regenerated() {
+    let zone = "America/Asuncion";
+    let created = create(zoned(zone, "2024-09-01T10:00:00")).expect("creates");
+    let patch = EventPatch(object(json!({"start": "2024-11-01T10:00:00"})));
+    let moved = <IcalCodec as CodecWrite<Event>>::encode(Some(&created), &patch).expect("moves");
+    let (before, after) = (text_of(created), text_of(moved));
+    assert_ne!(before, after);
+    assert_offsets(&after, zone, "2024-11-01T12:00:00Z", "2024-11-01T15:00:00Z");
+    assert!(
+        after.contains("DTSTART;TZID=America/Asuncion:20241101T100000"),
+        "{after}"
+    );
+}
+
+/// An item that becomes a series needs its zone over the series: Cairo
+/// follows no yearly rule for 30 years, so an open series is refused, a
+/// bounded one gets a VTIMEZONE over its occurrences.
+#[test]
+fn a_new_series_rebuilds_or_refuses_its_vtimezone() {
+    let zone = "Africa/Cairo";
+    let created = create(zoned(zone, "2026-12-01T10:00:00")).expect("creates");
+    let rules = |r: &str| EventPatch(object(json!({"recurrenceRules": [r]})));
+    let e = <IcalCodec as CodecWrite<Event>>::encode(Some(&created), &rules("FREQ=WEEKLY"))
+        .expect_err("open series");
+    assert_eq!(e.fields, ["recurrenceRules", "timeZone"]);
+    let out =
+        <IcalCodec as CodecWrite<Event>>::encode(Some(&created), &rules("FREQ=WEEKLY;COUNT=40"))
+            .expect("bounded series");
+    assert_offsets(
+        &text_of(out),
+        zone,
+        "2026-12-01T00:00:00Z",
+        "2027-09-08T00:00:00Z",
+    );
+}
+
+/// A VTIMEZONE from elsewhere stays as it is, even one that disagrees with
+/// tzdb: the zone is resolved by its IANA name.
+#[test]
+fn a_client_vtimezone_is_left_alone() {
+    let body = text_of(raw("events/timed.ics")).replacen("TZOFFSETTO:+0100", "TZOFFSETTO:+0300", 1);
+    let block = |t: &str| {
+        let (a, b) = (
+            t.find("BEGIN:VTIMEZONE").expect("begin"),
+            t.find("END:VTIMEZONE").expect("end"),
+        );
+        t[a..b].to_owned()
+    };
+    let patch = EventPatch(object(json!({"start": "2027-03-01T10:00:00"})));
+    let out =
+        <IcalCodec as CodecWrite<Event>>::encode(Some(&body_raw(&body)), &patch).expect("moves");
+    assert_eq!(block(&text_of(out)), block(&body));
 }
 
 /// A time that replaces another keeps the zone form of the body (its
