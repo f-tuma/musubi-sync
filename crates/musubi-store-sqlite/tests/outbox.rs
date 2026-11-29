@@ -214,6 +214,103 @@ fn sent_and_settled_deliveries_survive_recomputation() {
     assert!(states(&tenant, Pos(9)).is_empty());
 }
 
+/// An outcome with the JSON `o`.
+fn outcome_with(m: Pos, state: DeliveryState, o: serde_json::Value) -> Cmd {
+    let body = OutcomeBody {
+        mutation: m,
+        placement: P1,
+        state,
+        outcome: Some(serde_json::value::to_raw_value(&o).unwrap()),
+    };
+    Cmd {
+        tenant: TENANT,
+        kind: CmdKind::Outcome,
+        body: body.encode().unwrap(),
+    }
+}
+
+#[test]
+fn stale_deliveries_follow_what_reached_the_provider() {
+    use serde_json::json;
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    let m: Vec<Pos> = (1..=5).map(Pos).collect();
+    let acc: Vec<Cmd> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .map(|k| accept(k, vec![P1]))
+        .collect();
+    let (s2, s3, s4, s5) = (
+        sent(m[1], P1),
+        sent(m[2], P1),
+        sent(m[3], P1),
+        sent(m[4], P1),
+    );
+    let scope = outcome_with(
+        m[2],
+        DeliveryState::Failed,
+        json!({ "reason": "missing_scope" }),
+    );
+    let rejected = outcome_with(m[3], DeliveryState::Failed, json!({ "reason": "rejected" }));
+    let ambiguous = json!({ "reason": "ambiguous", "candidates": ["x"] });
+    let unsure = outcome_with(m[4], DeliveryState::Uncertain, ambiguous);
+    let mut recs: Vec<(Pos, &Cmd)> = m.iter().copied().zip(acc.iter()).collect();
+    for (i, c) in [&s2, &s3, &s4, &s5, &scope, &rejected, &unsure]
+        .into_iter()
+        .enumerate()
+    {
+        recs.push((Pos(6 + i as u64), c));
+    }
+    o.apply(&recs).unwrap();
+    watermark(&mut tenant, Pos(5));
+    // A failure a sign-in revives is still on its way; a rejection is not.
+    let out: Vec<Pos> = tenant
+        .outstanding(EntityId::from_u128(1))
+        .unwrap()
+        .iter()
+        .map(|x| x.pos)
+        .collect();
+    assert_eq!(out, [m[0], m[1], m[2], m[4]]);
+
+    tenant.insert_deliveries(&[], &[], &m).unwrap();
+    // Nothing of these reached the provider: lost now.
+    assert_eq!(o.state(m[0], P1), DeliveryState::Conflict);
+    assert_eq!(o.state(m[2], P1), DeliveryState::Conflict);
+    assert_eq!(o.state(m[3], P1), DeliveryState::Failed);
+    // These may have: flagged, settled once resolved.
+    let due = tenant.due_deliveries(10).unwrap();
+    let flags: Vec<(Pos, DeliveryState, bool)> =
+        due.iter().map(|d| (d.mutation, d.state, d.stale)).collect();
+    assert_eq!(
+        flags,
+        [
+            (m[1], DeliveryState::Sent, true),
+            (m[4], DeliveryState::Uncertain, true)
+        ]
+    );
+    // The flag keeps what the application needs of an uncertain delivery.
+    let kept: String = rusqlite::Connection::open(&o.1)
+        .unwrap()
+        .query_row(
+            "SELECT CAST(outcome AS TEXT) FROM deliveries WHERE mutation = 5",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept["candidates"], json!(["x"]));
+    // A `sent` one found ambiguous stays flagged; its settlement replaces the flag.
+    let unsure = outcome_with(
+        m[1],
+        DeliveryState::Uncertain,
+        json!({ "reason": "ambiguous" }),
+    );
+    let settled = outcome(m[1], P1, DeliveryState::Conflict);
+    o.apply(&[(Pos(13), &unsure)]).unwrap();
+    assert!(tenant.due_deliveries(10).unwrap().iter().all(|d| d.stale));
+    o.apply(&[(Pos(14), &settled)]).unwrap();
+    assert_eq!(o.state(m[1], P1), DeliveryState::Conflict);
+}
+
 #[test]
 fn due_deliveries_stop_at_the_projection_watermark() {
     let dir = TempDir::new();

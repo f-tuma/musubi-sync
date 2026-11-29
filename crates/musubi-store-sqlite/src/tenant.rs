@@ -1517,8 +1517,8 @@ impl TenantStore for SqliteTenant {
         self.shared.outbox(|o| o.deliveries_of(mutation))
     }
 
-    fn revivable(&self, reasons: &[&str]) -> Result<Vec<DueDelivery>, StoreError> {
-        self.shared.outbox(|o| o.revivable(reasons))
+    fn revivable(&self) -> Result<Vec<DueDelivery>, StoreError> {
+        self.shared.outbox(|o| o.revivable())
     }
 
     fn conflicts(&self, entity: EntityId) -> Result<Vec<ConflictRow>, StoreError> {

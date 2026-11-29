@@ -163,7 +163,8 @@ pub(crate) fn rebase_page<T: TenantStore>(
     index: Index,
 ) -> Result<Rebased, StoreError> {
     let mut out = Rebased::default();
-    if store.due_deliveries(1)?.is_empty() {
+    // A failed delivery waiting for a sign-in still carries an edit.
+    if store.due_deliveries(1)?.is_empty() && store.revivable()?.is_empty() {
         return Ok(out);
     }
     let projected = store.projection()?.projected;
@@ -189,16 +190,6 @@ pub(crate) fn rebase_page<T: TenantStore>(
         else {
             continue;
         };
-        // The provider's state before this page (`observed` is the entity's).
-        let base = store
-            .item(
-                st.item,
-                Include {
-                    placements: false,
-                    raw: true,
-                },
-            )?
-            .and_then(|i| ingest::provider_state(&i, codecs, index));
         // `None`: removed, and the incoming deletion wins.
         let upsert = w
             .upserts
@@ -206,6 +197,21 @@ pub(crate) fn rebase_page<T: TenantStore>(
             .find(|u| u.key == st.key)
             .map(|u| u.canonical.clone());
         let theirs = upsert.as_ref().and_then(Option::as_ref);
+        let item = store.item(
+            st.item,
+            Include {
+                placements: false,
+                raw: true,
+            },
+        )?;
+        // The provider's state before this page (`observed` is the entity's).
+        // A provisional item has none: what arrives on its key is the echo of
+        // our create, so ours stands whole over it.
+        let base = match item {
+            Some(i) if i.validator.0.is_empty() => theirs.cloned(),
+            Some(i) => ingest::provider_state(&i, codecs, index),
+            None => None,
+        };
         let (doc, lost) = merge::merge3(f.kind, base.as_ref(), f.canonical.as_ref(), theirs);
         if lost.iter().any(|l| l.field.is_empty()) {
             out.stale.extend(outs.iter().map(|m| m.pos));
@@ -265,7 +271,8 @@ fn stale_rows(m: &Mutation, patch: &PatchObject, f: &Fold) -> Vec<ConflictRow> {
             })
             .collect(),
     };
-    // A deleted entity has no live placements: the rows name every one it had.
+    // A deleted entity has no live placements: the rows name every one it
+    // had (none for one that never had a placement, `ConflictRow::placement`).
     let placements: Vec<Option<PlacementId>> = match f.placements.as_slice() {
         [] => vec![None],
         ps => ps.iter().map(|p| Some(p.id)).collect(),

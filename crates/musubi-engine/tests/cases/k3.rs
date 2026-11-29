@@ -634,3 +634,78 @@ async fn compensation_leaves_unprojected_mutations_to_the_projection() {
         assert!(!due.is_empty() && due.iter().all(|d| d.mutation == acc.pos && d.state == DeliveryState::Pending), "{delete}: {due:?}");
     }
 }
+
+#[tokio::test]
+async fn the_echo_of_an_undelivered_create_is_no_conflict() {
+    let (h, _, _) = synced().await;
+    let col = h.col("cal1");
+    let id = EntityId::from_u128(0xec40);
+    let created = single("new", h.clock_now());
+    let log = Log::default();
+    let doc = serde_json::to_value(&created).unwrap();
+    let p = Proposal {
+        entity: id,
+        kind: EntityKind::Event,
+        op: MutationOp::Create { collection: col },
+        base_rev: None,
+        patch: patch(doc),
+    };
+    h.engine.accept(TENANT, p, log.submit()).await.unwrap();
+    log.apply(&h);
+    h.engine.project(TENANT).await.unwrap();
+    // Sent, the answer lost: the provider has it, the item is still provisional.
+    log.sent(&h);
+    log.apply(&h);
+    // A later edit of ours, not yet sent: the echo differs from the entity.
+    let rev = stored(&h, id).rev;
+    h.engine.accept(TENANT, retitle(id, rev, "later"), log.submit()).await.unwrap();
+    log.apply(&h);
+    h.engine.project(TENANT).await.unwrap();
+    let item = h.store().item(stored(&h, id).placements[0].item, Include::default()).unwrap().unwrap();
+    h.put("cal1", &item.key.0, "v1", &created, None);
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    assert!(h.store().conflicts(id).unwrap().is_empty(), "the echo is ours, not a loss");
+    assert_eq!(title(&stored(&h, id)), "later", "ours stands over the echo");
+    let due = h.store().due_deliveries(100).unwrap();
+    assert_eq!(due.len(), 2);
+    assert!(due.iter().all(|d| !d.stale), "both still settle by delivery");
+}
+
+/// A delivery that failed for want of consent still carries its edit: an
+/// incoming change merges with it instead of overwriting it.
+#[tokio::test]
+async fn an_edit_waiting_for_consent_survives_an_incoming_change() {
+    let (h, e, rev) = synced().await;
+    let log = Log::default();
+    h.engine.accept(TENANT, retitle(e, rev, "renamed"), log.submit()).await.unwrap();
+    log.apply(&h);
+    h.engine.project(TENANT).await.unwrap();
+    {
+        let d = &h.store().due_deliveries(1).unwrap()[0];
+        let body = OutcomeBody {
+            mutation: d.mutation,
+            placement: d.placement,
+            state: DeliveryState::Failed,
+            outcome: Some(serde_json::value::to_raw_value(&json!({ "reason": "missing_scope" })).unwrap()),
+        };
+        let mut l = log.0.lock().unwrap();
+        let pos = Pos(l.len() as u64 + 1);
+        l.push((pos, Cmd { tenant: TENANT, kind: CmdKind::Outcome, body: body.encode().unwrap() }));
+    }
+    log.apply(&h);
+    assert!(h.store().due_deliveries(100).unwrap().is_empty());
+    assert_eq!(h.store().outstanding(e).unwrap().len(), 1, "revivable is outstanding");
+
+    // The provider moves the event: a field we did not touch.
+    let moved = single("a", h.clock_now() + SignedDuration::from_hours(48));
+    h.put("cal1", "a", "v2", &moved, None);
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let after = stored(&h, e);
+    assert_eq!(title(&after), "renamed", "our edit stays for the revival");
+    let doc: serde_json::Value = serde_json::from_str(after.canonical.as_ref().unwrap().get()).unwrap();
+    let theirs = serde_json::to_value(&moved).unwrap();
+    assert_eq!(doc["start"], theirs["start"], "theirs merged in");
+    assert!(h.store().conflicts(e).unwrap().is_empty());
+}
