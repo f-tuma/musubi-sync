@@ -15,10 +15,10 @@ use musubi_model::placement::{Delivery, Direction, Origin, Projection, Role};
 use musubi_model::remote::{Cursor, MediaType, Raw, RawHash, RemoteKey, Validator};
 use musubi_model::store::{
     CanonicalJson, CheckpointInfo, CheckpointMode, CollectionError, CollectionState,
-    CollectionStatus, Correlation, Coverage, DiscoveryWrite, EntityView, Include, ItemState,
-    ItemView, ItemWrite, OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView, OccurrenceWrite,
-    PageWrite, PlacementView, PruneInfo, RangeCursor, RangePage, RangeQuery, SeriesRef, StoreStats,
-    TenantStore,
+    CollectionStatus, Correlation, Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery,
+    EntityView, Include, ItemState, ItemView, ItemWrite, Mutation, OCCURRENCE_KINDS, OccurrenceRow,
+    OccurrenceView, OccurrenceWrite, PageWrite, PlacementView, Pos, ProjectionWrite, PruneInfo,
+    RangeCursor, RangePage, RangeQuery, SeriesRef, StoreStats, TenantStore,
 };
 use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
@@ -1455,6 +1455,30 @@ impl TenantStore for SqliteTenant {
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError> {
         Ok(self.shared.checkpoint(mode)?)
     }
+
+    fn unprojected(&self, _after: Pos, _limit: u32) -> Result<Vec<Mutation>, StoreError> {
+        Err(outbox_pending("unprojected"))
+    }
+
+    fn insert_deliveries(&mut self, _d: &[DeliveryWrite]) -> Result<(), StoreError> {
+        Err(outbox_pending("insert_deliveries"))
+    }
+
+    fn project(&mut self, _w: &ProjectionWrite) -> Result<Seq, StoreError> {
+        Err(outbox_pending("project"))
+    }
+
+    fn due_deliveries(&self, _limit: u32) -> Result<Vec<DueDelivery>, StoreError> {
+        Err(outbox_pending("due_deliveries"))
+    }
+}
+
+/// The error of an outbox operation this build does not implement.
+///
+/// shortcut: the outbox operations of docs/plan/phase3.md 4.3 fail with this
+/// until K3 implements them; nothing in the engine or `musubi-syncd` calls them yet.
+fn outbox_pending(op: &str) -> StoreError {
+    StoreError::Backend(format!("{op}: the outbox is not implemented in this build (K3)").into())
 }
 
 #[cfg(test)]

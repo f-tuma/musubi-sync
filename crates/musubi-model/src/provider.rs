@@ -1,11 +1,12 @@
-//! The adapter contract v0: reading only (docs/plan/phase1.md, chapter 4;
-//! docs/plan/phase2.md, chapter 3).
+//! The adapter contract v0.1, read side (docs/plan/phase1.md, chapter 4;
+//! docs/plan/phase2.md, chapter 3; docs/plan/phase3.md, chapter 6).
 //!
-//! Reading and writing are separate traits. Phase 3 adds
-//! `ProviderWrite: Provider` (`apply`, `locate`), reached through a default
-//! method `Provider::writer` like [`Provider::push`] and [`Provider::oauth`],
-//! and `CodecWrite<K>: Codec<K>`, without changing anything here and without
-//! methods that would only panic before then.
+//! Reading and writing are separate traits. Everything here reads; the write
+//! side lives in [`crate::write`]: [`crate::write::ProviderWrite`], reached
+//! through the default method [`Provider::writer`] like [`Provider::push`] and
+//! [`Provider::oauth`], and [`crate::write::CodecWrite`] next to [`Codec`]. A
+//! v0 adapter that does not write implements none of them and its `writer()`
+//! is `None`.
 //!
 //! Public structs and enums here are `#[non_exhaustive]` so that adding a field
 //! or a variant stays an additive (v0.x) change: build structs with their
@@ -20,6 +21,8 @@
 //!   through the engine's channel renewal, and [`PushSource::channel_of`] and
 //!   [`PushSource::verify`] in the webhook handler.
 //! - The engine calls [`Codec::decode`] on CPU workers before the write transaction.
+//! - The engine's delivery worker calls [`Provider::writer`] once per delivery
+//!   and skips writing for a provider that returns `None`.
 //!
 //! The adapter knows neither the engine nor the storage. It holds its own HTTP
 //! client (one per provider host, shared by all accounts); everything that is
@@ -38,12 +41,13 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::capability::ProviderDescriptor;
-use crate::capability::{DeltaSupport, PushSupport};
+use crate::capability::{DeltaSupport, PushSupport, SchedulingMode};
 use crate::error::{PushRejected, SyncError};
 use crate::id::AccountId;
 use crate::kind::{EntityKind, Kind};
 use crate::remote::{CollectionRef, Cursor, Raw, RemoteKey, RemoteObject, RemoteRef, Validator};
 use crate::time::TimeWindow;
+use crate::write::ProviderWrite;
 
 /// A boxed, sendable stream (the shape of `futures::stream::BoxStream`).
 pub type BoxStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
@@ -111,6 +115,14 @@ pub trait Provider: Send + Sync {
     /// Push notifications, if the provider supports them
     /// ([`crate::capability::PushSupport::Webhook`]).
     fn push(&self) -> Option<&dyn PushSource> {
+        None
+    }
+
+    /// Writes, if the adapter supports them for some kind
+    /// ([`crate::capability::KindCapabilities::write`]). `None` (the
+    /// default): the provider is read-only and the API refuses mutations of
+    /// its collections.
+    fn writer(&self) -> Option<&dyn ProviderWrite> {
         None
     }
 }
@@ -424,11 +436,16 @@ pub struct RemoteCollection {
     /// ([`crate::capability::KindCapabilities::push`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<PushSupport>,
+    /// Who delivers invitations for events of this collection (a CalDAV
+    /// calendar whose server schedules, RFC 6638); `None` = the provider's
+    /// default ([`crate::capability::ProviderDescriptor::scheduling`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<SchedulingMode>,
 }
 
 impl RemoteCollection {
     /// A non-primary collection without a default zone, with the kind's
-    /// default delta and push.
+    /// default delta and push and the provider's default scheduling.
     pub fn new(
         remote: CollectionRef,
         kind: EntityKind,
@@ -444,6 +461,7 @@ impl RemoteCollection {
             primary: false,
             delta: None,
             push: None,
+            scheduling: None,
         }
     }
 }
@@ -639,7 +657,7 @@ mod tests {
         let old = r#"{"remote":"primary","kind":"event","name":"Work",
             "time_zone":"Europe/Prague","access":"owner","primary":true}"#;
         let c: RemoteCollection = serde_json::from_str(old).unwrap();
-        assert_eq!((c.delta, c.push), (None, None));
+        assert_eq!((c.delta, c.push, c.scheduling), (None, None, None));
         assert_eq!(c.time_zone.as_deref(), Some("Europe/Prague"));
         // Unset fields are not written, so phase 1 rows round-trip unchanged.
         let back = serde_json::to_value(&c).unwrap();
@@ -650,8 +668,10 @@ mod tests {
 
         let mut c = c;
         c.delta = Some(DeltaSupport::CtagEtag);
+        c.scheduling = Some(SchedulingMode::ProviderSide);
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(v["delta"], "ctag_etag");
+        assert_eq!(v["scheduling"], "provider_side");
         assert_eq!(serde_json::from_value::<RemoteCollection>(v).unwrap(), c);
     }
 

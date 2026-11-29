@@ -1,6 +1,8 @@
 //! Test kit for musubi-sync. Dev-dependency only (`publish = false`).
 //!
-//! [`FakeProvider`] is an in-memory [`Provider`] and [`PushSource`] with
+//! [`FakeProvider`] is an in-memory [`Provider`], [`PushSource`] and
+//! [`ProviderWrite`] (conditional writes, lost replies through
+//! [`FakeProvider::lose_apply_reply`]) with
 //! paging, resumable cursors and a delta log, scripted failures
 //! ([`FakeProvider::fail`]), gates holding full reads
 //! ([`FakeProvider::hold_full_reads`]) and other calls ([`FakeProvider::hold`]), notifications and call counters
@@ -54,6 +56,7 @@ use musubi_model::provider::{
 };
 use musubi_model::remote::MediaType;
 use musubi_model::remote::RemoteRef;
+use musubi_model::write::{ApplyOutcome, Located, ProviderWrite, WriteOp, WriteRequest};
 use musubi_model::{
     AccountCx, AccountId, CalendarEvent, ChangePage, Codec, CollectionRef, Cursor, EntityKind,
     Event, Provider, ProviderDescriptor, PushRejected, PushSource, Raw, RemoteKey, RemoteObject,
@@ -104,6 +107,10 @@ pub enum Op {
     Subscribe,
     /// [`PushSource::unsubscribe`].
     Unsubscribe,
+    /// [`ProviderWrite::apply`].
+    Apply,
+    /// [`ProviderWrite::locate`].
+    Locate,
 }
 
 /// How many times each call reached the provider (failed ones included).
@@ -127,6 +134,10 @@ pub struct Calls {
     pub subscribe: u32,
     /// `unsubscribe` calls.
     pub unsubscribe: u32,
+    /// `apply` calls.
+    pub apply: u32,
+    /// `locate` calls.
+    pub locate: u32,
     /// Most `changes` streams open at the same time on one collection.
     pub max_open_reads: u32,
 }
@@ -147,6 +158,8 @@ struct State {
     channels: BTreeMap<ChannelId, CollectionRef>,
     /// Scripted lost `subscribe` replies (see [`FakeProvider::lose_subscribe_reply`]).
     lost_subscribe: VecDeque<SyncError>,
+    /// Scripted lost `apply` replies (see [`FakeProvider::lose_apply_reply`]).
+    lost_apply: u32,
     /// `changes` streams not yet dropped, per collection.
     open_reads: BTreeMap<CollectionRef, u32>,
     /// Kinds `discover` reports as unauthorised.
@@ -271,6 +284,13 @@ impl FakeProvider {
         self.lock().lost_subscribe.push_back(err);
     }
 
+    /// The next `apply` writes as usual, then answers
+    /// [`ApplyOutcome::Uncertain`]: the reply is lost after the provider took
+    /// the write (queued: each call adds one).
+    pub fn lose_apply_reply(&self) {
+        self.lock().lost_apply += 1;
+    }
+
     /// Call counters so far.
     pub fn calls(&self) -> Calls {
         self.lock().calls
@@ -391,6 +411,8 @@ impl FakeProvider {
             Op::Refresh => c.refresh += 1,
             Op::Subscribe => c.subscribe += 1,
             Op::Unsubscribe => c.unsubscribe += 1,
+            Op::Apply => c.apply += 1,
+            Op::Locate => c.locate += 1,
         }
         match s.failures.get_mut(&op).and_then(VecDeque::pop_front) {
             Some(e) => Err(e),
@@ -840,6 +862,122 @@ impl Provider for FakeProvider {
 
     fn push(&self) -> Option<&dyn PushSource> {
         Some(self)
+    }
+
+    fn writer(&self) -> Option<&dyn ProviderWrite> {
+        Some(self)
+    }
+}
+
+/// Writes like a provider with client-chosen ids and `If-Match`: a create
+/// stores the object under its client key, an update or delete applies only
+/// over the stored validator, and every write gets the validator `w<version>`.
+/// Writes show up in later deltas like [`FakeProvider::put`] and
+/// [`FakeProvider::delete`].
+#[async_trait]
+impl ProviderWrite for FakeProvider {
+    async fn apply(&self, _cx: &AccountCx, req: &WriteRequest) -> Result<ApplyOutcome, SyncError> {
+        self.enter(Op::Apply)?;
+        let mut s = self.lock();
+        s.version += 1;
+        let v = s.version;
+        let outcome = match &req.op {
+            WriteOp::Create {
+                collection,
+                client_key,
+                body,
+            } => {
+                let c = s.collections.entry(collection.clone()).or_default();
+                match c.objects.get(client_key) {
+                    Some(o) => ApplyOutcome::Conflict {
+                        current: Some(o.object.clone()),
+                    },
+                    None => {
+                        let object = RemoteObject::new(
+                            client_key.clone(),
+                            req.kind,
+                            Validator(format!("w{v}")),
+                            body.clone(),
+                        );
+                        c.log.insert(client_key.clone(), v);
+                        c.objects.insert(
+                            client_key.clone(),
+                            FakeObject {
+                                object: object.clone(),
+                                span: None,
+                            },
+                        );
+                        ApplyOutcome::Applied {
+                            object: Some(object),
+                        }
+                    }
+                }
+            }
+            WriteOp::Update { target, base, body } => {
+                let c = s.collections.entry(target.collection.clone()).or_default();
+                match c.objects.get_mut(&target.key) {
+                    Some(o) if o.object.validator == base.validator => {
+                        o.object.validator = Validator(format!("w{v}"));
+                        o.object.raw = body.clone();
+                        let object = o.object.clone();
+                        c.log.insert(target.key.clone(), v);
+                        ApplyOutcome::Applied {
+                            object: Some(object),
+                        }
+                    }
+                    current => ApplyOutcome::Conflict {
+                        current: current.map(|o| o.object.clone()),
+                    },
+                }
+            }
+            WriteOp::Delete { target, base } => {
+                let c = s.collections.entry(target.collection.clone()).or_default();
+                match c.objects.get(&target.key) {
+                    Some(o) if o.object.validator == base.validator => {
+                        c.objects.remove(&target.key);
+                        c.log.insert(target.key.clone(), v);
+                        ApplyOutcome::Applied { object: None }
+                    }
+                    current => ApplyOutcome::Conflict {
+                        current: current.map(|o| o.object.clone()),
+                    },
+                }
+            }
+            op => ApplyOutcome::Rejected {
+                reason: format!("unsupported write: {op:?}"),
+            },
+        };
+        if s.lost_apply > 0 {
+            s.lost_apply -= 1;
+            return Ok(ApplyOutcome::Uncertain);
+        }
+        Ok(outcome)
+    }
+
+    /// The object at the client key of a create or at the target of an
+    /// update or delete.
+    async fn locate(&self, _cx: &AccountCx, req: &WriteRequest) -> Result<Located, SyncError> {
+        self.enter(Op::Locate)?;
+        let at = match &req.op {
+            WriteOp::Create {
+                collection,
+                client_key,
+                ..
+            } => (collection, client_key),
+            WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => {
+                (&target.collection, &target.key)
+            }
+            op => {
+                return Err(SyncError::Permanent(
+                    format!("unsupported write: {op:?}").into(),
+                ));
+            }
+        };
+        let s = self.lock();
+        Ok(s.collections
+            .get(at.0)
+            .and_then(|c| c.objects.get(at.1))
+            .map_or(Located::Absent, |o| Located::Found(o.object.clone())))
     }
 }
 

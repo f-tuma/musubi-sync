@@ -89,7 +89,7 @@ fn older_file_migrates_and_newer_is_refused_untouched() {
         s.open(new),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 3
+            supported: 4
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -348,6 +348,7 @@ fn phase1_tenant_file_migrates_to_last_version() {
     // Back to the phase-1 schema: version 1 had none of the columns or indexes.
     {
         let c = Connection::open(main_db(d.path(), TENANT)).unwrap();
+        c.execute_batch(V4_UNDO).unwrap();
         c.execute_batch(
             "DROP INDEX entities_kind;
              ALTER TABLE collections DROP COLUMN push_resource;
@@ -380,10 +381,12 @@ fn phase1_tenant_file_migrates_to_last_version() {
         tables(&main_db(d.path(), TENANT))
             .into_iter()
             .map(|(t, mut cols, mut rows)| {
-                // The columns v2 and v3 add, with their value after the migration.
+                // The columns v2 to v4 add, with their value after the migration.
                 let added: Vec<(&str, rusqlite::types::Value)> = match t.as_str() {
                     "collections" => vec![("push_resource", rusqlite::types::Value::Null)],
                     "occurrences" => vec![("done", 0.into()), ("kind", "event".to_owned().into())],
+                    "items" => vec![("provisional", 0.into())],
+                    "placements" => vec![("delivered_hash", rusqlite::types::Value::Null)],
                     _ => Vec::new(),
                 };
                 for (col, value) in added {
@@ -402,7 +405,7 @@ fn phase1_tenant_file_migrates_to_last_version() {
         .unwrap()
         .query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(schema, 3);
+    assert_eq!(schema, 4);
     assert_eq!(tn.stats().unwrap().items, 2);
     assert_eq!(tn.range(&all(10)).unwrap().occurrences.len(), 1);
     let tasks = tn
@@ -415,6 +418,68 @@ fn phase1_tenant_file_migrates_to_last_version() {
         tn.collections().unwrap()[0].push_resource.as_deref(),
         Some("res")
     );
+}
+
+/// Takes a `MAIN_V4` file back to `MAIN_V3`.
+const V4_UNDO: &str = "DROP TABLE conflicts;
+     ALTER TABLE items DROP COLUMN provisional;
+     ALTER TABLE placements DROP COLUMN delivered_hash;
+     DELETE FROM meta WHERE k = 'projected';
+     UPDATE meta SET v = 3 WHERE k = 'schema';";
+
+/// docs/plan/phase3.md K1: a `MAIN_V3` tenant file with data migrates to
+/// `MAIN_V4` on open and keeps every row; a version-5 file is refused and
+/// stays byte-identical.
+#[test]
+fn main_v3_file_migrates_to_v4_and_v5_is_refused_untouched() {
+    let d = TempDir::new();
+    let path = main_db(d.path(), TENANT);
+    {
+        let s = storage(d.path());
+        let mut tn = s.open(TENANT).unwrap();
+        let col = collection(&mut tn, "a");
+        tn.apply_page(&page(col, vec![event("e", "1", 1), event("f", "2", 2)]))
+            .unwrap();
+    }
+    let v4 = tables(&path);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(V4_UNDO)
+        .unwrap();
+    let one = |q: &str| -> rusqlite::types::Value {
+        Connection::open(&path)
+            .unwrap()
+            .query_row(q, [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 3.into());
+    {
+        let s = SqliteStorage::new(d.path(), 4).unwrap();
+        let tn = s.open(TENANT).unwrap();
+        assert_eq!(tn.stats().unwrap().items, 2);
+    }
+    assert_eq!(tables(&path), v4, "migration keeps every row");
+    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 4.into());
+    assert_eq!(one("SELECT v FROM meta WHERE k = 'projected'"), 0.into());
+    assert_eq!(one("SELECT count(*) FROM conflicts"), 0.into());
+
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
+            .unwrap();
+        c.pragma_update(None, "journal_mode", "DELETE").unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let s = SqliteStorage::new(d.path(), 4).unwrap();
+    assert!(matches!(
+        s.open(TENANT),
+        Err(StoreError::SchemaTooNew {
+            found: 5,
+            supported: 4
+        })
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
+    assert!(!path.with_extension("db-wal").exists());
 }
 
 /// Every column and row (sorted) of the tenant data tables.

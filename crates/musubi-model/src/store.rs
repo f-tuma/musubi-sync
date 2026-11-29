@@ -274,8 +274,167 @@ pub trait TenantStore: Send {
     /// Runs a WAL checkpoint (the store's own checkpointer, phase 0 condition 4).
     fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError>;
 
-    // Phase 3 (outbox file), listed only for the shape; see docs/plan/phase1.md 3.3:
-    // accept, unprojected, insert_deliveries, project, due_deliveries, record_outcome.
+    /// Accepted mutations with a position above `after`, in position order, at
+    /// most `limit` (reads `outbox.db`). The tenant writer projects them,
+    /// starting after the stored projection watermark (`meta.projected`) when
+    /// it opens the tenant (replay) and before the first page of ingest.
+    fn unprojected(&self, after: Pos, limit: u32) -> Result<Vec<Mutation>, StoreError>;
+
+    /// Projection step 1 (docs/plan/phase3.md 4.1), through the outbox
+    /// writer: inserts deliveries, ignoring those whose (mutation, placement)
+    /// exists, so an existing delivery keeps its state and outcome.
+    fn insert_deliveries(&mut self, d: &[DeliveryWrite]) -> Result<(), StoreError>;
+
+    /// Projection step 2 into `main.db`, in one transaction: revisions,
+    /// journal, placements with provisional items, and the watermark
+    /// `meta.projected = w.through`. A write whose `through` is not above the
+    /// stored watermark was projected before (a replay after a crash) and
+    /// writes nothing. Returns the head.
+    fn project(&mut self, w: &ProjectionWrite) -> Result<Seq, StoreError>;
+
+    /// Deliveries in state `pending`, `sent` or `uncertain` whose mutation is
+    /// at or below the projection watermark, at most `limit` (reads
+    /// `outbox.db`). Called by the delivery worker.
+    fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError>;
+}
+
+/// Position in the accept log, and the id of the mutation accepted there:
+/// global for the node, increasing, never reused, not even after rotation
+/// (docs/plan/phase3.md 4.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Pos(pub u64);
+
+/// An accepted mutation as `outbox.db` stores it.
+#[derive(Debug, Clone)]
+pub struct Mutation {
+    /// Its position in the accept log.
+    pub pos: Pos,
+    /// The entity it changes (for a create: the new entity's id).
+    pub entity: EntityId,
+    /// The entity's kind.
+    pub kind: EntityKind,
+    /// What it does.
+    pub op: MutationOp,
+    /// Revision the client based it on; `None` for a create.
+    pub base_rev: Option<u64>,
+    /// The [`crate::write::KindWrite::Patch`] of `kind` as canonical JSON:
+    /// its `serde_json` text, keys sorted. `{}` for a delete.
+    pub patch: CanonicalJson,
+    /// When the accept log took it.
+    pub accepted_at: Timestamp,
+}
+
+/// What a [`Mutation`] does to its entity (docs/plan/phase3.md 5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationOp {
+    /// Creates the entity with one primary placement in `collection`.
+    Create {
+        /// The target collection.
+        collection: CollectionId,
+    },
+    /// Applies the patch: fields, one occurrence, an RSVP.
+    Update,
+    /// Deletes the entity everywhere.
+    Delete,
+}
+
+/// Input of [`TenantStore::insert_deliveries`]: one placement to deliver a
+/// mutation to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryWrite {
+    /// The mutation.
+    pub mutation: Pos,
+    /// The placement.
+    pub placement: PlacementId,
+    /// Remote key reserved for a create (derived from the placement id);
+    /// `None` for a delivery to an existing item.
+    pub remote_key: Option<RemoteKey>,
+}
+
+/// Input of [`TenantStore::project`].
+#[derive(Debug, Clone)]
+pub struct ProjectionWrite {
+    /// The new watermark: every mutation at or below it is projected.
+    pub through: Pos,
+    /// New state of every entity the mutations up to `through` changed.
+    pub entities: Vec<EntityProjection>,
+}
+
+/// One entity in a [`ProjectionWrite`].
+#[derive(Debug, Clone)]
+pub struct EntityProjection {
+    /// The entity.
+    pub entity: EntityId,
+    /// Its kind.
+    pub kind: EntityKind,
+    /// Its revision after the mutations.
+    pub rev: u64,
+    /// Its canonical document after the mutations; `None` tombstones it.
+    pub canonical: Option<CanonicalJson>,
+    /// Its occurrence index, replacing the previous one.
+    pub occurrences: Occurrences,
+    /// Set when a mutation created the entity: its placement and item.
+    pub created: Option<ProvisionalItem>,
+}
+
+/// The item of a created entity before the provider confirmed it
+/// (`items.provisional = 1`). The echo of the create in a delta finds it by
+/// (`collection`, `key`) and replaces its raw content and validator.
+#[derive(Debug, Clone)]
+pub struct ProvisionalItem {
+    /// The placement, derived from (tenant, mutation, collection).
+    pub placement: PlacementId,
+    /// Target collection.
+    pub collection: CollectionId,
+    /// Reserved remote key.
+    pub key: RemoteKey,
+    /// Our encoded body, stored as the raw layer with an empty validator.
+    pub raw: Raw,
+    /// [`Raw::hash`] of `raw`.
+    pub raw_hash: RawHash,
+    /// [`crate::kind::Kind::SCHEMA_VERSION`] of the entity's canonical form.
+    pub schema_version: u32,
+    /// [`crate::provider::Codec::MAPPING_VERSION`] of the encoding codec.
+    pub mapping_version: u32,
+}
+
+/// State of one delivery row in `outbox.db` (`deliveries.state`). Not
+/// [`Delivery`], the summary state of a placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeliveryState {
+    /// Waits to be sent.
+    Pending,
+    /// `Sent` is durable and no outcome is; after a restart it is uncertain.
+    Sent,
+    /// The provider applied it.
+    Synced,
+    /// Conflicted after the last merge round.
+    Conflict,
+    /// Failed for good.
+    Failed,
+    /// The outcome is unknown; `locate` decides.
+    Uncertain,
+    /// A later projection no longer needs it.
+    Cancelled,
+}
+
+/// One row of [`TenantStore::due_deliveries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueDelivery {
+    /// Row id.
+    pub id: u64,
+    /// The mutation.
+    pub mutation: Pos,
+    /// The placement.
+    pub placement: PlacementId,
+    /// Remote key reserved for a create.
+    pub remote_key: Option<RemoteKey>,
+    /// `Pending`, `Sent` or `Uncertain`.
+    pub state: DeliveryState,
+    /// Sends so far.
+    pub attempts: u32,
+    /// When the last `Sent` was recorded.
+    pub sent_at: Option<Timestamp>,
 }
 
 /// What to include in a view.

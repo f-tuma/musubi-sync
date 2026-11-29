@@ -1,4 +1,5 @@
-//! Freeze of the adapter contract v0 (docs/plan/phase2.md, chapter 3.8).
+//! Freeze of the adapter contract (docs/plan/phase2.md, chapter 3.8), now
+//! v0.1 (docs/plan/phase3.md, chapter 6).
 //!
 //! `docs/contract/v0.md` carries a SHA-256 per contract module of
 //! `musubi-model`. Any change to a module's code fails this test until the same
@@ -15,7 +16,8 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-/// The contract modules of chapter 3.8, relative to the workspace root.
+/// The contract modules of chapter 3.8 and the write module of v0.1,
+/// relative to the workspace root.
 const MODULES: &[&str] = &[
     "crates/musubi-model/src/provider.rs",
     "crates/musubi-model/src/capability.rs",
@@ -27,6 +29,7 @@ const MODULES: &[&str] = &[
     "crates/musubi-model/src/event.rs",
     "crates/musubi-model/src/task.rs",
     "crates/musubi-model/src/contact.rs",
+    "crates/musubi-model/src/write.rs",
 ];
 
 const DOC: &str = "docs/contract/v0.md";

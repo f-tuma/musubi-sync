@@ -2,14 +2,34 @@
 
 use std::path::Path;
 
+/// Turns a tenant's `main.db` into the `MAIN_V3` file a binary without writes
+/// had: no projection watermark, provisional items, delivered hashes or
+/// conflicts, schema 3. The next open migrates it to `MAIN_V4`
+/// (docs/plan/phase3.md 4.2).
+///
+/// # Panics
+/// If the file cannot be opened or changed.
+pub fn downgrade_to_main_v3(main_db: &Path) {
+    let c = rusqlite::Connection::open(main_db).expect("open main.db");
+    c.execute_batch(
+        "DROP TABLE conflicts;
+         ALTER TABLE items DROP COLUMN provisional;
+         ALTER TABLE placements DROP COLUMN delivered_hash;
+         DELETE FROM meta WHERE k = 'projected';
+         UPDATE meta SET v = 3 WHERE k = 'schema';",
+    )
+    .expect("downgrade to MAIN_V3");
+}
+
 /// Turns a tenant's `main.db` into the `MAIN_V2` file a binary without task
-/// occurrences (K11) had: no task rows or series spans, no `done` or `kind`
-/// column and their indexes, schema 2. The next open migrates it to
-/// `MAIN_V3` (docs/plan/phase2.md 12.4).
+/// occurrences (K11) had: [`downgrade_to_main_v3`], then no task rows or
+/// series spans, no `done` or `kind` column and their indexes, schema 2. The
+/// next open migrates it to the last version (docs/plan/phase2.md 12.4).
 ///
 /// # Panics
 /// If the file cannot be opened or changed.
 pub fn downgrade_to_main_v2(main_db: &Path) {
+    downgrade_to_main_v3(main_db);
     let c = rusqlite::Connection::open(main_db).expect("open main.db");
     c.execute_batch(
         "DELETE FROM occurrences WHERE entity IN (SELECT id FROM entities WHERE kind = 'task');
