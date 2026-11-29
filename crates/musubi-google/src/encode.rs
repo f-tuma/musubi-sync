@@ -133,6 +133,15 @@ impl CodecWrite<Contact> for PeopleCodec {
     }
 }
 
+/// Whether two task bodies hold the same task, apart from what the server
+/// sets (`locate` of a Tasks create searches by content).
+pub(crate) fn same_task(a: &Raw, b: &Raw) -> bool {
+    match (json_object(a), json_object(b)) {
+        (Ok(a), Ok(b)) => matches!((view(&TASK, &a), view(&TASK, &b)), (Ok(a), Ok(b)) if a == b),
+        _ => false,
+    }
+}
+
 fn refuse<T>(fields: Vec<String>, reason: &str) -> Res<T> {
     let mut u = Unsupported::new(reason);
     u.fields = fields;

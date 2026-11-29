@@ -1,0 +1,806 @@
+//! Writes (docs/plan/phase3.md 5.2, 5.3, 5.5, checkpoint K5) to Calendar,
+//! Tasks and People, after the T13 live run
+//! (docs/research/phase3/live-t13.md).
+//!
+//! - **Calendar:** `events.insert` with an id derived from the client key
+//!   ([`event_id`]), `events.patch` and `events.delete` with `If-Match`.
+//!   `sendUpdates` is always the request's `all` or `externalOnly`, never
+//!   `none` (5.5): without attendees it notifies nobody anyway.
+//! - **Tasks:** `tasks.insert` without an id (Google assigns it), `patch`
+//!   and `delete` with `If-Match`. `locate` of a create searches by content
+//!   from `sent_at` on.
+//! - **People:** `createContact` with the client key in `clientData`,
+//!   `updateContact` with the etag in the body and `updatePersonFields`,
+//!   `deleteContact` (no etag: compared by a `get` first). One People write
+//!   or `locate` at a time per account.
+//!
+//! An update sends only the top-level fields that differ from the base, and
+//! `null` for a removed one: Google keeps everything else as stored. The
+//! response (the full resource with its new etag) is the new base.
+//!
+//! Once a request is out, a lost answer (timeout, reset, an unreadable body)
+//! and every `5xx` is [`ApplyOutcome::Uncertain`] (K1). `401`, `429` and a
+//! rate-limit or missing-scope `403` are errors: Google refused before
+//! applying anything.
+//!
+//! **Derived event ids.** The id is the base32hex form (lower case, no
+//! padding, 52 characters) of SHA-256 over the collection and the client
+//! key, so the same delivery always names the same id and `locate` finds it
+//! again. A deleted event keeps its id as a `cancelled` tombstone (T13 9):
+//! the engine must give a re-created placement a new client key (a new
+//! generation). If one comes again, `insert` answers `409` over a tombstone
+//! and the write is [`Rejection::RemoteIdCollision`], never an overwrite.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use jiff::{SignedDuration, Timestamp};
+use musubi_model::provider::Provider;
+use musubi_model::remote::RemoteRef;
+use musubi_model::{
+    AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, ProviderWrite, Raw,
+    Rejection, RemoteKey, RemoteObject, SendUpdates, SyncError, WriteOp, WriteRequest,
+};
+use reqwest::header::{IF_MATCH, RETRY_AFTER};
+use reqwest::{Method, RequestBuilder, StatusCode, Url};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::encode::same_task;
+use crate::people::PERSON_FIELDS;
+use crate::provider::{GoogleProvider, Target, classify, join, permanent, raw_object, retry_after};
+
+/// `clientData` key of the People marker.
+const MARKER: &str = "musubi.key";
+
+/// How long a new contact may be missing from `connections.list` (plan 5.3).
+const PEOPLE_DELAY: SignedDuration = SignedDuration::from_mins(10);
+
+/// Clock skew allowed when searching Tasks by `updated` from `sent_at`.
+const SKEW: SignedDuration = SignedDuration::from_secs(60);
+
+/// Person fields an update may change; the rest are output only.
+const UPDATABLE: &[&str] = &[
+    "addresses",
+    "biographies",
+    "birthdays",
+    "clientData",
+    "emailAddresses",
+    "names",
+    "nicknames",
+    "organizations",
+    "phoneNumbers",
+    "urls",
+];
+
+/// One lock per account for People writes.
+#[derive(Debug, Default)]
+pub(crate) struct PeopleLocks(Mutex<HashMap<AccountId, Arc<futures_util::lock::Mutex<()>>>>);
+
+impl PeopleLocks {
+    fn of(&self, account: AccountId) -> Arc<futures_util::lock::Mutex<()>> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(account).or_default().clone()
+    }
+}
+
+/// The Calendar event id of a create: base32hex of SHA-256 over the
+/// collection and the client key.
+pub fn event_id(collection: &CollectionRef, client_key: &RemoteKey) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    let mut h = Sha256::new();
+    h.update(collection.0.as_bytes());
+    h.update([0]);
+    h.update(client_key.0.as_bytes());
+    let (mut acc, mut bits, mut out) = (0u32, 0, String::with_capacity(52));
+    for b in h.finalize() {
+        acc = (acc << 8) | u32::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(char::from(ALPHABET[(acc >> bits) as usize & 31]));
+        }
+    }
+    if bits > 0 {
+        out.push(char::from(ALPHABET[(acc << (5 - bits)) as usize & 31]));
+    }
+    out
+}
+
+/// A response read to the end.
+struct Reply {
+    status: StatusCode,
+    retry_after: Option<std::time::Duration>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    /// `error.status` of a `google.rpc.Status` body (People has no reasons).
+    fn rpc_status(&self) -> Option<String> {
+        let v: Value = serde_json::from_slice(&self.body).ok()?;
+        v["error"]["status"].as_str().map(str::to_owned)
+    }
+}
+
+/// Where and what a request names.
+struct Op<'a> {
+    collection: &'a CollectionRef,
+    target: Target<'a>,
+}
+
+fn op(req: &WriteRequest) -> Result<Op<'_>, SyncError> {
+    let collection = match &req.op {
+        WriteOp::Create { collection, .. } => collection,
+        WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => &target.collection,
+        _ => return Err(permanent("unknown write operation")),
+    };
+    let target = Target::of(collection);
+    let expected = match target {
+        Target::Calendar => EntityKind::Event,
+        Target::Tasks(_) => EntityKind::Task,
+        Target::People => EntityKind::Contact,
+    };
+    if req.kind != expected {
+        return Err(permanent(format!(
+            "{:?} cannot be written to this collection",
+            req.kind
+        )));
+    }
+    Ok(Op { collection, target })
+}
+
+/// A JSON object body, or a permanent error.
+fn object(raw: &Raw) -> Result<Map<String, Value>, SyncError> {
+    match serde_json::from_slice(&raw.body) {
+        Ok(Value::Object(m)) => Ok(m),
+        _ => Err(permanent("write body is not a JSON object")),
+    }
+}
+
+/// The JSON Merge Patch (RFC 7386, Google's `patch` semantics) from `old`
+/// to `new`: changed fields, nested objects as their own patch, `null` for a
+/// removed field (an all-day `start` that becomes timed loses its `date`).
+fn changes(old: &Map<String, Value>, new: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in new {
+        match (old.get(k), v) {
+            (Some(o), _) if o == v => {}
+            (Some(Value::Object(o)), Value::Object(n)) => {
+                out.insert(k.clone(), Value::Object(changes(o, n)));
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for k in old.keys().filter(|k| !new.contains_key(*k)) {
+        out.insert(k.clone(), Value::Null);
+    }
+    out
+}
+
+/// The stored object from a write response, keyed by `id` or `resourceName`.
+fn stored(kind: EntityKind, body: &[u8]) -> Result<RemoteObject, SyncError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Meta {
+        id: Option<String>,
+        resource_name: Option<String>,
+        etag: Option<String>,
+    }
+    let raw: Box<RawValue> =
+        serde_json::from_slice(body).map_err(|e| permanent(format!("write response: {e}")))?;
+    let meta: Meta =
+        serde_json::from_str(raw.get()).map_err(|e| permanent(format!("write response: {e}")))?;
+    let key = match kind {
+        EntityKind::Contact => meta.resource_name,
+        _ => meta.id,
+    }
+    .ok_or_else(|| permanent("write response without a key"))?;
+    Ok(raw_object(&raw, &key, kind, meta.etag.as_deref()))
+}
+
+impl GoogleProvider {
+    /// Sends a write. `None`: the request may have reached Google and its
+    /// answer is lost.
+    async fn transmit(
+        &self,
+        cx: &AccountCx,
+        req: RequestBuilder,
+    ) -> Result<Option<Reply>, SyncError> {
+        let resp = match self.dispatch(cx, req).await? {
+            Ok(r) => r,
+            // Connect, DNS and TLS failures happen before anything is sent.
+            Err(e) if e.is_connect() => return Err(SyncError::Transient(e.into())),
+            Err(e) => {
+                tracing::warn!(error = %e, "Google write answer lost");
+                return Ok(None);
+            }
+        };
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| retry_after(v, cx.clock.now()));
+        match resp.bytes().await {
+            Ok(body) => Ok(Some(Reply {
+                status,
+                retry_after,
+                body: body.into(),
+            })),
+            Err(e) => {
+                tracing::warn!(error = %e, %status, "Google write answer lost");
+                Ok(None)
+            }
+        }
+    }
+
+    /// The object as Google holds it now; `None` when it is gone (a
+    /// `cancelled` event included).
+    async fn current(
+        &self,
+        cx: &AccountCx,
+        r: RemoteRef,
+    ) -> Result<Option<RemoteObject>, SyncError> {
+        Ok(self.fetch(cx, &[r]).await?.pop())
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&Map<String, Value>>,
+    ) -> RequestBuilder {
+        let req = self.http.request(method, url);
+        match body {
+            Some(b) => req.json(b),
+            None => req,
+        }
+    }
+}
+
+/// An answer every operation reads the same way: `401`, `429` and a
+/// rate-limit or missing-scope `403` are errors, every `5xx` is uncertain
+/// (a gateway may fail after the backend stored the write), anything else is
+/// a rejection.
+fn common(r: &Reply, kind: EntityKind, what: &str) -> Result<ApplyOutcome, SyncError> {
+    if r.status.is_server_error() {
+        return Ok(ApplyOutcome::Uncertain);
+    }
+    match classify(r.status, r.retry_after, &r.body, Some(kind)) {
+        e @ (SyncError::Unauthorized
+        | SyncError::RateLimited { .. }
+        | SyncError::MissingScope { .. }) => Err(e),
+        _ => {
+            // The status name only: messages may quote personal data.
+            let detail = r.rpc_status().unwrap_or_default();
+            Ok(ApplyOutcome::rejected(Rejection::Other(format!(
+                "Google {what} answered {} {detail}",
+                r.status.as_u16()
+            ))))
+        }
+    }
+}
+
+fn send_updates(req: &WriteRequest) -> &'static str {
+    match req.send_updates {
+        SendUpdates::ExternalOnly => "externalOnly",
+        _ => "all",
+    }
+}
+
+#[async_trait::async_trait]
+impl ProviderWrite for GoogleProvider {
+    async fn apply(&self, cx: &AccountCx, req: &WriteRequest) -> Result<ApplyOutcome, SyncError> {
+        let o = op(req)?;
+        match o.target {
+            Target::Calendar => self.apply_event(cx, req, o.collection).await,
+            Target::Tasks(list) => self.apply_task(cx, req, list).await,
+            Target::People => {
+                let lock = self.people_locks.of(cx.account);
+                let _held = lock.lock().await;
+                self.apply_person(cx, req).await
+            }
+        }
+    }
+
+    async fn locate(&self, cx: &AccountCx, req: &WriteRequest) -> Result<Located, SyncError> {
+        let o = op(req)?;
+        let found = |obj: Option<RemoteObject>| obj.map_or(Located::Absent, Located::found);
+        match (&req.op, o.target) {
+            (WriteOp::Update { target, .. } | WriteOp::Delete { target, .. }, Target::People) => {
+                let lock = self.people_locks.of(cx.account);
+                let _held = lock.lock().await;
+                Ok(found(self.current(cx, target.clone()).await?))
+            }
+            (WriteOp::Update { target, .. } | WriteOp::Delete { target, .. }, _) => {
+                Ok(found(self.current(cx, target.clone()).await?))
+            }
+            (
+                WriteOp::Create {
+                    collection,
+                    client_key,
+                    ..
+                },
+                Target::Calendar,
+            ) => {
+                let key = RemoteKey(event_id(collection, client_key));
+                let r = RemoteRef {
+                    collection: collection.clone(),
+                    key,
+                };
+                Ok(found(self.current(cx, r).await?))
+            }
+            (WriteOp::Create { body, .. }, Target::Tasks(list)) => {
+                self.locate_task(cx, o.collection, list, body, req.sent_at)
+                    .await
+            }
+            (WriteOp::Create { client_key, .. }, Target::People) => {
+                let lock = self.people_locks.of(cx.account);
+                let _held = lock.lock().await;
+                self.locate_person(cx, client_key, req.sent_at).await
+            }
+            _ => Err(permanent("unknown write operation")),
+        }
+    }
+}
+
+impl GoogleProvider {
+    async fn apply_event(
+        &self,
+        cx: &AccountCx,
+        req: &WriteRequest,
+        col: &CollectionRef,
+    ) -> Result<ApplyOutcome, SyncError> {
+        let kind = EntityKind::Event;
+        let notify = send_updates(req);
+        match &req.op {
+            WriteOp::Create {
+                client_key, body, ..
+            } => {
+                let id = event_id(col, client_key);
+                let mut sent = object(body)?;
+                sent.insert("id".into(), id.clone().into());
+                let mut url = self.url(&["calendars", &col.0, "events"]);
+                url.query_pairs_mut().append_pair("sendUpdates", notify);
+                let Some(r) = self
+                    .transmit(cx, self.request(Method::POST, url, Some(&sent)))
+                    .await?
+                else {
+                    return Ok(ApplyOutcome::Uncertain);
+                };
+                match r.status.as_u16() {
+                    200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+                    // The id is taken: our earlier send, someone else's event
+                    // (the engine compares), or a tombstone (no live holder).
+                    409 => match self
+                        .current(
+                            cx,
+                            RemoteRef {
+                                collection: col.clone(),
+                                key: RemoteKey(id),
+                            },
+                        )
+                        .await?
+                    {
+                        Some(now) => Ok(ApplyOutcome::key_taken(Some(now))),
+                        None => Ok(ApplyOutcome::rejected(Rejection::RemoteIdCollision)),
+                    },
+                    404 => Err(SyncError::Rediscover),
+                    _ => common(&r, kind, "events.insert"),
+                }
+            }
+            WriteOp::Update {
+                target, base, body, ..
+            } => {
+                let patch = changes(&object(&base.raw)?, &object(body)?);
+                let mut url = self.url(&["calendars", &col.0, "events", &target.key.0]);
+                url.query_pairs_mut().append_pair("sendUpdates", notify);
+                let req = self
+                    .request(Method::PATCH, url, Some(&patch))
+                    .header(IF_MATCH, &base.validator.0);
+                self.finish_update(cx, req, kind, "events.patch").await
+            }
+            WriteOp::Delete {
+                target, validator, ..
+            } => {
+                let mut url = self.url(&["calendars", &col.0, "events", &target.key.0]);
+                url.query_pairs_mut().append_pair("sendUpdates", notify);
+                let req = self
+                    .request(Method::DELETE, url, None)
+                    .header(IF_MATCH, &validator.0);
+                self.finish_delete(cx, req, kind, "events.delete").await
+            }
+            _ => Err(permanent("unknown write operation")),
+        }
+    }
+
+    async fn apply_task(
+        &self,
+        cx: &AccountCx,
+        req: &WriteRequest,
+        list: &str,
+    ) -> Result<ApplyOutcome, SyncError> {
+        let kind = EntityKind::Task;
+        let url = |rest: &[&str]| {
+            let mut s = vec!["lists", list, "tasks"];
+            s.extend_from_slice(rest);
+            join(&self.config.tasks_base, &s)
+        };
+        match &req.op {
+            WriteOp::Create { body, .. } => {
+                let mut sent = object(body)?;
+                sent.remove("id");
+                let rb = self.request(Method::POST, url(&[]), Some(&sent));
+                let Some(r) = self.transmit(cx, rb).await? else {
+                    return Ok(ApplyOutcome::Uncertain);
+                };
+                match r.status.as_u16() {
+                    200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+                    404 => Err(SyncError::Rediscover),
+                    _ => common(&r, kind, "tasks.insert"),
+                }
+            }
+            WriteOp::Update {
+                target, base, body, ..
+            } => {
+                let patch = changes(&object(&base.raw)?, &object(body)?);
+                let rb = self
+                    .request(Method::PATCH, url(&[&target.key.0]), Some(&patch))
+                    .header(IF_MATCH, &base.validator.0);
+                self.finish_update(cx, rb, kind, "tasks.patch").await
+            }
+            WriteOp::Delete {
+                target, validator, ..
+            } => {
+                let rb = self
+                    .request(Method::DELETE, url(&[&target.key.0]), None)
+                    .header(IF_MATCH, &validator.0);
+                self.finish_delete(cx, rb, kind, "tasks.delete").await
+            }
+            _ => Err(permanent("unknown write operation")),
+        }
+    }
+
+    async fn apply_person(
+        &self,
+        cx: &AccountCx,
+        req: &WriteRequest,
+    ) -> Result<ApplyOutcome, SyncError> {
+        let kind = EntityKind::Contact;
+        let base = &self.config.people_base;
+        match &req.op {
+            WriteOp::Create {
+                client_key, body, ..
+            } => {
+                let mut sent = object(body)?;
+                sent.remove("resourceName");
+                sent.remove("etag");
+                let mut data: Vec<Value> = match sent.remove("clientData") {
+                    Some(Value::Array(d)) => d,
+                    _ => Vec::new(),
+                };
+                data.retain(|d| d["key"] != MARKER);
+                data.push(serde_json::json!({ "key": MARKER, "value": client_key.0 }));
+                sent.insert("clientData".into(), data.into());
+                let mut url = join(base, &["people:createContact"]);
+                url.query_pairs_mut()
+                    .append_pair("personFields", PERSON_FIELDS);
+                let Some(r) = self
+                    .transmit(cx, self.request(Method::POST, url, Some(&sent)))
+                    .await?
+                else {
+                    return Ok(ApplyOutcome::Uncertain);
+                };
+                match r.status.as_u16() {
+                    200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+                    _ => common(&r, kind, "people.createContact"),
+                }
+            }
+            WriteOp::Update {
+                target,
+                base: b,
+                body,
+                ..
+            } => {
+                let id = person_id(&target.key)?;
+                // `updateContact` replaces each masked field whole.
+                let new = object(body)?;
+                let mut patch: Map<String, Value> = changes(&object(&b.raw)?, &new)
+                    .into_iter()
+                    .filter(|(k, _)| UPDATABLE.contains(&k.as_str()))
+                    .map(|(k, _)| {
+                        // A removed list is sent empty: the field mask clears it.
+                        let v = new.get(&k).cloned().unwrap_or(Value::Array(Vec::new()));
+                        (k, v)
+                    })
+                    .collect();
+                let fields: Vec<String> = patch.keys().cloned().collect();
+                if fields.is_empty() {
+                    // Nothing People stores changed; the base stays.
+                    return Ok(ApplyOutcome::applied(RemoteObject::new(
+                        target.key.clone(),
+                        kind,
+                        b.validator.clone(),
+                        b.raw.clone(),
+                    )));
+                }
+                let mut url = join(base, &["people", &format!("{id}:updateContact")]);
+                url.query_pairs_mut()
+                    .append_pair("updatePersonFields", &fields.join(","))
+                    .append_pair("personFields", PERSON_FIELDS);
+                patch.insert("etag".into(), b.validator.0.clone().into());
+                let rb = self.request(Method::PATCH, url, Some(&patch));
+                let Some(r) = self.transmit(cx, rb).await? else {
+                    return Ok(ApplyOutcome::Uncertain);
+                };
+                match r.status.as_u16() {
+                    200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+                    // A stale etag (T13: no reasons, only the status).
+                    400 if r.rpc_status().as_deref() == Some("FAILED_PRECONDITION") => {
+                        Ok(ApplyOutcome::conflict(None))
+                    }
+                    404 => Ok(ApplyOutcome::conflict(None)),
+                    _ => common(&r, kind, "people.updateContact"),
+                }
+            }
+            WriteOp::Delete {
+                target, validator, ..
+            } => {
+                let id = person_id(&target.key)?;
+                // `deleteContact` takes no etag: compare first.
+                // shortcut: a change between this get and the delete is lost (risk R5), upgrade if People ever takes an etag on delete.
+                match self.current(cx, target.clone()).await? {
+                    Some(now) if &now.validator == validator => {}
+                    now => return Ok(ApplyOutcome::conflict(now)),
+                }
+                let url = join(base, &["people", &format!("{id}:deleteContact")]);
+                let rb = self.request(Method::DELETE, url, None);
+                let Some(r) = self.transmit(cx, rb).await? else {
+                    return Ok(ApplyOutcome::Uncertain);
+                };
+                match r.status.as_u16() {
+                    200..=299 => Ok(ApplyOutcome::deleted()),
+                    404 => Ok(ApplyOutcome::conflict(None)),
+                    _ => common(&r, kind, "people.deleteContact"),
+                }
+            }
+            _ => Err(permanent("unknown write operation")),
+        }
+    }
+
+    /// Calendar and Tasks `patch` with `If-Match`.
+    async fn finish_update(
+        &self,
+        cx: &AccountCx,
+        rb: RequestBuilder,
+        kind: EntityKind,
+        what: &str,
+    ) -> Result<ApplyOutcome, SyncError> {
+        let Some(r) = self.transmit(cx, rb).await? else {
+            return Ok(ApplyOutcome::Uncertain);
+        };
+        match r.status.as_u16() {
+            200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+            404 | 410 | 412 => Ok(ApplyOutcome::conflict(None)),
+            _ => common(&r, kind, what),
+        }
+    }
+
+    /// Calendar and Tasks `delete` with `If-Match`.
+    async fn finish_delete(
+        &self,
+        cx: &AccountCx,
+        rb: RequestBuilder,
+        kind: EntityKind,
+        what: &str,
+    ) -> Result<ApplyOutcome, SyncError> {
+        let Some(r) = self.transmit(cx, rb).await? else {
+            return Ok(ApplyOutcome::Uncertain);
+        };
+        match r.status.as_u16() {
+            200..=299 => Ok(ApplyOutcome::deleted()),
+            404 | 410 | 412 => Ok(ApplyOutcome::conflict(None)),
+            _ => common(&r, kind, what),
+        }
+    }
+
+    /// Tasks with the sent content, changed from `sent_at` on.
+    async fn locate_task(
+        &self,
+        cx: &AccountCx,
+        col: &CollectionRef,
+        list: &str,
+        sent: &Raw,
+        sent_at: Timestamp,
+    ) -> Result<Located, SyncError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            #[serde(default)]
+            items: Vec<Box<RawValue>>,
+            next_page_token: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Meta {
+            id: String,
+            etag: Option<String>,
+        }
+        let since = (sent_at - SKEW).to_string();
+        let mut hits = Vec::new();
+        let mut page: Option<String> = None;
+        loop {
+            let mut url = join(&self.config.tasks_base, &["lists", list, "tasks"]);
+            {
+                let mut p = url.query_pairs_mut();
+                p.append_pair("maxResults", "100");
+                p.append_pair("showCompleted", "true");
+                p.append_pair("showHidden", "true");
+                p.append_pair("showAssigned", "true");
+                p.append_pair("updatedMin", &since);
+                if let Some(t) = &page {
+                    p.append_pair("pageToken", t);
+                }
+            }
+            let body = self
+                .call(cx, self.http.get(url), Some(EntityKind::Task))
+                .await?;
+            let resp: Page =
+                serde_json::from_slice(&body).map_err(|e| permanent(format!("tasks.list: {e}")))?;
+            for item in resp.items {
+                let raw = Raw {
+                    media_type: sent.media_type,
+                    body: item.get().as_bytes().to_vec(),
+                };
+                if same_task(&raw, sent) {
+                    let m: Meta = serde_json::from_str(item.get())
+                        .map_err(|e| permanent(format!("task: {e}")))?;
+                    hits.push(raw_object(
+                        &item,
+                        &m.id,
+                        EntityKind::Task,
+                        m.etag.as_deref(),
+                    ));
+                }
+            }
+            match resp.next_page_token {
+                Some(next) => page = Some(next),
+                None => break,
+            }
+        }
+        Ok(match hits.len() {
+            0 => Located::Absent,
+            1 => Located::found(hits.remove(0)),
+            _ => Located::ambiguous(
+                hits.into_iter()
+                    .map(|o| RemoteRef {
+                        collection: col.clone(),
+                        key: o.key,
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
+    /// The contact with our `clientData` marker.
+    async fn locate_person(
+        &self,
+        cx: &AccountCx,
+        key: &RemoteKey,
+        sent_at: Timestamp,
+    ) -> Result<Located, SyncError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            #[serde(default)]
+            connections: Vec<Box<RawValue>>,
+            next_page_token: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Meta {
+            resource_name: String,
+            etag: Option<String>,
+            #[serde(default)]
+            client_data: Vec<Data>,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            key: Option<String>,
+            value: Option<String>,
+        }
+        let mut hits = Vec::new();
+        let mut page: Option<String> = None;
+        loop {
+            let mut url = join(&self.config.people_base, &["people", "me", "connections"]);
+            {
+                let mut p = url.query_pairs_mut();
+                p.append_pair("personFields", PERSON_FIELDS);
+                p.append_pair("pageSize", "1000");
+                if let Some(t) = &page {
+                    p.append_pair("pageToken", t);
+                }
+            }
+            let body = self
+                .call(cx, self.http.get(url), Some(EntityKind::Contact))
+                .await?;
+            let resp: Page = serde_json::from_slice(&body)
+                .map_err(|e| permanent(format!("people.connections.list: {e}")))?;
+            for item in resp.connections {
+                let m: Meta = serde_json::from_str(item.get())
+                    .map_err(|e| permanent(format!("person: {e}")))?;
+                let ours = m.client_data.iter().any(|d| {
+                    d.key.as_deref() == Some(MARKER) && d.value.as_deref() == Some(&key.0)
+                });
+                if ours {
+                    hits.push(raw_object(
+                        &item,
+                        &m.resource_name,
+                        EntityKind::Contact,
+                        m.etag.as_deref(),
+                    ));
+                }
+            }
+            match resp.next_page_token {
+                Some(next) => page = Some(next),
+                None => break,
+            }
+        }
+        Ok(match hits.len() {
+            0 if cx.clock.now() < sent_at + PEOPLE_DELAY => Located::NotVisibleYet,
+            0 => Located::Absent,
+            1 => Located::found(hits.remove(0)),
+            _ => Located::ambiguous(
+                hits.into_iter()
+                    .map(|o| RemoteRef {
+                        collection: CollectionRef(crate::people::COLLECTION.into()),
+                        key: o.key,
+                    })
+                    .collect(),
+            ),
+        })
+    }
+}
+
+/// `c123` of `people/c123`.
+fn person_id(key: &RemoteKey) -> Result<&str, SyncError> {
+    key.0
+        .strip_prefix("people/")
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .ok_or_else(|| permanent("not a person resource name"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_id_is_a_valid_google_id() {
+        let id = event_id(&CollectionRef("primary".into()), &RemoteKey("k1".into()));
+        assert_eq!(id.len(), 52);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'v').contains(&b))
+        );
+        let other = event_id(&CollectionRef("primary".into()), &RemoteKey("k2".into()));
+        assert_ne!(id, other);
+        assert_eq!(
+            id,
+            event_id(&CollectionRef("primary".into()), &RemoteKey("k1".into()))
+        );
+    }
+
+    #[test]
+    fn changes_lists_new_and_removed_fields() {
+        let old = serde_json::json!({ "a": 1, "b": 2, "c": 3, "s": { "date": "x", "k": 1 } });
+        let new = serde_json::json!({ "a": 1, "b": 5, "d": 4, "s": { "dateTime": "y", "k": 1 } });
+        let got = changes(old.as_object().unwrap(), new.as_object().unwrap());
+        let want = serde_json::json!({
+            "b": 5, "c": null, "d": 4, "s": { "date": null, "dateTime": "y" }
+        });
+        assert_eq!(Value::Object(got), want);
+    }
+}
