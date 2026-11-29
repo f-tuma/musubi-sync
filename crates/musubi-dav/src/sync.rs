@@ -441,19 +441,14 @@ fn object(
         tracing::debug!(%key, "DAV object of no known kind; skipped");
         return None;
     };
-    let validator = match etag {
-        Some(e) => e.to_owned(),
-        None => {
-            let hex: String = raw.hash().0.iter().map(|b| format!("{b:02x}")).collect();
-            format!("musubi:sha256:{hex}")
-        }
-    };
-    Some(RemoteObject::new(
-        RemoteKey(key),
-        kind,
-        Validator(validator),
-        raw,
-    ))
+    let validator = etag.map_or_else(|| body_validator(&raw), |e| Validator(e.to_owned()));
+    Some(RemoteObject::new(RemoteKey(key), kind, validator, raw))
+}
+
+/// The synthetic validator of a body served without an ETag.
+pub(crate) fn body_validator(raw: &Raw) -> Validator {
+    let hex: String = raw.hash().0.iter().map(|b| format!("{b:02x}")).collect();
+    Validator(format!("musubi:sha256:{hex}"))
 }
 
 /// One `multiget` per collection and the profile's batch of references.

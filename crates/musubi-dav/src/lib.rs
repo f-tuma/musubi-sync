@@ -5,6 +5,8 @@
 //!   for CalDAV and CardDAV ([`DavProvider::connect`]).
 //! - Deltas through `sync-collection`, ctag and ETags, or a plain ETag listing;
 //!   bodies through `multiget`.
+//! - Writes through `PUT` and `DELETE` with ETag preconditions
+//!   ([`musubi_model::ProviderWrite`]; docs/plan/phase3.md 5.3, `write`).
 //! - The password goes only to the account's allowed origins, never over
 //!   `http` except to loopback with `allow_private`, and never to a private
 //!   address without it (`net`).
@@ -18,19 +20,24 @@ mod net;
 mod profile;
 mod state;
 mod sync;
+mod write;
 mod xml;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use musubi_model::capability::{DeltaSupport, KindCapabilities, Limits, ProviderId, PushSupport};
+use musubi_model::capability::{
+    ClientIdCharset, ClientIdRule, ConditionalWrite, DeltaSupport, KindCapabilities, Limits,
+    ProviderId, PushSupport,
+};
 use musubi_model::error::BoxError;
 use musubi_model::provider::{BoxStream, Discovery, FetchHint};
 use musubi_model::remote::RemoteRef;
 use musubi_model::{
-    AccountCx, AccountId, ChangePage, CollectionRef, Cursor, EntityKind, Provider,
-    ProviderDescriptor, ReauthReason, RemoteObject, SyncError,
+    AccountCx, AccountId, ApplyOutcome, ChangePage, CollectionRef, Cursor, EntityKind, Located,
+    Provider, ProviderDescriptor, ProviderWrite, ReauthReason, RemoteObject, SyncError,
+    WriteRequest,
 };
 
 pub use profile::Profile;
@@ -125,7 +132,22 @@ impl Provider for DavProvider {
             EntityKind::ContactGroup,
         ]
         .into_iter()
-        .map(|k| KindCapabilities::new(k, DeltaSupport::SyncToken, PushSupport::None))
+        .map(|k| {
+            let mut c = KindCapabilities::new(k, DeltaSupport::SyncToken, PushSupport::None);
+            if k != EntityKind::ContactGroup {
+                c.write = true;
+                c.conditional_update = ConditionalWrite::StrongValidator;
+                c.conditional_delete =
+                    if k == EntityKind::Contact && !profile.write().carddav_delete_conditional {
+                        ConditionalWrite::None
+                    } else {
+                        ConditionalWrite::StrongValidator
+                    };
+                // The resource name; our ids in text form fit any server.
+                c.client_id = Some(ClientIdRule::new(ClientIdCharset::Base32HexLower, 1, 200));
+            }
+            c
+        })
         .collect();
         let mut limits = Limits::new(MAX_PAGE);
         limits.max_batch = Some(profile.max_batch());
@@ -162,5 +184,20 @@ impl Provider for DavProvider {
         refs: &[RemoteRef],
     ) -> Result<Vec<RemoteObject>, SyncError> {
         sync::fetch(self, cx, refs).await
+    }
+
+    fn writer(&self) -> Option<&dyn ProviderWrite> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl ProviderWrite for DavProvider {
+    async fn apply(&self, cx: &AccountCx, req: &WriteRequest) -> Result<ApplyOutcome, SyncError> {
+        write::apply(self, cx, req).await
+    }
+
+    async fn locate(&self, cx: &AccountCx, req: &WriteRequest) -> Result<Located, SyncError> {
+        write::locate(self, cx, req).await
     }
 }

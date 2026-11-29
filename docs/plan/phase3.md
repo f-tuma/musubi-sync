@@ -339,9 +339,9 @@ Ochrana proti smyčce u jednoho umístění: ozvěna vlastního zápisu se pozn�
 | Google Tasks | klientské id server ignoruje (T10). `locate` = `tasks.list` s `updatedMin` = `sent_at` − 1 min v cílovém seznamu a shoda obsahu (název, poznámky, termín, stav). Právě jedna shoda → `Applied`; žádná → znovu poslat; dvě a víc → `uncertain` pro aplikaci se seznamem kandidátů; engine nikdy sám nevybere (rozhodnuto 29. 11. 2026). Aplikace rozhodne přes `POST /v1/mutations/{id}/resolve` (`adopt` kandidáta, nebo `resend` s rizikem duplicity; K9) | jako Calendar; podmíněnost zápisu Tasks je **(neověřeno)**, T13 |
 | Google People | značka v `clientData` (klíč `musubi.placement`, hodnota id umístění; O8). `locate` = výpis spojení s polem `clientData` od `sent_at`, shoda značky. Zpoždění propsání zápisu do výpisu („několik minut", O8; T10 naměřila 0,1–0,2 s v deltě) → `locate` bez nálezu se opakuje do 10 min, teprve pak „nic" | etag v `updateContact`; `get` a porovnání |
 | CalDAV, CardDAV (generic) | `locate` = `GET` deterministické URL; tělo porovnat s odeslaným (UID a průmět, ne bajty, protože server může tělo přepsat) | `GET`, porovnání validátoru a průmětu |
-| iCloud | jako generic. **Hvězdičkové podmínky profil `icloud` neposílá** (`If-None-Match: *` přepíše existující, `If-Match: *` vytvoří chybějící; live-k13.md 4.2). Ochranu proti přepsání dává jen nové jméno (id umístění); před opakovaným vytvořením po nejistotě vždy `GET` | `If-Match` s etagem funguje (`204`/`412`) u CalDAV; u CardDAV **(neověřeno)**, `403` z vdirsyncer #1145 (I1), T14 |
+| iCloud | jako generic. **Hvězdičkové podmínky profil `icloud` u CalDAV neposílá** (CardDAV `If-None-Match: *` dodržuje s `403`, viz níže) (`If-None-Match: *` přepíše existující, `If-Match: *` vytvoří chybějící; live-k13.md 4.2). Ochranu proti přepsání dává jen nové jméno (id umístění); před opakovaným vytvořením po nejistotě vždy `GET` | `If-Match` s etagem funguje (`204`/`412`) u CalDAV; u CardDAV **(neověřeno)**, `403` z vdirsyncer #1145 (I1), T14 |
 
-Profil zápisu je data v `musubi-dav::profile` (`star_preconditions: bool`, `carddav_if_match: Verified | Forbidden | Unknown`), ne větev kódu a ne kontrakt.
+Profil zápisu je data v `musubi-dav::profile` (`WriteRules { caldav_create_star: bool, carddav_create_star: bool, carddav_delete_conditional: bool }`), ne větev kódu a ne kontrakt. `generic` má vše `true`, `icloud` `false`, `true`, `false`: iCloud CalDAV `If-None-Match: *` ignoruje (live-k13.md 4.2), iCloud CardDAV ho dodržuje odpovědí `403` (live-t14.md 3.2), takže vytvoření kontaktu hvězdičku posílá a na `403` udělá `GET`: kontakt existuje → `KeyTaken` s aktuálním, jinak `Rejected`. T14 (live-t14.md 3.2) dále naměřila, že iCloud CardDAV `If-Match` u `PUT` dodržuje (`carddav_if_match` by měl jen hodnotu `Verified`, proto ho profil nemá), ale u `DELETE` ho ignoruje (smaže i se zastaralým etagem, chybějící kontakt `204`). Kontakty iCloudu proto hlásí `conditional_delete: None` a smazání dělá `GET` + porovnání validátoru těsně před nepodmíněným `DELETE`, s rizikem R5 (změna mezi `GET` a `DELETE` se ztratí). Stejnou cestu jde úprava i smazání objektu bez ETagu (syntetický validátor `musubi:sha256:…`).
 
 ### 5.4 Druhy mutací
 
@@ -597,7 +597,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
   - `locate` = `GET` URL; shoda podle UID a průmětu, ne bajtů;
   - CardDAV `If-Match` podle T14 (při `403` profil `carddav_if_match: Forbidden` → `conditional_update: None` a doručení dělá `GET` + porovnání validátoru těsně před `PUT`, s výslovným rizikem R5);
   - ochrana adres z fáze 2 platí i pro zápis (žádný `PUT` mimo povolené originy, test počítá požadavky);
-  - `507`, `503` a `Retry-After` u zápisu → `RateLimited`/`Transient`.
+  - po odeslání zápisu je každé `5xx` `Uncertain` (K1), i `503` s `Retry-After` a `507`; rozhodne `locate`, jehož `GET` má vlastní `RateLimited`/`Transient`. `401` → `ReauthRequired`, `429` → `RateLimited`.
 - **Závisí na:** K1, K4, T14.
 - **Souběžně:** K3, K5.
 
