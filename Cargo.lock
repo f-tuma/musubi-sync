@@ -1038,7 +1038,6 @@ dependencies = [
 name = "musubi-recurrence"
 version = "0.0.0"
 dependencies = [
- "chrono",
  "jiff",
  "proptest",
  "serde_json",

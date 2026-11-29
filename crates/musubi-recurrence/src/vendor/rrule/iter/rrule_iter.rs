@@ -1,9 +1,8 @@
 use super::counter_date::DateTimeIter;
-use super::utils::add_time_to_date;
 use super::{IterInfo, MAX_ITER_LOOP, build_pos_list, utils::date_from_ordinal};
 use crate::vendor::rrule::core::{get_hour, get_minute, get_second};
-use crate::vendor::rrule::{Frequency, RRule, Tz};
-use chrono::NaiveTime;
+use crate::vendor::rrule::{Frequency, RRule};
+use jiff::civil::{Date, DateTime, Time};
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone)]
@@ -11,10 +10,10 @@ pub(crate) struct RRuleIter {
     /// Date the iterator is currently at.
     pub(crate) counter_date: DateTimeIter,
     pub(crate) ii: IterInfo,
-    pub(crate) timeset: Vec<NaiveTime>,
-    pub(crate) dt_start: chrono::DateTime<Tz>,
+    pub(crate) timeset: Vec<Time>,
+    pub(crate) dt_start: DateTime,
     /// Buffer of datetimes is not yet yielded
-    pub(crate) buffer: VecDeque<chrono::DateTime<Tz>>,
+    pub(crate) buffer: VecDeque<DateTime>,
     /// Indicate of iterator should not return more items.
     /// Once set `true` is will always return `None`.
     pub(crate) finished: bool,
@@ -27,11 +26,14 @@ pub(crate) struct RRuleIter {
     pub(crate) was_limited: bool,
     /// musubi: stop once a period starts after this date (the edge's generation horizon),
     /// so a window far before the series end does not walk the whole series.
-    pub(crate) stop_after: Option<chrono::NaiveDate>,
+    pub(crate) stop_after: Option<Date>,
+    /// musubi: set when the next date would be outside jiff's range (after 9999-12-31); the
+    /// iterator then ends and the edge reports the error.
+    pub(crate) out_of_range: Option<jiff::Error>,
 }
 
 impl RRuleIter {
-    pub(crate) fn new(rrule: &RRule, dt_start: &chrono::DateTime<Tz>, limited: bool) -> Self {
+    pub(crate) fn new(rrule: &RRule, dt_start: &DateTime, limited: bool) -> Self {
         let ii = IterInfo::new(rrule, dt_start);
 
         let hour = get_hour(dt_start);
@@ -51,17 +53,18 @@ impl RRuleIter {
             limited,
             was_limited: false,
             stop_after: None,
+            out_of_range: None,
         }
     }
 
     /// Attempts to add a date to the result. Returns `true` if we should
     /// terminate the iteration.
     fn try_add_datetime(
-        dt: chrono::DateTime<Tz>,
+        dt: DateTime,
         rrule: &RRule,
         count: &mut Option<u32>,
-        buffer: &mut VecDeque<chrono::DateTime<Tz>>,
-        dt_start: &chrono::DateTime<Tz>,
+        buffer: &mut VecDeque<DateTime>,
+        dt_start: &DateTime,
     ) -> bool {
         if matches!(rrule.until, Some(until) if dt > until) {
             // We can break because `pos_list` is sorted and
@@ -127,8 +130,6 @@ impl RRuleIter {
                 self.counter_date.day,
             );
 
-            let tz = self.dt_start.timezone();
-
             if rrule.by_set_pos.is_empty() {
                 // Loop over `start..end`
                 for current_day in &dayset {
@@ -138,11 +139,18 @@ impl RRuleIter {
                     let year_ordinal = self.ii.year_ordinal();
                     // Ordinal conversion uses UTC: if we apply local-TZ here, then
                     // just below we'll end up double-applying.
-                    let date = date_from_ordinal(year_ordinal + current_day);
+                    let date = match date_from_ordinal(year_ordinal + current_day) {
+                        Ok(date) => date,
+                        // musubi: every later date is out of range too.
+                        Err(e) if !self.timeset.is_empty() => {
+                            self.out_of_range = Some(e);
+                            self.finished = true;
+                            return true;
+                        }
+                        Err(_) => continue,
+                    };
                     for time in &self.timeset {
-                        let Some(dt) = add_time_to_date(tz, date, *time) else {
-                            continue;
-                        };
+                        let dt = date.to_datetime(*time);
                         if Self::try_add_datetime(
                             dt,
                             rrule,
@@ -155,12 +163,11 @@ impl RRuleIter {
                     }
                 }
             } else {
-                let pos_list = build_pos_list(
+                let (pos_list, out_of_range) = build_pos_list(
                     &rrule.by_set_pos,
                     &dayset,
                     &self.timeset,
                     self.ii.year_ordinal(),
-                    self.dt_start.timezone(),
                 );
                 for dt in pos_list {
                     if Self::try_add_datetime(
@@ -172,6 +179,11 @@ impl RRuleIter {
                     ) {
                         return true;
                     }
+                }
+                if out_of_range.is_some() {
+                    self.out_of_range = out_of_range;
+                    self.finished = true;
+                    return true;
                 }
             }
 
@@ -203,7 +215,7 @@ impl RRuleIter {
 }
 
 impl Iterator for RRuleIter {
-    type Item = chrono::DateTime<Tz>;
+    type Item = DateTime;
 
     fn next(&mut self) -> Option<Self::Item> {
         if !self.buffer.is_empty() {

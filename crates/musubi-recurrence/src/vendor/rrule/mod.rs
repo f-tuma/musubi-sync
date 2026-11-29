@@ -13,7 +13,7 @@ mod iter;
 mod parser;
 mod validator;
 
-pub(crate) use crate::vendor::rrule::core::{Frequency, NWeekday, RRule, Tz};
+pub(crate) use crate::vendor::rrule::core::{Frequency, NWeekday, RRule};
 pub(crate) use crate::vendor::rrule::core::{Unvalidated, Validated};
 pub(crate) use error::RRuleError;
 pub(crate) use iter::RRuleIter;

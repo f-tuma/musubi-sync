@@ -17,8 +17,8 @@
 Upstream code is otherwise unchanged apart from `cargo fmt`; changed spots carry a
 `musubi:` comment.
 
-1. **Zones removed.** `core/timezone.rs` and `core/timezone_impl.rs` are deleted;
-   `core::Tz` is `chrono::Utc`. The core only ever sees civil time marked UTC (fix 1).
+1. **Zones removed.** `core/timezone.rs` and `core/timezone_impl.rs` are deleted, and so is
+   `core::Tz`. The core only ever sees civil time (fix 1).
 2. **No set layer.** `core/rruleset.rs`, `iter/rruleset_iter.rs` and the DTSTART/RDATE/EXDATE
    content-line parsers (`parser/content_line/{date,start_date}_content_line.rs`,
    `content_line_parts.rs`, `parser/regex.rs`) are deleted. The edge combines rules, RDATE,
@@ -33,10 +33,17 @@ Upstream code is otherwise unchanged apart from `cargo fmt`; changed spots carry
 5. **Removed features:** `BYEASTER` (`iter/easter.rs`, the `by-easter` feature), the `serde`
    derives, `log`, `regex` (only the deleted content-line parsers used it) and
    `datetime_to_ical_format`; the `exrule` feature gate is gone (the edge applies EXRULE).
-   `chrono` is used without its `clock` feature.
+   The `RRule::by_month(&[Month])` builder is removed (jiff has no month type).
 6. **Non-ASCII BYDAY.** `NWeekday::from_str` rejects a non-ASCII value instead of panicking
    on a char boundary (found by the fuzzer; upstream's comment claims a check it lacks).
 7. **Module paths** are rewritten from `crate::` to `crate::vendor::rrule::`; the module is
    private to `musubi-recurrence`. Tests that depended on removed code (named zones, `Tz::LOCAL`,
    `UNTIL` validation, DTSTART parsing) are dropped; the remaining upstream unit tests run with
    the crate's tests. Two doc examples are marked `ignore` because the module is private.
+8. **jiff instead of chrono.** Dates and times are `jiff::civil` values (`DateTime`, `Date`,
+   `Time`, `Weekday`). Calendar arithmetic on whole years (weekday of 1 January, days since the
+   epoch, day of the year) is done in `iter/utils.rs`, because the core's years
+   (`YEAR_RANGE`, `-10_000..=10_000`, and the year either side) exceed jiff's `-9999..=9999`.
+   A generated date after 9999-12-31 ends the iterator with jiff's range error in
+   `RRuleIter::out_of_range`, which the edge returns as `RecurrenceError::OutOfRange`. The
+   DST fallback of `add_time_to_date` is removed: the core has no zones.

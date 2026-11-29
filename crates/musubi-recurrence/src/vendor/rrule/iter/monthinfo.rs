@@ -1,4 +1,5 @@
 use super::{utils::pymod, yearinfo::YearInfo};
+use crate::vendor::rrule::core::weekday_num;
 use crate::vendor::rrule::{Frequency, NWeekday, RRule};
 
 #[derive(Debug, Clone)]
@@ -59,7 +60,7 @@ impl MonthInfo {
             for by_weekday in &rrule.by_weekday {
                 // Only check Nth occurrences here
                 if let NWeekday::Nth(number, weekday) = by_weekday {
-                    let weekday = i16::try_from(weekday.num_days_from_monday())
+                    let weekday = i16::try_from(weekday_num(*weekday))
                         .expect("num_days_from_monday is between 0 and 6 which is covered by i16");
                     let nth_weekday = if *number < 0 {
                         let number = match u32::try_from(-number) {
@@ -121,13 +122,9 @@ impl MonthInfo {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Weekday};
-
-    use crate::vendor::rrule::core::Tz;
+    use jiff::civil::{Weekday, datetime};
 
     use super::*;
-
-    const UTC: Tz = chrono::Utc;
 
     #[test]
     fn get_neg_weekday_mask_with_daily_freq() {
@@ -135,7 +132,7 @@ mod tests {
             freq: Frequency::Daily,
             ..Default::default()
         }
-        .validate(UTC.with_ymd_and_hms(1997, 1, 1, 0, 0, 0).unwrap())
+        .validate(datetime(1997, 1, 1, 0, 0, 0, 0))
         .unwrap();
 
         let year_info = YearInfo::new(1997, &rrule);
@@ -150,7 +147,7 @@ mod tests {
             freq: Frequency::Yearly,
             ..Default::default()
         }
-        .validate(UTC.with_ymd_and_hms(1997, 1, 1, 0, 0, 0).unwrap())
+        .validate(datetime(1997, 1, 1, 0, 0, 0, 0))
         .unwrap();
 
         let year_info = YearInfo::new(1997, &rrule);
@@ -165,13 +162,13 @@ mod tests {
         let rrule = RRule {
             freq: Frequency::Yearly,
             by_weekday: vec![
-                NWeekday::new(None, Weekday::Mon),
-                NWeekday::new(Some(-2), Weekday::Thu),
-                NWeekday::new(Some(1), Weekday::Thu),
+                NWeekday::new(None, Weekday::Monday),
+                NWeekday::new(Some(-2), Weekday::Thursday),
+                NWeekday::new(Some(1), Weekday::Thursday),
             ],
             ..Default::default()
         }
-        .validate(UTC.with_ymd_and_hms(1997, 1, 1, 0, 0, 0).unwrap())
+        .validate(datetime(1997, 1, 1, 0, 0, 0, 0))
         .unwrap();
 
         let year_info = YearInfo::new(1997, &rrule);
@@ -194,13 +191,13 @@ mod tests {
         let rrule = RRule {
             freq: Frequency::Monthly,
             by_weekday: vec![
-                NWeekday::new(None, Weekday::Mon),
-                NWeekday::new(Some(-2), Weekday::Thu),
-                NWeekday::new(Some(1), Weekday::Thu),
+                NWeekday::new(None, Weekday::Monday),
+                NWeekday::new(Some(-2), Weekday::Thursday),
+                NWeekday::new(Some(1), Weekday::Thursday),
             ],
             ..Default::default()
         }
-        .validate(UTC.with_ymd_and_hms(1997, 1, 1, 0, 0, 0).unwrap())
+        .validate(datetime(1997, 1, 1, 0, 0, 0, 0))
         .unwrap();
 
         let year_info = YearInfo::new(1997, &rrule);
