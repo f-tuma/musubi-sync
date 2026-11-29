@@ -1,6 +1,6 @@
 # Fáze 3: Zápisy — implementační plán
 
-Stav: návrh plánu, 29. 11. 2026. Vychází z [návrhu architektury, revize 7](../architecture/proposal.md) (kapitoly 3.5, 4.3, 4.4, 5.1, 5.5, 6, 11.1, 12.5, 14.6), z [plánu fáze 1](phase1.md) (kapitola 3.3, tvar operací outboxu), z [plánu fáze 2](phase2.md) (kapitoly 3.8 a 3.9), z [storage.md](../research/phase0/storage.md) (sekce 4.5.2, doporučení 3), z [providers.md](../research/phase0/providers.md) (O4–O8, G11, G13, I1, I2, T9), z [calcard.md](../research/phase0/calcard.md) (vrstva záplat) a ze živých zpráv fáze 2 ([live-k10.md](../research/phase2/live-k10.md), [live-k13.md](../research/phase2/live-k13.md), [live-icloud.md](../research/phase2/live-icloud.md), [live-google-tasks-people.md](../research/phase2/live-google-tasks-people.md)). Co není ověřené, je označeno **(neověřeno)**. Rozhodnutí vlastníka z 29. 11. 2026 (kapitola 5.1 návrhu) plán neotevírá. Otevřené otázky návrhu plánu vlastník rozhodl 29. 11. 2026. Odpovědi jsou zapracované do kapitol a záznam je v kapitole 12.5.
+Stav: návrh plánu, 29. 11. 2026. Vychází z [návrhu architektury, revize 7](../architecture/proposal.md) (kapitoly 3.5, 4.3, 4.4, 5.1, 5.5, 6, 11.1, 12.5, 14.6), z [plánu fáze 1](phase1.md) (kapitola 3.3, tvar operací outboxu), z [plánu fáze 2](phase2.md) (kapitoly 3.8 a 3.9), z [storage.md](../research/phase0/storage.md) (sekce 4.5.2, doporučení 3), z [providers.md](../research/phase0/providers.md) (O4–O8, G11, G13, I1, I2, T9), z [calcard.md](../research/phase0/calcard.md) (vrstva záplat) a ze živých zpráv fáze 2 ([live-k10.md](../research/phase2/live-k10.md), [live-k13.md](../research/phase2/live-k13.md), [live-icloud.md](../research/phase2/live-icloud.md), [live-google-tasks-people.md](../research/phase2/live-google-tasks-people.md)). Co není ověřené, je označeno **(neověřeno)**. Rozhodnutí vlastníka z 29. 11. 2026 (kapitola 5.1 návrhu) plán neotevírá. Otevřené otázky návrhu plánu vlastník rozhodl 29. 11. 2026. Odpovědi jsou zapracované do kapitol a záznam je v kapitole 12.5. Plán mění dvě místa návrhu architektury mechanicky a tento PR je upravuje: kapitola 3.5 bod 2 (stav „odesláno" jde přes accept log, ne přes zápis s plným fsync do `outbox.db`) a tabulka v kapitole 4.3 (`outbox.db` se `synchronous=NORMAL`, trvanlivost dává accept log).
 
 ## 1. Cíl a kritéria hotovosti
 
@@ -12,7 +12,8 @@ Vstupní podmínka z kapitoly 11.1 návrhu (změřené přijetí pod souběhem) 
 | --- | --- |
 | přijetí přes sdílený accept log v prostém souboru s group commitem; potvrzení až po `fdatasync` | testy `musubi-store-sqlite::acceptlog`, K0 |
 | záznam o potvrzení dávky N zapsaný s daty dávky N+1 pod jejich `fdatasync`, bez druhého `fdatasync` na cestě potvrzení; poškozená potvrzená dávka zastaví start, utržený nepotvrzený konec se odřízne | test poškození (`acceptlog_corruption`), počítadlo `fdatasync` na dávku, K0; výpadek napájení K2 |
-| obnova ze starší zálohy (log napřed před obnoveným outboxem) uzel nezastaví a žádnou pozici nepoužije znovu | `acceptlog_restore` (K0), `restore_older_backup` (K9) |
+| obnova ze starší zálohy (log napřed před obnoveným outboxem, log chybí, log pozadu) uzel nezastaví nebo skončí typovanou chybou `restore` a žádnou pozici nepoužije znovu | `acceptlog_restore` (K0), `restore_older_backup` (K9) |
+| po obnově logu je ponechaný konec trvalý dřív, než ho kdokoli potvrdí; outbox napřed před logem zastaví start | `acceptlog_flush_after_recovery`, `acceptlog_outbox_ahead` (K0); varianta K2 |
 | rotace logu po segmentech; okno deduplikace klíčů idempotence přežije rotaci | test `acceptlog_rotation` (opakovaný požadavek před rotací a po ní dostane stejnou pozici), K0 |
 | trvanlivost potvrzeného přijetí při výpadku napájení | test výpadku napájení (LazyFS v nightly, `dm-log-writes` ručně ve VM), K2 |
 | `kill -9` a pevné body pádu v accept logu, aplikátoru a promítnutí: žádné ztracené ani zdvojené přijetí | `cargo test -p musubi-store-sqlite --test accept_crash`, K0 a K3 |
@@ -51,46 +52,62 @@ Nový crate nevzniká. Každá nová část má přirozeného vlastníka mezi st
 
 Směr závislostí ani tabulka `ALLOWED` v `dependency_direction.rs` se nemění. `musubi-engine` dál nezávisí na `musubi-store-sqlite` ani na adaptérech (jen dev-závislost).
 
-Kontrolní součet záznamů logu: spike má vlastní CRC-32 (`spikes/storage-bench/src/acceptgc.rs`, `crc32`). Produkční kód ho převezme jako funkci v `acceptlog` (asi 20 řádků). **Rozhodnuto 29. 11. 2026:** zůstává CRC-32 bez nové závislosti; formát nese verzi v hlavičce segmentu.
+Kontrolní součet záznamů logu: spike má vlastní CRC-32 (`spikes/storage-bench/src/acceptgc.rs`, `crc32`). Produkční kód převezme stejný polynom jako tabulkovou funkci (slice-by-8) v `acceptlog`, aby skenování utrženého konce vešlo do rozpočtu Z6. **Rozhodnuto 29. 11. 2026:** zůstává CRC-32 bez nové závislosti; formát nese verzi v hlavičce segmentu.
 
 ## 3. Přijetí: sdílený accept log
 
-Vychází ze spiku `filelog` (storage.md 4.5.2). Spike (režim `filelog` v `spikes/storage-bench/src/acceptgc.rs`, soubor `accept-log.log`) ověřil formát a obnovu po `kill -9`; čte celý log do paměti a nedělá rotaci, okno deduplikace, záznam o potvrzení mimo dávku ani test výpadku napájení. To dodává fáze 3.
+Vychází ze spiku `filelog` (storage.md 4.5.2). Spike (režim `filelog` v `spikes/storage-bench/src/acceptgc.rs`, soubor `accept-log.log`) ověřil formát a obnovu po `kill -9`; čte celý log do paměti a nedělá rotaci, okno deduplikace, záznam o potvrzení ani test výpadku napájení a po obnově log nesynchronizuje, když nic neodřízne (`acceptgc.rs`, `sync_all` jen po odříznutí). To dodává fáze 3.
 
 ### 3.1 Soubory a formát
 
 ```
-<data>/accept-log/
-  seg-<first_pos:020>.log      záznamy dávek a záznamy o potvrzení, pouze připojování
+<accept_log_dir>/                 výchozí <data>/accept-log/
+  .lock                           zámek (flock), drží ho uzel i `restore`
+  seg-<first_pos:020>.log         hlavička segmentu, záznamy dávek a záznamy o potvrzení, pouze připojování
 ```
 
 Soubor `.commit` vedle segmentu není: záznam o potvrzení leží v témže souboru, aby ho pokryl `fdatasync` další dávky (rozhodnutí 8, kapitola 12.5).
 
-- **Hlavička každého záznamu:** délka (u32), CRC-32 přes délku i obsah, typ (`Data` nebo `Commit`), příznaky `batch_end` (poslední záznam dávky) a `write_end` (poslední záznam jednoho volání `write`) a `w` (u32, pořadí zápisu v segmentu: s každým voláním `write` vzroste o 1, nový segment začíná od 0). Segmenty se nerecyklují. Každý je nový soubor a předalokované místo je nulové, takže v souboru nejsou platné záznamy z dřívějška.
-- **Datový záznam** (jako spike): pozice (u64, globální, nikdy znovu nepoužitá), první pozice dávky, tenant, druh příkazu (`Accept`, `Sent`, `Outcome`; ve spiku `Accept`, `Sent` a `Result`), id doručení nebo tělo mutace, klíč idempotence a hash požadavku. **Příznak konce dávky ze spiku zůstává:** pro poslední dávku je to jediná hranice, kterou obnova má.
-- **Záznam o potvrzení `C(N)`** (pevná délka): první a poslední pozice dávky N a CRC-32 všech bajtů záznamů dávky N v souboru. Tvrdí, že dávka N je trvalá a potvrzená, a proto se smí zapsat až poté, co `fdatasync` pokrývající dávku N vrátil Ok.
+- **Zámek:** `accept_log_dir` může ležet mimo datový adresář (R13), proto má vlastní `.lock`. Uzel i `musubi-syncd restore` ho berou spolu se zámkem datového adresáře a bez něj nezačnou.
+- **Hlavička segmentu:** magické číslo, verze formátu, `log_id` (náhodné u64, vznikne se založením logu a je stejné ve všech segmentech), `seg_id` (náhodné u64, nové pro každý segment), `first_pos` a CRC-32 hlavičky. Zapíše se a synchronizuje (`fdatasync` souboru, pak `fsync` adresáře) při založení segmentu, dřív než do něj jde první záznam. `control.db` drží `meta.accept_log_id`; segment s jiným `log_id` zastaví start.
+- **Hlavička každého záznamu:** délka (u32), CRC-32, typ (`Data` nebo `Commit`), příznaky `batch_end` (poslední datový záznam dávky) a `write_end` (poslední záznam jednoho volání `write`) a `w` (u32, pořadí zápisu v segmentu: s každým voláním `write` vzroste o 1, nový segment začíná od 0). **CRC pokrývá všechno za sebou: délku, typ, oba příznaky, `w` i obsah.** Výchozí hodnota CRC se odvodí z `log_id` a `seg_id`, takže záznam z jiného logu nebo z jiného segmentu (staré bloky smazaných souborů) CRC neprojde.
+- **CRC-32 bez nové závislosti:** tabulková varianta (slice-by-8) v `acceptlog` místo bitové funkce ze spiku. Na skenování utrženého konce to stačí, Z6 to měří.
+- **Předalokace se nepoužívá.** Segment roste jen připojováním, takže délka souboru nese informaci: po výpadku je za posledním trvalým zápisem nejvýš jeden nedokončený zápis. Na tom stojí mez utrženého konce v kapitole 3.2. Segmenty se nerecyklují.
+- **`w` nepřeteče:** segment má nejvýš 64 MiB a záznam aspoň desítky bajtů, takže zápisů je v segmentu méně než 2²¹. Zapisovač to hlídá `assert!` (ne `debug_assert!`) před každým zápisem.
+- **Datový záznam** (jako spike): pozice (u64, globální), první pozice dávky, tenant, druh příkazu (`Accept`, `Sent`, `Outcome`; ve spiku `Accept`, `Sent` a `Result`), id doručení nebo tělo mutace, klíč idempotence a hash požadavku. **Příznak konce dávky ze spiku zůstává:** pro poslední dávku je to jediná hranice, kterou obnova má. Pozice potvrzeného nebo aplikovaného záznamu se nikdy znovu nepoužije. Pozici odříznutého záznamu (nikdy nepotvrzeného ani aplikovaného, kapitola 3.2) uzel použít smí.
+- **Záznam o potvrzení `C(N)`** (pevná délka): první a poslední pozice dávky N a CRC-32 všech bajtů záznamů dávky N v souboru. **`C` nepatří k žádné dávce:** nemá `batch_end` a hranice dávek určují jen datové záznamy. Tvrdí, že dávka N je trvalá a potvrzená, a proto se smí zapsat až poté, co `fdatasync` pokrývající dávku N vrátil Ok.
+- **Velikost dávky a zápisu:** dávka má nejvýš 256 záznamů (jako spike) a nejvýš 4 MiB **(neověřeno, K0 ověří proti limitu těla mutace v API, 1 MiB)**. Další záznam, který by mez překročil, otevře novou dávku. Největší zápis je tedy `max_write` = délka `C` + 4 MiB. Další dávku tvoří příkazy, které přišly během `fdatasync` předchozí dávky.
 - **Pořadí zápisů (jeden zapisovač, sekvenčně):** zápis `W(N+1)` = `C(N)` + záznamy dávky N+1 v jednom volání `write`, potom jeden `fdatasync`. Záznam o potvrzení dávky N tak pokryje `fdatasync` dávky N+1 a na dávku připadá **jeden** `fdatasync`, stejně jako ve spiku. První dávka segmentu před sebou žádné `C` nemá.
 - **Potvrzení se nemění:** odpověď na dávku N odchází po `fdatasync`, který dávku N udělá trvalou (pokrývá `W(N)`). Potvrzení na záznam o potvrzení nečeká. Záznam slouží jen obnově, aby rozlišila „potvrzená dávka je poškozená" od „nepotvrzený konec je utržený" (kapitola 3.2).
 - **Nečinné vyprázdnění:** když po potvrzení dávky N nepřijde během okna skupiny (`commit_idle`, výchozí 1 ms **(neověřeno, K0 ho nastaví podle Z4)**) žádný příkaz, zapisovač zapíše samostatné `C(N)` jako vlastní zápis a zavolá `fdatasync`. Na cestě potvrzení dávky N to není. Příkaz, který přijde během tohoto `fdatasync`, na něj počká nejvýš jednou. Platí to jen pro řídký provoz a Z4 to měří. Když příkaz přijde dřív, než se samostatné `C(N)` zapíše, odejde `C(N)` s jeho dávkou.
-- **Zapečetění segmentu při rotaci:** samostatné `C` poslední dávky a `fdatasync`, teprve potom nový segment a `fsync` adresáře. Každý segment kromě posledního proto končí platným `C` své poslední dávky.
-- Dávka má nejvýš 256 záznamů (jako spike). Další dávku tvoří příkazy, které přišly během `fdatasync` předchozí dávky.
+- **Zapečetění segmentu při rotaci:** samostatné `C` poslední dávky a `fdatasync`, teprve potom nový segment (hlavička, `fdatasync`, `fsync` adresáře). Prázdný segment se nerotuje (kapitola 3.3), takže každý segment kromě posledního obsahuje aspoň jednu dávku a končí platným `C` své poslední dávky.
+- **Chyba zápisu je fatální:** chyba `write` (včetně krátkého zápisu, `ENOSPC`, `EIO`) i chyba `fdatasync` za běhu nejsou opakovatelné. Uzel přestane přijímat a skončí, nepotvrzené dávky dostanou chybu. Opakovaný zápis po chybě by nechal v souboru smetí, za kterým by ležely pozdější platné zápisy, a příští obnova by falešně zastavila start. Po restartu obnova utržený konec odřízne (kapitola 3.2). Opakovaný `fsync` po chybě nic nezaručuje (po vzoru PostgreSQL po „fsyncgate") **(neověřeno pro btrfs, ext4 i XFS; chování kernelu po chybě zápisu se mezi verzemi liší)**.
 - Pod souvislou zátěží je počet `fdatasync` roven počtu dávek, k tomu jen nečinná vyprázdnění a zapečetění při rotaci. Test v K0 to hlídá počítadlem (kapitola 12.2, Z4).
 
 ### 3.2 Obnova při startu (selhává zavřeně)
 
-**Model chyb:** výpadek napájení zachová všechno, co pokryl dokončený `fdatasync`. Z posledního zápisu `W_last`, jehož `fdatasync` nedoběhl, může přežít libovolná podmnožina stránek (ne nutně začátek). Zbytek jsou nuly, nebo při `data=writeback` staré bloky smazaných souborů. Poškození už trvalých dat médiem do modelu výpadku nepatří. Obnova ho přesto zastaví všude, kde má důkaz, že data byla potvrzená, a nikdy je tiše neodřízne.
+**Model chyb:** výpadek napájení zachová všechno, co pokryl dokončený `fdatasync`. Z posledního zápisu `W_last`, jehož `fdatasync` nedoběhl, může přežít libovolná podmnožina stránek (ne nutně začátek). Zbytek jsou nuly, nebo při `data=writeback` staré bloky smazaných souborů. Délka souboru za posledním trvalým zápisem vzroste nejvýš o `W_last`. Disk musí dodržovat FLUSH a FUA; disk, který potvrdí zápis z volatilní cache a pak ho ztratí, je mimo model (R1). Poškození už trvalých dat médiem nebo souborovým systémem do modelu výpadku nepatří. Obnova ho přesto zastaví všude, kde má důkaz, že data byla potvrzená, a nikdy je tiše neodřízne.
 
 **Klíčový fakt:** zapisovač pošle zápis `w+1` až poté, co `fdatasync` zápisu `w` vrátil Ok. **Platný záznam z pozdějšího zápisu tedy dokazuje, že všechny dřívější zápisy byly trvalé a jejich dávky potvrzené.**
 
-1. Segmenty se projdou vzestupně a musí na sebe navazovat pozicí; díra zastaví start. Každý segment kromě posledního musí být bez poškození a končit platným `C` své poslední dávky, jinak se start zastaví. Zapečetění předchází založení dalšího segmentu, takže při výpadku napájení tento stav nevznikne.
+1. Segmenty se projdou vzestupně. Musí mít stejné `log_id` jako `control.db` a navazovat na sebe pozicí; díra zastaví start. Každý segment kromě posledního musí mít platnou hlavičku, být bez poškození a končit platným `C` své poslední dávky, jinak se start zastaví. Zapečetění předchází založení dalšího segmentu, takže při výpadku napájení tento stav nevznikne. **Poslední segment s utrženou nebo nulovou hlavičkou je prázdný:** hlavička se synchronizuje dřív než první záznam, takže za ní nic potvrzeného být nemůže.
 2. Poslední segment se čte po záznamech. U každého platného `C(N)` musí sedět rozsah pozic a CRC dávky N. Neshoda zastaví start: `C(N)` vzniklo až po `fdatasync` dávky N, takže dávka byla potvrzená a teď je poškozená.
-3. Na prvním místě `o`, kde záznam neprojde (špatná délka, CRC, nuly, porušené pořadí pozic nebo `batch_first`), obnova určí zápis, do kterého `o` patří. Je-li poslední platný záznam `L` před `o` označený `write_end`, je to `w_d = w(L) + 1`, jinak `w_d = w(L)`. Za `o` pak hledá platné záznamy (posun po bajtech, platné CRC, známý typ a pozice nad pozicí `L`). Podmínka na pozici vyřadí staré bloky smazaných segmentů, protože pozice se nikdy neopakují.
+3. Na prvním místě `o`, kde záznam neprojde (špatná délka, CRC, nuly, porušené pořadí pozic nebo `batch_first`), obnova určí zápis, do kterého `o` patří. Je-li poslední platný záznam `L` před `o` označený `write_end`, je to `w_d = w(L) + 1`, jinak `w_d = w(L)`. Za `o` pak hledá platné záznamy (posun po bajtech, platné CRC, známý typ a pozice nad pozicí `L`). Seed CRC vyřadí bloky jiných segmentů a logů, podmínka na pozici zbytek.
    - **Najde záznam s `w > w_d`**: zápis `w_d` byl trvalý, poškozený bajt leží v potvrzených datech a **start se zastaví** (`DamagedAckedBatch`). Patří sem i poškozené `C(N)` uprostřed souboru, za nímž následuje další zápis.
-   - **Nenajde nic, nebo jen záznamy téhož zápisu `w_d`**: místo `o` leží v utrženém posledním zápisu a následuje **odříznutí**. Soubor se zkrátí na konec poslední úplné dávky před `o` (je-li `L` konec dávky, na `o`; jinak na začátek dávky, do které `L` patří) a pak `set_len` a `fsync` souboru. Zbytek posledního zápisu se zahodí, i když obsahuje celé platné záznamy: jeho `fdatasync` nedoběhl, takže z něj nic potvrzené nebylo.
-4. **Poslední dávka bez záznamu o potvrzení se neodřízne, pokud je neporušená.** Byla trvalá a potvrzená, jen `C` se ještě nezapsalo (výpadek před dalším zápisem nebo před nečinným vyprázdněním). Neporušená znamená: všechny záznamy mají platné CRC, pozice navazují na předchozí dávku, `batch_first` je shodné, záznamů je nejvýš 256 a poslední má `batch_end`. **U této dávky obnova stojí jen na CRC záznamů a na hranicích dávky.** Neúplná dávka (bez `batch_end`) je utržená, a tedy nepotvrzená: kdyby `fdatasync` jejího zápisu doběhl, byla by celá. Odřízne se podle bodu 3.
-5. Ponechat neporušenou dávku, která potvrzená nebyla (soubor přežil celý, ale `fdatasync` nedoběhl), je bezpečné. Klient odpověď nedostal a opakovaný požadavek se stejným klíčem dostane původní pozici (kapitola 3.3).
-6. Start dál zastaví: chyba čtení kromě chybějícího adresáře; záznam tenanta, kterého control plane nezná ani nemá jako smazaného (kapitola 3.4); klíč idempotence zapsaný v logu dvakrát; outbox tenanta, jehož `meta.applied` je pod pozicí před začátkem nejstaršího segmentu. Záznamy s pozicí do značky obnovy `meta.restored_at_pos` v `control.db` se proti control plane nekontrolují ani nepřehrávají (kapitola 3.5).
-7. Potom uzel pokračuje pozicí za posledním ponechaným záznamem a každému tenantovi přehraje záznamy nad jeho `meta.applied` (ve stejné transakci posune `meta.applied`). Replay je idempotentní.
+   - **Nenajde nic, nebo jen záznamy téhož zápisu `w_d`**: místo `o` leží v utrženém posledním zápisu a následuje **odříznutí**. **Místo odříznutí `k` leží hned za posledním platným datovým záznamem s `batch_end` před `o`** (bez takového záznamu hned za hlavičkou segmentu). `C` nepatří k žádné dávce, takže platné `C(N)` za koncem dávky N se odřízne spolu s utrženým zápisem. Dávka N zůstane celá a zapečetění (bod 7) zapíše `C(N)` znovu. Zbytek posledního zápisu se zahodí, i když obsahuje celé platné záznamy: jeho `fdatasync` nedoběhl, takže z něj nic potvrzené nebylo.
+4. **Mez utrženého konce:** od `k` do konce souboru smí být nejvýš `max_write` + délka `C` bajtů (jeden nedokončený zápis a nejvýš jedno trvalé `C` za koncem poslední dávky), a tedy i nejvýš tolik nenulových bajtů. Delší úsek za `k` zastaví start (`TailTooLong`): bez předalokace takový konec výpadek napájení nevytvoří, takže jde o ztrátu potvrzených dat na úrovni souborového systému. Mez zároveň omezuje skenování v bodě 3 na jeden zápis.
+5. **Poslední dávka bez záznamu o potvrzení se neodřízne, pokud je neporušená.** Byla trvalá a potvrzená, jen `C` se ještě nezapsalo (výpadek před dalším zápisem nebo před nečinným vyprázdněním). Neporušená znamená: všechny záznamy mají platné CRC, pozice navazují na předchozí dávku, `batch_first` je shodné, záznamů je nejvýš 256 a poslední má `batch_end`. **U této dávky obnova stojí jen na CRC záznamů a na hranicích dávky.** Neúplná dávka (bez `batch_end`) je utržená, a tedy nepotvrzená: kdyby `fdatasync` jejího zápisu doběhl, byla by celá. Odřízne se podle bodu 3. Ponechat neporušenou dávku, která potvrzená nebyla (soubor přežil celý, ale `fdatasync` nedoběhl, typicky po `kill -9`), je bezpečné jen díky bodu 7: klient odpověď nedostal a opakovaný požadavek se stejným klíčem dostane původní pozici až poté, co je dávka trvalá.
+6. Start dál zastaví:
+   - chyba čtení kromě chybějícího adresáře;
+   - záznam s pozicí nad `meta.restored_at_pos` pro tenanta, kterého control plane nezná ani nemá jako smazaného (kapitola 3.4);
+   - **outbox tenanta, jehož `meta.applied` je nad hlavou logu** (`OutboxAheadOfLog`, proposal 5.1). Obnova proto při startu přečte `meta.applied` z `outbox.db` každého tenanta bez náhrobku (jen ke čtení, soubor hned zavře);
+   - outbox tenanta, jehož `meta.applied` je pod pozicí před začátkem nejstaršího segmentu;
+   - **hlava logu pod `meta.restored_at_pos` z `control.db`** (log je starší, než s jakým obnova počítala; kapitola 3.5);
+   - stejný klíč idempotence téhož tenanta ve dvou záznamech `Accept`, které tenant ještě neaplikoval (pozice nad jeho `meta.applied` a nad `meta.restored_at_pos`), nebo klíč nepřehraného záznamu, který `outbox.db` už má u jiné pozice. Starší výskyt pod `meta.applied` je v pořádku: klíč vyřízené mutace se po okně deduplikace smí použít znovu (kapitola 3.3).
+
+   Záznamy s pozicí do značky obnovy `meta.restored_at_pos` se proti control plane nekontrolují ani nepřehrávají (kapitola 3.5).
+7. **Vyprázdnění a nový segment před čímkoli dalším.** Po odříznutí (`set_len(k)`) obnova zapečetí poslední segment: má-li dávku, zapíše `C` jeho poslední dávky a zavolá `fdatasync`. Tím je trvalý i ponechaný konec, který po `kill -9` přežil jen v page cache. Prázdný poslední segment (bez dávky nebo s utrženou hlavičkou) smaže. Pak založí nový segment s novým `seg_id` (hlavička, `fdatasync`, `fsync` adresáře). Zápis tak nikdy nepokračuje za místem odříznutí ve starém segmentu a `w` začíná v novém segmentu od 0. **Teprve potom** běží replay a API obslouží první požadavek nebo opakování.
+8. Další pozice je `max(hlava logu, meta.restored_at_pos, meta.applied všech outboxů) + 1`. Díky bodu 6 a pravidlu z kapitoly 3.5 je maximum vždy hlava logu. Kdyby vyšlo výš, start se zastaví (`PositionInvariant`) a uzel pozice nepřeskočí ani nezopakuje. Uzel pak každému tenantovi přehraje záznamy nad jeho `meta.applied` (ve stejné transakci posune `meta.applied`). Replay je idempotentní.
 
 **Co zastaví start a co se odřízne.** K2 ověří každý řádek při skutečném výpadku napájení:
 
@@ -98,69 +115,97 @@ Soubor `.commit` vedle segmentu není: záznam o potvrzení leží v témže sou
 | --- | --- |
 | poškozený záznam nebo neshoda CRC dávky, kterou pokrývá platné `C` | zastavení |
 | poškozený bajt, za nímž je platný záznam pozdějšího zápisu (`w > w_d`) | zastavení |
-| ne-poslední segment poškozený nebo nezapečetěný; díra v pozicích mezi segmenty | zastavení |
-| poslední dávka neporušená, `C` chybí | ponechá se (je potvrzená, nebo neškodně celá) |
+| ne-poslední segment poškozený, nezapečetěný nebo s poškozenou hlavičkou; díra v pozicích mezi segmenty; segment s cizím `log_id` | zastavení |
+| úsek za místem odříznutí delší než `max_write` + `C` | zastavení (`TailTooLong`) |
+| outbox s `meta.applied` nad hlavou logu; hlava logu pod `meta.restored_at_pos` | zastavení |
+| poslední dávka neporušená, `C` chybí | ponechá se (je potvrzená, nebo neškodně celá), synchronizuje se a zapečetí |
 | poslední dávka neporušená, `C` za ní utržené (smetí, nuly) | dávka se ponechá, utržené bajty se odříznou |
-| utržené `C(N)` na začátku posledního zápisu, dávka N před ním neporušená | `C(N)` a zbytek posledního zápisu se odříznou, dávka N zůstane (bod 4) |
+| utržené `C(N)` na začátku posledního zápisu, dávka N před ním neporušená | `C(N)` a zbytek posledního zápisu se odříznou, dávka N zůstane (bod 5) |
+| platné samostatné `C(N)` (nečinné vyprázdnění), za ním utržený `W(N+1)` | odříznutí hned za posledním záznamem dávky N, tedy i `C(N)`; dávka N zůstane a zapečetění zapíše `C(N)` znovu |
+| platné `C(N)` na začátku `W(N+1)`, dávka N+1 jen zčásti | dávka N+1 i `C(N)` se odříznou; dávka N zůstane |
 | poslední dávka neúplná nebo s chybou CRC, za ní nic platného z pozdějšího zápisu | odřízne se celá |
-| neúplný konec souboru, nuly za koncem dat | odříznou se |
+| neúplný konec souboru, nuly za koncem dat (v mezích) | odříznou se |
+| poslední segment s utrženou nebo nulovou hlavičkou | prázdný, smaže se a založí se nový |
+| po `kill -9` ponechaný konec, který byl jen v page cache | ponechá se a `fdatasync` při zapečetění ho udělá trvalým dřív, než ho kdokoli potvrdí |
 
-**Zbytkové riziko (R1):** poškození médiem v posledním zápisu, za kterým ještě žádný další zápis není (dávka potvrzená, `C` nezapsané), obnova nerozliší od utrženého zápisu a dávku odřízne. Okno trvá od potvrzení dávky do dalšího zápisu nebo do nečinného vyprázdnění (`commit_idle` a jeden `fdatasync`). Při samotném výpadku napájení návrh potvrzenou dávku neztratí. Náhodná shoda smetí s platným záznamem pozdějšího zápisu (řádově 2⁻³² na zkoušený posun) vede jen k zastavení, nikdy ke ztrátě.
+**Zbytkové riziko (R1):**
+
+- Poškození médiem v posledním zápisu, za kterým ještě žádný další zápis není (dávka potvrzená, `C` nezapsané), obnova nerozliší od utrženého zápisu a dávku odřízne. Okno trvá od potvrzení dávky do dalšího zápisu nebo do nečinného vyprázdnění (`commit_idle` a jeden `fdatasync`).
+- Totéž platí pro ztrátu na úrovni souborového systému, která vynuluje nebo zkrátí konec souboru v rozsahu jednoho zápisu. Delší ztrátu zastaví mez z bodu 4.
+- Disk, který nedodržuje FLUSH nebo FUA, může ztratit i data pokrytá `fdatasync`. To žádné pravidlo obnovy nevyřeší; je to podmínka nasazení (proposal 4.4).
+- Riziko zužuje kontrola z bodu 6: aplikátor obvykle stihne odříznutou potvrzenou dávku zapsat do `outbox.db`, a pak start zastaví `OutboxAheadOfLog` místo tichého odříznutí. Tiché odříznutí zbývá jen tehdy, když se dávka nestihla aplikovat ani v `synchronous=NORMAL` WAL outboxu.
+- Při samotném výpadku napájení na disku s FLUSH a FUA návrh potvrzenou dávku neztratí. Náhodná shoda smetí s platným záznamem pozdějšího zápisu (řádově 2⁻³² na zkoušený posun) vede jen k zastavení, nikdy ke ztrátě.
 
 **Náhradní návrh, kdyby K2 našla nesoulad.** Pokud test výpadku ukáže stav, kdy tato pravidla odříznou potvrzenou dávku nebo zastaví start po běžném výpadku, vrátí se K0 k návrhu se dvěma `fdatasync`: samostatný soubor `.commit`, potvrzení až po jeho `fdatasync` a zřetězení dat dávky N+1 se synchronizací `C(N)` ve dvou vláknech. Cenou je druhý `fdatasync` na cestě potvrzení (R1, změří ho Z4). Přechod na tento návrh schvaluje vlastník, protože jde proti rozhodnutí 8.
 
-Chyba `fdatasync` za běhu není opakovatelná: uzel přestane přijímat a skončí (po vzoru PostgreSQL po „fsyncgate"). Opakovaný `fsync` po chybě nic nezaručuje **(neověřeno pro btrfs, ext4 i XFS; chování kernelu po chybě zápisu se mezi verzemi liší)**.
-
 ### 3.3 Rotace a okno deduplikace
 
-- **Rotace:** nový segment, když aktuální přesáhne 64 MiB nebo 1 h (výchozí hodnoty, konfigurovatelné jen v testech). Nový segment se založí s `fsync` adresáře; nejnovější segment se nikdy nemaže, takže další pozice je vždy odvoditelná z logu.
-- **Mazání segmentu:** segment S jde smazat, až všichni tenanti se záznamy v S mají `meta.durable` ≥ poslední pozice S. `meta.durable` zapisuje zapisovatel outboxu **bariérou trvanlivosti**: jedna transakce se `synchronous=FULL` (v režimu WAL synchronizuje WAL včetně dřívějších transakcí se `synchronous=NORMAL`). Bariéru spouští rotace, ne každé přijetí. Teprve potom `unlink` segmentu i `.commit` a `fsync` adresáře. Tenant otevřený jen kvůli bariéře se zavře podle LRU.
+- **Rotace:** nový segment, když aktuální přesáhne 64 MiB nebo 1 h (výchozí hodnoty, konfigurovatelné jen v testech). **Segment bez záznamů se nerotuje**, ani po 1 h: časová rotace čeká na první záznam. Nový segment se založí podle kapitoly 3.1 (zapečetění starého, hlavička, `fdatasync`, `fsync` adresáře). Nejnovější segment se nikdy nemaže, takže další pozice je vždy odvoditelná z logu.
+- **Mazání segmentu:** smazat jde **jen nejstarší segment** S, a to když platí aspoň jedno:
+  - všichni tenanti se záznamy v S nad `meta.restored_at_pos` mají `meta.durable` ≥ poslední pozice S. Tenanti s náhrobkem se nepočítají (kapitola 3.4);
+  - poslední pozice S je ≤ `meta.restored_at_pos`: takové záznamy se nikdy nepřehrají (kapitola 3.5).
+
+  `meta.durable` zapisuje zapisovatel outboxu **bariérou trvanlivosti**: jedna transakce se `synchronous=FULL` (v režimu WAL synchronizuje WAL včetně dřívějších transakcí se `synchronous=NORMAL`). Bariéru spouští rotace, ne každé přijetí. Teprve potom `unlink` segmentu a `fsync` adresáře. Tenant otevřený jen kvůli bariéře se zavře podle LRU. Zaostávající tenant tak zdrží mazání všech novějších segmentů, ale díru v logu nikdy nezpůsobí.
 - **Okno deduplikace** (24 h, rozhodnuto 29. 11. 2026; kratší jen v testech s pevnými hodinami) nežije v logu, takže rotaci přežije:
   - klíče přijetí jsou v `outbox.db` (sloupec `mutations.idem_key` s unikátním indexem, `accepted_at`, `request_hash`); zapisuje je aplikátor v téže transakci jako mutaci;
-  - zapisovač logu drží v paměti jen klíče záznamů, které aplikátor ještě nezapsal (fronta aplikátoru); kontrola klíče = tato množina ∪ bodový dotaz do `outbox.db` tenanta;
+  - zapisovač logu drží v paměti jen klíče záznamů, které aplikátor ještě nezapsal (fronta aplikátoru). **Pořadí kontroly:** nejdřív tato množina, potom bodový dotaz do `outbox.db` tenanta, potom tabulka `lost_in_restore` (kapitola 3.5). Klíč z množiny zmizí až po commitu transakce aplikátoru, která ho zapsala do `outbox.db`. Kontrola ho tak najde vždy aspoň na jednom z obou míst;
   - opakovaný požadavek se stejným klíčem a stejným hashem dostane původní pozici a odpověď bez nového záznamu v logu; se stejným klíčem a jiným hashem `422 idempotency_key_reused`;
-  - klíče starší než okno prořezává zapisovatel outboxu spolu s vyřízenými mutacemi. Po uplynutí okna je stejný klíč nová mutace (dokumentované chování API).
+  - **životní cyklus klíče:** dokud mutace není vyřízená (doručení `pending`, `sent`, `uncertain`, `conflict` nebo `failed` s možností opakování), je klíč obsazený i po 24 h. Zapisovatel outboxu prořezává jen vyřízené mutace (všechna doručení `synced`, `cancelled` nebo `failed` bez opakování) starší než okno, a s nimi jejich klíče. Teprve potom je stejný klíč nová mutace (dokumentované chování API). Aplikátor tak nikdy nenarazí na porušení unikátního indexu po potvrzení a kontrola duplicitních klíčů při startu (kapitola 3.2, bod 6) s tím počítá.
 
 ### 3.4 Smazání tenanta
 
-`delete_tenant` zapíše do `control.db` náhrobek tenanta (`tenants.deleted_at`) dřív, než smaže jeho soubory. Obnova logu záznamy tenanta s náhrobkem přeskočí; náhrobek se smí odstranit až po smazání posledního segmentu s jeho záznamy. Bez toho by smazaný tenant zastavil start uzlu (pravidlo „neznámý tenant").
+`delete_tenant` zapíše do `control.db` náhrobek tenanta (`tenants.deleted_at`) dřív, než smaže jeho soubory. Obnova logu záznamy tenanta s náhrobkem přeskočí a podmínka mazání segmentu (kapitola 3.3) ho nepočítá. Náhrobek se smí odstranit až po smazání posledního segmentu s jeho záznamy. Bez toho by smazaný tenant zastavil start uzlu (pravidlo „neznámý tenant").
 
 ### 3.5 Záloha a obnova ze starší zálohy
 
-Pořadí zálohy zůstává `main.db`, potom `outbox.db` (kapitola 4.4 návrhu). `Storage::backup` v `musubi-store-sqlite` (`storage.rs`) to už dělá a `musubi-syncd/tests/backup.rs` na to čeká. Accept log se nezálohuje. Obnova vrací stav k bodu zálohy: mutace přijaté po záloze jsou v seznamu toho, co obnova ztratí (kapitola 4.4 návrhu). **Značka obnovy je povinná část K0.** Bez ní by obnova starší zálohy zastavila start uzlu (kapitola 3.2, bod 6), nebo by uzel znovu použil pozice, které klienti už mají (riziko R9).
+Pořadí zálohy zůstává `main.db`, potom `outbox.db` (kapitola 4.4 návrhu). `Storage::backup` v `musubi-store-sqlite` (`storage.rs`) to už dělá a `musubi-syncd/tests/backup.rs` na to čeká. Accept log se nezálohuje. Obnova vrací stav k bodu zálohy: mutace přijaté po záloze jsou v seznamu toho, co obnova ztratí (kapitola 4.4 návrhu: „mutace přijaté, ale ještě nedoručené"). **Značka obnovy je povinná část K0.** Bez ní by obnova starší zálohy zastavila start uzlu (kapitola 3.2, bod 6), nebo by uzel znovu použil pozice, které klienti už mají (riziko R9).
 
 **Dnešní kód.** `musubi-syncd backup` volá `POST /v1/admin/backup` běžícího uzlu: `admin::backup_into` zkopíruje `control.db` přes `VACUUM INTO` a potom tenanty přes `Storage::backup`. `musubi-syncd restore` (`admin::restore` a `fill`) plní jen **prázdný** datový adresář pod jeho zámkem, tenanty kopíruje přes `.<id>.restore.new` a `control.db` jako poslední. Testy: `musubi-syncd/tests/backup.rs` (`backup_during_sync_restores_its_state_and_catches_up_without_duplicates`), `musubi-syncd/tests/ops.rs` (`backup_of_a_running_node_restores_into_a_stopped_one`) a `musubi-store-sqlite/tests/storage.rs` (`hot_backup_restores_the_snapshot`).
 
-Po obnově nastane jeden ze dvou případů:
+Po obnově nastane jeden ze tří případů:
 
 - **Log chybí.** To je výchozí stav: log je v `<data>/accept-log/` a obnova jde do prázdného adresáře.
 - **Log existuje a je napřed.** Log leží na jiném disku (`accept_log_dir`, R13) nebo ho provozovatel ponechal. Obsahuje záznamy nad `meta.applied` obnovených outboxů i záznamy tenantů, kteří v záloze nejsou, a pod hlavou může mít segmenty už smazané.
+- **Log existuje a je pozadu:** jeho hlava je pod `meta.backup_log_head` zálohy nebo pod `meta.applied` některého obnoveného outboxu (starší log ponechaný v `accept_log_dir`, nebo log z jiného uzlu). `restore` skončí chybou `LogBehindBackup` a nic nezapíše. S přepínačem `--discard-log` se log přejmenuje stranou (`accept-log.discarded-<čas>`, nesmaže se) a platí případ „log chybí".
 
 **Značka obnovy:**
 
-- **Záloha** zapíše do své kopie `control.db` klíč `meta.backup_log_head` = poslední potvrzená pozice logu, přečtená před kopírováním tenantů.
+- **Záloha** zapíše do své kopie `control.db` klíč `meta.backup_log_head` = poslední potvrzená pozice logu, přečtená **po** zkopírování tenantů. Každý zálohovaný outbox má proto `meta.applied` ≤ `backup_log_head`.
 - **Obnova** spočítá značku `R`:
-  - když log existuje, je `R` poslední potvrzená pozice logu (stejná obnova jako při startu, jen ke čtení; když by zastavila start, zastaví i `restore`, se stejnou chybou). `restore` pak nevyžaduje prázdný `accept_log_dir`;
-  - když log chybí, je `R` = max(`backup_log_head`, `meta.applied` všech obnovených outboxů) + 2⁴⁰ a `restore` založí prázdný log, jehož první segment začíná pozicí `R` + 1. Mezera 2⁴⁰ pokrývá pozice, které uzel potvrdil po záloze a obnova je nezná. `shortcut:` při víc než 2⁴⁰ přijetích mezi zálohou a obnovou by se pozice mohla zopakovat (při 10 000 přijetích za sekundu za 3,5 roku). Kdyby to nestačilo, nahradí mezeru epocha obnovy v horních bitech pozice.
-  - `R` zapíše do `control.db` jako `meta.restored_at_pos` (značka uzlu) a do každého obnoveného `outbox.db` jako `meta.restored_at_pos` = `R` a zároveň `meta.applied` = `meta.durable` = `R`. Zapisuje do kopie `.restore.new` před přejmenováním, se `fsync` jako dnes. `meta.durable` = `R` platí, protože `restore` soubory synchronizuje. Invariant `meta.projected` ≤ `meta.applied` zůstává, protože `meta.projected` obnoveného `main.db` je nejvýš původní `meta.applied`.
-- **Záznamy logu nad obnovenou pozicí outboxu se zahodí, znovu se neaplikují.** Záznamy s pozicí ≤ `R` se obnoveným tenantům nepřehrají a obnova logu je nekontroluje proti control plane, protože tenant založený po záloze v obnoveném `control.db` není. Důvody:
-  1. Obnova vrací tenanta k bodu zálohy včetně `main.db`. Mutace přijatá po záloze prošla kontrolou výchozí revize proti stavu, který obnova zahodila. Její promítnutí nad starší `main.db` by dalo stav, který nikdy neexistoval.
-  2. Pod hlavou mohou chybět segmenty (rotace se řídila `meta.durable` outboxů před obnovou), takže souvislý replay od obnovené pozice nemusí jít.
-  3. `Sent` a `Outcome` z té doby patří k doručením, která obnovený outbox nezná.
+  - když log existuje, spustí nad ním plnou obnovu z kapitoly 3.2 včetně vyprázdnění a nového segmentu (bod 7), ne jen čtení. Hlava je tak trvalá dřív, než se zapíše `R`. Když by obnova zastavila start, zastaví i `restore`, se stejnou chybou. `R` = hlava logu. `restore` pak nevyžaduje prázdný `accept_log_dir` a do `control.db` zapíše `meta.accept_log_id` existujícího logu;
+  - když log chybí, je `R` = max(`backup_log_head`, `meta.applied` všech obnovených outboxů) + 2⁴⁰ a `restore` založí prázdný log s novým `log_id`, jehož první segment začíná pozicí `R` + 1. Mezera 2⁴⁰ pokrývá pozice, které uzel potvrdil po záloze a obnova je nezná. `shortcut:` při víc než 2⁴⁰ přijetích mezi zálohou a obnovou by se pozice mohla zopakovat (při 10 000 přijetích za sekundu za 3,5 roku). Kdyby to nestačilo, nahradí mezeru epocha obnovy v horních bitech pozice.
+  - `R` zapíše do `control.db` jako `meta.restored_at_pos` (značka uzlu). Do každého obnoveného `outbox.db` zapíše (`mark_restored`) `meta.restored_from` = jeho původní `meta.applied`, `meta.restored_at_pos` = `R` a `meta.applied` = `meta.durable` = `R`. Zapisuje do kopie `.restore.new` před přejmenováním, se `fsync` jako dnes. `meta.durable` = `R` platí, protože `restore` soubory synchronizuje. Invariant `meta.projected` ≤ `meta.applied` zůstává, protože `meta.projected` obnoveného `main.db` je nejvýš původní `meta.applied`.
+  - **Záloha z fáze 2** nemá `outbox.db` ani `backup_log_head`. `mark_restored` založí prázdný `outbox.db` (`OUTBOX_V1`) s `meta.restored_from` = 0 a `backup_log_head` se bere jako 0. Uzel fáze 2 log neměl, takže to je případ „log chybí", nebo log patří jinému uzlu a pak platí, co výše říká o logu napřed nebo pozadu.
+- **Záznamy logu nad obnovenou pozicí outboxu se zahodí, znovu se neaplikují** (rozhodnutí 10). Záznamy s pozicí ≤ `R` se obnoveným tenantům nepřehrají, obnova logu je nekontroluje proti control plane, kontrola duplicitních klíčů při startu je vynechá a segmenty celé pod `R` jdou smazat (kapitola 3.3). Záznamy nad `R` jsou přijetí po obnově a přehrávají se normálně.
 
-  Záznamy nad `R` jsou přijetí po obnově a přehrávají se normálně.
-- **Okno deduplikace:** klíče idempotence žijí v `outbox.db`, takže obnova vrátí k bodu zálohy i okno. Klíč mutace přijaté po záloze obnova nezná. Opakovaný požadavek s ním je nová mutace s pozicí nad `R`. API to dokumentuje: okno deduplikace obnovu ze zálohy nepřežije.
-- **Potvrzení, která klienti už dostali:** mutace s pozicí mezi `meta.applied` zálohy (výlučně) a `R` (včetně) jsou ztracené, i když je klient má potvrzené.
-  - `GET /v1/mutations/{id}` pro takovou pozici vrátí `410 lost_in_restore` (pozice ≤ `meta.restored_at_pos` a mutace v outboxu chybí). Nikdy nevrátí `404` ani jinou mutaci, protože pozice do `R` se znovu nepoužijí.
+  **Kompromis, poctivě:** přehrání by bylo na datech lepší, kdyby byl log úplný. Neztratilo by potvrzené a nedoručené mutace a záznamy `Sent` by vedly na `uncertain` a `locate`, bez duplicit. Fáze 3 přesto zahazuje, a to ze dvou skutečných důvodů:
+  1. **Neshoda s control plane:** obnovený `control.db` má jiné tenanty, účty a tokeny, než ke kterým se log vztahuje.
+  2. **Jednoduchost:** přehrání potřebuje úplný log pro každého tenanta od jeho obnovené pozice. Segmenty se ale mazaly podle `meta.durable` outboxů před obnovou. Ve výchozím rozložení (log v `<data>`, obnova do prázdného adresáře) log navíc vůbec není, takže přehrání by pomohlo jen při logu na jiném disku.
+
+  Argument „promítnutí nad starší `main.db` dá stav, který nikdy neexistoval" je slabý: totéž dělají příchozí změny od poskytovatele. Přehrání je pozdější volba `restore --replay-log` (kapitola 11.2), mimo fázi 3.
+- **Okno deduplikace a opakované požadavky:** klíče idempotence žijí v `outbox.db`, takže obnova vrátí k bodu zálohy i okno.
+  - **Když log existuje,** `restore` posbírá klíče ze záznamů `Accept` každého obnoveného tenanta s pozicí v (`restored_from`, `R`] a zapíše je do tabulky `lost_in_restore` v jeho `outbox.db`. Opakovaný požadavek s takovým klíčem dostane `410 lost_in_restore`, ne novou mutaci. Doručené vytvoření tak nevznikne u poskytovatele podruhé. Řádky se prořezávají po okně deduplikace.
+  - **Když log chybí,** klíče ztracených mutací obnova nezná. Opakovaný požadavek s takovým klíčem je nová mutace s pozicí nad `R`. U vytvoření, které stihlo odejít k poskytovateli, to znamená druhou kopii (nové id umístění), u Googlu, Tasks, People i DAV. API to dokumentuje: okno deduplikace obnovu ze zálohy bez logu nepřežije a po obnově má aplikace nejdřív číst.
+- **Potvrzení, která klienti už dostali:** mutace tenanta s pozicí v (`restored_from`, `R`] jsou ztracené, i když je klient má potvrzené.
+  - `GET /v1/mutations/{id}` vrátí `410 lost_in_restore` jen pro pozici v (`restored_from`, `R`] tohoto tenanta, která v outboxu chybí. Pozice pod `restored_from` (třeba mutace prořezaná po okně) se chová jako dřív. Pozice v tom intervalu, která patřila jinému tenantovi nebo záznamu `Sent`/`Outcome`, dostane také `410`, ne `404`. Id mutace ale dostává jen klient téhož tenanta, takže to nic neprozradí. Nikdy nevrátí jinou mutaci, protože pozice do `R` se znovu nepoužijí.
   - `?after=<position>` s pozicí ≤ `R` je splněné hned: pozice je buď v obnoveném stavu, nebo ztracená.
   - Výchozí revize z doby po záloze je vyšší než obnovená, takže zápis nad ní vrátí `409 stale_revision` s aktuální revizí.
-  - Ztracená mutace, která stihla odejít k poskytovateli, se vrátí v deltě jako příchozí změna. Po `410` má aplikace číst, ne slepě opakovat (dokumentace API).
+  - Ztracená mutace, která stihla odejít k poskytovateli, se vrátí v deltě jako příchozí změna. **Id entit vytvořených po záloze se nevrátí:** doručené vytvoření se vrátí jako nová entita s novým id. Po `410` má aplikace číst, ne slepě opakovat (dokumentace API).
 - Doručení `sent` bez výsledku v obnoveném outboxu se po startu řeší jako `uncertain` (`locate`, kapitola 5.3), stejně jako po pádu.
 
 **Testy:**
 
-- `acceptlog_restore` (K0, `musubi-store-sqlite`): log s přijetími tenantů A a B a se smazaným nejstarším segmentem, outbox A vrácený na starší stav. Bez značky start zastaví. Se značkou start projde, záznamy ≤ `R` se nepřehrají a přijetí po obnově dostane pozici > `R`. Varianta bez logu: první pozice je `R` + 1.
-- `restore_older_backup` (K9, `musubi-syncd/tests/backup.rs` vedle `backup_during_sync_…`): záloha, potom přijaté a potvrzené mutace, z nichž některé odešly falešnému Googlu, a obnova zálohy do prázdného adresáře. Varianta: log v `accept_log_dir` mimo datový adresář zůstane. Uzel nastartuje, `GET /v1/mutations/{id}` ztracených mutací vrátí `410 lost_in_restore`, opakovaný požadavek se starým klíčem vytvoří novou mutaci s pozicí > `R`, žádná pozice se nezopakuje a doručené objekty se vrátí deltou jako příchozí změny.
+- `acceptlog_restore` (K0, `musubi-store-sqlite`): log s přijetími tenantů A a B a se smazaným nejstarším segmentem, outbox A vrácený na starší stav. Bez značky start zastaví. Se značkou start projde, záznamy ≤ `R` se nepřehrají a přijetí po obnově dostane pozici > `R`. Varianty:
+  - bez logu: první pozice je `R` + 1;
+  - log pozadu: `restore` skončí `LogBehindBackup`, s `--discard-log` platí cesta bez logu a starý log zůstane přejmenovaný;
+  - po obnově s ponechaným logem dva restarty za sebou (druhý start nesmí zastavit kontrola duplicitních klíčů);
+  - segment celý pod `R` se smaže, i když jeho tenanty obnovený `control.db` nezná;
+  - záloha z fáze 2 bez `outbox.db`: obnova založí prázdný outbox se značkou;
+  - klíč mutace ztracené obnovou (log existuje) dá `410 lost_in_restore`;
+  - start s hlavou logu pod `meta.restored_at_pos` zastaví.
+- `restore_older_backup` (K9, `musubi-syncd/tests/backup.rs` vedle `backup_during_sync_…`): záloha, potom přijaté a potvrzené mutace, z nichž některé odešly falešnému Googlu, a obnova zálohy do prázdného adresáře. Uzel nastartuje, `GET /v1/mutations/{id}` ztracených mutací vrátí `410 lost_in_restore`, žádná pozice se nezopakuje a doručené objekty se vrátí deltou jako příchozí změny (s novým id entity).
+  - Varianta bez logu: opakovaný požadavek se starým klíčem vytvoří novou mutaci s pozicí > `R` a test zdokumentuje druhou kopii u falešného Googlu jako přiznané chování.
+  - Varianta s logem v `accept_log_dir` mimo datový adresář: opakovaný požadavek se starým klíčem vrátí `410 lost_in_restore` a u falešného Googlu druhá kopie nevznikne.
 - Dnešní kontrola v `backup.rs`, že tenant má v záloze jen `main.db`, se v K3 změní na `main.db` a `outbox.db`.
 
 ## 4. Outbox, promítnutí a čtení vlastních zápisů
@@ -192,7 +237,7 @@ API ──► kontrola výchozí revize (zámek tenanta, krátký) ──► zap
 `OUTBOX_V1` (nový soubor, vlastní WAL, `synchronous=NORMAL`, zapisuje jen zapisovatel outboxu):
 
 ```sql
-CREATE TABLE meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);   -- schema, applied, durable, restored_at_pos
+CREATE TABLE meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);   -- schema, applied, durable, restored_from, restored_at_pos
 CREATE TABLE mutations(
   pos INTEGER PRIMARY KEY,            -- pozice v logu, nikdy znovu
   entity BLOB NOT NULL, kind TEXT NOT NULL, op TEXT NOT NULL, base_rev INTEGER,
@@ -206,7 +251,11 @@ CREATE TABLE deliveries(
   attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, outcome BLOB,
   UNIQUE(mutation, placement));
 CREATE INDEX deliveries_due ON deliveries(state, placement) WHERE state IN ('pending','sent','uncertain');
+CREATE TABLE lost_in_restore(       -- klíče mutací ztracených obnovou (kapitola 3.5)
+  idem_key TEXT PRIMARY KEY, pos INTEGER NOT NULL, restored_at INTEGER NOT NULL);
 ```
+
+Klíč v `mutations_idem` je obsazený, dokud mutace není vyřízená; prořezávají se jen vyřízené mutace starší než okno deduplikace (kapitola 3.3). `OUTBOX_V1` vzniká v K0 (accept log ho potřebuje pro aplikaci `Accept`, okno deduplikace a značku obnovy), K3 ho jen používá.
 
 `MAIN_V4` (migrace `MAIN_V3` → `MAIN_V4` s daty, test jako u `MAIN_V3` ve fázi 2, `main_v3_migration_redecodes_tasks_once_offline` v `musubi-engine/tests/cases/k12.rs`): `meta.projected` (v `MAIN_V1` jen rezervovaný) začne žít; `items.provisional`; `placements.delivered_hash` (hash kanonického průmětu, který poskytovatel naposledy potvrdil; základ pro třícestné sloučení); tabulka `conflicts(id, entity, placement, field, ours, theirs, base, at, resolved)`. Přesné sloupce zafixuje K1 proti `crates/musubi-store-sqlite/src/schema.rs`.
 
@@ -217,14 +266,14 @@ CREATE INDEX deliveries_due ON deliveries(state, placement) WHERE state IN ('pen
 | Operace | Soubor | Kdo volá |
 | --- | --- | --- |
 | `AcceptLog::submit(tenant, cmd) -> Ticket` (rezervace pozice) a `Ticket::wait() -> Pos` (po `fdatasync`, který dávku pokryl) | log | API (přijetí), doručovací pracovník (`Sent`, `Outcome`) |
-| `apply_log(&[(Pos, Cmd)])` | `outbox.db` | jen aplikátor; posune `meta.applied` |
+| `apply_log(&[(Pos, Cmd)])` | `outbox.db` | jen aplikátor; posune `meta.applied` (K0: `Accept`; K3: `Sent`, `Outcome`) |
 | `durability_barrier() -> Pos` | `outbox.db` | rotace logu |
 | `unprojected(after, limit)` | `outbox.db` (čtení) | zapisovatel tenanta |
 | `insert_deliveries(&[DeliveryWrite])` | `outbox.db` | promítnutí krok 1, přes zapisovatele outboxu; insert-or-ignore |
 | `project(&ProjectionWrite)` | `main.db` | zapisovatel tenanta; revize, žurnál, umístění, `meta.projected` v jedné transakci |
 | `due_deliveries(limit)` | `outbox.db` (čtení) | doručovací pracovník; jen mutace pod `meta.projected` |
 | `idem_lookup(key)` | `outbox.db` (čtení) | zapisovač logu |
-| `mark_restored(dir, r)` | kopie `outbox.db` při obnově | `musubi-syncd restore` (kapitola 3.5) |
+| `mark_restored(dir, r, lost_keys)` | kopie `outbox.db` při obnově (založí ji u zálohy z fáze 2) | `musubi-syncd restore` (kapitola 3.5) |
 
 ### 4.4 Čtení vlastních zápisů z fronty aplikátoru
 
@@ -320,6 +369,8 @@ Test zmrazení:
 
 - `crates/musubi-testkit/tests/contract_freeze.rs`: do `MODULES` přibude `crates/musubi-model/src/write.rs`; `docs/contract/v0.md` dostane v kapitole 5 nový hash `provider.rs` a řádek `write.rs` (`capability.rs` jen tehdy, když se jeho kód změní; hash je SHA-256 normalizovaného textu bez komentářů a prázdných řádků do `#[cfg(test)]`, takže samotná dokumentace se nepočítá), v kapitole 6 záznam „v0.1 (fáze 3): zápisy, důvod, seznam položek", v kapitole 2 odstavec „kontrakt slovy" pro zápis a v kapitole 3 ověření zápisů (K10, K11).
 - Nový test `crates/musubi-testkit/tests/contract_additive.rs`: drží doslovnou kopii minimálního `impl Provider` a `impl Codec<Event>` (`musubi_model::kind::Event`) tak, jak se psala proti v0 (bez `writer`, bez `CodecWrite`), a musí se přeložit. Tím je aditivita dokázaná překladačem, ne jen tvrzená.
+- Modulová dokumentace `provider.rs` (řádky 4–8: „without changing anything here") po přidání `writer` neplatí. K1 ji přepíše na popis v0.1.
+- Teoretické riziko výchozí metody: adaptér, který implementuje i jiný trait s metodou `writer`, by při volání `x.writer()` dostal chybu E0034 (nejednoznačná metoda). Dnes žádný takový trait v adaptérech není; `contract_additive` to při překladu odhalí.
 - Pořadí v PR: K1 změní kontrakt i `v0.md` v tomtéž PR (jinak `contract_freeze` selže). Změny kontraktu z K5–K8 jdou každá s úpravou `v0.md`; K12 ověří, že záznam v kapitole 6 je úplný.
 
 ## 7. Vrstva záplat (`musubi-ical::patch`)
@@ -344,7 +395,7 @@ Scénáře přibudou jako JSON do `crates/musubi-testkit/conformance/` (vedle dn
 | `write_delete` | smazání, náhrobek, ozvěna | ✔ | ✔ | ✔ |
 | `write_conflict_disjoint` | cizí změna jiného pole → sloučení, zopakování | ✔ | ✔ | ✔ |
 | `write_conflict_same_field` | příchozí vyhrává, záznam v `conflicts` | ✔ | ✔ | ✔ |
-| `write_uncertain_create` | „timeout po commitu" → `locate` → `synced`, jeden objekt | ✔ | ✔ | — (chybu nejde vyvolat) |
+| `write_uncertain_create` | „timeout po commitu" → `locate` → `synced`, jeden objekt; zvlášť pro události, úkoly a kontakty (Google: Calendar, Tasks s jedinou shodou, People; DAV: VEVENT, VTODO, vCard) | ✔ | ✔ | — (chybu nejde vyvolat) |
 | `write_uncertain_update` | totéž pro úpravu | ✔ | ✔ | — |
 | `write_uncertain_tasks_ambiguous` | dvě shodné kopie → `uncertain`, nic se neposílá | ✔ (Tasks) | — | — |
 | `write_collision` | Google id existuje s jiným obsahem → `failed remote_id_collision` | ✔ | — | — |
@@ -364,13 +415,14 @@ Falešné servery dostanou chyby: `TimeoutAfterCommit` (zápis provede, spojení
 | Varianta | Kde a kdy | Co dělá |
 | --- | --- | --- |
 | **LazyFS** (FUSE, připnutý commit, build ze zdrojů) | job `powerloss` v nightly a `workflow_dispatch` na `ubuntu-24.04` (hostované runnery mají `sudo` bez hesla); zda runner dovolí FUSE mount, je **(neověřeno)** a K2 to ověří jako první krok | `musubi-testkit` binárka `powerloss` pustí zátěž přijetí (16 tenantů, `Accept` + `Sent` + `Outcome`, s rotací) na mountu LazyFS, v náhodném bodě pošle `lazyfs::clear-cache` (zahodí vše bez `fsync`) a zabije proces; restart, ověření; 200 kol v nightly |
-| **`dm-log-writes`** + `replay-log` (jako xfstests generic/482) | skript `scripts/powerloss/dm-log-writes.sh` ve VM (`virtme-ng` nebo libvirt), spouští **koordinátor ručně**: při přijetí K2, po každé změně `acceptlog` a před K11; na ext4 i XFS | zaznamená všechny zápisy na loop zařízení, přehraje stav ke každé značce flush/FUA, připojí a ověří; pokryje každý bod, kde mohl proud vypadnout |
+| **`dm-log-writes`** + `replay-log` (jako xfstests generic/482) | skript `scripts/powerloss/dm-log-writes.sh` ve VM (`virtme-ng` nebo libvirt), spouští **koordinátor ručně**: při přijetí K2, po každé změně `acceptlog` a před K11; na ext4, XFS a btrfs s `nodatacow` (FS spiku a disku vlastníka, R13) | zaznamená všechny zápisy na loop zařízení, přehraje stav ke každé značce flush/FUA, připojí a ověří; pokryje každý bod, kde mohl proud vypadnout |
 
 Ověření po každém kole (stejné pro obě varianty):
 
 - každé potvrzené přijetí (klient si zapsal pozici po odpovědi) je v logu nebo v `outbox.db` a promítne se; žádné zdvojené (klíč idempotence nejvýš jednou);
 - start buď projde, nebo selže jen v případech „zastavení" z tabulky v kapitole 3.2. Ty se při výpadku napájení **nesmí** objevit, protože patří jen k poškození médiem; jejich výskyt je chyba;
 - pro každý stav: který řádek tabulky z kapitoly 3.2 nastal (počet podle řádků do zprávy). Zvlášť se ověří: poslední potvrzená dávka bez `C` zůstane, utržené `C(N)` na začátku posledního zápisu dávku N neodstraní a potvrzená dávka se nikdy neodřízne. Kdyby se některý z těchto bodů nepotvrdil, platí náhradní návrh se dvěma `fdatasync` z kapitoly 3.2 a rozhodne vlastník;
+- **varianta „kill, restart, opakování, výpadek" (H1):** `kill -9` po `write` a před `fdatasync`, restart, klient zopakuje požadavky se stejnými klíči a dostane potvrzení, potom `clear-cache` (LazyFS) nebo stav bez posledního flushe (`dm-log-writes`). Každé takto potvrzené přijetí musí přežít;
 - obnova ze zálohy po výpadku (kapitola 3.5): po úspěšném `restore` se značka `meta.restored_at_pos` najít musí, a když `restore` nedoběhl, nesmí zbýt částečně zapsaná značka;
 - `Sent` bez `Outcome` vede po restartu na `uncertain`, nikdy na nové odeslání (proti falešnému Googlu počítadlo vytvoření);
 - `main.db` a `outbox.db` se `synchronous=NORMAL`: ztracené transakce dorovná replay; `meta.projected` nikdy není nad `meta.applied` po replayi.
@@ -379,7 +431,7 @@ Výsledek se zapíše do `docs/research/phase3/powerloss.md` s výslovným rozsa
 
 ## 10. Kontrolní body
 
-Fáze začíná accept logem (rozhodnutí vlastníka). K0 a K1 běží souběžně: formát logu nese tělo příkazu jako neprůhledné bajty a na kontraktu adaptéru nezávisí. T9, T13 a T14 spouští koordinátor, ne pracovník ani CI, a mohou běžet hned.
+Fáze začíná accept logem (rozhodnutí vlastníka). K0 a K1 běží souběžně: formát logu nese tělo příkazu jako neprůhledné bajty a na kontraktu adaptéru nezávisí, a `OUTBOX_V1` (aplikace `Accept`, okno deduplikace, značka obnovy) patří do K0, ne do K1. T9, T13 a T14 spouští koordinátor, ne pracovník ani CI, a mohou běžet hned.
 
 ```
 K0 accept log ─┬─ K2 výpadek napájení ─────────────────────────────────────────────┐
@@ -395,26 +447,33 @@ T9 živě pozvánky Google ─────────────────�
                                                                          K2 ───────────────────────────┘
 ```
 
-Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane `ProviderWrite`) a nečeká na K5 ani K6. K8 potřebuje K5, K6, K7 a T9. K9 potřebuje K3 a K7. K10 čeká na K2, K8 a K9.
+Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane `ProviderWrite`) a nečeká na K5 ani K6. K8 potřebuje K5, K6, K7 a T9. K9 potřebuje K3, K5, K6 a K7 (e2e i `restore_older_backup` doručují falešnému Googlu, Radicale a falešnému iCloudu). K10 čeká na K2, K8 a K9.
 
 ### K0. Sdílený accept log
 
 - **Cíl:** kapitola 3 v produkčním kódu.
-- **Crates:** `musubi-store-sqlite` (`acceptlog.rs`, `schema.rs`: `CONTROL_V3`), `musubi-model` (`store.rs`: `AcceptLog`, `Pos`, `Cmd` jako neprůhledné bajty + tenant + druh), `musubi-syncd` (`admin.rs`: záloha a obnova se značkou).
+- **Crates:** `musubi-store-sqlite` (`acceptlog.rs`, `outbox.rs`: `OUTBOX_V1`, aplikace `Accept`, `durability_barrier`, `idem_lookup`, prořezávání, `mark_restored`; `schema.rs`: `OUTBOX_V1`, `CONTROL_V3`), `musubi-model` (`store.rs`: `AcceptLog`, `Pos`, `Cmd` jako neprůhledné bajty + tenant + druh), `musubi-syncd` (`admin.rs`: záloha a obnova se značkou).
 - **Hotovo:**
   - formát z kapitoly 3.1: záznam o potvrzení dávky N v zápisu dávky N+1, jeden `fdatasync` na dávku, nečinné vyprázdnění po `commit_idle` a zapečetění segmentu při rotaci;
   - obnova z kapitoly 3.2. Každý řádek tabulky má vlastní test. Fixtures jsou dvanáct případů poškození ze spiku (`corruption_cases` v `acceptgc.rs`; nulový úsek delší než dávka na konci už start nezastaví, ale odřízne se, protože za ním není platný pozdější zápis) a nové případy: poškozená zapečetěná dávka, neshoda CRC dávky v `C`, poškození s platným záznamem pozdějšího zápisu za ním, poslední dávka bez `C`, utržené `C` na začátku posledního zápisu, nezapečetěný ne-poslední segment, díra mezi segmenty a staré bloky smazaného segmentu za koncem dat;
-  - rotace a mazání segmentů s bariérou trvanlivosti (kapitola 3.3); `durability_barrier` zatím volá testovací aplikátor nad dočasným SQLite souborem, skutečný přijde v K3;
-  - okno deduplikace přes množinu nezapsaných klíčů a `idem_lookup` (v K0 nad testovacím aplikátorem);
+  - `OUTBOX_V1` jako DDL s testem (soubor s vyšší verzí vrací `SchemaTooNew` a zůstane bajtově stejný) a aplikátor pro `Accept` (mutace, klíč idempotence, `meta.applied`); `Sent`, `Outcome` a doručení přidá K3. Tělo mutace je v K0 neprůhledné bajty, formát záplaty rozhodne K1;
+  - rotace (prázdný segment se nerotuje) a mazání jen nejstaršího segmentu s bariérou trvanlivosti (kapitola 3.3);
+  - okno deduplikace přes množinu nezapsaných klíčů, `idem_lookup` a `lost_in_restore`, se životním cyklem klíče z kapitoly 3.3;
+  - vyprázdnění a nový segment po každé obnově (kapitola 3.2, bod 7), mez utrženého konce, `seg_id` a `log_id` v seedu CRC, zámek `accept_log_dir`;
   - náhrobek tenanta (kapitola 3.4) v `control.db` (nová migrace `CONTROL_V3` za `CONTROL` a `CONTROL_V2`: `tenants.deleted_at`, s testem jako ve fázi 2);
-  - **značka obnovy (kapitola 3.5) je povinná část K0:** `meta.backup_log_head` v záloze (`admin::backup_into`), výpočet `R`, `meta.restored_at_pos` v `control.db` a v outboxech a založení logu od `R` + 1 v `admin::restore`/`fill`, pravidlo „záznamy ≤ `R` se nekontrolují ani nepřehrávají" v obnově logu;
-  - chyba `fdatasync` → uzel přestane přijímat (test s vloženou chybou přes `#[cfg(feature = "crash-points")]`).
+  - **značka obnovy (kapitola 3.5) je povinná část K0:** `meta.backup_log_head` v záloze (`admin::backup_into`, po zkopírování tenantů), výpočet `R` včetně případů „log pozadu" (`LogBehindBackup`, `--discard-log`) a zálohy z fáze 2, `meta.restored_at_pos` v `control.db`, `mark_restored` v outboxech (`restored_from`, `lost_in_restore`) a založení logu od `R` + 1 v `admin::restore`/`fill`, pravidlo „záznamy ≤ `R` se nekontrolují ani nepřehrávají" v obnově logu;
+  - chyba `write` (i krátký zápis) a `fdatasync` → uzel přestane přijímat (test s vloženou chybou přes `#[cfg(feature = "crash-points")]`).
 - **Přijetí:**
-  - `accept_crash`: `kill -9` a body pádu (před zápisem dávky, po `write` a před `fdatasync`, po `fdatasync` a před odpovědí, po odpovědi před nečinným vyprázdněním, uprostřed rotace po zapečetění a před založením nového segmentu, před a po `unlink`), 200 kol v PR, 1 000 v nightly; žádné ztracené ani zdvojené potvrzené přijetí;
+  - `accept_crash`: `kill -9` a body pádu (před zápisem dávky, po `write` a před `fdatasync`, po `fdatasync` a před odpovědí, po odpovědi před nečinným vyprázdněním, uprostřed rotace po zapečetění a před založením nového segmentu, před a po `unlink`, v obnově po `set_len` a před zapečetěním, po zapečetění a před `fsync` adresáře nového segmentu), 200 kol v PR, 1 000 v nightly; žádné ztracené ani zdvojené potvrzené přijetí;
   - `acceptlog_rotation`: požadavek s klíčem K přijatý v segmentu 1; rotace, bariéra, smazání segmentu 1; opakovaný požadavek s K dostane původní pozici a do logu se nic nezapíše; po 24 h (pevné hodiny) je K nová mutace;
   - `acceptlog_corruption`: tabulka případů z kapitoly 3.2. Každý buď odřízne (jen nepotvrzená data), nebo zastaví start s typovanou chybou;
   - `acceptlog_one_sync_per_batch`: pod souvislou zátěží (16 tenantů) je počet `fdatasync` roven počtu dávek plus nečinná vyprázdnění a zapečetění (počítadlo za `#[cfg(feature = "crash-points")]`); potvrzení dávky nikdy nečeká na záznam o potvrzení;
-  - `acceptlog_restore` (kapitola 3.5);
+  - `acceptlog_flush_after_recovery`: bod pádu po `write` a před `fdatasync`, restart; počítadlo za `crash-points` ověří, že `fdatasync` ponechaného konce, zapečetění a nový segment proběhnou dřív než replay a první potvrzení, a že `w` v novém segmentu začíná od 0;
+  - `acceptlog_outbox_ahead`: outbox s `meta.applied` nad hlavou logu zastaví start (`OutboxAheadOfLog`); `PositionInvariant` a hlava pod `meta.restored_at_pos` také;
+  - `acceptlog_segments`: zaostávající tenant jen v nejstarším segmentu S1 zdrží mazání S2 (díra nevznikne); nečinný uzel po 1 h nerotuje prázdný segment; poslední segment s utrženou hlavičkou je prázdný; segment s cizím `log_id` zastaví start;
+  - `acceptlog_tombstone`: záznamy tenanta s náhrobkem obnova přeskočí a podmínka mazání segmentu ho nepočítá; náhrobek zmizí až se segmentem;
+  - `acceptlog_idem_handoff`: bod pádu a pozdržení aplikátoru mezi commitem `outbox.db` a odebráním klíče z množiny i opačně; opakovaný požadavek dostane vždy původní pozici. Klíč nevyřízené mutace (pevné hodiny, 25 h) je pořád obsazený; po vyřízení a prořezání je klíč nová mutace a druhý start nezastaví;
+  - `acceptlog_restore` (kapitola 3.5, všechny varianty);
   - benchmark Z1 a Z4 v malém měřítku běží v `bench-smoke` (jen měří, viz kapitola 12.2).
 - **Závisí na:** nic. Je to start fáze.
 - **Souběžně:** K1, T9, T13, T14.
@@ -423,7 +482,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
 
 - **Cíl:** zafixovat rozhraní, aby K3–K7 běžely souběžně.
 - **Crates:** `musubi-model` (`write.rs`, `provider.rs`: `writer` a `RemoteCollection::scheduling`, `capability.rs` beze změny, `store.rs`: operace z kapitoly 4.3, `placement.rs` beze změny), `musubi-store-sqlite` (podpisy s `todo!("K3")`), `musubi-testkit` (`FakeProvider` implementuje `ProviderWrite`; `contract_freeze`, `contract_additive`), `docs/contract/v0.md`.
-- **Hotovo:** kapitola 6 celá; `MAIN_V4` a `OUTBOX_V1` jako DDL s migračním testem (`MAIN_V3` s daty → `MAIN_V4`, soubor s verzí 5 vrací `SchemaTooNew` a zůstane bajtově stejný); rozhodnutí formátu záplaty v `mutations.patch` (CBOR nebo kanonický JSON; doporučení: kanonický JSON, je čitelný v exportu a už ho máme jako typ `CanonicalJson` v `musubi-model::store`); typy chyb API (`stale_revision`, `unsupported_field`, `idempotency_key_reused`, `no_scheduling_channel`, `projection_lagging`, `accept_backpressure`, `lost_in_restore`).
+- **Hotovo:** kapitola 6 celá včetně nové modulové dokumentace `provider.rs`; `MAIN_V4` jako DDL s migračním testem (`MAIN_V3` s daty → `MAIN_V4`, soubor s verzí 5 vrací `SchemaTooNew` a zůstane bajtově stejný; `OUTBOX_V1` je v K0); rozhodnutí formátu záplaty v `mutations.patch` (CBOR nebo kanonický JSON; doporučení: kanonický JSON, je čitelný v exportu a už ho máme jako typ `CanonicalJson` v `musubi-model::store`); typy chyb API (`stale_revision`, `unsupported_field`, `idempotency_key_reused`, `no_scheduling_channel`, `projection_lagging`, `accept_backpressure`, `lost_in_restore`).
 - **Přijetí:** CI zelené včetně `contract_freeze` s novým hashem a `contract_additive`; `FakeProvider` bez `todo!()`; Google a DAV adaptéry se přeloží beze změny (vrací `writer() = None`).
 - **Závisí na:** nic.
 - **Souběžně:** K0.
@@ -433,7 +492,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
 - **Cíl:** kapitola 9.
 - **Crates:** `musubi-testkit` (binárka `powerloss`), `scripts/powerloss/`, `.github/workflows/ci.yml` (job `powerloss`).
 - **Hotovo:** první krok ověří, zda hostovaný runner připojí FUSE (výsledek do `powerloss.md`); LazyFS připnutý na commit s hashem tarballu; skript `dm-log-writes.sh` s návodem pro VM; ověření z kapitoly 9.
-- **Přijetí:** 200 kol LazyFS bez nálezu v nightly, **nebo** (když FUSE na runneru nejde; rozhodnutí 7 z 29. 11. 2026) ruční běh `dm-log-writes` koordinátorem ve VM na ext4 i XFS s každým stavem flush ověřeným. Zpráva `docs/research/phase3/powerloss.md` uvádí počty stavů po řádcích tabulky z kapitoly 3.2 a výslovně potvrzuje, že se potvrzená dávka neodřízla a start se po běžném výpadku nezastavil. Jinak platí náhradní návrh z kapitoly 3.2. Zpočátku jen nad accept logem a testovacím aplikátorem; po K3 se rozšíří na `outbox.db` a `main.db` a zopakuje před K11.
+- **Přijetí:** 200 kol LazyFS bez nálezu v nightly, **nebo** (když FUSE na runneru nejde; rozhodnutí 7 z 29. 11. 2026) ruční běh `dm-log-writes` koordinátorem ve VM na ext4, XFS a btrfs s `nodatacow` s každým stavem flush ověřeným, včetně varianty „kill, restart, opakování, výpadek". Zpráva `docs/research/phase3/powerloss.md` uvádí počty stavů po řádcích tabulky z kapitoly 3.2 a výslovně potvrzuje, že se potvrzená dávka neodřízla a start se po běžném výpadku nezastavil. Jinak platí náhradní návrh z kapitoly 3.2. Zpočátku jen nad accept logem a aplikací `Accept` z K0; po K3 se rozšíří na `outbox.db` a `main.db` a zopakuje před K11.
 - **Závisí na:** K0 (rozšíření na K3).
 - **Souběžně:** K1, K3–K9.
 
@@ -441,7 +500,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
 
 - **Cíl:** kapitola 4.
 - **Crates:** `musubi-store-sqlite` (`outbox.rs`, `tenant.rs`: `project`, `unprojected`), `musubi-engine` (`project.rs`, `overlay.rs`, `merge.rs::apply_patch`).
-- **Hotovo:** aplikátor (jediný zapisovatel outboxu, příkazy `Accept`, `Sent`, `Outcome`, `insert_deliveries`, bariéra); zámek přijetí tenanta a kontrola výchozí revize s překryvem; promítnutí krok 1 a 2; replay jako první při otevření tenanta (před stránkou příjmu); prozatímní položka; kompenzační projekce po `Rejected`; překryv se stropem; záloha `outbox.db` po `main.db` (test v `musubi-syncd/tests/backup.rs` už na pořadí čeká).
+- **Hotovo:** aplikátor rozšířený z K0 (jediný zapisovatel outboxu; přibudou příkazy `Sent`, `Outcome` a `insert_deliveries`); zámek přijetí tenanta a kontrola výchozí revize s překryvem; promítnutí krok 1 a 2; replay jako první při otevření tenanta (před stránkou příjmu); prozatímní položka; kompenzační projekce po `Rejected`; překryv se stropem; záloha `outbox.db` po `main.db` (test v `musubi-syncd/tests/backup.rs` už na pořadí čeká).
 - **Přijetí:**
   - dvě souběžná přijetí téže entity se stejnou výchozí revizí: právě jedno projde, druhé `409 stale_revision`, i když první ještě není v `outbox.db`;
   - `read_your_writes`: aplikátor pozdržený bodem pádu; `GET /entities/{id}` hned po `202` vrátí změnu s `pending`; po uvolnění je výsledek bajtově stejný; `range?after=` počká na promítnutí, po 2 s `503 projection_lagging`;
@@ -559,7 +618,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
   - zápis do kolekce účtu bez zápisových scope → mutace `failed missing_scope` a účet `missing`;
   - API klíč tenanta A nezapíše do entity tenanta B (test autorizace);
   - heslo DAV a tokeny se neobjeví v odpovědi ani v logu na úrovni `trace` (test fáze 2 rozšířený o zápisovou cestu).
-- **Závisí na:** K3, K7.
+- **Závisí na:** K3, K5, K6, K7.
 - **Souběžně:** K8.
 
 ### K10. Důkaz
@@ -612,6 +671,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 - Cíl latence přijetí jako brána a měření na referenčním stroji s PLP (vydání 1.0).
 - „Tento a následující" (rozhodnuto 29. 11. 2026: mimo fázi 3), přesun mezi kolekcemi, založení a smazání kolekce (iCloud vrací obsah smazaného kalendáře při novém založení na stejné URL, live-k13.md 4.5), skupiny kontaktů, fotky kontaktů.
 - Průběžný odvoz WAL a accept logu do úložiště objektů.
+- `restore --replay-log`: přehrání záznamů logu nad obnovenou pozicí outboxu místo jejich zahození, když je log pro tenanta úplný a control plane se shoduje (kapitola 3.5).
 - Vlastní runner s rootem pro automatický test výpadku napájení v nightly (odloženo, rozhodnutí 7).
 - PostgreSQL.
 
@@ -622,7 +682,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | Job | Změna |
 | --- | --- |
 | fmt, clippy, deny | beze změny |
-| test | `acceptlog_*`, `accept_crash` (200 kol), `read_your_writes`, migrace `MAIN_V4`/`OUTBOX_V1`/`CONTROL_V3`, `acceptlog_restore`, `acceptlog_one_sync_per_batch`, `contract_freeze` s `write.rs`, `contract_additive` |
+| test | `acceptlog_*` (včetně `acceptlog_flush_after_recovery`, `acceptlog_outbox_ahead`, `acceptlog_segments`, `acceptlog_tombstone`, `acceptlog_idem_handoff`), `accept_crash` (200 kol), `read_your_writes`, migrace `MAIN_V4`/`OUTBOX_V1`/`CONTROL_V3`, `acceptlog_restore`, `acceptlog_one_sync_per_batch`, `contract_freeze` s `write.rs`, `contract_additive` |
 | conformance | zápisové scénáře z kapitoly 8 proti falešnému Googlu, falešnému DAV a Radicale |
 | bench-smoke | Z1, Z2, Z4, Z7 v malém měřítku; B3, B3t a D2 dál |
 | nightly | `accept_crash` 1 000 kol, `crash_write` 1 000 kol, `crash_replay`, plné Z1–Z8 |
@@ -639,7 +699,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | Z3 | viditelnost: od `202` po promítnutí (`meta.projected` ≥ pozice), v klidu a během importu | v klidu měří se (kapitola 5.1: „typicky hned"); během importu **(neměřeno)**, zveřejní se rozdělení |
 | Z4 | cena záznamu o potvrzení: Z1 se záznamem v zápisu další dávky a bez něj (ladicí přepínač); `fdatasync` na dávku pod souvislou zátěží; řídký provoz (příchod po 1–20 ms), kde požadavek může čekat na `fdatasync` nečinného vyprázdnění; podle toho se nastaví `commit_idle` | pod zátěží jeden `fdatasync` na dávku (hlídá test `acceptlog_one_sync_per_batch`); přírůstek p99 v souvislé zátěži nejvýš 0,5 ms **(neověřeno)**, řídký provoz se měří a hlásí |
 | Z5 | rotace: p99 přijetí během rotace, bariéry a mazání segmentu proti běhu bez rotace; cena `idem_lookup` | přírůstek p99 nejvýš 2 ms **(neověřeno)** |
-| Z6 | replay při otevření tenanta s 10 000 nepromítnutými mutacemi a obnova logu se 64 MiB segmentem | otevření tenanta pod 2 s, obnova uzlu pod 5 s **(neověřeno)** |
+| Z6 | replay při otevření tenanta s 10 000 nepromítnutými mutacemi; obnova logu se 64 MiB segmentem; nejhorší sken utrženého konce (`max_write` smetí s platnými CRC kandidáty po bajtech) | otevření tenanta pod 2 s, obnova uzlu pod 5 s **(neověřeno)** |
 | Z7 | režie jádra na doručení bez času u poskytovatele (falešný server s nulovou odezvou) | p99 pod 20 ms (kapitola 5.1: vlastní režie pod 20 ms) |
 | Z8 | konflikt: `412` → načtení → sloučení → zopakování | měří se; očekávají se tři požadavky a režie jádra jako Z7 |
 
@@ -649,7 +709,7 @@ Měří binárka `crates/musubi-testkit/src/bin/bench.rs` (nové podpříkazy `z
 
 | # | Riziko | Zmírnění |
 | --- | --- | --- |
-| R1 | Záznam o potvrzení dávky N leží v zápisu dávky N+1 (rozhodnutí 8). Poslední potvrzená dávka bez `C` se pozná jen podle CRC záznamů a hranic dávky, takže její poškození médiem před dalším zápisem obnova odřízne jako utržený konec. Mezi souvislou zátěží a nečinností může požadavek počkat na `fdatasync` nečinného vyprázdnění | pravidla obnovy z kapitoly 3.2 s důkazem pozdějším zápisem (`w`); okno je jen `commit_idle` a jeden `fdatasync`; K2 ověří každý řádek tabulky při výpadku; Z4 měří řídký provoz. Když K2 najde nesoulad, nastoupí náhradní návrh se dvěma `fdatasync` (samostatný `.commit`, potvrzení až po něm) a schválí ho vlastník |
+| R1 | Záznam o potvrzení dávky N leží v zápisu dávky N+1 (rozhodnutí 8). Poslední potvrzená dávka bez `C` se pozná jen podle CRC záznamů a hranic dávky, takže (a) její poškození médiem před dalším zápisem a (b) ztrátu konce souboru na úrovni souborového systému v rozsahu jednoho zápisu obnova odřízne jako utržený konec. (c) Disk, který nedodržuje FLUSH a FUA, ztratí i data pokrytá `fdatasync`. Mezi souvislou zátěží a nečinností může požadavek počkat na `fdatasync` nečinného vyprázdnění | pravidla obnovy z kapitoly 3.2 s důkazem pozdějším zápisem (`w`); okno je jen `commit_idle` a jeden `fdatasync`; delší ztrátu konce zastaví mez `TailTooLong`; kontrola `OutboxAheadOfLog` zastaví start místo tichého odříznutí vždy, když aplikátor dávku stihl zapsat; (c) je podmínka nasazení (proposal 4.4). K2 ověří každý řádek tabulky při výpadku; Z4 měří řídký provoz. Ponechaný konec bez `fdatasync` po `kill -9` (nález H1 z revize plánu) není zbytkové riziko, ale opravená chyba: kapitola 3.2, bod 7. Když K2 najde nesoulad, nastoupí náhradní návrh se dvěma `fdatasync` (samostatný `.commit`, potvrzení až po něm) a schválí ho vlastník |
 | R2 | LazyFS nepoběží na hostovaném runneru (FUSE) | rozhodnuto: stačí ruční `dm-log-writes` ve VM, který spouští koordinátor při K2, K10 a po každé změně `acceptlog`, s výsledkem v `powerloss.md`; mezi běhy chybí automatická kontrola výpadku. Runner s rootem je odložený |
 | R3 | Vrstva záplat tiše poškodí data (kódované hodnoty, výjimky) | odmítání `ENCODING`/`CHARSET`, re-parse uvnitř vrstvy, property test, fixtures z iCloudu |
 | R4 | iCloud: prohozené hvězdičky, přepis těla, vzkříšení obsahu smazaného kalendáře | profil bez hvězdiček, jména z id umístění, `GET` před opakovaným vytvořením, základ vždy z těla po `PUT`; kolekce se nezakládají ani nemažou |
@@ -661,7 +721,7 @@ Měří binárka `crates/musubi-testkit/src/bin/bench.rs` (nové podpříkazy `z
 | R10 | Doručení odvozená z pravidel (fáze 5) se `synchronous=NORMAL` ztratí při výpadku, vodoznak přežije | ve fázi 3 nevznikají; fáze 5 je musí poslat přes log nebo bariérou; zapsáno do kapitoly 4.1 a do mimo rozsah |
 | R11 | Chyba `fdatasync` a opakování po ní | uzel přestane přijímat a skončí; test s vloženou chybou |
 | R12 | Import téhož tenanta drží zapisovatele tenanta, promítnutí zaostává, překryv roste | strop překryvu a `503 accept_backpressure`; Z3 během importu; `?after=` s limitem |
-| R13 | Zastavení celého svazku během importu (btrfs, storage.md 4.5.2) zhorší přijetí i doručení | Z1 během importu; doporučení provozovateli: accept log na jiném disku (konfigurovatelná cesta `accept_log_dir`); mechanismus **(neověřeno)** |
+| R13 | Zastavení celého svazku během importu (btrfs, storage.md 4.5.2) zhorší přijetí i doručení | Z1 během importu; doporučení provozovateli: accept log na jiném disku (konfigurovatelná cesta `accept_log_dir` s vlastním zámkem); mechanismus **(neověřeno)**. Oddělený disk logu nezachrání potvrzené a nedoručené mutace při obnově ze zálohy: záznamy do značky obnovy se zahodí (kapitola 3.5); ušetří jen opakované požadavky (`410` místo druhé kopie) |
 | R14 | Účty připojené před #47 nemají zápisové scope | `MissingScope` → `failed missing_scope` a `missing` na účtu; opětovný souhlas |
 | R15 | Rozsah fáze: zápis pro tři druhy u dvou rodin adaptérů a RSVP | pořadí K5/K6 souběžně po T13/T14; K8 až po T9; „tento a následující" a operace s kolekcemi mimo rozsah |
 
@@ -682,4 +742,4 @@ Měří binárka `crates/musubi-testkit/src/bin/bench.rs` (nové podpříkazy `z
 | 7 | Důkaz výpadku, když LazyFS na runneru nepoběží | stačí **ruční `dm-log-writes` ve VM** s výsledkem v `powerloss.md`; runner s rootem je odložený | kapitola 9, K2, R2, kapitola 11 |
 | 8 | Cena záznamu o potvrzení | záznam o potvrzení dávky N se zapíše **s daty dávky N+1 pod jejich `fdatasync`**, na cestě potvrzení žádný druhý `fdatasync`. Nečinné vyprázdnění samostatným `C`. Potvrzení po `fdatasync`, který dávku udělá trvalou. Záznam slouží jen obnově. Poslední potvrzená dávka bez `C` se neodřízne, když je neporušená (CRC záznamů a hranice dávky). Pravidla zastavení a odříznutí ověří K2; při nesouladu náhradní návrh se dvěma `fdatasync` (R1) | kapitoly 3.1 a 3.2, K0, K2, Z4, R1 |
 | 9 | Účty pro T9 | **akce vlastníka před K8:** druhý testovací účet Google a adresa mimo Google, kterou vlastník vlastní | K8, kapitola 11.1 (T9) |
-| 10 | Obnova ze starší zálohy, log napřed před outboxem (nová položka) | **povinná značka obnovy v K0** (`meta.restored_at_pos`). Záznamy logu do značky se zahodí, ne znovu aplikují. Okno deduplikace obnovu nepřežije. Ztracená potvrzení vrátí `410 lost_in_restore`. Testy `acceptlog_restore` a `restore_older_backup` | kapitola 3.5, K0, K9, R9 |
+| 10 | Obnova ze starší zálohy, log napřed před outboxem (nová položka) | **povinná značka obnovy v K0** (`meta.restored_at_pos`). Záznamy logu do značky se zahodí, ne znovu aplikují. Okno deduplikace obnovu nepřežije. Ztracená potvrzení vrátí `410 lost_in_restore` v intervalu (`restored_from`, `R`]; s logem i opakovaný požadavek se ztraceným klíčem. Log pozadu zastaví `restore`. Testy `acceptlog_restore` a `restore_older_backup`. Přehrání logu (`restore --replay-log`) je pozdější volba | kapitola 3.5, K0, K9, R9, R13, kapitola 11.2 |
