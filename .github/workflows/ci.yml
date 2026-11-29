@@ -152,28 +152,24 @@ jobs:
         run: cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches
       # The recurrence fuzz harness (K2) is the `fuzz-recurrence` job.
 
-  # K2 (plan 9): power loss on LazyFS (FUSE). Step one checks that the hosted
-  # runner can mount FUSE at all (docs/research/phase3/powerloss.md).
+  # K2 (plan 9): power loss on LazyFS (FUSE; the hosted runner mounts it without
+  # root, docs/research/phase3/powerloss.md). 200 rounds nightly, 30 otherwise.
   powerloss:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: sudo apt-get update && sudo apt-get install -y libfuse3-dev fuse3
       - run: ls -l /dev/fuse && id && uname -r
       - run: scripts/powerloss/build-lazyfs.sh "$RUNNER_TEMP/lazyfs"
-      - name: FUSE probe
-        run: |
-          set -eux
-          t=$RUNNER_TEMP/probe; mkdir -p $t/root $t/mnt; mkfifo $t/faults $t/done
-          printf '[faults]\nfifo_path="%s"\nfifo_path_completed="%s"\n[cache]\napply_eviction=false\n[cache.simple]\ncustom_size="64mb"\nblocks_per_page=1\n[filesystem]\nlog_all_operations=false\nlogfile="%s"\n' $t/faults $t/done $t/lazyfs.log > $t/c.toml
-          "$RUNNER_TEMP/lazyfs/src/lazyfs/build/lazyfs" $t/mnt --config-path $t/c.toml -o modules=subdir -o subdir=$t/root -f &
-          for i in $(seq 100); do mountpoint -q $t/mnt && break; sleep 0.1; done
-          mountpoint $t/mnt
-          python3 -I -c "import os;fd=os.open('$t/mnt/f',os.O_CREAT|os.O_WRONLY);os.write(fd,b'a'*5000);os.fdatasync(fd);os.write(fd,b'b'*3000);os.close(fd)"
-          stat -c %s $t/mnt/f
-          echo lazyfs::clear-cache > $t/faults; head -1 $t/done
-          test "$(stat -c %s $t/mnt/f)" = 5000
-          fusermount3 -u $t/mnt
+      - run: scripts/powerloss/run.sh "$LAZYFS" "$ROUNDS"
+        env:
+          LAZYFS: ${{ runner.temp }}/lazyfs/src/lazyfs/build/lazyfs
+          ROUNDS: >-
+            ${{ (github.event_name == 'schedule'
+            || github.event_name == 'workflow_dispatch') && '200' || '30' }}
 
   fuzz-recurrence:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

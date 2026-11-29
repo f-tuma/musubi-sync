@@ -282,6 +282,32 @@ pub enum Event {
     /// A batch of this many records is durable; recorded before its replies
     /// go out.
     Acked(usize),
+    /// What recovery found at the end of the log, before it cut anything.
+    Tail(TailState),
+}
+
+/// The end of the log as recovery finds it: the rows of the table in
+/// docs/plan/phase3.md 3.2 that keep the log. Those that stop the start are
+/// errors. The power-loss test counts them (feature `crash-points`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TailState {
+    /// No segment, or the last batch with its commit record and nothing behind.
+    Sealed,
+    /// The last batch intact, its commit record missing, nothing behind it.
+    NoCommit,
+    /// The last batch intact without its commit record, then bytes that are
+    /// no valid record: a torn `C(N)` at the start of the last write, garbage,
+    /// zeros. Cut behind the batch.
+    TornAfterBatch,
+    /// A valid standalone `C(N)` (idle flush), then a torn write: cut behind batch N.
+    CommitThenTornWrite,
+    /// A valid `C(N)` at the start of a write whose batch is incomplete or
+    /// damaged: both cut, batch N kept.
+    CommitThenPartialBatch,
+    /// No complete batch in the last segment: it is replaced by an empty one.
+    NoBatch,
+    /// A torn header on the last segment: it is replaced by an empty one.
+    TornHeader,
 }
 
 /// Which write an `fdatasync` covers.
