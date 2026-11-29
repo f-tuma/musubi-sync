@@ -222,11 +222,15 @@ pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1];
 /// `outbox.db` (docs/plan/phase3.md 4.2). `meta` keys: `schema`, `applied`,
 /// `durable`, `restored_from`, `restored_at_pos`. A key in `mutations_idem`
 /// stays taken until its mutation is settled and pruned (plan 3.3).
+/// `mutations.collection` is a create's target collection.
 const OUTBOX_V1: &str = r#"
 CREATE TABLE meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
 CREATE TABLE mutations(
   pos INTEGER PRIMARY KEY,
-  entity BLOB NOT NULL, kind TEXT NOT NULL, op TEXT NOT NULL, base_rev INTEGER,
+  entity BLOB NOT NULL, kind TEXT NOT NULL,
+  op TEXT NOT NULL CHECK (op IN ('create', 'update', 'delete')),
+  collection BLOB CHECK ((op = 'create') = (collection IS NOT NULL)),
+  base_rev INTEGER,
   patch BLOB NOT NULL,
   idem_key TEXT NOT NULL, request_hash BLOB NOT NULL, accepted_at INTEGER NOT NULL);
 CREATE UNIQUE INDEX mutations_idem ON mutations(idem_key);

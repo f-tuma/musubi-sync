@@ -7,7 +7,7 @@
 //! - Z4: sparse traffic, one client arriving every 1–20 ms; the request may
 //!   wait for the `fdatasync` of an idle flush (`commit_idle`).
 //!
-//! shortcut: no `Sent`/`Outcome` mix and no concurrent import (both K3/K9), no
+//! shortcut: no `Sent`/`Outcome` mix (their producer is K7's delivery worker) and no concurrent import (K9), no
 //! switch for the commit record in the next batch's write; the full Z1/Z4 adds them.
 //!
 //! Run: `cargo bench -p musubi-store-sqlite --features crash-points --bench acceptlog --locked`.
@@ -15,7 +15,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use musubi_model::{ControlStore, TenantId};
+use musubi_model::store::{AcceptBody, MutationOp};
+use musubi_model::{ControlStore, EntityId, EntityKind, TenantId};
 use musubi_store_sqlite::SqliteControl;
 use musubi_store_sqlite::acceptlog::{Accepted, Acceptor, AcceptorOptions, Event, SyncKind};
 
@@ -45,11 +46,24 @@ fn run(tenants: usize, per_client: usize, gap_ms: Option<(u64, u64)>) -> (Vec<Du
     }
     let o = AcceptorOptions::new(d.path().join("accept-log"), d.path().join("tenants"));
     let acc = Arc::new(Acceptor::open(control, o).expect("acceptor"));
+    // An update of about 512 bytes without placements.
+    let body = AcceptBody {
+        entity: EntityId::from_u128(1),
+        kind: EntityKind::Event,
+        op: MutationOp::Update,
+        base_rev: Some(1),
+        patch: serde_json::value::to_raw_value(&serde_json::json!({ "title": "x".repeat(480) }))
+            .expect("patch"),
+        placements: Vec::new(),
+        at: jiff::Timestamp::now(),
+    }
+    .encode()
+    .expect("body");
     let lat: Vec<Duration> = std::thread::scope(|s| {
         let hs: Vec<_> = ids
             .iter()
             .map(|&t| {
-                let acc = acc.clone();
+                let (acc, body) = (acc.clone(), body.clone());
                 s.spawn(move || {
                     let mut rng = u64::from_le_bytes(t.to_bytes()[8..].try_into().expect("8"));
                     (0..per_client)
@@ -64,7 +78,11 @@ fn run(tenants: usize, per_client: usize, gap_ms: Option<(u64, u64)>) -> (Vec<Du
                             }
                             let t0 = Instant::now();
                             match acc
-                                .accept(t, format!("k{i}"), [1; 32], vec![b'x'; 512])
+                                .accept(t, format!("k{i}"), [1; 32], || {
+                                    Ok::<_, musubi_store_sqlite::acceptlog::AcceptLogError>(
+                                        body.clone(),
+                                    )
+                                })
                                 .expect("accept")
                             {
                                 Accepted::New(ticket) => ticket.wait().expect("ack"),

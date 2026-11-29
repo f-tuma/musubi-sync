@@ -1,17 +1,26 @@
 //! A tenant's `outbox.db` (docs/plan/phase3.md 4.2): `OUTBOX_V1`, the Accept
 //! applier, the durability barrier, the idempotency lookup, pruning and the
-//! restore marker. WAL with `synchronous=NORMAL`; its one writer is the accept
-//! log's applier (K3 adds `Sent`, `Outcome` and deliveries).
+//! restore marker, and the reads and step 1 of the projection. WAL with
+//! `synchronous=NORMAL`. The accept log's applier is its one writer: it
+//! applies the records and runs projection step 1 for the tenant writer
+//! ([`OutboxWriter`]); everyone else reads.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use musubi_model::error::StoreError;
-use musubi_model::store::{Cmd, CmdKind, Pos};
+use musubi_model::id::{CollectionId, EntityId, PlacementId, TenantId};
+use musubi_model::remote::RemoteKey;
+use musubi_model::store::{
+    AcceptBody, Cmd, CmdKind, DeliveryState, DeliveryWrite, DueDelivery, Mutation, MutationOp,
+    OutcomeBody, Pos, SentBody, created_placement, reserved_key,
+};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use serde_json::value::RawValue;
 
 use crate::schema::{OUTBOX_MIGRATIONS, main_version, migrate, open_probe};
-use crate::{Result, connect, corrupt, us};
+use crate::{Result, connect, corrupt, enum_text, parse_enum, us};
 
 /// The positions an outbox records (plan 3.5 and 4.2); a missing key is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,6 +51,14 @@ pub enum IdemHit {
         pos: Pos,
     },
 }
+
+/// Projection step 1 through the outbox's one writer (plan 4.3):
+/// `(tenant, recomputed, deliveries, stale)` as [`Outbox::insert_deliveries`].
+/// [`crate::acceptlog::Acceptor::outbox_writer`] makes one; a
+/// [`crate::SqliteStorage`] gets it from
+/// [`crate::SqliteStorage::set_outbox_writer`].
+pub type OutboxWriter =
+    Arc<dyn Fn(TenantId, &[Pos], &[DeliveryWrite], &[Pos]) -> Result<(), StoreError> + Send + Sync>;
 
 /// An open `outbox.db`.
 pub struct Outbox {
@@ -78,6 +95,189 @@ fn set(c: &Connection, k: &str, v: u64) -> Result<()> {
     Ok(())
 }
 
+fn accept(
+    tx: &Connection,
+    tenant: TenantId,
+    pos: Pos,
+    idem_key: &str,
+    request_hash: &[u8; 32],
+    body: &[u8],
+) -> Result<()> {
+    let b = AcceptBody::decode(body)?;
+    let p = pos_sql(pos.0)?;
+    let (op, collection) = match b.op {
+        MutationOp::Create { collection } => ("create", Some(collection.to_bytes())),
+        MutationOp::Update => ("update", None),
+        MutationOp::Delete => ("delete", None),
+    };
+    let n = tx.execute(
+        "INSERT INTO mutations(pos, entity, kind, op, collection, base_rev, patch, idem_key,
+           request_hash, accepted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            p,
+            b.entity.to_bytes(),
+            b.kind.as_str(),
+            op,
+            collection,
+            b.base_rev.map(|r| r as i64),
+            b.patch.get().as_bytes(),
+            idem_key,
+            &request_hash[..],
+            us(b.at)
+        ],
+    );
+    match n {
+        Ok(_) => {}
+        // The accept path checked the key: a taken key here is a broken invariant, not a retry.
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
+            return Err(corrupt(format!(
+                "position {}: idempotency key {idem_key:?} already taken",
+                pos.0
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let deliveries: Vec<(PlacementId, Option<String>)> = match b.op {
+        MutationOp::Create { collection } if b.placements.is_empty() => {
+            let placement = created_placement(tenant, pos, collection);
+            vec![(placement, Some(reserved_key(placement).0))]
+        }
+        MutationOp::Create { .. } => {
+            return Err(corrupt(format!(
+                "position {}: a create lists placements",
+                pos.0
+            )));
+        }
+        MutationOp::Update | MutationOp::Delete => {
+            b.placements.iter().map(|&pl| (pl, None)).collect()
+        }
+    };
+    let mut st = tx.prepare_cached(
+        "INSERT INTO deliveries(mutation, placement, remote_key, state) VALUES (?1, ?2, ?3, 'pending')",
+    )?;
+    for (placement, key) in deliveries {
+        st.execute(params![p, placement.to_bytes(), key])?;
+    }
+    Ok(())
+}
+
+/// The state of the delivery of `mutation` to `placement`; `Corrupt` if a
+/// record names one the outbox does not have.
+fn delivery_state(
+    tx: &Connection,
+    pos: Pos,
+    mutation: Pos,
+    placement: PlacementId,
+) -> Result<DeliveryState> {
+    let s: Option<String> = tx
+        .prepare_cached("SELECT state FROM deliveries WHERE mutation = ?1 AND placement = ?2")?
+        .query_row(params![pos_sql(mutation.0)?, placement.to_bytes()], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let s = s.ok_or_else(|| {
+        corrupt(format!(
+            "position {}: no delivery of mutation {} to {placement}",
+            pos.0, mutation.0
+        ))
+    })?;
+    parse_enum(s)
+}
+
+/// A record that moves a delivery.
+#[derive(Debug, Clone, Copy)]
+enum Move {
+    Sent,
+    Outcome(DeliveryState),
+}
+
+/// The delivery state machine (docs/plan/phase3.md 4.2): the state a durable
+/// `Sent` or `Outcome` moves a delivery in state `from` to, or `None` if the
+/// record does not apply there and the delivery keeps its state.
+///
+/// - `Sent` from `pending`, `sent` (a resend after `Conflict` or a 'nothing
+///   there' from `locate`), `uncertain` (a resend the app chose) and `failed`
+///   (revived by a new login or consent, plan 5.2).
+/// - An outcome from `sent` and `uncertain`; from `pending` only `failed`
+///   (refused before anything was sent: `reauth_required`, `missing_scope`,
+///   a gone collection).
+/// - Nothing moves `synced`, `conflict` or `cancelled`: a record that reaches
+///   one was overtaken (by a cancel in step 1 or an earlier outcome).
+fn transition(from: DeliveryState, m: Move) -> Option<DeliveryState> {
+    use DeliveryState::*;
+    match (from, m) {
+        (Pending | Sent | Uncertain | Failed, Move::Sent) => Some(Sent),
+        (Sent | Uncertain, Move::Outcome(to)) => Some(to),
+        (Pending, Move::Outcome(Failed)) => Some(Failed),
+        _ => None,
+    }
+}
+
+/// Moves the delivery a `Sent` or `Outcome` names. A delivery the outbox
+/// does not have is `Corrupt`: the record cannot be of this log.
+fn move_delivery(
+    tx: &Connection,
+    pos: Pos,
+    mutation: Pos,
+    placement: PlacementId,
+    m: Move,
+    set: impl FnOnce(DeliveryState) -> Result<()>,
+) -> Result<()> {
+    let from = delivery_state(tx, pos, mutation, placement)?;
+    match transition(from, m) {
+        Some(to) => set(to),
+        None => {
+            tracing::warn!(
+                "position {}: {m:?} of mutation {} to {placement} overtaken in state {from:?}",
+                pos.0,
+                mutation.0
+            );
+            Ok(())
+        }
+    }
+}
+
+fn sent(tx: &Connection, pos: Pos, b: &SentBody) -> Result<()> {
+    move_delivery(tx, pos, b.mutation, b.placement, Move::Sent, |_| {
+        tx.prepare_cached(
+            "UPDATE deliveries SET state = 'sent', attempts = attempts + 1, sent_at = ?3
+             WHERE mutation = ?1 AND placement = ?2",
+        )?
+        .execute(params![
+            pos_sql(b.mutation.0)?,
+            b.placement.to_bytes(),
+            us(b.at)
+        ])?;
+        Ok(())
+    })
+}
+
+fn outcome(tx: &Connection, pos: Pos, b: &OutcomeBody) -> Result<()> {
+    match b.state {
+        DeliveryState::Synced
+        | DeliveryState::Conflict
+        | DeliveryState::Failed
+        | DeliveryState::Uncertain => {}
+        s => {
+            return Err(corrupt(format!("position {}: outcome state {s:?}", pos.0)));
+        }
+    }
+    let m = Move::Outcome(b.state);
+    move_delivery(tx, pos, b.mutation, b.placement, m, |to| {
+        tx.prepare_cached(
+            "UPDATE deliveries SET state = ?3, outcome = ?4 WHERE mutation = ?1 AND placement = ?2",
+        )?
+        .execute(params![
+            pos_sql(b.mutation.0)?,
+            b.placement.to_bytes(),
+            enum_text(&to)?,
+            b.outcome.as_ref().map(|o| o.get().as_bytes())
+        ])?;
+        Ok(())
+    })
+}
+
 impl Outbox {
     /// Opens (creating if missing) and migrates the outbox at `path`. A newer
     /// file is `SchemaTooNew` before any pragma or write touches it.
@@ -90,6 +290,15 @@ impl Outbox {
         let mut c = connect(path, "NORMAL", 1000)?;
         migrate(&mut c, OUTBOX_MIGRATIONS)?;
         Ok(Outbox { c })
+    }
+
+    /// Opens the outbox at `path` like [`Outbox::open`] for reading only
+    /// (`query_only`): a write through it fails.
+    pub fn open_reader(path: &Path) -> Result<Self, StoreError> {
+        let o = Outbox::open(path)?;
+        o.c.pragma_update(None, "query_only", true)
+            .map_err(crate::Error::from)?;
+        Ok(o)
     }
 
     /// The meta of the outbox at `path` without changing the file (startup
@@ -113,58 +322,215 @@ impl Outbox {
         Ok(meta_of(&self.c)?)
     }
 
-    /// Applies an accept-log record of this tenant: the mutation with its
-    /// idempotency key and `meta.applied`, in one transaction. A record at or
-    /// below `meta.applied` is already in (replay) and returns false.
-    // shortcut: entity, kind and op stay empty and patch holds the opaque body until K3 encodes the mutation (entity, kind, op, base_rev, canonical patch: `musubi_model::store::Mutation`) in the Accept body.
-    pub fn apply_accept(
+    /// Applies accept-log records of `tenant`, in position order, with
+    /// `meta.applied` in one transaction (plan 4.3 `apply_log`): an `Accept`
+    /// inserts its mutation with its idempotency key and deliveries, a `Sent`
+    /// or `Outcome` moves its delivery. Records at or below `meta.applied`
+    /// are already in (replay) and are skipped. Returns how many were applied.
+    pub fn apply(
         &mut self,
-        pos: Pos,
-        cmd: &Cmd,
-        accepted_at: Timestamp,
-    ) -> Result<bool, StoreError> {
-        let CmdKind::Accept {
-            idem_key,
-            request_hash,
-        } = &cmd.kind
-        else {
-            return Err(StoreError::Corrupt(format!(
-                "position {}: only Accept records are applied before K3",
-                pos.0
-            )));
-        };
+        tenant: TenantId,
+        records: &[(Pos, &Cmd)],
+    ) -> Result<usize, StoreError> {
         let tx = self
             .c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(crate::Error::from)?;
-        if pos.0 <= meta_of(&tx)?.applied {
-            return Ok(false);
-        }
-        let n = tx.execute(
-            "INSERT INTO mutations(pos, entity, kind, op, patch, idem_key, request_hash, accepted_at)
-             VALUES (?1, x'', '', '', ?2, ?3, ?4, ?5)",
-            params![
-                pos_sql(pos.0)?,
-                cmd.body,
-                idem_key,
-                &request_hash[..],
-                us(accepted_at)
-            ],
-        );
-        match n {
-            Ok(_) => {}
-            // The accept path checked the key: a taken key here is a broken invariant, not a retry.
-            Err(e) if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
-                return Err(StoreError::Corrupt(format!(
-                    "position {}: idempotency key {idem_key:?} already taken",
-                    pos.0
-                )));
+        let mut applied = meta_of(&tx)?.applied;
+        let mut n = 0;
+        for &(pos, cmd) in records {
+            if pos.0 <= applied {
+                continue;
             }
-            Err(e) => return Err(crate::Error::from(e).into()),
+            match &cmd.kind {
+                CmdKind::Accept {
+                    idem_key,
+                    request_hash,
+                } => accept(&tx, tenant, pos, idem_key, request_hash, &cmd.body)?,
+                CmdKind::Sent => sent(&tx, pos, &SentBody::decode(&cmd.body)?)?,
+                CmdKind::Outcome => outcome(&tx, pos, &OutcomeBody::decode(&cmd.body)?)?,
+            }
+            applied = pos.0;
+            n += 1;
         }
-        set(&tx, "applied", pos.0)?;
+        if n > 0 {
+            set(&tx, "applied", applied)?;
+        }
+        // The records are in `outbox.db` but not committed.
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("outbox-apply", true);
         tx.commit().map_err(crate::Error::from)?;
-        Ok(true)
+        Ok(n)
+    }
+
+    /// Mutations above `after`, at most `limit` ([`TenantStore::unprojected`]).
+    ///
+    /// [`TenantStore::unprojected`]: musubi_model::store::TenantStore::unprojected
+    pub fn unprojected(&self, after: Pos, limit: u32) -> Result<Vec<Mutation>, StoreError> {
+        Ok(self.mutations(
+            "WHERE pos > ?1 ORDER BY pos LIMIT ?2",
+            params![pos_sql(after.0)?, limit],
+        )?)
+    }
+
+    /// Mutations of `entity` with a delivery still due ([`TenantStore::outstanding`]).
+    ///
+    /// [`TenantStore::outstanding`]: musubi_model::store::TenantStore::outstanding
+    pub fn outstanding(&self, entity: EntityId) -> Result<Vec<Mutation>, StoreError> {
+        Ok(self.mutations(
+            "WHERE entity = ?1 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = pos
+               AND d.state IN ('pending', 'sent', 'uncertain'))
+             ORDER BY pos",
+            params![entity.to_bytes()],
+        )?)
+    }
+
+    fn mutations(&self, filter: &str, p: impl rusqlite::Params) -> Result<Vec<Mutation>> {
+        let mut st = self.c.prepare_cached(&format!(
+            "SELECT pos, entity, kind, op, collection, base_rev, patch, accepted_at
+             FROM mutations {filter}"
+        ))?;
+        let rows = st
+            .query_map(p, |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, [u8; 16]>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<[u8; 16]>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Vec<u8>>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(pos, entity, kind, op, collection, base_rev, patch, at)| {
+                let patch = String::from_utf8(patch).map_err(corrupt)?;
+                let op = match (op.as_str(), collection) {
+                    ("create", Some(c)) => MutationOp::Create {
+                        collection: CollectionId::from_bytes(c),
+                    },
+                    ("update", None) => MutationOp::Update,
+                    ("delete", None) => MutationOp::Delete,
+                    (op, c) => return Err(corrupt(format!("mutation {pos}: op {op} with {c:?}"))),
+                };
+                Ok(Mutation {
+                    pos: Pos(pos as u64),
+                    entity: EntityId::from_bytes(entity),
+                    kind: parse_enum(kind)?,
+                    op,
+                    base_rev: base_rev.map(|r| r as u64),
+                    patch: RawValue::from_string(patch).map_err(corrupt)?,
+                    accepted_at: crate::ts(at)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Due deliveries of mutations at or below `projected`, at most `limit`
+    /// ([`TenantStore::due_deliveries`]).
+    ///
+    /// [`TenantStore::due_deliveries`]: musubi_model::store::TenantStore::due_deliveries
+    pub fn due_deliveries(
+        &self,
+        projected: Pos,
+        limit: u32,
+    ) -> Result<Vec<DueDelivery>, StoreError> {
+        let r = (|| -> Result<Vec<DueDelivery>> {
+            let mut st = self.c.prepare_cached(
+                "SELECT id, mutation, placement, remote_key, state, attempts, sent_at FROM deliveries
+                 WHERE state IN ('pending', 'sent', 'uncertain') AND mutation <= ?1
+                 ORDER BY mutation, id LIMIT ?2",
+            )?;
+            let rows = st
+                .query_map(params![pos_sql(projected.0)?, limit], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, [u8; 16]>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, u32>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter()
+                .map(|(id, mutation, placement, key, state, attempts, sent_at)| {
+                    Ok(DueDelivery {
+                        id: id as u64,
+                        mutation: Pos(mutation as u64),
+                        placement: PlacementId::from_bytes(placement),
+                        remote_key: key.map(RemoteKey),
+                        state: parse_enum(state)?,
+                        attempts,
+                        sent_at: crate::opt_ts(sent_at)?,
+                    })
+                })
+                .collect()
+        })();
+        Ok(r?)
+    }
+
+    /// Projection step 1 ([`TenantStore::insert_deliveries`]), run by the
+    /// outbox's writer. A delivery of a mutation the outbox does not have
+    /// (pruned) is not inserted.
+    ///
+    /// [`TenantStore::insert_deliveries`]: musubi_model::store::TenantStore::insert_deliveries
+    pub fn insert_deliveries(
+        &mut self,
+        recomputed: &[Pos],
+        d: &[DeliveryWrite],
+        stale: &[Pos],
+    ) -> Result<(), StoreError> {
+        let r = (|| -> Result<()> {
+            let tx = self
+                .c
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO deliveries(mutation, placement, remote_key, state)
+                     SELECT ?1, ?2, ?3, 'pending' WHERE EXISTS (SELECT 1 FROM mutations WHERE pos = ?1)",
+                )?;
+                for w in d {
+                    ins.execute(params![
+                        pos_sql(w.mutation.0)?,
+                        w.placement.to_bytes(),
+                        w.remote_key.as_ref().map(|k| &k.0)
+                    ])?;
+                }
+                let mut conflict = tx.prepare_cached(
+                    "UPDATE deliveries SET state = 'conflict' WHERE mutation = ?1 AND state = 'pending'",
+                )?;
+                for &m in stale {
+                    conflict.execute([pos_sql(m.0)?])?;
+                }
+                let mut pending = tx.prepare_cached(
+                    "SELECT placement FROM deliveries WHERE mutation = ?1 AND state = 'pending'",
+                )?;
+                let mut cancel = tx.prepare_cached(
+                    "UPDATE deliveries SET state = 'cancelled' WHERE mutation = ?1 AND placement = ?2",
+                )?;
+                for &m in recomputed {
+                    let placements = pending
+                        .query_map([pos_sql(m.0)?], |r| r.get::<_, [u8; 16]>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for pl in placements {
+                        let pl = PlacementId::from_bytes(pl);
+                        if !d.iter().any(|w| w.mutation == m && w.placement == pl) {
+                            cancel.execute(params![pos_sql(m.0)?, pl.to_bytes()])?;
+                        }
+                    }
+                }
+            }
+            // Step 1 is written but not committed.
+            #[cfg(feature = "crash-points")]
+            crate::crash::point("insert-deliveries", true);
+            tx.commit()?;
+            Ok(())
+        })();
+        Ok(r?)
     }
 
     /// The durability barrier (plan 3.3): one transaction with
@@ -227,12 +593,12 @@ impl Outbox {
 
     /// Prunes settled mutations accepted before `before` with their deliveries
     /// (their keys become free, plan 3.3), and `lost_in_restore` rows written
-    /// before it. A mutation is settled once it has deliveries and all are
-    /// `synced` or `cancelled`. Returns the mutations pruned.
-    // shortcut: `failed` counts as unsettled (key stays taken) until K3 tells a retryable failure from a final one.
+    /// before it. A mutation is settled once every delivery it has is `synced`
+    /// or `cancelled`; one with none (an update of an entity without
+    /// placements) is settled from the start. Returns the mutations pruned.
+    // shortcut: `failed` counts as unsettled (key stays taken): a new login or consent revives a `reauth_required` or `missing_scope` delivery (plan 5.2); K7 tells those from final failures.
     pub fn prune(&mut self, before: Timestamp) -> Result<usize, StoreError> {
         const SETTLED: &str = "accepted_at < ?1
-            AND EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = mutations.pos)
             AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = mutations.pos
                             AND d.state NOT IN ('synced', 'cancelled'))";
         let at = us(before);

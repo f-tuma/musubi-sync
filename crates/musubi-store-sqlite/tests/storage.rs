@@ -204,7 +204,11 @@ fn hot_backup_restores_the_snapshot() {
         started <= info.head && info.head < ended,
         "{started:?} {info:?} {ended:?} after {pages} pages"
     );
-    assert_eq!(info.files, [out.path().join("main.db")]);
+    // main.db first: the outbox copy is never behind its projection watermark.
+    assert_eq!(
+        info.files,
+        [out.path().join("main.db"), out.path().join("outbox.db")]
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

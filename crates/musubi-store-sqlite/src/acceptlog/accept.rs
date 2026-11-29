@@ -12,15 +12,19 @@ use std::thread::JoinHandle;
 
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::TenantId;
+use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind, Pos};
 
 use super::recover::{self, Found};
 use super::{AcceptLog, AcceptLogError, Fed, Options, Record, Recovery, Ticket};
 use crate::SqliteControl;
-use crate::outbox::{IdemHit, Outbox, OutboxMeta};
+use crate::outbox::{IdemHit, Outbox, OutboxMeta, OutboxWriter};
 
 /// The time source of the deduplication window (fixed in tests).
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
+
+/// See [`AcceptorOptions::on_applied`].
+pub type OnApplied = Arc<dyn Fn(TenantId, Pos) + Send + Sync>;
 
 /// How long a settled mutation keeps its idempotency key (plan 3.3, decided 29. 11. 2026).
 pub const DEDUP_WINDOW: SignedDuration = SignedDuration::from_hours(24);
@@ -31,10 +35,20 @@ pub struct AcceptorOptions {
     pub log: Options,
     /// `<data>/tenants`: tenant `t` keeps its outbox at `<tenants>/<t>/outbox.db`.
     pub tenants: PathBuf,
-    /// Time of `accepted_at` and of pruning.
+    /// Time of pruning (the deduplication window).
     pub clock: Clock,
     /// Settled mutations older than this are pruned.
     pub dedup_window: SignedDuration,
+    /// Called by the applier after each outbox commit with the tenant and
+    /// the last position it applied: the tenant writer's cue to project
+    /// (docs/plan/phase3.md 4.1). Not called for the replay at start-up, which
+    /// the tenant writer finds by itself when it opens the tenant.
+    ///
+    /// It runs on the applier's thread, which every tenant shares and which
+    /// runs projection step 1 ([`Acceptor::outbox_writer`]): it must not
+    /// block, and must never wait for a projection (that waits for the
+    /// applier). Hand the cue to another thread.
+    pub on_applied: Option<OnApplied>,
     /// Pauses the applier once (`acceptlog_idem_handoff`).
     #[cfg(feature = "crash-points")]
     pub hold: Option<Hold>,
@@ -52,6 +66,7 @@ impl AcceptorOptions {
             tenants: tenants.into(),
             clock: Arc::new(Timestamp::now),
             dedup_window: DEDUP_WINDOW,
+            on_applied: None,
             #[cfg(feature = "crash-points")]
             hold: None,
             #[cfg(feature = "crash-points")]
@@ -86,8 +101,9 @@ pub struct Hold {
 pub enum Accepted {
     /// A new command; acknowledged once the ticket's `wait` returns Ok.
     New(Ticket),
-    /// The key holds the durable mutation at this position, for the same
-    /// request: the original answer, nothing new in the log.
+    /// The key holds the mutation at this position, for the same request:
+    /// the original answer, nothing new in the log. It is acknowledged once
+    /// [`AcceptLog::wait_acked`] of the position returns Ok.
     Duplicate(Pos),
 }
 
@@ -112,6 +128,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Feeds the applier; `Err` once it is stopped.
+fn send(feed: &Mutex<Option<Sender<Fed>>>, f: Fed) -> Result<(), ()> {
+    lock(feed).as_ref().ok_or(())?.send(f).map_err(|_| ())
+}
+
 fn outbox_path(tenants: &Path, t: TenantId) -> PathBuf {
     tenants.join(t.to_string()).join("outbox.db")
 }
@@ -122,7 +143,8 @@ pub struct Acceptor {
     control: Arc<SqliteControl>,
     pending: Pending,
     tenants: PathBuf,
-    prune: Option<Sender<Fed>>,
+    /// The applier's feed for prune requests and step 1; `None` once stopped.
+    feed: Arc<Mutex<Option<Sender<Fed>>>>,
     applier: Option<JoinHandle<Result<(), AcceptLogError>>>,
 }
 
@@ -195,17 +217,15 @@ impl Acceptor {
             restored_at_pos: r,
             clock: o.clock,
             window: o.dedup_window,
+            on_applied: o.on_applied,
             #[cfg(feature = "crash-points")]
             hold: o.hold,
             #[cfg(feature = "crash-points")]
             fail_barrier: o.fail_barrier,
         };
-        let clock = a.clock.clone();
         for (t, recs) in replay {
-            let ob = a.outbox(t)?;
-            for rec in recs {
-                ob.apply_accept(rec.pos, &rec.cmd, clock())?;
-            }
+            let recs: Vec<(Pos, &Cmd)> = recs.iter().map(|r| (r.pos, &r.cmd)).collect();
+            a.outbox(t)?.apply(t, &recs)?;
         }
         a.maintain()?;
         let applier = std::thread::Builder::new()
@@ -216,7 +236,7 @@ impl Acceptor {
             control,
             pending,
             tenants: o.tenants,
-            prune: Some(tx),
+            feed: Arc::new(Mutex::new(Some(tx))),
             applier: Some(applier),
         })
     }
@@ -224,20 +244,23 @@ impl Acceptor {
     /// Accepts a mutation of `tenant` under `idem_key` (plan 3.3): a key
     /// pending in the applier's queue, then one in the tenant's outbox, then
     /// one lost in a restore answer instead of a new record. Same key and
-    /// hash is [`Accepted::Duplicate`] once that mutation is durable; another
+    /// hash is [`Accepted::Duplicate`] at once, without waiting: the caller
+    /// waits for that mutation with [`AcceptLog::wait_acked`]; another
     /// hash is `IdemKeyReused`; a lost key is `LostInRestore`. A tenant
     /// that does not exist or is deleted is `UnknownTenant` (position 0) and
-    /// nothing reaches the log.
-    pub fn accept(
+    /// nothing reaches the log. `body` gives the record's body only for a new
+    /// key, under the tenant's lock, so a retry is answered before anything
+    /// checks it again; its error is returned and nothing is submitted.
+    pub fn accept<E: From<AcceptLogError>>(
         &self,
         tenant: TenantId,
         idem_key: String,
         request_hash: [u8; 32],
-        body: Vec<u8>,
-    ) -> Result<Accepted, AcceptLogError> {
+        body: impl FnOnce() -> Result<Vec<u8>, E>,
+    ) -> Result<Accepted, E> {
         let log = self.log()?;
-        if !self.control.is_live(tenant)? {
-            return Err(AcceptLogError::UnknownTenant { tenant, pos: 0 });
+        if !self.control.is_live(tenant).map_err(AcceptLogError::from)? {
+            return Err(AcceptLogError::UnknownTenant { tenant, pos: 0 }.into());
         }
         // The tenant's lock is held across the check and the submit: the
         // applier drops a key only after its outbox commit and under this
@@ -252,14 +275,13 @@ impl Acceptor {
             Some(IdemHit::Mutation {
                 pos,
                 request_hash: h,
-            }) if h == request_hash => {
-                drop(p);
-                log.wait_acked(pos)?;
-                Ok(Accepted::Duplicate(pos))
+            }) if h == request_hash => Ok(Accepted::Duplicate(pos)),
+            Some(IdemHit::Mutation { pos, .. }) => {
+                Err(AcceptLogError::IdemKeyReused { pos }.into())
             }
-            Some(IdemHit::Mutation { pos, .. }) => Err(AcceptLogError::IdemKeyReused { pos }),
-            Some(IdemHit::Lost { pos }) => Err(AcceptLogError::LostInRestore { pos }),
+            Some(IdemHit::Lost { pos }) => Err(AcceptLogError::LostInRestore { pos }.into()),
             None => {
+                let body = body()?;
                 let t = log.submit(Cmd {
                     tenant,
                     kind: CmdKind::Accept {
@@ -288,7 +310,7 @@ impl Acceptor {
                 if !path.exists() {
                     return Ok(None);
                 }
-                slot.reader.insert(Outbox::open(&path)?)
+                slot.reader.insert(Outbox::open_reader(&path)?)
             }
         };
         Ok(reader.idem_lookup(key)?)
@@ -306,14 +328,31 @@ impl Acceptor {
     pub fn prune(&self) -> Result<usize, AcceptLogError> {
         let (tx, rx) = mpsc::sync_channel(1);
         let stopped = || AcceptLogError::Failed("the applier stopped".into());
-        self.prune
-            .as_ref()
-            .ok_or_else(stopped)?
-            .send(Fed::Prune(tx))
-            .map_err(|_| stopped())?;
+        send(&self.feed, Fed::Prune(tx)).map_err(|_| stopped())?;
         rx.recv()
             .map_err(|_| stopped())?
             .map_err(AcceptLogError::Failed)
+    }
+
+    /// Projection step 1 through the applier, the outboxes' one writer (plan
+    /// 4.3), for [`crate::SqliteStorage::set_outbox_writer`]. It queues behind
+    /// the records already fed and waits for its commit; once the acceptor is
+    /// closed it fails.
+    pub fn outbox_writer(&self) -> OutboxWriter {
+        let feed = self.feed.clone();
+        Arc::new(move |tenant, recomputed, deliveries, stale| {
+            let stopped = || StoreError::Backend("the accept applier stopped".into());
+            let (reply, rx) = mpsc::sync_channel(1);
+            let f = Fed::Deliveries {
+                tenant,
+                recomputed: recomputed.to_vec(),
+                deliveries: deliveries.to_vec(),
+                stale: stale.to_vec(),
+                reply,
+            };
+            send(&feed, f).map_err(|_| stopped())?;
+            rx.recv().map_err(|_| stopped())?
+        })
     }
 
     /// Closes the log, lets the applier apply everything it was fed and stops it.
@@ -323,7 +362,7 @@ impl Acceptor {
 
     fn stop(&mut self) -> Result<(), AcceptLogError> {
         let log = self.log.take().map_or(Ok(()), AcceptLog::close);
-        self.prune = None;
+        lock(&self.feed).take();
         let applier = match self.applier.take() {
             Some(h) => h
                 .join()
@@ -469,7 +508,7 @@ struct Seg {
     tenants: HashSet<TenantId>,
 }
 
-/// The one writer of the outboxes in K0 (plan 4.3: `apply_log`,
+/// The one writer of the outboxes (plan 4.3: `apply_log`, `insert_deliveries`,
 /// `durability_barrier`, pruning).
 struct Applier {
     control: Arc<SqliteControl>,
@@ -488,6 +527,7 @@ struct Applier {
     restored_at_pos: u64,
     clock: Clock,
     window: SignedDuration,
+    on_applied: Option<OnApplied>,
     #[cfg(feature = "crash-points")]
     hold: Option<Hold>,
     #[cfg(feature = "crash-points")]
@@ -512,6 +552,23 @@ impl Applier {
                     let _ = reply.send(self.prune().map_err(|e| e.to_string()));
                     Ok(())
                 }
+                Fed::Deliveries {
+                    tenant,
+                    recomputed,
+                    deliveries,
+                    stale,
+                    reply,
+                } => {
+                    // A failure goes to the tenant writer, which retries; the log goes on.
+                    let r = self.outbox(tenant).map_err(|e| match e {
+                        AcceptLogError::Store(e) => e,
+                        e => StoreError::Backend(e.to_string().into()),
+                    });
+                    let r = r.and_then(|o| o.insert_deliveries(&recomputed, &deliveries, &stale));
+                    // The tenant writer may have given up waiting.
+                    let _ = reply.send(r);
+                    Ok(())
+                }
             };
             if let Err(e) = r {
                 // Returning drops `rx`: the writer's next feed fails and the log stops.
@@ -529,38 +586,55 @@ impl Applier {
         })
     }
 
-    // shortcut: one outbox transaction per record; Z1 at 16 tenants puts p99 at ~9 ms against ~3 ms without it; K3 groups a batch per tenant.
+    /// Applies a durable batch: one outbox transaction per tenant, its
+    /// records in position order.
     fn apply(&mut self, records: Vec<Record>) -> Result<(), AcceptLogError> {
+        let Some(last) = records.last().map(|r| r.pos.0) else {
+            return Ok(());
+        };
+        let mut groups: Vec<(TenantId, Vec<Record>)> = Vec::new();
         for rec in records {
             let t = rec.cmd.tenant;
+            match groups.iter_mut().find(|g| g.0 == t) {
+                Some(g) => g.1.push(rec),
+                None => groups.push((t, vec![rec])),
+            }
+        }
+        for (t, recs) in groups {
             if let Some(s) = self.segs.back_mut() {
                 s.tenants.insert(t);
             }
-            self.hold(HoldAt::BeforeCommit, rec.pos);
-            let at = (self.clock)();
+            let first = recs[0].pos;
+            self.hold(HoldAt::BeforeCommit, first);
             // A tenant deleted after its accept was submitted: its records are skipped (plan 3.4).
             // shortcut: a delete racing this check fails the open and stops the log (fail closed); K9 takes the tenant's accept lock in the delete path, ordering the delete after in-flight applies.
             let gone = !self.outboxes.contains_key(&t)
                 && !self.tenants.join(t.to_string()).exists()
                 && self.control.tombstones()?.contains(&t);
             if !gone {
-                self.outbox(t)?.apply_accept(rec.pos, &rec.cmd, at)?;
+                let cmds: Vec<(Pos, &Cmd)> = recs.iter().map(|r| (r.pos, &r.cmd)).collect();
+                self.outbox(t)?.apply(t, &cmds)?;
             }
             #[cfg(feature = "crash-points")]
             crate::crash::point("acceptlog-apply-committed", true);
-            self.hold(HoldAt::AfterCommit, rec.pos);
-            self.fed = rec.pos.0;
-            if let CmdKind::Accept { idem_key, .. } = rec.cmd.kind {
-                let slot = slot(&self.pending, t);
-                let mut p = lock(&slot);
-                if p.pending
-                    .get(&idem_key)
-                    .is_some_and(|&(pos, _)| pos == rec.pos)
+            self.hold(HoldAt::AfterCommit, first);
+            let slot = slot(&self.pending, t);
+            let mut p = lock(&slot);
+            for rec in &recs {
+                if let CmdKind::Accept { idem_key, .. } = &rec.cmd.kind
+                    && p.pending
+                        .get(idem_key)
+                        .is_some_and(|&(pos, _)| pos == rec.pos)
                 {
-                    p.pending.remove(&idem_key);
+                    p.pending.remove(idem_key);
                 }
             }
+            drop(p);
+            if !gone && let Some(f) = &self.on_applied {
+                f(t, recs[recs.len() - 1].pos);
+            }
         }
+        self.fed = last;
         Ok(())
     }
 

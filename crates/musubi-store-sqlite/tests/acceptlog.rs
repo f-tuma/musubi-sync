@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use musubi_model::store::Pos;
-use musubi_model::{ControlStore, TenantId};
+use musubi_model::store::{AcceptBody, MutationOp, Pos};
+use musubi_model::{ControlStore, EntityId, EntityKind, PlacementId, TenantId};
 use musubi_store_sqlite::SqliteControl;
 use musubi_store_sqlite::acceptlog::{
     AcceptLogError, Accepted, Acceptor, AcceptorOptions, RESTORE_GAP, Restore, restore_log,
@@ -104,12 +104,12 @@ impl Node {
         *n += d;
     }
 
-    /// Settles mutation `pos` of `t`: one delivery, `synced` (K3 writes these).
+    /// Settles mutation `pos` of `t`: its one delivery `synced`.
     fn settle(&self, t: TenantId, pos: Pos) {
         rusqlite::Connection::open(self.outbox(t))
             .unwrap()
             .execute(
-                "INSERT INTO deliveries(mutation, placement, state) VALUES (?1, x'00', 'synced')",
+                "UPDATE deliveries SET state = 'synced' WHERE mutation = ?1",
                 [pos.0 as i64],
             )
             .unwrap();
@@ -123,16 +123,31 @@ impl Node {
     }
 }
 
+/// The body of an update delivered to one placement, at the node's start time.
+fn body(key: &str) -> Vec<u8> {
+    AcceptBody {
+        entity: EntityId::from_u128(1),
+        kind: EntityKind::Event,
+        op: MutationOp::Update,
+        base_rev: Some(1),
+        patch: serde_json::value::to_raw_value(&serde_json::json!({ "title": key })).unwrap(),
+        placements: vec![PlacementId::from_u128(1)],
+        at: "2026-11-29T12:00:00Z".parse().unwrap(),
+    }
+    .encode()
+    .unwrap()
+}
+
 /// A new mutation (`true`) or the original answer to a repeated one.
 fn put(a: &Acceptor, t: TenantId, key: &str, hash: u8) -> Result<(Pos, bool), AcceptLogError> {
-    match a.accept(
-        t,
-        key.into(),
-        [hash; 32],
-        format!("body {key}").into_bytes(),
-    )? {
+    match a.accept(t, key.into(), [hash; 32], || {
+        Ok::<_, AcceptLogError>(body(key))
+    })? {
         Accepted::New(ticket) => Ok((ticket.wait()?, true)),
-        Accepted::Duplicate(pos) => Ok((pos, false)),
+        Accepted::Duplicate(pos) => {
+            a.log()?.wait_acked(pos)?;
+            Ok((pos, false))
+        }
     }
 }
 
@@ -699,6 +714,10 @@ mod killed {
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
 
+    use musubi_model::store::{DeliveryWrite, ProjectionWrite};
+    use musubi_model::{Storage, TenantStore};
+    use musubi_store_sqlite::{SqliteStorage, SqliteTenant};
+
     use super::*;
 
     /// Accepts per child thread; a child that gets this far was not killed.
@@ -788,10 +807,11 @@ mod killed {
         let mut acked: Vec<(TenantId, String, u64)> = vec![];
         let mut points: HashMap<&str, u64> = HashMap::new();
         for round in 0..40u64 {
-            let at = match round % 4 {
+            let at = match round % 5 {
                 0 => Some(("acceptlog-apply-committed", 1 + rand(20))),
                 1 => Some(("acceptlog-before-unlink", 1 + rand(6))),
                 2 => Some(("acceptlog-after-unlink", 1 + rand(6))),
+                3 => Some(("outbox-apply", 1 + rand(20))),
                 _ => None,
             };
             let want = 1 + rand(40);
@@ -856,5 +876,118 @@ mod killed {
             check(d.path(), round, &acked);
         }
         println!("{} acknowledged, points {points:?}", acked.len());
+    }
+
+    /// Projects everything the outbox has above the watermark, as the tenant
+    /// writer does: step 1 through the applier, then step 2.
+    fn project_all(tn: &mut SqliteTenant) {
+        let from = tn.projection().unwrap().projected;
+        let ms = tn.unprojected(from, 1000).unwrap();
+        let Some(last) = ms.last().map(|m| m.pos) else {
+            return;
+        };
+        let pos: Vec<Pos> = ms.iter().map(|m| m.pos).collect();
+        let d: Vec<DeliveryWrite> = pos
+            .iter()
+            .map(|&mutation| DeliveryWrite {
+                mutation,
+                placement: PlacementId::from_u128(1),
+                remote_key: None,
+            })
+            .collect();
+        tn.insert_deliveries(&pos, &d, &[]).unwrap();
+        tn.project(&ProjectionWrite {
+            through: Some(last),
+            entities: Vec::new(),
+            conflicts: Vec::new(),
+        })
+        .unwrap();
+    }
+
+    /// The node with the tenant store, step 1 through its applier.
+    fn store(n: &Node, a: &Acceptor) -> (SqliteStorage, SqliteTenant) {
+        let s = SqliteStorage::new(&n.dir, 1).unwrap();
+        s.set_outbox_writer(a.outbox_writer());
+        let tn = s.open(A).unwrap();
+        (s, tn)
+    }
+
+    #[test]
+    fn projection_crash_child() {
+        let Ok(dir) = std::env::var("MUSUBI_PC_DIR") else {
+            return;
+        };
+        let round = std::env::var("MUSUBI_PC_ROUND").unwrap();
+        let n = Node::new(Path::new(&dir), &[]);
+        let a = n.open().unwrap();
+        let (_s, mut tn) = store(&n, &a);
+        for seq in 0..PER_THREAD {
+            put(&a, A, &format!("{round}-{seq}"), 1).unwrap();
+            applied(&a);
+            project_all(&mut tn);
+        }
+    }
+
+    /// `kill -9` in projection step 1 (on the applier), in step 2 before and
+    /// after its commit: a started copy replays to the applied position, with
+    /// one delivery per mutation and every due one under the watermark.
+    #[test]
+    fn projection_crash() {
+        let d = TempDir::new().unwrap();
+        let n = Node::new(d.path(), &[A]);
+        SqliteStorage::new(d.path(), 1)
+            .unwrap()
+            .create_tenant(A)
+            .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let points = ["insert-deliveries", "project", "project-committed"];
+        for round in 0..9u64 {
+            let name = points[round as usize % 3];
+            let k = 1 + round / 3 * 3;
+            let mut child = Command::new(&exe)
+                .args([
+                    "killed::projection_crash_child",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("MUSUBI_PC_DIR", d.path())
+                .env("MUSUBI_PC_ROUND", round.to_string())
+                .env("MUSUBI_CRASH_AT", format!("{name}:{k}"))
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let parked = BufReader::new(child.stderr.take().unwrap())
+                .lines()
+                .map(Result::unwrap)
+                .any(|l| l == format!("musubi-crashpoint: {name}"));
+            assert!(parked, "round {round}: the child never reached {name}:{k}");
+            child.kill().unwrap(); // SIGKILL
+            child.wait().unwrap();
+
+            let a = n.open().unwrap();
+            let (_s, mut tn) = store(&n, &a);
+            project_all(&mut tn);
+            let st = tn.projection().unwrap();
+            assert_eq!(st.projected, st.applied, "round {round}: {name}");
+            let c = rusqlite::Connection::open(n.outbox(A)).unwrap();
+            let unmatched: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM mutations m WHERE (SELECT count(*) FROM deliveries d
+                       WHERE d.mutation = m.pos) <> 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(unmatched, 0, "round {round}: {name}: one delivery each");
+            assert!(
+                tn.due_deliveries(10_000)
+                    .unwrap()
+                    .iter()
+                    .all(|d| d.mutation <= st.projected)
+            );
+            a.close().unwrap();
+        }
     }
 }

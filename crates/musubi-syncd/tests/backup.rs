@@ -131,13 +131,14 @@ async fn backup_during_sync_restores_its_state_and_catches_up_without_duplicates
         "the sync was not in flight for the whole backup"
     );
 
-    // main.db is the only tenant file in phase 1; `Storage::backup` copies it
-    // before outbox.db (phase 3) so a restored outbox never runs ahead of it.
-    let files: Vec<_> = std::fs::read_dir(backup.join("tenants").join(&w.tenant))
+    // `Storage::backup` copies main.db before outbox.db, so a restored outbox
+    // never runs behind main.db's projection watermark.
+    let mut files: Vec<_> = std::fs::read_dir(backup.join("tenants").join(&w.tenant))
         .expect("tenant backup")
         .map(|e| e.expect("entry").file_name().into_string().expect("utf8"))
         .collect();
-    assert_eq!(files, ["main.db"]);
+    files.sort();
+    assert_eq!(files, ["main.db", "outbox.db"]);
 
     w.kill();
     std::fs::remove_dir_all(w.data()).expect("lose the data");

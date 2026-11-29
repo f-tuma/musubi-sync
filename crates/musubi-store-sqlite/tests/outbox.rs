@@ -1,0 +1,421 @@
+//! The outbox's deliveries through the applier's commands and projection
+//! step 1 (docs/plan/phase3.md 4.1-4.3, K3), on a hand-made outbox: in phase 3
+//! a recomputation never drops a placement by itself. The test holds the
+//! outbox's one writer, as the applier does, and step 1 goes through it.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use common::{TENANT, TempDir, collection, event, page, storage, t};
+use musubi_model::placement::Delivery;
+use musubi_model::store::{
+    AcceptBody, Cmd, CmdKind, DeliveryState, DeliveryWrite, EntityProjection, Include, MutationOp,
+    Occurrences, OutcomeBody, Pos, ProjectionWrite, ProvisionalItem, SentBody,
+};
+use musubi_model::{EntityId, EntityKind, ItemId, PlacementId, ReadId, RemoteKey, TenantStore};
+use musubi_store_sqlite::outbox::Outbox;
+use musubi_store_sqlite::{SqliteStorage, SqliteTenant};
+
+const P1: PlacementId = PlacementId::from_u128(1);
+const P2: PlacementId = PlacementId::from_u128(2);
+
+/// An update of entity 1 delivered to `placements`.
+fn accept(key: &str, placements: Vec<PlacementId>) -> Cmd {
+    let body = AcceptBody {
+        entity: EntityId::from_u128(1),
+        kind: EntityKind::Event,
+        op: MutationOp::Update,
+        base_rev: Some(1),
+        patch: serde_json::value::to_raw_value(&serde_json::json!({ "title": key })).unwrap(),
+        placements,
+        at: t(0),
+    };
+    Cmd {
+        tenant: TENANT,
+        kind: CmdKind::Accept {
+            idem_key: key.into(),
+            request_hash: [0; 32],
+        },
+        body: body.encode().unwrap(),
+    }
+}
+
+fn sent(mutation: Pos, placement: PlacementId) -> Cmd {
+    let body = SentBody {
+        mutation,
+        placement,
+        at: t(1),
+    };
+    Cmd {
+        tenant: TENANT,
+        kind: CmdKind::Sent,
+        body: body.encode().unwrap(),
+    }
+}
+
+fn outcome(mutation: Pos, placement: PlacementId, state: DeliveryState) -> Cmd {
+    let body = OutcomeBody {
+        mutation,
+        placement,
+        state,
+        outcome: None,
+    };
+    Cmd {
+        tenant: TENANT,
+        kind: CmdKind::Outcome,
+        body: body.encode().unwrap(),
+    }
+}
+
+/// The outbox's one writer, as the applier holds it.
+#[derive(Clone)]
+struct Applier(Arc<Mutex<Outbox>>, PathBuf);
+
+impl Applier {
+    fn apply(&self, records: &[(Pos, &Cmd)]) -> Result<usize, musubi_model::StoreError> {
+        self.0.lock().unwrap().apply(TENANT, records)
+    }
+
+    /// The state of the delivery of `m` to `p`, whatever it is.
+    fn state(&self, m: Pos, p: PlacementId) -> DeliveryState {
+        let s: String = rusqlite::Connection::open(&self.1)
+            .unwrap()
+            .query_row(
+                "SELECT state FROM deliveries WHERE mutation = ?1 AND placement = ?2",
+                rusqlite::params![m.0 as i64, p.to_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_value(serde_json::Value::String(s)).unwrap()
+    }
+}
+
+/// The storage with step 1 going through the test's applier, the tenant and
+/// the applier.
+fn open(dir: &TempDir) -> (SqliteStorage, SqliteTenant, Applier) {
+    use musubi_model::Storage as _;
+    let s = storage(dir.path());
+    let path = dir
+        .path()
+        .join("tenants")
+        .join(TENANT.to_string())
+        .join("outbox.db");
+    let a = Applier(Arc::new(Mutex::new(Outbox::open(&path).unwrap())), path);
+    let w = a.0.clone();
+    s.set_outbox_writer(Arc::new(move |tenant, recomputed, d, stale| {
+        assert_eq!(tenant, TENANT);
+        w.lock().unwrap().insert_deliveries(recomputed, d, stale)
+    }));
+    let tenant = s.open(TENANT).unwrap();
+    (s, tenant, a)
+}
+
+/// The state of every delivery of `m`, by placement.
+fn states(tenant: &SqliteTenant, m: Pos) -> Vec<(PlacementId, DeliveryState)> {
+    let mut v: Vec<_> = tenant
+        .due_deliveries(100)
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.mutation == m)
+        .map(|d| (d.placement, d.state))
+        .collect();
+    v.sort_by_key(|(p, _)| *p);
+    v
+}
+
+fn watermark(tenant: &mut SqliteTenant, through: Pos) {
+    tenant
+        .project(&ProjectionWrite {
+            through: Some(through),
+            entities: Vec::new(),
+            conflicts: Vec::new(),
+        })
+        .unwrap();
+}
+
+#[test]
+fn sent_and_settled_deliveries_survive_recomputation() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    let (m1, m2) = (Pos(1), Pos(2));
+    let a1 = accept("a", vec![P1, P2]);
+    let a2 = accept("b", vec![P1, P2]);
+    let s1 = sent(m1, P1);
+    let s2 = sent(m2, P1);
+    let o2 = outcome(m2, P1, DeliveryState::Synced);
+    let recs = [
+        (m1, &a1),
+        (m2, &a2),
+        (Pos(3), &s1),
+        (Pos(4), &s2),
+        (Pos(5), &o2),
+    ];
+    assert_eq!(o.apply(&recs).unwrap(), 5);
+    // A replay of the same records applies nothing.
+    assert_eq!(o.apply(&recs).unwrap(), 0);
+    watermark(&mut tenant, m2);
+    assert_eq!(
+        states(&tenant, m1),
+        [(P1, DeliveryState::Sent), (P2, DeliveryState::Pending)]
+    );
+    assert_eq!(states(&tenant, m2), [(P2, DeliveryState::Pending)]);
+
+    // The recomputation lists neither placement: the sent and the synced
+    // delivery stay, the pending ones are cancelled.
+    tenant.insert_deliveries(&[m1, m2], &[], &[]).unwrap();
+    assert_eq!(states(&tenant, m1), [(P1, DeliveryState::Sent)]);
+    assert!(states(&tenant, m2).is_empty());
+
+    // Listing a delivery again does not revive or reset it.
+    let again = [
+        DeliveryWrite {
+            mutation: m1,
+            placement: P1,
+            remote_key: None,
+        },
+        DeliveryWrite {
+            mutation: m1,
+            placement: P2,
+            remote_key: None,
+        },
+    ];
+    tenant.insert_deliveries(&[m1], &again, &[]).unwrap();
+    assert_eq!(states(&tenant, m1), [(P1, DeliveryState::Sent)]);
+    // A stale mutation's deliveries are inserted as conflicts and stay so.
+    let p3 = PlacementId::from_u128(3);
+    let stale = [DeliveryWrite {
+        mutation: m2,
+        placement: p3,
+        remote_key: None,
+    }];
+    for _ in 0..2 {
+        tenant.insert_deliveries(&[m2], &stale, &[m2]).unwrap();
+        assert_eq!(o.state(m2, p3), DeliveryState::Conflict);
+    }
+
+    // An outcome of a settled delivery is overtaken: it applies and changes nothing.
+    let late = outcome(m2, P1, DeliveryState::Failed);
+    assert_eq!(o.apply(&[(Pos(6), &late)]).unwrap(), 1);
+    assert_eq!(o.state(m2, P1), DeliveryState::Synced);
+    // A record of a delivery the outbox does not have cannot be of this log.
+    let stray = sent(m2, PlacementId::from_u128(9));
+    assert!(o.apply(&[(Pos(7), &stray)]).is_err());
+    // A delivery of a mutation the outbox does not have is not inserted.
+    let ghost = DeliveryWrite {
+        mutation: Pos(9),
+        placement: P1,
+        remote_key: None,
+    };
+    tenant.insert_deliveries(&[], &[ghost], &[]).unwrap();
+    watermark(&mut tenant, Pos(9));
+    assert!(states(&tenant, Pos(9)).is_empty());
+}
+
+#[test]
+fn due_deliveries_stop_at_the_projection_watermark() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    let (a1, a2) = (accept("a", vec![P1]), accept("b", vec![P2]));
+    o.apply(&[(Pos(1), &a1), (Pos(2), &a2)]).unwrap();
+    assert!(tenant.due_deliveries(100).unwrap().is_empty());
+    watermark(&mut tenant, Pos(1));
+    let due: Vec<Pos> = tenant
+        .due_deliveries(100)
+        .unwrap()
+        .iter()
+        .map(|d| d.mutation)
+        .collect();
+    assert_eq!(due, [Pos(1)]);
+    // A projection at or below the watermark changes nothing.
+    watermark(&mut tenant, Pos(1));
+    assert_eq!(tenant.projection().unwrap().projected, Pos(1));
+    watermark(&mut tenant, Pos(2));
+    assert_eq!(tenant.due_deliveries(100).unwrap().len(), 2);
+}
+
+/// The delivery state machine of docs/plan/phase3.md 4.2, every edge: each
+/// starting state is reached through records (`cancelled` through step 1),
+/// then each record applies to a delivery of its own.
+#[test]
+fn delivery_transitions_follow_the_table() {
+    use DeliveryState::*;
+    #[derive(Clone, Copy, Debug)]
+    enum Rec {
+        Sent,
+        Outcome(DeliveryState),
+    }
+    let records = [
+        Rec::Sent,
+        Rec::Outcome(Synced),
+        Rec::Outcome(Conflict),
+        Rec::Outcome(Failed),
+        Rec::Outcome(Uncertain),
+    ];
+    // Per starting state, the state after each of `records`.
+    let table = [
+        (Pending, [Sent, Pending, Pending, Failed, Pending]),
+        (Sent, [Sent, Synced, Conflict, Failed, Uncertain]),
+        (Uncertain, [Sent, Synced, Conflict, Failed, Uncertain]),
+        (Failed, [Sent, Failed, Failed, Failed, Failed]),
+        (Synced, [Synced; 5]),
+        (Conflict, [Conflict; 5]),
+        (Cancelled, [Cancelled; 5]),
+    ];
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    let mut next = 0;
+    let mut pos = || {
+        next += 1;
+        Pos(next)
+    };
+    let to = |m: Pos, r: Rec| match r {
+        Rec::Sent => sent(m, P1),
+        Rec::Outcome(s) => outcome(m, P1, s),
+    };
+    let mut cases = Vec::new();
+    for (from, after) in table {
+        for (r, want) in records.into_iter().zip(after) {
+            let m = pos();
+            o.apply(&[(m, &accept(&format!("k{}", m.0), vec![P1]))])
+                .unwrap();
+            let path: &[Rec] = match from {
+                Pending | Cancelled => &[],
+                Sent => &[Rec::Sent],
+                Failed => &[Rec::Outcome(Failed)],
+                s => &[Rec::Sent, Rec::Outcome(s)],
+            };
+            for &p in path {
+                o.apply(&[(pos(), &to(m, p))]).unwrap();
+            }
+            if from == Cancelled {
+                tenant.insert_deliveries(&[m], &[], &[]).unwrap();
+            }
+            assert_eq!(o.state(m, P1), from, "{from:?} reached");
+            cases.push((m, from, r, want));
+        }
+    }
+    for (m, from, r, want) in cases {
+        assert_eq!(o.apply(&[(pos(), &to(m, r))]).unwrap(), 1);
+        assert_eq!(o.state(m, P1), want, "{r:?} from {from:?}");
+    }
+    // An outcome state no delivery ends in cannot be of this log.
+    let m = pos();
+    o.apply(&[(m, &accept("bad", vec![P1]))]).unwrap();
+    assert!(o.apply(&[(pos(), &outcome(m, P1, Pending))]).is_err());
+}
+
+/// An update of an entity without placements has nothing to deliver: it is
+/// settled from the start and its key is freed after the window.
+#[test]
+fn an_update_without_placements_settles_at_once() {
+    let dir = TempDir::new();
+    let (_s, _tenant, o) = open(&dir);
+    o.apply(&[(Pos(1), &accept("a", Vec::new()))]).unwrap();
+    let mut w = o.0.lock().unwrap();
+    assert!(w.idem_lookup("a").unwrap().is_some());
+    assert_eq!(w.prune(t(1)).unwrap(), 1);
+    assert!(w.idem_lookup("a").unwrap().is_none());
+}
+
+/// A projected create, `provisional` until the provider echoes it.
+fn project_create(tenant: &mut SqliteTenant) -> (musubi_model::CollectionId, EntityId) {
+    let col = collection(tenant, "cal");
+    let entity = EntityId::from_u128(0xc0);
+    let w = event("new", "ours", 0);
+    tenant
+        .project(&ProjectionWrite {
+            through: Some(Pos(1)),
+            entities: vec![EntityProjection {
+                entity,
+                kind: EntityKind::Event,
+                rev: 1,
+                canonical: w.canonical.clone(),
+                occurrences: Occurrences::default(),
+                created: Some(ProvisionalItem {
+                    placement: PlacementId::from_u128(0xc1),
+                    item: ItemId::from_u128(0xc2),
+                    collection: col,
+                    key: RemoteKey("new".into()),
+                    raw: w.raw.clone(),
+                    raw_hash: w.raw_hash,
+                    schema_version: w.schema_version,
+                    mapping_version: w.mapping_version,
+                }),
+            }],
+            conflicts: Vec::new(),
+        })
+        .unwrap();
+    (col, entity)
+}
+
+fn live(tenant: &SqliteTenant, e: EntityId) -> bool {
+    let v = tenant.entity(e, Default::default()).unwrap().unwrap();
+    !v.tombstone
+}
+
+/// A full read that never saw the projected create (the provider has not
+/// echoed it yet) does not tombstone it.
+#[test]
+fn a_full_read_keeps_a_provisional_item() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, _o) = open(&dir);
+    let (col, entity) = project_create(&mut tenant);
+    let mut p = page(col, Vec::new());
+    p.read = Some(ReadId(1));
+    p.last = true;
+    tenant.apply_page(&p).unwrap();
+    assert_eq!(tenant.unseen_count(col, ReadId(1)).unwrap(), 0);
+    assert!(tenant.unseen(col, ReadId(1), None, 10).unwrap().is_empty());
+    tenant.finish_full_read(col, ReadId(1)).unwrap();
+    assert!(live(&tenant, entity), "the acknowledged create survives");
+}
+
+/// The provider's echo of the create fills the provisional item in and
+/// makes it the provider's: a re-decode sees it again.
+#[test]
+fn the_echo_clears_provisional() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, _o) = open(&dir);
+    let (col, entity) = project_create(&mut tenant);
+    let stale = |t: &SqliteTenant| {
+        t.stale_items(EntityKind::Event, &[col], 99, 99, None, 10)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(stale(&tenant), 0, "provisional items are not re-decoded");
+    tenant
+        .apply_page(&page(col, vec![event("new", "theirs", 0)]))
+        .unwrap();
+    assert_eq!(stale(&tenant), 1, "the echoed item is the provider's");
+    assert!(live(&tenant, entity));
+}
+
+/// The placements of a conflict entity of a projection show `conflict` and
+/// are journalled.
+#[test]
+fn a_conflict_placement_is_journalled() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, _o) = open(&dir);
+    let (_col, entity) = project_create(&mut tenant);
+    let before = tenant.head().unwrap();
+    let w = ProjectionWrite {
+        through: Some(Pos(2)),
+        entities: Vec::new(),
+        conflicts: vec![entity],
+    };
+    let after = tenant.project(&w).unwrap();
+    assert!(after > before, "the conflict has a journal entry");
+    let v = tenant
+        .entity(
+            entity,
+            Include {
+                placements: true,
+                raw: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(v.placements[0].delivery, Delivery::Conflict);
+}

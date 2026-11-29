@@ -240,9 +240,13 @@ API ──► kontrola výchozí revize (zámek tenanta, krátký) ──► zap
 CREATE TABLE meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);   -- schema, applied, durable, restored_from, restored_at_pos
 CREATE TABLE mutations(
   pos INTEGER PRIMARY KEY,            -- pozice v logu, nikdy znovu
-  entity BLOB NOT NULL, kind TEXT NOT NULL, op TEXT NOT NULL, base_rev INTEGER,
-  patch BLOB NOT NULL,                -- kanonická záplata (CBOR nebo JSON, rozhodne K1)
-  idem_key TEXT NOT NULL, request_hash BLOB NOT NULL, accepted_at INTEGER NOT NULL);
+  entity BLOB NOT NULL, kind TEXT NOT NULL,
+  op TEXT NOT NULL CHECK (op IN ('create', 'update', 'delete')),
+  collection BLOB CHECK ((op = 'create') = (collection IS NOT NULL)),  -- cílová kolekce vytvoření
+  base_rev INTEGER,
+  patch BLOB NOT NULL,                -- kanonická záplata (JSON, K3)
+  idem_key TEXT NOT NULL, request_hash BLOB NOT NULL,
+  accepted_at INTEGER NOT NULL);      -- čas přijetí ze záznamu Accept, replay ho zopakuje
 CREATE UNIQUE INDEX mutations_idem ON mutations(idem_key);
 CREATE TABLE deliveries(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -255,7 +259,19 @@ CREATE TABLE lost_in_restore(       -- klíče mutací ztracených obnovou (kapi
   idem_key TEXT PRIMARY KEY, pos INTEGER NOT NULL, restored_at INTEGER NOT NULL);
 ```
 
-Klíč v `mutations_idem` je obsazený, dokud mutace není vyřízená; prořezávají se jen vyřízené mutace starší než okno deduplikace (kapitola 3.3). `OUTBOX_V1` vzniká v K0 (accept log ho potřebuje pro aplikaci `Accept`, okno deduplikace a značku obnovy), K3 ho jen používá.
+**Stavy doručení.** Doručení vzniká `pending` (aplikace `Accept`, krok 1). Trvalý záznam `Sent` nebo `Outcome` ho posune podle tabulky; záznam, který ve výchozím stavu neplatí, je předběhnutý (zrušením v kroku 1 nebo dřívějším výsledkem) a stav nechá beze změny. `Corrupt` je jen záznam, který nemůže pocházet z tohoto logu: doručení, které outbox nemá, nebo `Outcome` se stavem `pending`, `sent` či `cancelled`.
+
+| Ze stavu | `Sent` | `Outcome` `synced` | `conflict` | `failed` | `uncertain` |
+| --- | --- | --- | --- | --- | --- |
+| `pending` | `sent` | – | – | `failed` (odmítnuto před odesláním: `reauth_required`, `missing_scope`, zmizelá kolekce) | – |
+| `sent` | `sent` (nové odeslání po `Conflict` nebo po „nic" z `locate`) | `synced` | `conflict` | `failed` | `uncertain` |
+| `uncertain` | `sent` (nové odeslání, `resend` aplikace) | `synced` | `conflict` | `failed` | `uncertain` |
+| `failed` | `sent` (nové přihlášení nebo souhlas doručení obnoví, kapitola 5.2) | – | – | – | – |
+| `synced`, `conflict`, `cancelled` | – | – | – | – | – |
+
+`–` = beze změny. `Sent` zvýší `attempts` a nastaví `sent_at`. `cancelled` nastavuje jen krok 1 (čekající doručení mimo nový výpočet). Krok 1 také vkládá rovnou jako `conflict` doručení mutace, která se při promítnutí už na entitu nedá použít (entitu mezitím smazal nebo změnil příjem): klíč zůstává obsazený, umístění v `main.db` dostane `delivery = conflict` se záznamem v žurnálu a záznam v `conflicts` doplní K7.
+
+Klíč v `mutations_idem` je obsazený, dokud mutace není vyřízená (každé její doručení `synced` nebo `cancelled`; mutace bez doručení, tedy úprava entity bez umístění, je vyřízená hned); prořezávají se jen vyřízené mutace starší než okno deduplikace (kapitola 3.3). `OUTBOX_V1` vzniká v K0 (accept log ho potřebuje pro aplikaci `Accept`, okno deduplikace a značku obnovy), K3 ho jen používá.
 
 `MAIN_V4` (migrace `MAIN_V3` → `MAIN_V4` s daty, test jako u `MAIN_V3` ve fázi 2, `main_v3_migration_redecodes_tasks_once_offline` v `musubi-engine/tests/cases/k12.rs`): `meta.projected` (v `MAIN_V1` jen rezervovaný) začne žít; `items.provisional`; `placements.delivered_hash` (hash kanonického průmětu, který poskytovatel naposledy potvrdil; základ pro třícestné sloučení); tabulka `conflicts(id, entity, placement, field, ours, theirs, base, at, resolved)`. Přesné sloupce zafixuje K1 proti `crates/musubi-store-sqlite/src/schema.rs`.
 
@@ -500,7 +516,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
 - **Cíl:** kapitola 9.
 - **Crates:** `musubi-testkit` (binárka `powerloss`), `scripts/powerloss/`, `.github/workflows/ci.yml` (job `powerloss`).
 - **Hotovo:** první krok ověří, zda hostovaný runner připojí FUSE (výsledek do `powerloss.md`); LazyFS připnutý na commit s hashem tarballu; skript `dm-log-writes.sh` s návodem pro VM; ověření z kapitoly 9.
-- **Přijetí:** 200 kol LazyFS bez nálezu v nightly, **nebo** (když FUSE na runneru nejde; rozhodnutí 7 z 29. 11. 2026) ruční běh `dm-log-writes` koordinátorem ve VM na ext4, XFS a btrfs s `nodatacow` s každým stavem flush ověřeným, včetně varianty „kill, restart, opakování, výpadek". Zpráva `docs/research/phase3/powerloss.md` uvádí počty stavů po řádcích tabulky z kapitoly 3.2 a výslovně potvrzuje, že se potvrzená dávka neodřízla a start se po běžném výpadku nezastavil. Jinak platí náhradní návrh z kapitoly 3.2. Zpočátku jen nad accept logem a aplikací `Accept` z K0; po K3 se rozšíří na `outbox.db` a `main.db` a zopakuje před K11.
+- **Přijetí:** 200 kol LazyFS bez nálezu v nightly, **nebo** (když FUSE na runneru nejde; rozhodnutí 7 z 29. 11. 2026) ruční běh `dm-log-writes` koordinátorem ve VM na ext4, XFS a btrfs s `nodatacow` s každým stavem flush ověřeným, včetně varianty „kill, restart, opakování, výpadek". Zpráva `docs/research/phase3/powerloss.md` uvádí počty stavů po řádcích tabulky z kapitoly 3.2 a výslovně potvrzuje, že se potvrzená dávka neodřízla a start se po běžném výpadku nezastavil. Jinak platí náhradní návrh z kapitoly 3.2. Zpočátku jen nad accept logem a aplikací `Accept` z K0; po K3 se rozšíří na `outbox.db` a `main.db` (včetně `accept_crash` rozšířeného o aplikátor a promítnutí, přesunuto z K3) a zopakuje před K11.
 - **Závisí na:** K0 (rozšíření na K3).
 - **Souběžně:** K1, K3–K9.
 
@@ -515,7 +531,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
   - replay: pád mezi krokem 1 a 2 promítnutí (bod pádu), pád po `apply_log` před `project`, pád po `project` před vyprázdněním překryvu; po restartu stejný stav `main.db` jako bez pádu;
   - doručení `sent` nebo s výsledkem dá umístění vždy; `pending` mimo nový výpočet se zruší před commitem vodoznaku (test s ručně připraveným outboxem, protože ve fázi 3 nový výpočet jinak nic neubírá);
   - `due_deliveries` nikdy nevrátí doručení mutace nad `meta.projected`;
-  - `accept_crash` rozšířený o aplikátor a promítnutí.
+  - každý nový bod pádu (`outbox-apply`, `insert-deliveries`, `project`, `project-committed`) má test s `kill -9` (`killed::acceptor_crash` a `killed::projection_crash` v `musubi-store-sqlite/tests/acceptlog.rs`). Rozšíření `accept_crash` o aplikátor a promítnutí (náhodné body nad celou cestou mutace) patří do K2.
 - **Závisí na:** K0, K1.
 - **Souběžně:** K4, K5, K6.
 

@@ -30,6 +30,7 @@ use musubi_model::store::{BackupInfo, CheckpointInfo, CheckpointMode, Storage};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
+use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
 use crate::{BUSY_TIMEOUT, Error, Result, connect};
 
@@ -67,6 +68,7 @@ struct Inner {
     capacity: usize,
     open: Mutex<Open>,
     stop: AtomicBool,
+    outbox_writer: Mutex<Option<OutboxWriter>>,
 }
 
 /// Open tenants. `lru` holds the cached ones; `live` every tenant that still
@@ -97,6 +99,7 @@ impl SqliteStorage {
             capacity: capacity.max(1),
             open: Mutex::default(),
             stop: AtomicBool::new(false),
+            outbox_writer: Mutex::default(),
         });
         let bg = inner.clone();
         let checkpointer = std::thread::Builder::new()
@@ -107,6 +110,19 @@ impl SqliteStorage {
             inner,
             checkpointer: Some(checkpointer),
         })
+    }
+
+    /// Projection step 1 of every tenant opened from now on goes through `w`,
+    /// the outboxes' one writer (the accept log's applier, plan 4.3). Without
+    /// one, [`TenantStore::insert_deliveries`] fails.
+    ///
+    /// [`TenantStore::insert_deliveries`]: musubi_model::store::TenantStore::insert_deliveries
+    pub fn set_outbox_writer(&self, w: OutboxWriter) {
+        *self
+            .inner
+            .outbox_writer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(w);
     }
 }
 
@@ -205,6 +221,13 @@ impl Storage for SqliteStorage {
     fn open(&self, t: TenantId) -> Result<SqliteTenant, StoreError> {
         Ok(SqliteTenant {
             shared: self.inner.open(t)?,
+            tenant: t,
+            outbox_writer: self
+                .inner
+                .outbox_writer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
         })
     }
 
@@ -222,6 +245,7 @@ impl Storage for SqliteStorage {
             let mut c = connect(&tmp.join("main.db"), "NORMAL", TENANT_AUTOCHECKPOINT)?;
             migrate(&mut c, MAIN_MIGRATIONS)?;
             drop(c);
+            drop(Outbox::open(&tmp.join("outbox.db"))?);
             // Replaces a missing or empty directory; a non-empty one is a tenant.
             fs::rename(&tmp, &dir).map_err(|e| match e.kind() {
                 std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::AlreadyExists => {
@@ -328,6 +352,8 @@ fn open_existing(path: &Path) -> Result<Connection> {
 /// all handles of a tenant share one writer connection and a pool of readers.
 pub struct SqliteTenant {
     pub(crate) shared: Arc<Shared>,
+    pub(crate) tenant: TenantId,
+    pub(crate) outbox_writer: Option<OutboxWriter>,
 }
 
 impl SqliteTenant {
@@ -344,6 +370,8 @@ pub(crate) struct Shared {
     wal: PathBuf,
     writer: Mutex<Writer>,
     readers: Mutex<Vec<Connection>>,
+    /// `outbox.db` for reading, opened (and created) by the first read.
+    outbox: Mutex<Option<Outbox>>,
     gate: Gate,
     pub(crate) stats: Stats,
 }
@@ -478,9 +506,24 @@ impl Shared {
                 next_reset: (Instant::now(), 0),
             }),
             readers: Mutex::default(),
+            outbox: Mutex::default(),
             gate: Gate::default(),
             stats: Stats::default(),
         })
+    }
+
+    /// Runs `f` on a read connection of the tenant's `outbox.db`, opening it
+    /// on first use.
+    pub(crate) fn outbox<T>(
+        &self,
+        f: impl FnOnce(&Outbox) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut o = self.outbox.lock().unwrap_or_else(|p| p.into_inner());
+        let o = match &*o {
+            Some(o) => o,
+            None => o.insert(Outbox::open_reader(&self.dir.join("outbox.db"))?),
+        };
+        f(o)
     }
 
     pub(crate) fn wal_size(&self) -> u64 {
