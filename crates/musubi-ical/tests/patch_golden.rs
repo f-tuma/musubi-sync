@@ -642,14 +642,26 @@ fn a_client_vtimezone_is_left_alone() {
 #[test]
 fn an_unrecognised_vtimezone_is_checked_when_the_item_moves() {
     let body = text_of(raw("events/timed.ics")).replacen("TZOFFSETTO:+0100", "TZOFFSETTO:+0300", 1);
-    let e = moved(&body_raw(&body), "2027-03-01T10:00:00").expect_err("wrong offset");
+    // A wrong VTIMEZONE under the item's IANA name is replaced by ours.
+    let out = text_of(moved(&body_raw(&body), "2027-03-01T10:00:00").expect("regenerated"));
+    assert_ne!(vtimezone_of(&out), vtimezone_of(&body));
+    let crlf = out.replace("\r\n", "\n").replace('\n', "\r\n");
+    assert_offsets(
+        &crlf,
+        "Europe/Prague",
+        "2027-03-01T00:00:00Z",
+        "2027-03-02T00:00:00Z",
+    );
+    // Under a Windows name it is client data that is not rewritten.
+    let windows = body.replace("Europe/Prague", "W. Europe Standard Time");
+    let e = moved(&body_raw(&windows), "2027-03-01T10:00:00").expect_err("wrong offset");
     assert_eq!(e.fields, ["start", "timeZone"]);
     let created =
         text_of(create(zoned("America/Asuncion", "2024-09-01T10:00:00")).expect("creates"));
     assert!(created.contains("TZNAME:-04"), "{created}");
     let mutated = created.replacen("TZNAME:-04", "TZNAME:PYT", 1);
-    let e = moved(&body_raw(&mutated), "2024-11-01T10:00:00").expect_err("stale");
-    assert_eq!(e.fields, ["start", "timeZone"]);
+    let out = text_of(moved(&body_raw(&mutated), "2024-11-01T10:00:00").expect("stale"));
+    assert_ne!(vtimezone_of(&out), vtimezone_of(&mutated));
     let out = moved(&body_raw(&mutated), "2024-09-02T10:00:00").expect("still matches");
     assert_eq!(vtimezone_of(&text_of(out)), vtimezone_of(&mutated));
 }
@@ -723,6 +735,11 @@ fn current_rules_body(zone: &str, start: &str, rule: Option<&str>) -> Raw {
             ("-0400", "-0500", "1101T020000", "11;BYDAY=1SU"),
             ("-0500", "-0400", "0308T020000", "3;BYDAY=2SU"),
         ),
+        // Vancouver before its 2026 end of DST.
+        "America/Vancouver" => (
+            ("-0700", "-0800", "1101T020000", "11;BYDAY=1SU"),
+            ("-0800", "-0700", "0308T020000", "3;BYDAY=2SU"),
+        ),
         // Mexico before 2022: DST from the first Sunday of April.
         "America/Mexico_City" => (
             ("-0500", "-0600", "1025T020000", "10;BYDAY=-1SU"),
@@ -747,11 +764,11 @@ fn current_rules_body(zone: &str, start: &str, rule: Option<&str>) -> Raw {
     ))
 }
 
-/// A client VTIMEZONE is checked only over what an edit newly covers: it
-/// was already wrong for the series' past years, which an edit within them
-/// does not change; a move into a range it gets wrong is refused.
+/// A client VTIMEZONE is checked where an edit may make it wrong: the newly
+/// covered past and everything from the base's earliest stamp on. One that
+/// fails there under the item's IANA name is replaced by the generated one.
 #[test]
-fn a_client_vtimezone_is_checked_over_the_new_span_only() {
+fn a_client_vtimezone_is_kept_or_replaced_over_the_new_span() {
     let encode = |base: &Raw, patch: Value| {
         <IcalCodec as CodecWrite<Event>>::encode(Some(base), &EventPatch(object(patch)))
     };
@@ -772,21 +789,83 @@ fn a_client_vtimezone_is_checked_over_the_new_span_only() {
     assert_eq!(vtimezone_of(&text_of(out)), block);
     let prague = current_rules_body("Europe/Prague", "1990-03-01T10:00:00", Some("FREQ=WEEKLY"));
     encode(&prague, json!({"duration": "PT2H"})).expect("a longer occurrence");
-    // Mexico has had no DST since 2022: occurrences moved to June get a
-    // wrong offset in every coming year.
+    // A VTIMEZONE wrong where the edit puts occurrences is replaced by the
+    // generated one (its TZID is the item's IANA zone).
+    let regenerated = |base: &Raw, patch: Value, zone: &str, from: &str, to: &str| {
+        let out = text_of(encode(base, patch).unwrap_or_else(|e| panic!("{zone}: {e:?}")));
+        assert_ne!(vtimezone_of(&out), vtimezone_of(&text_of(base.clone())));
+        assert_offsets(&out, zone, from, to);
+    };
+    // Mexico has had no DST since 2022: occurrences moved to June.
     let mexico = current_rules_body(
         "America/Mexico_City",
         "2020-01-10T10:00:00",
         Some("FREQ=YEARLY"),
     );
-    let e = encode(&mexico, json!({"start": "2020-06-10T10:00:00"})).expect_err("June ahead");
-    assert_eq!(e.fields, ["start", "timeZone"]);
-    let e = encode(&mexico, json!({"recurrenceRules": ["FREQ=WEEKLY"]})).expect_err("weekly ahead");
-    assert_eq!(e.fields, ["recurrenceRules", "timeZone"]);
+    let (mx, end) = ("America/Mexico_City", "2056-11-01T00:00:00Z");
+    regenerated(
+        &mexico,
+        json!({"start": "2020-06-10T10:00:00"}),
+        mx,
+        "2020-06-10T00:00:00Z",
+        end,
+    );
+    regenerated(
+        &mexico,
+        json!({"recurrenceRules": ["FREQ=WEEKLY"]}),
+        mx,
+        "2020-01-10T00:00:00Z",
+        end,
+    );
+    // A far-future LAST-MODIFIED does not shrink the check of the future.
+    let bounded = current_rules_body(
+        "America/Mexico_City",
+        "2020-01-10T10:00:00",
+        Some("FREQ=YEARLY;UNTIL=20400101T000000Z"),
+    );
+    let future =
+        text_of(bounded).replacen("DTSTAMP:", "LAST-MODIFIED:20991231T000000Z\r\nDTSTAMP:", 1);
+    let end = "2039-12-01T00:00:00Z";
+    regenerated(
+        &body_raw(&future),
+        json!({"start": "2020-06-10T10:00:00"}),
+        mx,
+        "2020-06-10T00:00:00Z",
+        end,
+    );
+    // Vancouver ends DST in November 2026: a VTIMEZONE written before.
+    let vancouver = current_rules_body(
+        "America/Vancouver",
+        "2025-03-01T10:00:00",
+        Some("FREQ=WEEKLY"),
+    );
+    let (va, end) = ("America/Vancouver", "2056-11-01T00:00:00Z");
+    regenerated(
+        &vancouver,
+        json!({"start": "2025-03-01T11:00:00"}),
+        va,
+        "2025-03-01T00:00:00Z",
+        end,
+    );
+    regenerated(
+        &vancouver,
+        json!({"duration": "PT2H"}),
+        va,
+        "2025-03-01T00:00:00Z",
+        end,
+    );
+    let single = current_rules_body("America/Vancouver", "2026-06-01T10:00:00", None);
+    let out = text_of(moved(&single, "2027-12-01T10:00:00").expect("a move ahead"));
+    assert_offsets(&out, va, "2027-12-01T00:00:00Z", "2027-12-02T00:00:00Z");
     // 2005 kept the April start of DST: on 20 March New York was at -05.
     let single = current_rules_body("America/New_York", "2026-06-01T10:00:00", None);
-    let e = moved(&single, "2005-03-20T10:00:00").expect_err("wrong in 2005");
-    assert_eq!(e.fields, ["start", "timeZone"]);
+    let out = text_of(moved(&single, "2005-03-20T10:00:00").expect("a move back"));
+    assert_offsets(
+        &out,
+        "America/New_York",
+        "2005-03-20T00:00:00Z",
+        "2005-03-21T00:00:00Z",
+    );
 }
 
 /// A rule is client text: one that is no recurrence rule is refused, never

@@ -198,10 +198,12 @@ pub(super) fn zone_lines(
 /// The codec's own VTIMEZONE is recognised by its text: it is exactly what
 /// [`zone_lines`] gives for the base item (a create, or the last edit, wrote
 /// it so). It is rebuilt for the patched item. Any other (from a server or
-/// another client, or ours after a tzdb or format change) stays as it is if
-/// its offsets match tzdb over the part of the patched item's span the base
-/// did not cover, and refuses the edit otherwise. Edits that leave the span alone touch no VTIMEZONE: its zone
-/// is resolved by name.
+/// another client, or ours after a tzdb or format change) stays byte for
+/// byte if its offsets match tzdb where the edit may make them wrong (see
+/// the ranges below). Otherwise it is replaced by the generated one when
+/// its TZID is the item's IANA zone, and the edit is refused when not (a
+/// Windows or custom TZID). Edits that leave the span alone touch no
+/// VTIMEZONE: its zone is resolved by name.
 pub(super) fn regenerated(
     doc: &Doc<ICalendar>,
     master: usize,
@@ -287,30 +289,32 @@ pub(super) fn regenerated(
         // Before the base's last modification, only what the edit newly
         // covers: those occurrences are past, and a VTIMEZONE wrong for
         // them already stays so. From it on, the whole new span: the edit
-        // may move occurrences to dates the VTIMEZONE gets wrong.
+        // may move occurrences to dates the VTIMEZONE gets wrong. The
+        // modification is the earliest of the base's stamps, so that a
+        // future one cannot shrink that check.
         let mut ranges = vec![(t0, t1)];
         if let Some(b) = reach(old, times, &tz, stamp).ok().flatten() {
             let (b0, b1) = (at(b.from)?, at(b.to)?);
-            let modified: Option<Timestamp> = match member(old, "updated")? {
-                Some(t) => Some(t),
-                None => stamp.map_or_else(|| member(old, "created"), |t| Ok(Some(t)))?,
-            };
+            let mut stamps = vec![member::<Timestamp>(old, "updated")?, stamp];
+            stamps.push(member(old, "created")?);
+            let modified = stamps.into_iter().flatten().min();
             ranges = [(t0, t1.min(b0)), (t0.max(b1), t1)].into();
             ranges.extend(modified.map(|m| (t0.max(m), t1)));
             ranges.retain(|(a, b)| a < b);
         }
-        if ranges.is_empty() {
-            return Ok(None);
-        }
-        let onsets = parsed(&body, t1).ok_or_else(|| {
-            refused(Unsupported::new(
+        let stale = match parsed(&body, t1) {
+            None => Some(Unsupported::new(
                 "the VTIMEZONE is not read for a check against tzdb",
-            ))
-        })?;
-        for (a, b) in ranges {
-            check(&tz, onsets.clone(), a, b).map_err(refused)?;
+            )),
+            Some(onsets) => ranges
+                .into_iter()
+                .find_map(|(a, b)| check(&tz, onsets.clone(), a, b).err()),
+        };
+        match stale {
+            None => return Ok(None),
+            Some(e) if tzid != zone => return Err(refused(e)),
+            Some(_) => {}
         }
-        return Ok(None);
     }
     match zone_lines(zone, new, times, stamp).map_err(refused)? {
         Some(l) if !l.iter().map(String::as_str).eq(body.iter().copied()) => {
@@ -433,13 +437,11 @@ fn vtimezone(name: &str, tz: &TimeZone, reach: Reach) -> Res<Vec<String>> {
         Some(o) => o,
         None if reach.open => {
             // The first year whose rules hold to the horizon: at most the
-            // base year of the horizon, or the year after it for a fixed
-            // offset (a zone that just ended DST; exact, no rule is
-            // guessed). A fixed tail later than that is where the bundled
-            // data ends (Casablanca after 2037), not a rule. Explicit
+            // base year of the horizon, or any year for a fixed offset (a
+            // zone that ends DST; exact, no rule is guessed). Explicit
             // transitions before it.
             let newest = reach.to.year() - HORIZON_YEARS;
-            let Some((cut, rules)) = (first + 1..=newest + 1).find_map(|y| {
+            let Some((cut, rules)) = (first + 1..=last).find_map(|y| {
                 let rules = yearly(tz, y, last, reach.from)?;
                 let fixed = rules.iter().all(|o| o.rule.is_none());
                 (y <= newest || fixed).then(|| (year_start(y), rules))
