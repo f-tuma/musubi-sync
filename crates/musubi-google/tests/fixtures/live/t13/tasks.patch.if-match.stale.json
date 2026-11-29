@@ -1,0 +1,20 @@
+{
+  "status": 412,
+  "headers": {
+    "content-type": "application/json; charset=UTF-8"
+  },
+  "body": {
+    "error": {
+      "code": 412,
+      "message": "Precondition check failed.",
+      "errors": [
+        {
+          "message": "Precondition check failed.",
+          "domain": "global",
+          "reason": "failedPrecondition"
+        }
+      ],
+      "status": "FAILED_PRECONDITION"
+    }
+  }
+}

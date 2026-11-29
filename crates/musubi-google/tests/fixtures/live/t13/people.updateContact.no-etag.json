@@ -1,0 +1,13 @@
+{
+  "status": 400,
+  "headers": {
+    "content-type": "application/json; charset=UTF-8"
+  },
+  "body": {
+    "error": {
+      "code": 400,
+      "message": "Request must set person.etag or person.metadata.sources.etag for the source that is being updated.",
+      "status": "INVALID_ARGUMENT"
+    }
+  }
+}
