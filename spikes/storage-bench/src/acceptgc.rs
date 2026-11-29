@@ -13,8 +13,10 @@
 //!   same transaction. After a power loss the outbox file may lag the log; it is replayed from the applied position;
 //! - `filelog`: like `log`, but the shared log is a plain append-only file (`accept-log.log`, one record per command,
 //!   `fdatasync` per batch) instead of SQLite: no WAL and no checkpoint on the ack path. Every record carries its
-//!   length and CRC-32; on open a torn tail is cut off durably, the position continues after the last record, and
-//!   records above each tenant outbox's `meta.applied` are replayed into it (`crash` checks this under `kill -9`).
+//!   length, a CRC-32 over length and payload, and its batch; on open only a torn last batch is cut off durably,
+//!   anything else that does not decode stops startup, the position continues after the last record, and records
+//!   above each tenant outbox's `meta.applied` are replayed into it (`crash` checks this under `kill -9` and at fixed
+//!   crash points). The log writer deduplicates accepts by idempotency key before the ack.
 //!
 //! In every mode a command is acked only after the transaction holding it committed with synchronous=FULL (or, in
 //! `filelog`, after `fdatasync` of the log returned Ok): the writers assert the level after each commit, and `verify` checks every acked command in the files afterwards,
@@ -22,12 +24,13 @@
 
 use crate::sqlite::{self, OutboxWriter};
 use rusqlite::{Connection, TransactionBehavior, params};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -87,6 +90,8 @@ struct Stats {
     cmds: u64,
     max_batch: usize,
     durable: bool,
+    /// Retried accepts answered with the position of their already logged idempotency key.
+    dedup: u64,
 }
 
 /// The outbox writers of a set of tenants (and in mode `log` the shared accept log writer).
@@ -113,30 +118,46 @@ enum LogSink {
     File(File, i64),
 }
 
-/// A file log record: payload length (u32 LE), CRC-32 of the payload (u32 LE), payload = seq i64, tenant u32,
-/// kind u8 (0 accept, 1 sent, 2 result), mutation i64, entity i64, idem (rest, UTF-8).
-fn encode(buf: &mut Vec<u8>, seq: i64, tenant: usize, cmd: &Cmd) {
+/// Largest record payload and most records per appended batch: an append that never returned from fdatasync
+/// leaves at most `MAX_BATCH_BYTES` behind the last complete batch.
+const MIN_PAYLOAD: usize = 38;
+const MAX_PAYLOAD: usize = 4096;
+const MAX_BATCH: usize = 256;
+const MAX_BATCH_BYTES: usize = MAX_BATCH * (8 + MAX_PAYLOAD);
+
+/// A file log record: payload length (u32 LE), CRC-32 of length and payload (u32 LE), payload = seq i64, first seq
+/// of its batch i64, tenant u32, kind u8 (0 accept, 1 sent, 2 result), batch end u8 (1 on the batch's last record),
+/// mutation i64, entity i64, idem (rest, UTF-8).
+fn encode(buf: &mut Vec<u8>, seq: i64, first: i64, end: bool, tenant: usize, cmd: &Cmd) {
     let (kind, m, e, idem) = match cmd {
         Cmd::Accept { entity, idem } => (0u8, 0i64, *entity, idem.as_str()),
         Cmd::Sent(m) => (1, *m, 0, ""),
         Cmd::Result(m) => (2, *m, 0, ""),
     };
-    let mut p = Vec::with_capacity(29 + idem.len());
+    let mut p = Vec::with_capacity(MIN_PAYLOAD + idem.len());
     p.extend(seq.to_le_bytes());
+    p.extend(first.to_le_bytes());
     p.extend((tenant as u32).to_le_bytes());
     p.push(kind);
+    p.push(end as u8);
     p.extend(m.to_le_bytes());
     p.extend(e.to_le_bytes());
     p.extend(idem.as_bytes());
-    buf.extend((p.len() as u32).to_le_bytes());
-    buf.extend(crc32(&p).to_le_bytes());
+    assert!(
+        p.len() <= MAX_PAYLOAD,
+        "file log record of {} bytes",
+        p.len()
+    );
+    let len = (p.len() as u32).to_le_bytes();
+    buf.extend(len);
+    buf.extend(crc32(&[&len, &p]).to_le_bytes());
     buf.extend(p);
 }
 
-/// CRC-32 (IEEE), bitwise.
-fn crc32(b: &[u8]) -> u32 {
+/// CRC-32 (IEEE) over the concatenated parts, bitwise.
+fn crc32(parts: &[&[u8]]) -> u32 {
     let mut c = !0u32;
-    for &x in b {
+    for &x in parts.iter().flat_map(|p| p.iter()) {
         c ^= x as u32;
         for _ in 0..8 {
             c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
@@ -145,42 +166,90 @@ fn crc32(b: &[u8]) -> u32 {
     !c
 }
 
-/// The valid records of a file log (seq, tenant, command) and the length of the valid prefix. The first record that
-/// is short or fails its CRC ends the prefix: everything from there on is a torn tail of an append that never
-/// returned from fdatasync, so none of it was acked.
-fn scan_file_log(path: &Path) -> (Vec<(i64, usize, Cmd)>, u64) {
-    let b = std::fs::read(path).unwrap_or_default();
-    let (mut out, mut at) = (vec![], 0usize);
-    while b.len() - at >= 8 {
-        let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap());
-        let Some(p) = b.get(at + 8..at + 8 + len) else {
-            break;
-        };
-        if len < 29 || crc32(p) != crc {
-            break;
-        }
-        let i = |o: usize| i64::from_le_bytes(p[o..o + 8].try_into().unwrap());
-        let tenant = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
-        let cmd = match p[12] {
-            0 => Cmd::Accept {
-                entity: i(21),
-                idem: String::from_utf8(p[29..].to_vec()).unwrap(),
-            },
-            1 => Cmd::Sent(i(13)),
-            2 => Cmd::Result(i(13)),
-            k => panic!("file log record {} has kind {k} despite a valid CRC", i(0)),
-        };
-        out.push((i(0), tenant, cmd));
-        at += 8 + len;
+/// A decoded record: seq, first seq of its batch, batch end, tenant, command, bytes taken.
+type Decoded = (i64, i64, bool, usize, Cmd, usize);
+
+/// The record at byte offset `at`, if a whole one with a matching CRC is there.
+fn decode(b: &[u8], at: usize) -> Option<Decoded> {
+    let h = b.get(at..at + 8)?;
+    let len = u32::from_le_bytes(h[..4].try_into().unwrap()) as usize;
+    if !(MIN_PAYLOAD..=MAX_PAYLOAD).contains(&len) {
+        return None;
     }
-    (out, at as u64)
+    let p = b.get(at + 8..at + 8 + len)?;
+    if crc32(&[&h[..4], p]) != u32::from_le_bytes(h[4..].try_into().unwrap()) {
+        return None;
+    }
+    let i = |o: usize| i64::from_le_bytes(p[o..o + 8].try_into().unwrap());
+    let cmd = match p[20] {
+        0 => Cmd::Accept {
+            entity: i(30),
+            idem: String::from_utf8(p[38..].to_vec()).ok()?,
+        },
+        1 => Cmd::Sent(i(22)),
+        2 => Cmd::Result(i(22)),
+        _ => return None,
+    };
+    let tenant = u32::from_le_bytes(p[16..20].try_into().unwrap()) as usize;
+    Some((i(0), i(8), p[21] == 1, tenant, cmd, 8 + len))
 }
 
-/// Opens the file log for appending: cuts a torn tail off durably and returns the file, the next position, the
-/// valid records (to replay) and the number of bytes cut off.
+/// The acked part of a file log: its records (seq, tenant, command) and its length in bytes.
+///
+/// Batches are appended one at a time, each fdatasynced before the next is written, and only a batch's last record
+/// carries the end mark. So only the bytes after the last complete batch can be an append that never returned from
+/// fdatasync (none of it acked), and only they may be cut. They must be no longer than one batch and hold no valid
+/// record of any batch but the next one; otherwise the bad region lies in fsynced data and this is an error, as is
+/// any read error but a missing file. shortcut: a damaged last batch whose end record survives looks like a torn
+/// append and is cut; telling the two apart needs a commit record outside the batch (phase 3).
+/// The records (seq, tenant, command) and the byte length of the acked part of a file log.
+type Scan = (Vec<(i64, usize, Cmd)>, u64);
+
+fn scan_file_log(path: &Path) -> Result<Scan, String> {
+    let b = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+        Err(e) => return Err(format!("reading {}: {e}", path.display())),
+    };
+    let (mut recs, mut at, mut good, mut good_n, mut bfirst) = (vec![], 0, 0, 0, 0);
+    while let Some((seq, first, end, tenant, cmd, n)) = decode(&b, at) {
+        let prev = recs.last().map_or(0, |r: &(i64, usize, Cmd)| r.0);
+        if seq != prev + 1 || first != if at == good { seq } else { bfirst } {
+            return Err(format!(
+                "record at offset {at} has position {seq} in batch {first} after position {prev}: corrupt log"
+            ));
+        }
+        bfirst = first;
+        recs.push((seq, tenant, cmd));
+        at += n;
+        if end {
+            (good, good_n) = (at, recs.len());
+        }
+    }
+    recs.truncate(good_n);
+    let tail = b.len() - good;
+    if tail > MAX_BATCH_BYTES {
+        return Err(format!(
+            "{tail} bytes after the last complete batch (offset {good}), more than one batch: corrupt log"
+        ));
+    }
+    let next = recs.last().map_or(1, |r| r.0 + 1);
+    for o in good..b.len() {
+        if let Some((seq, first, ..)) = decode(&b, o)
+            && first != next
+        {
+            return Err(format!(
+                "valid record {seq} of batch {first} at offset {o} behind the bad region at offset {good}: corrupt log"
+            ));
+        }
+    }
+    Ok((recs, good as u64))
+}
+
+/// Opens the file log for appending: cuts a torn last batch off durably and returns the file, the next position,
+/// the valid records (to replay) and the number of bytes cut off. Any corruption stops startup (fail closed).
 fn open_file_log(path: &Path) -> (File, i64, Vec<(i64, usize, Cmd)>, u64) {
-    let (recs, valid) = scan_file_log(path);
+    let (recs, valid) = scan_file_log(path).unwrap_or_else(|e| panic!("file accept log: {e}"));
     let f = File::options()
         .create(true)
         .append(true)
@@ -198,6 +267,25 @@ fn open_file_log(path: &Path) -> (File, i64, Vec<(i64, usize, Cmd)>, u64) {
         .unwrap();
     let next = recs.last().map_or(1, |r| r.0 + 1);
     (f, next, recs, torn)
+}
+
+/// Fixed crash points for `crash` (`GC_CRASH_POINT` = sync | apply | applied, `GC_CRASH_AT` = n): the process
+/// aborts at the n-th pass through the named point.
+pub fn crash_point(name: &str) {
+    static CFG: OnceLock<(String, u64)> = OnceLock::new();
+    static PASSES: AtomicU64 = AtomicU64::new(0);
+    let (point, at) = CFG.get_or_init(|| {
+        (
+            std::env::var("GC_CRASH_POINT").unwrap_or_default(),
+            std::env::var("GC_CRASH_AT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+        )
+    });
+    if point == name && PASSES.fetch_add(1, Ordering::Relaxed) + 1 == *at {
+        std::process::abort();
+    }
 }
 
 impl LogSink {
@@ -232,21 +320,28 @@ impl LogSink {
                 seqs
             }
             LogSink::File(f, next) => {
-                let mut buf = Vec::new();
-                let seqs = batch
-                    .iter()
-                    .map(|r| {
-                        let seq = *next;
+                let mut seqs = Vec::with_capacity(batch.len());
+                for chunk in batch.chunks(MAX_BATCH) {
+                    let (mut buf, first) = (Vec::new(), *next);
+                    for (k, r) in chunk.iter().enumerate() {
+                        encode(
+                            &mut buf,
+                            *next,
+                            first,
+                            k + 1 == chunk.len(),
+                            r.tenant,
+                            &r.cmd,
+                        );
+                        seqs.push(*next);
                         *next += 1;
-                        encode(&mut buf, seq, r.tenant, &r.cmd);
-                        seq
-                    })
-                    .collect();
-                let t = Instant::now();
-                f.write_all(&buf).unwrap();
-                // fail closed: an fdatasync error aborts the process (panic = "abort") before any ack goes out.
-                f.sync_data().expect("fdatasync of the accept log");
-                trace("logsync", t);
+                    }
+                    let t = Instant::now();
+                    f.write_all(&buf).unwrap();
+                    // fail closed: an fdatasync error aborts the process (panic = "abort") before any ack goes out.
+                    f.sync_data().expect("fdatasync of the accept log");
+                    trace("logsync", t);
+                }
+                crash_point("sync");
                 seqs
             }
         }
@@ -289,11 +384,31 @@ impl Node {
                            entity INTEGER, idem TEXT);",
                     )
                     .unwrap();
-                    (LogSink::Sqlite(c), vec![], 0)
+                    (LogSink::Sqlite(c), vec![], 0) // shortcut: no dedup index from an existing `log`
                 } else {
                     let (f, next, recs, torn) = open_file_log(&file_log_path(log));
                     (LogSink::File(f, next), recs, torn)
                 };
+                if let Some(r) = recs.iter().find(|r| r.1 >= files.len()) {
+                    panic!(
+                        "file accept log: record {} names tenant {}, the node has {}",
+                        r.0,
+                        r.1,
+                        files.len()
+                    );
+                }
+                let mut seen = HashMap::new();
+                for r in &recs {
+                    if let Cmd::Accept { idem, .. } = &r.2 {
+                        let old = seen.insert((r.1, idem.clone()), r.0);
+                        assert!(
+                            old.is_none(),
+                            "file accept log: idempotency key {idem} logged twice"
+                        );
+                    }
+                }
+                // negative control of `crash`: without replay the check must fail
+                let replay = std::env::var("GC_CRASH_NO_REPLAY").as_deref() != Ok("1");
                 let mut replayed = 0;
                 let (appliers, mut hs): (Vec<_>, Vec<_>) = files
                     .iter()
@@ -311,12 +426,20 @@ impl Node {
                                 |r| r.get(0),
                             )
                             .unwrap();
+                        // An outbox ahead of the log (applied names no record of the tenant) means the log lost
+                        // records it had acked: stop rather than hand out their positions again.
+                        assert!(
+                            applied == 0 || recs.iter().any(|r| r.0 == applied && r.1 == t),
+                            "outbox of tenant {t} applied log position {applied}, which the log does not hold: corrupt"
+                        );
                         let todo: Vec<(Option<i64>, &Cmd)> = recs
                             .iter()
                             .filter(|r| r.1 == t && r.0 > applied)
                             .map(|r| (Some(r.0), &r.2))
                             .collect();
-                        if let Some(last) = todo.last().and_then(|r| r.0) {
+                        if let Some(last) = todo.last().and_then(|r| r.0)
+                            && replay
+                        {
                             ow.commit(&todo, Some(last)).unwrap();
                             replayed += todo.len();
                         }
@@ -324,7 +447,9 @@ impl Node {
                     })
                     .unzip();
                 let (tx, rx) = channel();
-                hs.push(std::thread::spawn(move || log_writer(rx, sink, appliers)));
+                hs.push(std::thread::spawn(move || {
+                    log_writer(rx, sink, appliers, seen)
+                }));
                 Node {
                     mode,
                     txs: vec![tx],
@@ -353,6 +478,7 @@ impl Node {
             .map(|h| h.join().expect("outbox writer panicked"))
             .collect();
         let (mut commits, mut cmds, mut max, mut applies) = (0, 0, 0, 0);
+        let dedup: u64 = st.iter().map(|s| s.dedup).sum();
         for s in &st {
             if s.durable {
                 commits += s.commits;
@@ -368,6 +494,9 @@ impl Node {
         );
         if self.mode.shared() {
             out += &format!(", applied into outbox files in {applies} synchronous=NORMAL txns");
+        }
+        if dedup > 0 {
+            out += &format!(", {dedup} retried accepts answered from the log");
         }
         out
     }
@@ -449,14 +578,53 @@ fn writer(rx: Receiver<Req>, mut ow: OutboxWriter, window: Option<Duration>) -> 
 }
 
 /// The shared accept log: everything queued is made durable in one append (one fsync), then acked, then applied.
-fn log_writer(rx: Receiver<Req>, mut sink: LogSink, appliers: Vec<Sender<(i64, Cmd)>>) -> Stats {
+/// An accept whose idempotency key (per tenant) is already logged, earlier or in the same batch, is not logged
+/// again: it is acked with the original position after this batch's fdatasync, and never reaches the applier.
+/// shortcut: `seen` keeps every key of the log in memory; with rotation (phase 3) it becomes a bounded window.
+fn log_writer(
+    rx: Receiver<Req>,
+    mut sink: LogSink,
+    appliers: Vec<Sender<(i64, Cmd)>>,
+    mut seen: HashMap<(usize, String), i64>,
+) -> Stats {
     let mut st = Stats {
         durable: true,
         ..Default::default()
     };
-    while let Some(batch) = next_batch(&rx, Duration::ZERO) {
-        let seqs = sink.append(&batch);
-        record(&mut st, batch.len());
+    while let Some(all) = next_batch(&rx, Duration::ZERO) {
+        let (mut batch, mut logged, mut in_batch) = (vec![], vec![], vec![]);
+        let mut pending: HashMap<(usize, String), usize> = HashMap::new();
+        for r in all {
+            if let Cmd::Accept { idem, .. } = &r.cmd {
+                let key = (r.tenant, idem.clone());
+                if let Some(&seq) = seen.get(&key) {
+                    logged.push((r, seq));
+                    continue;
+                }
+                if let Some(&i) = pending.get(&key) {
+                    in_batch.push((r, i));
+                    continue;
+                }
+                pending.insert(key, batch.len());
+            }
+            batch.push(r);
+        }
+        let seqs = if batch.is_empty() {
+            vec![]
+        } else {
+            record(&mut st, batch.len());
+            sink.append(&batch)
+        };
+        for (key, i) in pending {
+            seen.insert(key, seqs[i]);
+        }
+        let dups = logged
+            .into_iter()
+            .chain(in_batch.into_iter().map(|(r, i)| (r, seqs[i])));
+        for (r, seq) in dups {
+            st.dedup += 1;
+            r.ack.send(seq).unwrap();
+        }
         for (r, seq) in batch.into_iter().zip(seqs) {
             // The log position is the mutation id: unique per tenant and increasing in the tenant's order.
             let id = match r.cmd {
@@ -478,6 +646,7 @@ fn applier(rx: Receiver<(i64, Cmd)>, mut ow: OutboxWriter) -> Stats {
         let t = Instant::now();
         ow.commit(&cmds, batch.last().map(|b| b.0)).unwrap();
         trace("apply", t);
+        crash_point("applied");
         record(&mut st, batch.len());
     }
     st
@@ -574,7 +743,7 @@ pub fn verify(
                 )
                 .unwrap()
         } else {
-            let recs = scan_file_log(&file_log_path(log)).0;
+            let recs = scan_file_log(&file_log_path(log)).unwrap().0;
             recs.iter()
                 .filter(|r| r.1 == tenant)
                 .map(|r| r.0)
@@ -633,6 +802,7 @@ pub fn run(dir: &Path, events: u64) {
                     .map(|t| (sqlite::outbox_path(dir, *t), sqlite::path(dir, *t)))
                     .collect();
                 reset(&files, &log);
+                let solo = Probe::solo(dir);
                 let node = Node::start(mode, &files, &log);
                 let mut ckfiles: Vec<PathBuf> = files.iter().map(|f| f.0.clone()).collect();
                 if matches!(mode, Mode::Log) {
@@ -640,7 +810,7 @@ pub fn run(dir: &Path, events: u64) {
                 }
                 let ck = sqlite::Checkpointer::start(ckfiles, 2);
                 let load = load1();
-                let probe = Probe::start(dir);
+                let probe = Probe::concurrent(dir);
                 let t0 = Instant::now();
                 let res: Vec<(Vec<f64>, Vec<i64>)> = std::thread::scope(|s| {
                     let hs: Vec<_> = (0..nt)
@@ -668,14 +838,14 @@ pub fn run(dir: &Path, events: u64) {
                     hs.into_iter().map(|h| h.join().unwrap()).collect()
                 });
                 let wall = t0.elapsed().as_secs_f64();
-                let probe = probe.finish();
+                let probe = probe.map(Probe::finish);
                 let summary = node.finish();
                 for (i, (_, acked)) in res.iter().enumerate() {
                     verify(mode, &files[i].0, &log, i, acked, deliveries);
                 }
                 let mut lat: Vec<f64> = res.into_iter().flat_map(|r| r.0).collect();
                 let rate = lat.len() as f64 / wall;
-                let rule = rule(&mut lat, &probe);
+                let rule = rule(&mut lat, &solo, probe.as_ref());
                 let what = if deliveries {
                     "accept + sent + result"
                 } else {
@@ -727,17 +897,39 @@ fn pct(v: &[f64], p: f64) -> f64 {
     }
 }
 
-/// Bare fdatasync probe on the measured volume, concurrent with the run: append 100 B and fdatasync on a 2 ms
-/// schedule. Its p99.9 (time in fdatasync) is the device's own fdatasync tail under the same load, which the accept
-/// rule is measured against. It also records the open-loop latency (completion minus scheduled start): a stall
-/// delays every tick scheduled during it, as it delays every accept that arrives open loop (`acceptmix`).
+/// Bare fdatasync probe on the measured volume. The rule's reference is `solo`, run alone on the idle volume right
+/// before each run. `concurrent` runs during the run (unless `GC_PROBE_CONCURRENT=0`) and is reported as the co-load
+/// figure only: append 100 B and fdatasync on a 2 ms schedule, with time in fdatasync and the open-loop latency
+/// (completion minus scheduled start: a stall delays every tick scheduled during it, as it delays every accept that
+/// arrives open loop in `acceptmix`).
 pub struct Probe {
     stop: Arc<AtomicBool>,
     h: JoinHandle<(Vec<f64>, Vec<f64>)>,
 }
 
 impl Probe {
-    pub fn start(dir: &Path) -> Probe {
+    /// `GC_SOLO_N` (10,000) bare fdatasyncs back to back on the idle volume; sorted latencies (ms).
+    pub fn solo(dir: &Path) -> Vec<f64> {
+        let p = dir.join("fdatasync-solo.bin");
+        let mut f = File::create(&p).unwrap();
+        let mut v: Vec<f64> = (0..crate::env("GC_SOLO_N", 10_000))
+            .map(|_| {
+                f.write_all(&[b'x'; 100]).unwrap();
+                let t = Instant::now();
+                f.sync_data().unwrap();
+                crate::ms(t)
+            })
+            .collect();
+        std::fs::remove_file(&p).unwrap();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v
+    }
+
+    pub fn concurrent(dir: &Path) -> Option<Probe> {
+        (crate::env("GC_PROBE_CONCURRENT", 1u64) == 1).then(|| Probe::start(dir))
+    }
+
+    fn start(dir: &Path) -> Probe {
         let stop = Arc::new(AtomicBool::new(false));
         let p = dir.join("fdatasync-probe.bin");
         let st = stop.clone();
@@ -776,27 +968,47 @@ impl Probe {
     }
 }
 
-/// Without PLP the accept bound is the device's fdatasync tail measured in the same run:
-/// p99(accept) <= p99.9(probe) + RULE_MARGIN_MS.
+/// Without PLP the accept bound is the device's own fdatasync tail, measured alone on the idle volume right before
+/// the run: the gate holds if (i) p99(accept) <= solo p99.9 + RULE_MARGIN_MS and (ii) p99(accept) <= solo p99 +
+/// RULE_MARGIN_MS.
 pub const RULE_MARGIN_MS: f64 = 3.0;
 
-/// The rule verdict for the result notes (sorts `lat`).
-pub fn rule(lat: &mut [f64], probe: &(Vec<f64>, Vec<f64>)) -> String {
+/// The rule verdict for the result notes (sorts `lat`), with the concurrent probe as the co-load figure.
+pub fn rule(lat: &mut [f64], solo: &[f64], co: Option<&(Vec<f64>, Vec<f64>)>) -> String {
     lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let (o, probe) = (&probe.1, &probe.0);
-    let (a, p99, p999) = (pct(lat, 0.99), pct(probe, 0.99), pct(probe, 0.999));
+    let (a, p99, p999) = (pct(lat, 0.99), pct(solo, 0.99), pct(solo, 0.999));
+    let ok = |b: f64| {
+        if a <= b + RULE_MARGIN_MS {
+            "pass"
+        } else {
+            "FAIL"
+        }
+    };
+    let co = match co {
+        Some((v, o)) => format!(
+            "co-load probe n {} p99 {:.2} p99.9 {:.2} max {:.2} (open loop p99 {:.2} p99.9 {:.2})",
+            v.len(),
+            pct(v, 0.99),
+            pct(v, 0.999),
+            pct(v, 1.0),
+            pct(o, 0.99),
+            pct(o, 0.999)
+        ),
+        None => "no co-load probe".into(),
+    };
     format!(
-        "probe n {} p99 {p99:.2} p99.9 {p999:.2} max {:.2} (open loop p99 {:.2} p99.9 {:.2}); rule p99 {a:.2} <= p99.9 + {RULE_MARGIN_MS} ms: {} (p99 - probe p99.9 = {:+.2})",
-        probe.len(),
-        pct(probe, 1.0),
-        pct(o, 0.99),
-        pct(o, 0.999),
-        if a <= p999 + RULE_MARGIN_MS {
+        "solo probe n {} p50 {:.2} p99 {p99:.2} p99.9 {p999:.2}; rule (i) p99 {a:.2} <= solo p99.9 + {RULE_MARGIN_MS}: {} ({:+.2}); (ii) <= solo p99 + {RULE_MARGIN_MS}: {} ({:+.2}); gate {}; {co}",
+        solo.len(),
+        pct(solo, 0.5),
+        ok(p999),
+        a - p999,
+        ok(p99),
+        a - p99,
+        if a <= p99 + RULE_MARGIN_MS && a <= p999 + RULE_MARGIN_MS {
             "pass"
         } else {
             "FAIL"
         },
-        a - p999
     )
 }
 
@@ -946,26 +1158,39 @@ fn crash_files(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
-/// `sqlite filelog-child` (run by `crash`): opens the file log node (recovery + replay), prints `ready <replayed>`,
-/// then 16 closed-loop clients with deliveries accept until killed; after every ack it prints `ack <tenant> <id>`.
+fn crash_idem(tenant: usize, k: usize) -> String {
+    format!("idem-crash-{tenant}-{k}")
+}
+
+fn crash_entity(k: usize, ne: i64) -> i64 {
+    1 + k as i64 * 7 % ne
+}
+
+/// `sqlite filelog-child` (run by `crash`): opens the file log node (recovery + replay), prints
+/// `ready <replayed> <torn bytes>`, then 16 closed-loop clients with deliveries accept until killed or aborted at a
+/// crash point; after every ack it prints `ack <tenant> <id>`. Tenant t's client starts at request k =
+/// `GC_CRASH_START`[t], so its first request repeats an unacked one with the same idempotency key.
+/// `GC_CRASH_OPEN_ONLY=1`: exit after `ready`.
 pub fn child(dir: &Path, events: u64) {
-    let (files, ne, it) = (
-        crash_files(dir),
-        (events * 9 / 10) as i64,
-        crate::env("GC_CRASH_ITER", 0u64),
-    );
+    let (files, ne) = (crash_files(dir), (events * 9 / 10) as i64);
+    let start: Vec<usize> = std::env::var("GC_CRASH_START")
+        .map(|v| v.split(',').map(|x| x.parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![0; files.len()]);
     let node = Node::start(Mode::FileLog, &files, &log_path(dir));
-    println!("ready {}", node.recovered.0);
+    println!("ready {} {}", node.recovered.0, node.recovered.1);
+    if std::env::var("GC_CRASH_OPEN_ONLY").as_deref() == Ok("1") {
+        node.finish();
+        return;
+    }
     std::thread::scope(|s| {
-        for i in 0..files.len() {
+        for (i, &k0) in start.iter().enumerate() {
             let h = node.handle(i);
             s.spawn(move || {
-                let idem = |k: i64| format!("idem-crash-{it}-{i}-{k}");
                 client(
                     &h,
                     (0..20_000).map(|_| Instant::now()),
-                    |k| 1 + k * 7 % ne,
-                    idem,
+                    |k| crash_entity(k0 + k as usize, ne),
+                    |k| crash_idem(i, k0 + k as usize),
                     true,
                     |mid, _| println!("ack {i} {mid}"),
                 );
@@ -975,17 +1200,80 @@ pub fn child(dir: &Path, events: u64) {
     node.finish();
 }
 
-/// `sqlite filelog-crash`: `GC_CRASH_ITERS` (50) times a child process accepts under load and is SIGKILLed after a
-/// random number (0..3000) of acks read from its stdout; every third time a torn record is appended to the log
-/// afterwards. Then the parent restarts the node (torn tail cut, replay) and checks: the log positions continue
-/// without a gap, every tenant outbox holds exactly the accepts of its log records once, every acked mutation is
-/// among them, and `meta.applied` is the tenant's last log position.
+/// One recovery child: its exit status, `ready` line (replayed, torn) if it got there, ack lines and stderr.
+struct ChildRun {
+    status: std::process::ExitStatus,
+    ready: Option<(usize, u64)>,
+    stderr: String,
+}
+
+fn run_child(envs: &[(&str, String)], kill_after: Option<u64>, acked: &mut [Vec<i64>]) -> ChildRun {
+    let mut ch = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["sqlite", "filelog-child"])
+        .envs(envs.iter().map(|(k, v)| (k, v)))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = ch.stderr.take().unwrap();
+    let errh = std::thread::spawn(move || {
+        let mut e = String::new();
+        std::io::Read::read_to_string(&mut err, &mut e).unwrap();
+        e
+    });
+    let (mut n, mut ready, mut killed) = (0, None, false);
+    for line in std::io::BufReader::new(ch.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        if let Some(r) = line.strip_prefix("ready ") {
+            let (a, b) = r.split_once(' ').unwrap();
+            ready = Some((a.parse().unwrap(), b.parse().unwrap()));
+        } else if let Some(r) = line.strip_prefix("ack ") {
+            let (t, m) = r.split_once(' ').unwrap();
+            acked[t.parse::<usize>().unwrap()].push(m.parse().unwrap());
+            n += 1;
+        }
+        if let Some(k) = kill_after
+            && ready.is_some()
+            && !killed
+            && n >= k
+        {
+            // SAFETY: plain kill(2) on our own child, which has not been waited for yet.
+            assert_eq!(unsafe { libc::kill(ch.id() as i32, libc::SIGKILL) }, 0);
+            killed = true;
+        }
+        // acks the child wrote before it died are still read until EOF
+    }
+    ChildRun {
+        status: ch.wait().unwrap(),
+        ready,
+        stderr: errh.join().unwrap(),
+    }
+}
+
+/// `sqlite filelog-crash`: for every crash point of `GC_CRASH_POINTS` (`kill,sync,apply,applied`),
+/// `GC_CRASH_ITERS` (30) times a child process accepts under load and dies:
+/// - `kill`: SIGKILL from the parent after a random number (0..3000) of acks read from its stdout;
+/// - `sync`: abort() after the batch's fdatasync, before its acks; `apply`: inside an apply transaction, before its
+///   commit; `applied`: after an apply commit, before the next batch (each at a random pass 1..1500).
+///
+/// Every third time a torn record of the next batch is appended to the log afterwards. On even iterations (and the
+/// last) the parent restarts the node (torn tail cut, replay), retries every tenant's unacked request with the same
+/// idempotency key and checks: the log positions continue without a gap, every tenant outbox holds exactly the
+/// accepts of its log records, those are exactly the tenant's requests 0..k each once with the acked ids, a retry of
+/// a logged key got the original position, and `meta.applied` is the tenant's last log position. On odd iterations
+/// the next child recovers and makes the retry itself. Then the corruption cases of `corruption_cases`.
+/// `GC_CRASH_NO_REPLAY=1` (negative control) switches the replay off; the check must then fail.
+///
+/// `kill -9` and abort() keep the page cache, so this tests the recovery logic, not durability across power loss.
 pub fn crash(dir: &Path, events: u64) {
     setup(dir, events);
     let (files, log) = (crash_files(dir), log_path(dir));
     let flog = file_log_path(&log);
+    let ne = (events * 9 / 10) as i64;
     reset(&files, &log);
-    let iters: u64 = crate::env("GC_CRASH_ITERS", 50);
+    let iters: u64 = crate::env("GC_CRASH_ITERS", 30);
+    let points =
+        std::env::var("GC_CRASH_POINTS").unwrap_or_else(|_| "kill,sync,apply,applied".into());
     let mut rng = crate::datagen::Rng::new(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -993,81 +1281,281 @@ pub fn crash(dir: &Path, events: u64) {
             .as_nanos() as u64,
     );
     let mut acked: Vec<Vec<i64>> = vec![vec![]; files.len()];
-    let (mut replayed_child, mut replayed, mut injected, mut cut, mut cut_bytes) = (0, 0, 0, 0, 0);
-    for it in 0..iters {
-        let mut ch = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["sqlite", "filelog-child"])
-            .env("GC_CRASH_ITER", it.to_string())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let k = rng.below(3000);
-        let (mut n, mut ready, mut killed) = (0, false, false);
-        for line in std::io::BufReader::new(ch.stdout.take().unwrap()).lines() {
-            let line = line.unwrap();
-            if let Some(r) = line.strip_prefix("ready ") {
-                replayed_child += r.parse::<usize>().unwrap();
-                ready = true;
-            } else if let Some(r) = line.strip_prefix("ack ") {
-                let (t, m) = r.split_once(' ').unwrap();
-                acked[t.parse::<usize>().unwrap()].push(m.parse().unwrap());
-                n += 1;
+    for point in points.split(',') {
+        let before: usize = acked.iter().map(|a| a.len()).sum();
+        let (
+            mut replayed_child,
+            mut replayed,
+            mut injected,
+            mut cut,
+            mut cut_bytes,
+            mut retried,
+            mut dedup,
+        ) = (0, 0, 0, 0, 0, 0, 0);
+        let mut in_recovery = 0;
+        for it in 0..iters {
+            let start = acked
+                .iter()
+                .map(|a| a.len().to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut envs = vec![("GC_CRASH_START", start)];
+            let kill_after = if point == "kill" {
+                Some(rng.below(3000))
+            } else {
+                envs.push(("GC_CRASH_POINT", point.to_string()));
+                envs.push(("GC_CRASH_AT", (1 + rng.below(1500)).to_string()));
+                None
+            };
+            let r = run_child(&envs, kill_after, &mut acked);
+            let want = if point == "kill" {
+                libc::SIGKILL
+            } else {
+                libc::SIGABRT
+            };
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&r.status),
+                Some(want),
+                "child of point {point} died by signal {want}: {}; {}",
+                r.status,
+                r.stderr
+            );
+            // `apply` can also hit inside the child's own replay, before `ready`: a crash during recovery.
+            match r.ready {
+                Some((rc, tc)) => {
+                    replayed_child += rc;
+                    cut += (tc > 0) as usize;
+                    cut_bytes += tc;
+                }
+                None => {
+                    assert_eq!(
+                        point, "apply",
+                        "the child recovered before it died: {}",
+                        r.stderr
+                    );
+                    in_recovery += 1;
+                }
             }
-            if ready && !killed && n >= k {
-                // SAFETY: plain kill(2) on our own child, which has not been waited for yet.
-                assert_eq!(unsafe { libc::kill(ch.id() as i32, libc::SIGKILL) }, 0);
-                killed = true;
-            }
-            // acks the child wrote before it died are still read until EOF
-        }
-        let st = ch.wait().unwrap();
-        assert_eq!(
-            std::os::unix::process::ExitStatusExt::signal(&st),
-            Some(libc::SIGKILL),
-            "child died by SIGKILL: {st}"
-        );
-        if it % 3 == 2 {
-            // A torn append: a record whose payload is cut short, or one complete in length with a bad CRC.
-            let mut rec = vec![];
-            encode(
-                &mut rec,
-                i64::MAX,
-                0,
-                &Cmd::Accept {
+            if it % 3 == 2 {
+                // A torn append of the next batch: a record cut short, or whole in length with a bad CRC.
+                let next = scan_file_log(&flog)
+                    .unwrap()
+                    .0
+                    .last()
+                    .map_or(1, |r| r.0 + 1);
+                let mut rec = vec![];
+                let cmd = Cmd::Accept {
                     entity: 1,
                     idem: "torn".into(),
-                },
-            );
-            if it % 2 == 0 {
-                rec.truncate(8 + 10);
-            } else {
-                rec[4] ^= 0xFF;
+                };
+                encode(&mut rec, next, next, true, 0, &cmd);
+                if it % 2 == 0 {
+                    rec.truncate(8 + 10);
+                } else {
+                    rec[9] ^= 0xFF;
+                }
+                File::options()
+                    .append(true)
+                    .open(&flog)
+                    .unwrap()
+                    .write_all(&rec)
+                    .unwrap();
+                injected += 1;
             }
-            File::options()
-                .append(true)
-                .open(&flog)
-                .unwrap()
-                .write_all(&rec)
-                .unwrap();
-            injected += 1;
+            if it % 2 == 1 && it + 1 < iters {
+                continue; // the next child recovers
+            }
+            let node = Node::start(Mode::FileLog, &files, &log);
+            replayed += node.recovered.0;
+            cut += (node.recovered.1 > 0) as usize;
+            cut_bytes += node.recovered.1;
+            let recs = scan_file_log(&flog).unwrap().0;
+            for (t, a) in acked.iter_mut().enumerate() {
+                let (k, idem) = (a.len(), crash_idem(t, a.len()));
+                let logged = recs.iter().find(|r| {
+                    r.1 == t && matches!(&r.2, Cmd::Accept { idem: i, .. } if *i == idem)
+                });
+                let id = node.handle(t).call(Cmd::Accept {
+                    entity: crash_entity(k, ne),
+                    idem,
+                });
+                if let Some(r) = logged {
+                    assert_eq!(
+                        id, r.0,
+                        "tenant {t}: a retry of a logged key gets its original position"
+                    );
+                    dedup += 1;
+                }
+                a.push(id);
+                retried += 1;
+            }
+            node.finish();
+            check_crash(&files, &flog, &acked);
         }
-        let node = Node::start(Mode::FileLog, &files, &log);
-        replayed += node.recovered.0;
-        cut += (node.recovered.1 > 0) as usize;
-        cut_bytes += node.recovered.1;
-        node.finish();
-        check_crash(&files, &flog, &acked);
+        let total: usize = acked.iter().map(|a| a.len()).sum();
+        let recs = scan_file_log(&flog).unwrap().0.len();
+        println!(
+            "| sqlite | acceptgc[filelog] crash point {point} + restart, 16 tenants with deliveries | {iters} | - | - | - | {} acked accepts this point ({total} in all), each exactly once in its outbox; {recs} log records; replayed by the parent {replayed}, by the next child {replayed_child}; {retried} unacked requests retried by the parent, {dedup} of them already logged and answered with the original position; torn tails injected {injected}, cut {cut} ({cut_bytes} B); {in_recovery} crashes inside the child's own replay; load1 {} |",
+            total - before,
+            load1()
+        );
     }
-    let total: usize = acked.iter().map(|a| a.len()).sum();
-    let recs = scan_file_log(&flog).0.len();
-    println!(
-        "| sqlite | acceptgc[filelog] kill -9 + restart, 16 tenants with deliveries | {iters} | - | - | - | {total} acked accepts all present exactly once; {recs} log records; replayed by the parent {replayed}, by the next child {replayed_child}; torn tails injected {injected}, cut {cut} ({cut_bytes} B); load1 {} |",
-        load1()
+    corruption_cases(&flog);
+}
+
+/// Damages a copy of the healthy log in one way each and starts a recovery child on it (`GC_CRASH_OPEN_ONLY=1`):
+/// a torn last batch must be cut and recovery go on, everything else must stop startup. The log is restored after
+/// each case.
+fn corruption_cases(flog: &Path) {
+    let good = std::fs::read(flog).unwrap();
+    let (mut offs, mut ends, mut at) = (vec![], vec![], 0);
+    while let Some(d) = decode(&good, at) {
+        offs.push(at);
+        at += d.5;
+        if d.2 {
+            ends.push(at);
+        }
+    }
+    assert_eq!(
+        at,
+        good.len(),
+        "the log is healthy before the corruption cases"
+    );
+    let (mid, next) = (offs[offs.len() / 2], offs.len() as i64 + 1);
+    let rec = |seq: i64, first: i64, end: bool, tenant: usize| {
+        let mut r = vec![];
+        encode(
+            &mut r,
+            seq,
+            first,
+            end,
+            tenant,
+            &Cmd::Accept {
+                entity: 1,
+                idem: format!("corrupt-{seq}"),
+            },
+        );
+        r
+    };
+    let near_end = offs[offs.len() - 5];
+    type Damage = Box<dyn Fn(&mut Vec<u8>)>;
+    let cases: Vec<(&str, bool, Damage)> = vec![
+        (
+            "torn length header (5 B) at the tail",
+            true,
+            Box::new(|b| b.extend([7, 0, 0, 0, 1])),
+        ),
+        (
+            "record of the next batch cut short at the tail",
+            true,
+            Box::new(move |b| b.extend(&rec(next, next, false, 0)[..30])),
+        ),
+        (
+            "huge len (0xFFFFFFF0) at the tail",
+            true,
+            Box::new(|b| {
+                b.extend(0xFFFF_FFF0u32.to_le_bytes());
+                b.extend([0xAB; 100]);
+            }),
+        ),
+        (
+            "zero-filled tail (4 KiB)",
+            true,
+            Box::new(|b| b.extend([0; 4096])),
+        ),
+        (
+            "bad CRC in a record in the middle",
+            false,
+            Box::new(move |b| b[mid + 8 + 5] ^= 0xFF),
+        ),
+        (
+            "huge len (0xFFFFFFF0) in the middle",
+            false,
+            Box::new(move |b| b[mid..mid + 4].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes())),
+        ),
+        (
+            "zero-filled hole (4 KiB) in the middle",
+            false,
+            Box::new(move |b| b[mid..mid + 4096].fill(0)),
+        ),
+        (
+            "bad record 5 records before the end, valid records behind it",
+            false,
+            Box::new(move |b| b[near_end + 8 + 5] ^= 0xFF),
+        ),
+        (
+            "torn record, then a valid record of a later batch",
+            false,
+            Box::new(move |b| {
+                b.extend(&rec(next, next, false, 0)[..30]);
+                b.extend(rec(next + 1, next + 1, true, 0));
+            }),
+        ),
+        (
+            "bad region longer than one batch at the tail (2 MiB zeros)",
+            false,
+            Box::new(|b| b.extend(vec![0; 2 << 20])),
+        ),
+        (
+            "log cut at a batch boundary halfway: outboxes ahead of the log",
+            false,
+            {
+                let half = ends[ends.len() / 2];
+                Box::new(move |b| b.truncate(half))
+            },
+        ),
+        (
+            "valid record of an unknown tenant (99)",
+            false,
+            Box::new(move |b| b.extend(rec(next, next, true, 99))),
+        ),
+    ];
+    let row = |name: &str, want_cut: bool, r: &ChildRun| {
+        let ok = r.status.success() && r.ready.is_some_and(|x| x.1 > 0);
+        let what = if want_cut {
+            assert!(ok, "{name}: cut and recovered: {}; {}", r.status, r.stderr);
+            format!("cut {} B, recovery went on", r.ready.unwrap().1)
+        } else {
+            assert!(
+                !r.status.success() && r.ready.is_none(),
+                "{name}: startup stops: {}",
+                r.status
+            );
+            let msg = r
+                .stderr
+                .lines()
+                .skip_while(|l| !l.contains("panicked"))
+                .nth(1)
+                .unwrap_or("?");
+            format!("startup stopped ({}): {msg}", r.status)
+        };
+        println!("| sqlite | acceptgc[filelog] corrupt log: {name} | 1 | - | - | - | {what} |");
+    };
+    let mut none = vec![vec![]; 16];
+    for (name, want_cut, damage) in cases {
+        let mut b = good.clone();
+        damage(&mut b);
+        std::fs::write(flog, &b).unwrap();
+        let r = run_child(&[("GC_CRASH_OPEN_ONLY", "1".into())], None, &mut none);
+        row(name, want_cut, &r);
+    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(flog, &good).unwrap();
+    std::fs::set_permissions(flog, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let r = run_child(&[("GC_CRASH_OPEN_ONLY", "1".into())], None, &mut none);
+    std::fs::set_permissions(flog, std::fs::Permissions::from_mode(0o644)).unwrap();
+    row("unreadable log (mode 000, EACCES)", false, &r);
+    std::fs::write(flog, &good).unwrap();
+    let r = run_child(&[("GC_CRASH_OPEN_ONLY", "1".into())], None, &mut none);
+    assert!(
+        r.status.success() && r.ready == Some((0, 0)),
+        "the restored log opens clean: {}",
+        r.stderr
     );
 }
 
 fn check_crash(files: &[(PathBuf, PathBuf)], flog: &Path, acked: &[Vec<i64>]) {
-    let (recs, valid) = scan_file_log(flog);
+    let (recs, valid) = scan_file_log(flog).unwrap();
     assert_eq!(
         valid,
         std::fs::metadata(flog).unwrap().len(),
@@ -1084,25 +1572,28 @@ fn check_crash(files: &[(PathBuf, PathBuf)], flog: &Path, acked: &[Vec<i64>]) {
             .map(|r| r.0)
             .collect();
         let c = Connection::open(o).unwrap();
-        let ids: Vec<i64> = c
-            .prepare("SELECT id FROM mutations ORDER BY id")
+        let rows: Vec<(i64, String)> = c
+            .prepare("SELECT id, idem_key FROM mutations ORDER BY id")
             .unwrap()
-            .query_map([], |r| r.get(0))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
+        let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
         assert_eq!(
             ids, logged,
-            "outbox of tenant {t} holds exactly the logged accepts, each once"
+            "outbox of tenant {t} holds exactly the logged accepts"
         );
-        let have: std::collections::HashSet<i64> = ids.into_iter().collect();
-        let mut a = acked[t].clone();
-        a.sort();
-        a.dedup();
-        assert_eq!(a.len(), acked[t].len(), "tenant {t}: an id was acked twice");
+        assert_eq!(
+            ids, acked[t],
+            "tenant {t}: the outbox holds exactly the acked accepts, in request order"
+        );
         assert!(
-            a.iter().all(|m| have.contains(m)),
-            "tenant {t}: an acked mutation is missing"
+            rows.iter()
+                .enumerate()
+                .all(|(k, r)| r.1 == crash_idem(t, k)),
+            "tenant {t}: requests 0..{} are each in the outbox exactly once",
+            rows.len()
         );
         if let Some(last) = recs.iter().filter(|r| r.1 == t).map(|r| r.0).max() {
             let applied: i64 = c

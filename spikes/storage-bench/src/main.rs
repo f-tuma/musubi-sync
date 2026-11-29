@@ -514,6 +514,8 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                 drop(sqlite::OutboxWriter::new(&op, &p).unwrap()); // create before the checkpointer samples it
                 files.push(op.clone());
             }
+            // gc: the accept rule's reference, alone on the idle volume before the run
+            let solo = gc.map(|_| acceptgc::Probe::solo(dir));
             // gc: the writers create their files before the checkpointer samples them
             let node = gc.map(|m| acceptgc::Node::start(m, &[(op.clone(), p.clone())], &log));
             if let Some(m) = gc {
@@ -524,7 +526,7 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
             }
             let ck = sqlite::Checkpointer::start(files, 1);
             // gc modes: concurrent fdatasync probe for the accept rule, and a trace of what slow accepts overlap
-            let probe = gc.map(|_| acceptgc::Probe::start(dir));
+            let probe = gc.and_then(|_| acceptgc::Probe::concurrent(dir));
             let tracer = gc.map(|_| acceptgc::trace_start());
             let done = AtomicBool::new(false);
             let (tx, rx) = std::sync::mpsc::channel::<Instant>();
@@ -624,7 +626,7 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                 _ => format!(
                     "like split, through the acceptgc outbox writer with sent + result writes; {gcnote}; load1 at end {}; {}",
                     acceptgc::load1(),
-                    acceptgc::rule(&mut alat, &probe.unwrap().finish())
+                    acceptgc::rule(&mut alat, solo.as_deref().unwrap(), probe.map(acceptgc::Probe::finish).as_ref())
                 ),
             };
             if let Some(t) = tracer {

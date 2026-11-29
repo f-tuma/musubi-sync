@@ -486,6 +486,7 @@ impl OutboxWriter {
         if let Some(a) = applied {
             tx.prepare_cached("INSERT OR REPLACE INTO meta VALUES ('applied', ?)")?.execute([a])?;
         }
+        crate::acceptgc::crash_point("apply"); // `filelog-crash`: abort inside the apply transaction
         tx.commit()?;
         Ok(ids)
     }

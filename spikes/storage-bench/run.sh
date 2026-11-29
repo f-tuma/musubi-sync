@@ -62,7 +62,8 @@ B=./target/release/storage-bench
 } | tee "results/env$([ "$GC" = 1 ] && echo -acceptgc).md"
 
 # Baseline (outbox on 16 small tenants), then acceptgc and acceptmix with the group commit modes.
-# GC_PHASES selects a subset (rerun of a noisy part), "crash" adds the filelog kill -9 test; each part starts from an empty data dir.
+# GC_PHASES selects a subset (rerun of a noisy part), "crash" adds the filelog crash test, "crash-noreplay" its negative
+# control (replay off: the check must fail); each part starts from an empty data dir.
 if [ "$GC" = 1 ]; then
   for ph in ${GC_PHASES:-baseline acceptgc acceptmix}; do
     echo "<!-- $ph, uptime: $(uptime) -->"
@@ -70,6 +71,11 @@ if [ "$GC" = 1 ]; then
       baseline) TENANTS=16 $B sqlite load outbox ;;
       acceptgc) $B sqlite acceptgc ;;
       crash) $B sqlite filelog-crash ;;
+      crash-noreplay)
+        if out=$(GC_CRASH_NO_REPLAY=1 GC_CRASH_POINTS=kill GC_CRASH_ITERS=2 $B sqlite filelog-crash 2>&1); then
+          echo "negative control: the crash check passed without replay" >&2; exit 1
+        fi
+        echo "<!-- crash-noreplay: the check fails as it must: $(grep -m1 -A1 panicked <<<"$out" | tail -1) -->" ;;
       acceptmix) ACCEPTMIX_MODES=${ACCEPTMIX_MODES:-split,gc-direct,gc-batch,gc-batch-1000,gc-log,gc-filelog} $B sqlite acceptmix ;;
       *) echo "GC_PHASES: unknown part $ph" >&2; exit 1 ;;
     esac
