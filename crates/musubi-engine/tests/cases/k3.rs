@@ -53,6 +53,7 @@ impl Log {
                 mutation: d.mutation,
                 placement: d.placement,
                 at: h.clock_now(),
+                write: None,
             };
             l.push((
                 pos,

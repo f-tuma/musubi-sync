@@ -568,6 +568,8 @@ pub struct DueDelivery {
     /// `Pending`, `Sent` or `Uncertain` (`Failed` from
     /// [`TenantStore::revivable`]).
     pub state: DeliveryState,
+    /// [`SentBody::write`] of the last `Sent`.
+    pub sent: Option<String>,
     /// The mutation no longer applies to its entity; a `sent` or `uncertain`
     /// delivery is settled as `conflict` once resolved
     /// ([`TenantStore::insert_deliveries`]).
@@ -1165,6 +1167,11 @@ pub struct SentBody {
     pub placement: PlacementId,
     /// When it was sent.
     pub at: Timestamp,
+    /// What was sent, opaque to the store (JSON in the delivery worker's format):
+    /// `locate` after a restart asks about this write, not one rebuilt from
+    /// the entity as it is by then ([`DueDelivery::sent`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<String>,
 }
 
 impl SentBody {

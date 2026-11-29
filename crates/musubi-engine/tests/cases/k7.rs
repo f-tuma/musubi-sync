@@ -108,7 +108,7 @@ async fn placements_deliver_concurrently() {
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.deliver(TENANT).await });
     // Both writes are at the provider at once.
-    until(|| h.fake.calls().apply == 2).await;
+    h.fake.reached(Op::Apply, 2).await;
     h.fake.release(Op::Apply);
     run.await.unwrap().unwrap();
     assert_eq!(remote(&h, "a")["title"], "renamed");
@@ -268,7 +268,7 @@ async fn a_create_carries_updated_from_the_clock() {
 }
 
 #[tokio::test]
-async fn reauth_fails_the_delivery_until_a_new_sign_in() {
+async fn reauth_after_sent_waits_and_resumes_with_locate() {
     let (h, e, rev, log) = delivering().await;
     let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
     h.fake.fail(
@@ -278,22 +278,195 @@ async fn reauth_fails_the_delivery_until_a_new_sign_in() {
         },
     );
     h.engine.deliver(TENANT).await.unwrap();
-    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
-    assert_eq!(h.store().revivable(&["reauth_required"]).unwrap().len(), 1);
+    // `Sent` is durable: the delivery never fails, the account is marked.
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
     let state = h.control.account(ACCOUNT).unwrap().unwrap().state;
     assert_ne!(state, musubi_model::control::AccountState::Active);
 
-    // A new sign-in: the discovery activates the account and revives it.
+    // A new sign-in: the discovery activates the account; `locate` first.
+    sign_in_again(&h).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (2, 1));
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+}
+
+async fn sign_in_again(h: &H) {
     h.control
         .set_account_state(ACCOUNT, musubi_model::control::AccountState::Connecting)
         .unwrap();
     h.connect_and_sync().await;
+}
+
+/// The write went through and its answer was lost; `locate` could not tell
+/// yet: the delivery stays `sent`, its write in the accept log.
+async fn sent_and_unresolved(h: &H) {
+    h.fake.lose_apply_reply();
+    h.fake.fail(Op::Locate, SyncError::Transient("down".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_locate_error_never_fails_the_delivery() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.lose_apply_reply();
+    h.fake.fail(
+        Op::Locate,
+        SyncError::ReauthRequired {
+            reason: ReauthReason::Rejected,
+        },
+    );
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
+    let state = h.control.account(ACCOUNT).unwrap().unwrap().state;
+    assert_ne!(state, musubi_model::control::AccountState::Active, "marked like apply");
+    sign_in_again(&h).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 2), "found, never applied again");
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+}
+
+#[tokio::test]
+async fn locate_asks_about_the_write_that_was_sent() {
+    let (mut h, e, rev, log) = delivering().await;
+    let first = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    sent_and_unresolved(&h).await;
+    let sent = h.store().deliveries_of(first).unwrap().remove(0);
+    assert!(sent.sent.is_some(), "the write is in the accept log");
+    // A newer edit before the restart: the entity no longer is what was sent.
+    let second = projected(&h, &log, retitle(e, stored(&h, e).rev, "again")).await;
+    h.advance(Duration::from_secs(60));
+    h.engine = h.restart();
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    // Found as sent, then the newer edit goes out: no second write of the first.
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (2, 2));
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, second), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "again");
+}
+
+#[tokio::test]
+async fn a_revert_of_a_sent_edit_is_sent() {
+    let (h, e, rev, log) = delivering().await;
+    let edit = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    sent_and_unresolved(&h).await;
+    assert_eq!(remote(&h, "a")["title"], "renamed", "it went through");
+    let revert = projected(&h, &log, retitle(e, stored(&h, e).rev, "")).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(remote(&h, "a")["title"], "", "the revert reached the provider");
+    assert_eq!(states(&h, edit), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, revert), vec![DeliveryState::Synced]);
+}
+
+#[tokio::test]
+async fn a_sent_create_deleted_since_is_deleted_on_the_provider() {
+    let (h, _, _, log) = delivering().await;
+    let id = EntityId::from_u128(0x7002);
+    let doc = serde_json::to_value(single("new", h.clock_now())).unwrap();
+    let create = Proposal {
+        entity: id,
+        kind: EntityKind::Event,
+        op: MutationOp::Create { collection: h.col("cal1") },
+        base_rev: None,
+        patch: patch(doc),
+    };
+    let m = projected(&h, &log, create).await;
+    let key = h.store().deliveries_of(m).unwrap()[0].remote_key.clone().unwrap();
+    sent_and_unresolved(&h).await;
+    assert!(h.fake.object(&cal("cal1"), &key).is_some(), "it went through");
+    let delete = Proposal {
+        entity: id,
+        kind: EntityKind::Event,
+        op: MutationOp::Delete,
+        base_rev: Some(stored(&h, id).rev),
+        patch: serde_json::Map::new(),
+    };
+    let d = projected(&h, &log, delete).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert!(h.fake.object(&cal("cal1"), &key).is_none(), "deleted on the provider");
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, d), vec![DeliveryState::Synced]);
+}
+
+#[tokio::test]
+async fn a_stale_sent_delivery_is_a_conflict_once_resolved() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.script_apply(ApplyOutcome::Uncertain);
+    h.fake.fail(Op::Locate, SyncError::Transient("down".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    // The provider deletes the event: our update no longer applies.
+    h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let flagged = h.store().deliveries_of(m).unwrap().remove(0);
+    assert_eq!((flagged.state, flagged.stale), (DeliveryState::Sent, true));
+    h.engine.deliver(TENANT).await.unwrap();
+    // The object is gone: nothing to locate, and never sent again.
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 1));
+    assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
+    assert!(!h.store().conflicts(e).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_applied_write_not_read_back_stays_sent() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    // Answered without a body (not written here), and the read back fails.
+    h.fake.script_apply(ApplyOutcome::applied_without_body(None));
+    h.fake.fail(Op::Fetch, SyncError::Transient("down".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent], "not settled blind");
+    // `locate` finds the old state: sent again.
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
     assert_eq!(remote(&h, "a")["title"], "renamed");
 }
 
 #[tokio::test]
+async fn a_permanent_error_compensates_like_a_rejection() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "refused")).await;
+    h.fake.fail(Op::Apply, SyncError::Permanent("no".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    assert_eq!(title(&stored(&h, e)), "", "back to the provider's state");
+}
+
+/// An edit that failed for want of consent survives a provider change and
+/// goes out on revival (docs/plan/phase3.md 5.2, the `failed → sent` move).
+#[tokio::test]
+async fn a_revived_edit_is_sent_after_an_incoming_change() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    let failed = OutcomeBody {
+        mutation: m,
+        placement: stored(&h, e).placements[0].id,
+        state: DeliveryState::Failed,
+        outcome: Some(serde_json::value::to_raw_value(&json!({ "reason": "missing_scope" })).unwrap()),
+    };
+    records(&log, &h)(Cmd {
+        tenant: TENANT,
+        kind: CmdKind::Outcome,
+        body: failed.encode().unwrap(),
+    })
+    .unwrap();
+    change_remote(&h, "a", "v2", |d| d["description"] = json!("theirs"));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    let doc = remote(&h, "a");
+    assert_eq!((doc["title"].as_str(), doc["description"].as_str()), (Some("renamed"), Some("theirs")));
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_worker_wakes_on_projection() {
     let (h, e, rev) = synced().await;
     let log = Log::default();
@@ -303,18 +476,18 @@ async fn the_worker_wakes_on_projection() {
         let outcome = matches!(cmd.kind, CmdKind::Outcome);
         let pos = inner(cmd)?;
         if outcome {
-            let _ = tx.send(std::time::Instant::now());
+            let _ = tx.send(tokio::time::Instant::now());
         }
         Ok(pos)
     }));
     let _worker = h.engine.start_delivery();
     let acc = h.engine.accept(TENANT, retitle(e, rev, "woken"), log.submit()).await.unwrap();
     log.apply(&h);
-    let start = std::time::Instant::now();
+    let start = tokio::time::Instant::now();
     h.engine.project(TENANT).await.unwrap();
     let done = rx.recv().await.unwrap();
-    // The recovery pass runs every 15 s: this is the wake.
-    assert!(done - start < Duration::from_secs(5), "{:?}", done - start);
+    // Paused time moves only to a due timer: the recovery pass (15 s) did not run.
+    assert!(done - start < Duration::from_secs(15), "{:?}", done - start);
     assert_eq!(states(&h, acc.pos), vec![DeliveryState::Synced]);
 }
 

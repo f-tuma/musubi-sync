@@ -152,6 +152,8 @@ struct State {
     full_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// Held calls per op (see [`FakeProvider::hold`]).
     gates: BTreeMap<Op, Arc<tokio::sync::Semaphore>>,
+    /// A permit per call that reached a gate ([`FakeProvider::reached`]).
+    arrived: BTreeMap<Op, Arc<tokio::sync::Semaphore>>,
     version: u64,
     /// Delta cursors older than this are expired.
     oldest_cursor: u64,
@@ -335,9 +337,16 @@ impl FakeProvider {
     /// Calls of `op` (`Discover`, `Refresh`, `Subscribe`, `Unsubscribe` or `Apply`) from now on are counted, then
     /// wait until [`FakeProvider::release`].
     pub fn hold(&self, op: Op) {
-        self.lock()
-            .gates
+        let mut s = self.lock();
+        s.gates.insert(op, Arc::new(tokio::sync::Semaphore::new(0)));
+        s.arrived
             .insert(op, Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    /// Waits until `n` more calls of the held `op` wait at its gate.
+    pub async fn reached(&self, op: Op, n: u32) {
+        let a = self.lock().arrived.get(&op).cloned().expect("held");
+        a.acquire_many(n).await.expect("never closed").forget();
     }
 
     /// Lets held calls of `op` continue and stops holding new ones.
@@ -349,7 +358,13 @@ impl FakeProvider {
 
     /// Waits while `op` is held.
     async fn gate(&self, op: Op) {
-        let gate = self.lock().gates.get(&op).cloned();
+        let gate = {
+            let s = self.lock();
+            if let Some(a) = s.arrived.get(&op) {
+                a.add_permits(1);
+            }
+            s.gates.get(&op).cloned()
+        };
         if let Some(g) = gate {
             // Closed by `release`; no permit is ever added.
             let _ = g.acquire().await;

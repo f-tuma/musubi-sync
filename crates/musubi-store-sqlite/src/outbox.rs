@@ -267,13 +267,14 @@ fn move_delivery(
 fn sent(tx: &Connection, pos: Pos, b: &SentBody) -> Result<()> {
     move_delivery(tx, pos, b.mutation, b.placement, Move::Sent, |_| {
         tx.prepare_cached(
-            "UPDATE deliveries SET state = 'sent', attempts = attempts + 1, sent_at = ?3
+            "UPDATE deliveries SET state = 'sent', attempts = attempts + 1, sent_at = ?3, sent = ?4
              WHERE mutation = ?1 AND placement = ?2",
         )?
         .execute(params![
             pos_sql(b.mutation.0)?,
             b.placement.to_bytes(),
-            us(b.at)
+            us(b.at),
+            b.write.as_deref().map(str::as_bytes)
         ])?;
         Ok(())
     })
@@ -509,7 +510,8 @@ impl Outbox {
             let mut st = self.c.prepare_cached(&format!(
                 "SELECT d.id, d.mutation, d.placement, d.remote_key, d.state, d.attempts, d.sent_at,
                    m.entity, m.kind,
-                   COALESCE(json_extract(CAST(d.outcome AS TEXT), '$.stale'), 0)
+                   COALESCE(json_extract(CAST(d.outcome AS TEXT), '$.stale'), 0),
+                   CAST(d.sent AS TEXT)
                  FROM deliveries d JOIN mutations m ON m.pos = d.mutation WHERE {filter}"
             ))?;
             let rows = st
@@ -528,6 +530,7 @@ impl Outbox {
                             r.get::<_, [u8; 16]>(7)?,
                             r.get::<_, String>(8)?,
                             r.get::<_, bool>(9)?,
+                            r.get::<_, Option<String>>(10)?,
                         ),
                     ))
                 })?
@@ -536,7 +539,7 @@ impl Outbox {
                 .map(
                     |(
                         (id, mutation, placement, key),
-                        (state, attempts, sent_at, entity, kind, stale),
+                        (state, attempts, sent_at, entity, kind, stale, sent),
                     )| {
                         Ok(DueDelivery {
                             id: id as u64,
@@ -549,6 +552,7 @@ impl Outbox {
                             entity: EntityId::from_bytes(entity),
                             kind: parse_enum(kind)?,
                             stale,
+                            sent,
                         })
                     },
                 )

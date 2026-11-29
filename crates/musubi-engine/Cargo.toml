@@ -25,7 +25,7 @@ tracing.workspace = true
 [dev-dependencies]
 musubi-store-sqlite.workspace = true
 musubi-testkit.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true
