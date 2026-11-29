@@ -1,0 +1,16 @@
+---
+source: crates/musubi-google/tests/writes_golden.rs
+expression: "changed(&base, &raw)"
+---
+{
+  "emailAddresses": [
+    {
+      "value": "ada@example.com"
+    }
+  ],
+  "nicknames": [
+    {
+      "value": "Countess"
+    }
+  ]
+}

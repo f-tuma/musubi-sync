@@ -522,7 +522,7 @@ fn classify(kind: Option<String>) -> (Vec<String>, Vec<String>, Option<String>) 
     (own(context), own(feature), None)
 }
 
-fn decode(raw: &Raw) -> Result<ContactCard, String> {
+pub(crate) fn decode(raw: &Raw) -> Result<ContactCard, String> {
     if raw.media_type != MediaType::Json {
         return Err(format!("unexpected media type {:?}", raw.media_type));
     }

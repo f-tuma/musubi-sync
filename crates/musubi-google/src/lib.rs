@@ -1,10 +1,12 @@
 //! Google adapter: Calendar, Tasks and People. `Provider`, `PushSource`,
-//! `Codec<Event>`, `Codec<Task>` and `Codec<Contact>`.
+//! `Codec<Event>`, `Codec<Task>` and `Codec<Contact>`, with `CodecWrite`
+//! for all three kinds.
 //!
 //! The adapter knows neither the engine nor the storage. Only `musubi-syncd`
 //! and tests may depend on this crate.
 
 mod codec;
+mod encode;
 mod people;
 mod provider;
 mod push;

@@ -1,0 +1,9 @@
+---
+source: crates/musubi-google/tests/writes_golden.rs
+expression: json(&raw)
+---
+{
+  "due": "2026-12-01T00:00:00.000Z",
+  "notes": "2 l",
+  "title": "Milk"
+}

@@ -109,9 +109,9 @@ struct GOverride {
     minutes: Option<u32>,
 }
 
-const UTC_NAME: &str = "Etc/UTC";
+pub(crate) const UTC_NAME: &str = "Etc/UTC";
 
-fn decode(raw: &Raw) -> Res<CalendarEvent> {
+pub(crate) fn decode(raw: &Raw) -> Res<CalendarEvent> {
     if raw.media_type != MediaType::Json {
         return Err(format!("unexpected media type {:?}", raw.media_type));
     }

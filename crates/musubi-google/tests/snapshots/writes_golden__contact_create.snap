@@ -1,0 +1,31 @@
+---
+source: crates/musubi-google/tests/writes_golden.rs
+expression: json(&raw)
+---
+{
+  "biographies": [
+    {
+      "value": "Analyst"
+    }
+  ],
+  "emailAddresses": [
+    {
+      "type": "work",
+      "value": "ada@example.com"
+    }
+  ],
+  "names": [
+    {
+      "displayName": "Ada Lovelace",
+      "familyName": "Lovelace",
+      "givenName": "Ada",
+      "unstructuredName": "Ada Lovelace"
+    }
+  ],
+  "phoneNumbers": [
+    {
+      "type": "workMobile",
+      "value": "+1 202 555 0100"
+    }
+  ]
+}
