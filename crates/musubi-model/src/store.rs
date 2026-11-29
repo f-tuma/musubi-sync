@@ -899,3 +899,32 @@ pub struct BackupInfo {
     /// Journal head contained in the snapshot.
     pub head: Seq,
 }
+
+/// One command of the accept log. The body is opaque bytes here; its format
+/// belongs to the command's consumer (the outbox applier encodes a mutation from K3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cmd {
+    /// Tenant the command belongs to.
+    pub tenant: TenantId,
+    /// What the command records.
+    pub kind: CmdKind,
+    /// Opaque payload.
+    pub body: Vec<u8>,
+}
+
+/// Kind of an accept-log [`Cmd`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CmdKind {
+    /// A mutation accepted from the API, with its idempotency key and the hash
+    /// of the request that carried it.
+    Accept {
+        /// Client idempotency key.
+        idem_key: String,
+        /// SHA-256 of the request.
+        request_hash: [u8; 32],
+    },
+    /// A delivery was sent to the provider.
+    Sent,
+    /// The provider's outcome of a delivery.
+    Outcome,
+}

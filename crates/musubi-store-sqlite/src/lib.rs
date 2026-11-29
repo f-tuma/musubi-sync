@@ -9,6 +9,7 @@
 //! control.db                        SqliteControl
 //! tenants/<tenant_id>/main.db       SqliteTenant (+ -wal, -shm)
 //! tenants/<tenant_id>/outbox.db     reserved for phase 3, backed up after main.db
+//! accept-log/                       the shared accept log, see [`acceptlog`] (phase 3)
 //! ```
 //!
 //! Phase-0 conditions kept here (plan 3.2): `busy_timeout` is the first pragma
@@ -18,6 +19,7 @@
 //! checkpoints are run by the store itself (see [`storage`]); `changes.seq` is
 //! `AUTOINCREMENT`.
 
+pub mod acceptlog;
 mod control;
 #[cfg(feature = "crash-points")]
 pub mod crash;

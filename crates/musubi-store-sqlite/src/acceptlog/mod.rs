@@ -1,0 +1,493 @@
+//! The node's shared accept log (docs/plan/phase3.md, chapter 3): a plain
+//! append-only file per segment with group commit. A command is acknowledged
+//! only after the `fdatasync` that covers its batch returned Ok.
+//!
+//! ```text
+//! <dir>/.lock                       flock, held while the log is open
+//! <dir>/seg-<first_pos:020>.log     segment header, data and commit records
+//! ```
+//!
+//! One writer thread appends, sequentially: write `W(N+1)` = commit record
+//! `C(N)` + the records of batch N+1 in one `write`, then one `fdatasync`. `C`
+//! serves recovery only ([`recover`]); no acknowledgement waits for it. When no
+//! command arrives within `commit_idle` after a batch, `C` is written on its own
+//! (idle flush). A full or old segment is sealed with its `C` and followed by a
+//! new one. Any `write` (a short one included) or `fdatasync` error is fatal:
+//! the log stops accepting and every unacknowledged command gets an error,
+//! because a retried write would leave garbage behind later valid writes.
+
+mod format;
+mod recover;
+#[cfg(test)]
+mod tests;
+mod writer;
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use musubi_model::store::{Cmd, CmdKind, Pos};
+
+use format::MAX_BATCH_BYTES;
+pub use recover::Record;
+use writer::Writer;
+
+/// Default segment size limit (plan 3.3).
+pub const SEGMENT_BYTES: u64 = 64 << 20;
+/// Default segment age limit (plan 3.3).
+pub const SEGMENT_AGE: Duration = Duration::from_secs(3600);
+/// Default group window before an idle flush (plan 3.1).
+// shortcut: 1 ms is the plan's unmeasured default; Z4 sets it from measurements.
+pub const COMMIT_IDLE: Duration = Duration::from_millis(1);
+
+/// Why the accept log stopped a start or a command. Every variant but
+/// [`AcceptLogError::TooLarge`] means the log is not usable as it is.
+#[derive(Debug, thiserror::Error)]
+pub enum AcceptLogError {
+    /// Reading, writing or syncing failed.
+    #[error("accept log i/o: {0}")]
+    Io(#[from] io::Error),
+    /// Another process holds `<dir>/.lock`.
+    #[error("accept log {0} is in use (lock held)")]
+    Locked(PathBuf),
+    /// A segment belongs to another log.
+    #[error("segment {segment} belongs to log {found:016x}, expected {expected:016x}")]
+    ForeignLog {
+        /// The segment file.
+        segment: PathBuf,
+        /// What the segment has.
+        found: u64,
+        /// What recovery expected.
+        expected: u64,
+    },
+    /// A segment of a format version this binary does not know.
+    #[error("segment {segment} has format version {version}")]
+    Version {
+        /// The segment file.
+        segment: PathBuf,
+        /// The version in the header.
+        version: u32,
+    },
+    /// Segments do not continue each other by position.
+    #[error("segment {segment} starts at position {found}, expected {expected}")]
+    Gap {
+        /// The segment file.
+        segment: PathBuf,
+        /// What the segment has.
+        found: u64,
+        /// What recovery expected.
+        expected: u64,
+    },
+    /// A segment other than the last is damaged, unsealed or has a bad header.
+    #[error("segment {segment} damaged at offset {offset}: {what}")]
+    DamagedSegment {
+        /// The segment file.
+        segment: PathBuf,
+        /// Byte offset in the segment.
+        offset: u64,
+        /// What is wrong.
+        what: String,
+    },
+    /// Damage inside data that was durable and acknowledged.
+    #[error("acknowledged batch damaged in {segment} at offset {offset}: {what}")]
+    DamagedAckedBatch {
+        /// The segment file.
+        segment: PathBuf,
+        /// Byte offset in the segment.
+        offset: u64,
+        /// What is wrong.
+        what: String,
+    },
+    /// More bytes after the cut point than one unfinished write leaves.
+    #[error("{bytes} bytes after the cut point in {segment}, more than one write")]
+    TailTooLong {
+        /// The segment file.
+        segment: PathBuf,
+        /// Bytes after the cut point.
+        bytes: u64,
+    },
+    /// A command too large for one batch, or an idempotency key over 65535 bytes.
+    #[error("command of {0} bytes does not fit a batch")]
+    TooLarge(usize),
+    /// The writer stopped after a fatal error (or the log was closed); nothing
+    /// more is accepted.
+    #[error("accept log stopped: {0}")]
+    Failed(String),
+}
+
+/// How to open a log.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The log directory (default `<data>/accept-log/`).
+    pub dir: PathBuf,
+    /// The log's id (`meta.accept_log_id` in `control.db`); every segment must carry it.
+    pub log_id: u64,
+    /// First position of a log created empty.
+    pub first_pos: Pos,
+    /// Rotate once the segment reaches this size.
+    pub segment_bytes: u64,
+    /// Rotate once the segment is this old (and has a batch).
+    pub segment_age: Duration,
+    /// Idle time after a batch before its commit record is written on its own.
+    pub commit_idle: Duration,
+    /// Injected failures (tests).
+    #[cfg(feature = "crash-points")]
+    pub inject: Inject,
+}
+
+impl Options {
+    /// Defaults of the plan for a log in `dir` with id `log_id`, starting at position 1.
+    pub fn new(dir: impl Into<PathBuf>, log_id: u64) -> Self {
+        Options {
+            dir: dir.into(),
+            log_id,
+            first_pos: Pos(1),
+            segment_bytes: SEGMENT_BYTES,
+            segment_age: SEGMENT_AGE,
+            commit_idle: COMMIT_IDLE,
+            #[cfg(feature = "crash-points")]
+            inject: Inject::default(),
+        }
+    }
+}
+
+/// A fresh random id for a log or segment.
+pub fn random_id() -> io::Result<u64> {
+    let mut b = [0u8; 8];
+    File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+/// Failures injected into the n-th (1-based) `write` or `fdatasync` of an open
+/// log, recovery included.
+#[cfg(feature = "crash-points")]
+#[derive(Debug, Clone, Default)]
+pub struct Inject {
+    /// That write puts only half of its bytes into the file, then fails.
+    pub short_write: Option<u64>,
+    /// That `fdatasync` fails.
+    pub fail_sync: Option<u64>,
+}
+
+/// What the log did, in order, for tests (feature `crash-points`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// `fdatasync` of a segment.
+    Sync(SyncKind),
+    /// `fsync` of the log directory.
+    DirSync,
+    /// Recovery cut the last segment.
+    Truncate,
+    /// A segment was deleted.
+    Unlink,
+    /// A batch of this many records is durable; recorded before its replies
+    /// go out.
+    Acked(usize),
+}
+
+/// Which write an `fdatasync` covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncKind {
+    /// A batch, with the commit record of the one before it.
+    Batch,
+    /// A commit record on its own after `commit_idle`.
+    Idle,
+    /// The commit record that seals a segment (rotation, recovery, close).
+    Seal,
+    /// A new segment's header.
+    Header,
+}
+
+/// Test instrumentation; empty without the `crash-points` feature.
+#[derive(Default)]
+struct Probe {
+    #[cfg(feature = "crash-points")]
+    events: Mutex<Vec<Event>>,
+    #[cfg(feature = "crash-points")]
+    inject: Inject,
+    #[cfg(feature = "crash-points")]
+    counts: Mutex<(u64, u64)>,
+}
+
+impl Probe {
+    #[cfg(feature = "crash-points")]
+    fn new(o: &Options) -> Self {
+        Probe {
+            inject: o.inject.clone(),
+            ..Probe::default()
+        }
+    }
+
+    #[cfg(not(feature = "crash-points"))]
+    fn new(_: &Options) -> Self {
+        Probe::default()
+    }
+
+    fn event(&self, _e: Event) {
+        #[cfg(feature = "crash-points")]
+        self.events.lock().expect("probe").push(_e);
+    }
+
+    fn point(&self, _name: &str) {
+        #[cfg(feature = "crash-points")]
+        crate::crash::point(_name, true);
+    }
+
+    /// Bytes of `buf` the next write puts into the file before failing, if injected.
+    fn short_write(&self, _len: usize) -> Option<usize> {
+        #[cfg(feature = "crash-points")]
+        {
+            let mut c = self.counts.lock().expect("probe");
+            c.0 += 1;
+            if self.inject.short_write == Some(c.0) {
+                return Some(_len / 2);
+            }
+        }
+        None
+    }
+
+    fn fail_sync(&self) -> bool {
+        #[cfg(feature = "crash-points")]
+        {
+            let mut c = self.counts.lock().expect("probe");
+            c.1 += 1;
+            if self.inject.fail_sync == Some(c.1) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Writes `buf` with exactly one `write` call; a short write is an error.
+fn write_once(f: &mut File, buf: &[u8], probe: &Probe) -> io::Result<()> {
+    if let Some(n) = probe.short_write(buf.len()) {
+        f.write_all(&buf[..n])?;
+        return Err(io::Error::other("injected short write"));
+    }
+    let n = f.write(buf)?;
+    if n != buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            format!("short write: {n} of {} bytes", buf.len()),
+        ));
+    }
+    Ok(())
+}
+
+fn sync(f: &File, kind: SyncKind, probe: &Probe) -> io::Result<()> {
+    if probe.fail_sync() {
+        return Err(io::Error::other("injected fdatasync failure"));
+    }
+    f.sync_data()?;
+    probe.event(Event::Sync(kind));
+    Ok(())
+}
+
+fn sync_dir(dir: &Path, probe: &Probe) -> io::Result<()> {
+    File::open(dir)?.sync_all()?;
+    probe.event(Event::DirSync);
+    Ok(())
+}
+
+/// The open accept log. Dropping it closes it like [`AcceptLog::close`] and
+/// logs a close error.
+pub struct AcceptLog {
+    shared: Arc<Shared>,
+    writer: Option<JoinHandle<Result<(), AcceptLogError>>>,
+    _lock: File,
+}
+
+struct Shared {
+    front: Mutex<Front>,
+    probe: Probe,
+}
+
+struct Front {
+    /// Position of the next submitted command.
+    next: u64,
+    /// `None` once closed or failed.
+    tx: Option<Sender<Req>>,
+    failed: Option<String>,
+}
+
+struct Req {
+    pos: u64,
+    cmd: Cmd,
+    size: usize,
+    reply: SyncSender<Result<(), String>>,
+}
+
+/// A command handed to the writer, with its reserved position.
+#[must_use = "a command is acknowledged only once wait returns Ok"]
+pub struct Ticket {
+    pos: Pos,
+    rx: Receiver<Result<(), String>>,
+    shared: Arc<Shared>,
+}
+
+impl Ticket {
+    /// The position reserved for the command. It is acknowledged only once
+    /// [`Ticket::wait`] returns Ok.
+    pub fn pos(&self) -> Pos {
+        self.pos
+    }
+
+    /// Blocks until the `fdatasync` covering the command's batch returned:
+    /// Ok with its position, or the writer's fatal error.
+    pub fn wait(self) -> Result<Pos, AcceptLogError> {
+        match self.rx.recv() {
+            Ok(Ok(())) => Ok(self.pos),
+            Ok(Err(e)) => Err(AcceptLogError::Failed(e)),
+            Err(_) => Err(AcceptLogError::Failed(
+                self.shared
+                    .front()
+                    .failed
+                    .clone()
+                    .unwrap_or_else(|| "writer stopped".into()),
+            )),
+        }
+    }
+}
+
+impl Shared {
+    fn front(&self) -> MutexGuard<'_, Front> {
+        self.front.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl AcceptLog {
+    /// Takes the directory lock, recovers the log (plan 3.2: cut an unfinished
+    /// tail, seal the last segment and start a new one, all durable) and starts
+    /// the writer. Returns the valid records for replay. Fails closed: any
+    /// damage the crash model does not explain is an error and nothing is cut.
+    // shortcut: every data record of the log is held in memory for replay; stream it when logs regularly span many segments.
+    pub fn open(o: Options) -> Result<(AcceptLog, Vec<Record>), AcceptLogError> {
+        let lock = lock_dir(&o.dir)?;
+        let probe = Probe::new(&o);
+        let r = recover::read(&o.dir, o.log_id, o.first_pos.0)?.finish(&o.dir, o.log_id, &probe)?;
+        let next = r.head + 1;
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            front: Mutex::new(Front {
+                next,
+                tx: Some(tx),
+                failed: None,
+            }),
+            probe,
+        });
+        let w = Writer::new(shared.clone(), r.active, next, &o);
+        let writer = std::thread::Builder::new()
+            .name("accept-log".into())
+            .spawn(move || w.run(rx))?;
+        Ok((
+            AcceptLog {
+                shared,
+                writer: Some(writer),
+                _lock: lock,
+            },
+            r.records,
+        ))
+    }
+
+    /// Hands `cmd` to the writer and reserves its position. Positions follow
+    /// the order of `submit` calls.
+    pub fn submit(&self, cmd: Cmd) -> Result<Ticket, AcceptLogError> {
+        let size = format::data_len(&cmd);
+        let key_ok = match &cmd.kind {
+            CmdKind::Accept { idem_key, .. } => idem_key.len() <= usize::from(u16::MAX),
+            CmdKind::Sent | CmdKind::Outcome => true,
+        };
+        if size > MAX_BATCH_BYTES || !key_ok {
+            return Err(AcceptLogError::TooLarge(size));
+        }
+        let (reply, rx) = mpsc::sync_channel(1);
+        let mut f = self.shared.front();
+        if let Some(e) = &f.failed {
+            return Err(AcceptLogError::Failed(e.clone()));
+        }
+        let pos = f.next;
+        let sent = f.tx.as_ref().map(|tx| {
+            tx.send(Req {
+                pos,
+                cmd,
+                size,
+                reply,
+            })
+            .is_ok()
+        });
+        match sent {
+            Some(true) => {}
+            Some(false) => return Err(AcceptLogError::Failed("writer stopped".into())),
+            None => return Err(AcceptLogError::Failed("closed".into())),
+        }
+        f.next += 1;
+        Ok(Ticket {
+            pos: Pos(pos),
+            rx,
+            shared: self.shared.clone(),
+        })
+    }
+
+    /// The writer's fatal error, once it stopped on one.
+    pub fn failure(&self) -> Option<String> {
+        self.shared.front().failed.clone()
+    }
+
+    /// Everything the log did since open, in order (feature `crash-points`).
+    #[cfg(feature = "crash-points")]
+    pub fn events(&self) -> Vec<Event> {
+        self.shared.probe.events.lock().expect("probe").clone()
+    }
+
+    /// Stops accepting, lets the writer finish the queued commands and seal
+    /// the segment, and returns its result.
+    pub fn close(mut self) -> Result<(), AcceptLogError> {
+        self.stop()
+    }
+
+    fn stop(&mut self) -> Result<(), AcceptLogError> {
+        self.shared.front().tx = None;
+        match self.writer.take() {
+            Some(h) => h
+                .join()
+                .unwrap_or_else(|_| Err(AcceptLogError::Failed("writer panicked".into()))),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for AcceptLog {
+    fn drop(&mut self) {
+        if let Err(e) = self.stop() {
+            tracing::error!("closing the accept log: {e}");
+        }
+    }
+}
+
+fn lock_dir(dir: &Path) -> Result<File, AcceptLogError> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir)?;
+        if let Some(parent) = dir.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+    }
+    let path = dir.join(".lock");
+    let f = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)?;
+    f.try_lock()
+        .map_err(|_| AcceptLogError::Locked(dir.to_owned()))?;
+    Ok(f)
+}
+
+/// `<dir>/seg-<first_pos:020>.log`.
+fn segment_path(dir: &Path, first_pos: u64) -> PathBuf {
+    dir.join(format!("seg-{first_pos:020}.log"))
+}

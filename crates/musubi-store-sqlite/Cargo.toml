@@ -15,11 +15,17 @@ rusqlite.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [features]
 # Test-only kill points for the whole-binary crash test (src/crash.rs).
 crash-points = []
+
+[[test]]
+name = "accept_crash"
+# Named crash points of the accept log (plan K0).
+required-features = ["crash-points"]
 
 [dev-dependencies]
 # `hooks` for the progress handler that counts VM steps in a unit test.
