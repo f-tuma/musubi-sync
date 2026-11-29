@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/timed.ics\", json! ({\"status\": \"confirmed\"}))"
+---
+@32
+-STATUS:TENTATIVE
++STATUS:CONFIRMED

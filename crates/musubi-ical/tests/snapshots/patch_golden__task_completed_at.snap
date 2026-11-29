@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/completed.ics\", json!\n({\"progressUpdated\": \"2026-11-04T16:00:00Z\"}))"
+---
+@10
+-COMPLETED:20261104T153000Z
++COMPLETED:20261104T160000Z

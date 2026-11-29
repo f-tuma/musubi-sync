@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard4.vcf\", json!\n({\"emails/1/address\": \"riley@example.net\"}))"
+---
+@9
+-EMAIL;TYPE=home;PREF=2:riley.home@example.org
++EMAIL;TYPE=home;PREF=2:riley@example.net

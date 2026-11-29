@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/timed.ics\", json! ({\"title\": \"Planning review (moved)\"}))"
+---
+@27
+-SUMMARY:Planning review
++SUMMARY:Planning review (moved)

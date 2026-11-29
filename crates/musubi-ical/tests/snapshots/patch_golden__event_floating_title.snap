@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/floating.ics\", json! ({\"title\": \"Floating, renamed\"}))"
+---
+@7
+-SUMMARY:Morning run
++SUMMARY:Floating\, renamed

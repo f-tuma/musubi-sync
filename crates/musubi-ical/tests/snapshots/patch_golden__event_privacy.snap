@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/timed.ics\", json! ({\"privacy\": \"public\"}))"
+---
+@34
+-CLASS:PRIVATE
++CLASS:PUBLIC

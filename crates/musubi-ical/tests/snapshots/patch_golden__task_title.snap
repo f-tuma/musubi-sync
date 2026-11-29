@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/child.ics\", json! ({\"title\": \"Draft the outline again\"}))"
+---
+@9
+-SUMMARY:Draft the outline
++SUMMARY:Draft the outline again

@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/timed.ics\", json!\n({\"description\": \"Bring, the; numbers.\\nAll of them.\"}))"
+---
+@28
+-DESCRIPTION:Quarterly planning.\nBring the numbers.
++DESCRIPTION:Bring\, the\; numbers.\nAll of them.

@@ -1,0 +1,6 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/child.ics\", json! ({\"description\": null}))"
+---
+@10
+-DESCRIPTION:First pass only.

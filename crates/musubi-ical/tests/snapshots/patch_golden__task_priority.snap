@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/child.ics\", json! ({\"priority\": 5}))"
+---
+@13
+-PRIORITY:1
++PRIORITY:5

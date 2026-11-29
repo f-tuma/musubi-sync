@@ -16,6 +16,7 @@
 //! The raw body is never re-serialized (`tests/no_reserialize.rs`).
 
 mod ical;
+mod patch;
 mod tz;
 mod vcard;
 

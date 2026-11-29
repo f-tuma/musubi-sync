@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard3_apple.vcf\", json! ({\"name/full\": \"Jordan Sample\"}))"
+---
+@5
+-FN:Dr. Jordan Lee Sample PhD
++FN:Jordan Sample

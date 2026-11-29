@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard3_apple.vcf\", json!\n({\"phones/1/number\": \"+1 555 0198\"}))"
+---
+@13
+-item3.TEL:+1 555 0199
++item3.TEL:+1 555 0198

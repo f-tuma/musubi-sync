@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/timed.ics\", json! ({\"sequence\": 3}))"
+---
+@26
+-SEQUENCE:2
++SEQUENCE:3

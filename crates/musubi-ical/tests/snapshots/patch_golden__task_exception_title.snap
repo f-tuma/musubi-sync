@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/recurring.ics\", json!\n({\"recurrenceOverrides/2026-11-16T08:00:00/title\": \"Water the cactus\"}))"
+---
+@17
+-SUMMARY:Water the plants
++SUMMARY:Water the cactus

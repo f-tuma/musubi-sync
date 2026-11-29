@@ -1,0 +1,6 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard4.vcf\", json! ({\"notes\": null}))"
+---
+@18
+-NOTE:Synthetic vCard 4.0 card.

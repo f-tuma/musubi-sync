@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard3_apple.vcf\", json!\n({\"titles/0\": \"Principal Scientist\"}))"
+---
+@8
+-TITLE:Lead Scientist
++TITLE:Principal Scientist

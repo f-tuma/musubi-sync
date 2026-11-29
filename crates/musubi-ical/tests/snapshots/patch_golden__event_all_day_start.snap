@@ -1,0 +1,9 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"events/all_day.ics\", json! ({\"start\": \"2026-12-01T00:00:00\"}))"
+---
+@8
+-DTSTART;VALUE=DATE:20261120
+-DTEND;VALUE=DATE:20261122
++DTSTART;VALUE=DATE:20261201
++DTEND;VALUE=DATE:20261203

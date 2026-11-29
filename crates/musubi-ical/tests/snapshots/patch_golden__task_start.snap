@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"tasks/child.ics\", json! ({\"start\": \"2026-11-12T10:00:00\"}))"
+---
+@11
+-DTSTART;TZID=Europe/Prague:20261112T090000
++DTSTART;TZID=Europe/Prague:20261112T100000

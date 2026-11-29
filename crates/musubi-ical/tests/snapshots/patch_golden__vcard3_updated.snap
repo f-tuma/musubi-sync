@@ -1,0 +1,7 @@
+---
+source: crates/musubi-ical/tests/patch_golden.rs
+expression: "patched(\"contacts/vcard3_apple.vcf\", json!\n({\"updated\": \"2026-11-20T08:00:00Z\"}))"
+---
+@26
+-REV:2026-11-04T10:10:10Z
++REV:2026-11-20T08:00:00Z
