@@ -1,9 +1,10 @@
 //! The adapter contract v0.1 is additive (docs/plan/phase3.md, chapter 6).
 //!
-//! `V0Provider` and `V0Codec` are written exactly as an adapter was written
-//! against v0: no `writer`, no `CodecWrite`. That they compile and read as
-//! before proves the write side broke nothing; a method of another trait named
-//! `writer` would surface here as E0034. `FakeProvider` shows the v0.1 side.
+//! `V0Provider` and `V0Codec` are written exactly as an adapter is written
+//! against v0: no `writer`, no `CodecWrite`. They compile and read, and so do
+//! the unchanged read-only adapters `musubi-google` and `musubi-dav`, which is
+//! the proof that the write side requires nothing of a v0 adapter.
+//! `FakeProvider` shows the v0.1 side.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -11,11 +12,13 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use futures_core::Stream;
 use jiff::Timestamp;
+use musubi_model::capability::ConditionalWrite;
 use musubi_model::capability::{DeltaSupport, KindCapabilities, Limits, ProviderId, PushSupport};
 use musubi_model::provider::{
     Access, BoxStream, Decoded, Discovery, FetchHint, Pass, RemoteCollection, Start,
 };
 use musubi_model::remote::{MediaType, RemoteRef};
+use musubi_model::time::TimeWindow;
 use musubi_model::write::{ApplyOutcome, Located, WriteBase, WriteOp, WriteRequest};
 use musubi_model::{
     AccountCx, AccountId, CalendarEvent, ChangePage, Codec, CollectionRef, Cursor, EntityKind,
@@ -136,36 +139,56 @@ fn v0_adapter_compiles_reads_and_does_not_write() {
     assert_eq!(ev.title, "Lunch");
 }
 
-/// The fake writes conditionally and finds a create whose reply was lost.
+/// The fake writes conditionally, finds a create whose reply was lost, and
+/// reads back what it wrote.
 #[test]
 fn fake_provider_writes_through_writer() {
     let fake = FakeProvider::new();
     let w = fake.writer().expect("the fake writes");
+    let caps = &fake.descriptor().kinds[0];
+    assert!(caps.write && caps.client_id.is_some());
+    assert_eq!(caps.conditional_update, ConditionalWrite::StrongValidator);
     let cx = cx();
     let at = Timestamp::UNIX_EPOCH;
     let body = object().raw;
     let create = WriteRequest::new(
         EntityKind::Event,
-        WriteOp::Create {
-            collection: col(),
-            client_key: RemoteKey("p1".into()),
-            body: body.clone(),
-        },
+        WriteOp::create(col(), RemoteKey("p1".into()), body.clone()),
         at,
     );
+    assert!(matches!(
+        block_on(w.apply(&cx, &create)),
+        Err(SyncError::Rediscover)
+    ));
+    fake.add_collection(RemoteCollection::new(
+        col(),
+        EntityKind::Event,
+        "Calendar",
+        Access::Owner,
+    ));
     assert_eq!(block_on(w.locate(&cx, &create)).unwrap(), Located::Absent);
     fake.lose_apply_reply();
     assert_eq!(
         block_on(w.apply(&cx, &create)).unwrap(),
         ApplyOutcome::Uncertain
     );
-    let Located::Found(created) = block_on(w.locate(&cx, &create)).unwrap() else {
+    let Located::Found {
+        object: created, ..
+    } = block_on(w.locate(&cx, &create)).unwrap()
+    else {
         panic!("the write took effect");
     };
-    assert!(matches!(
+    assert_eq!(
         block_on(w.apply(&cx, &create)).unwrap(),
-        ApplyOutcome::Conflict { current: Some(_) }
-    ));
+        ApplyOutcome::key_taken(Some(created.clone()))
+    );
+    let window = TimeWindow::new(
+        "2026-12-01T00:00:00Z".parse().unwrap(),
+        "2026-12-02T00:00:00Z".parse().unwrap(),
+    )
+    .unwrap();
+    let pages = collect(fake.changes(&cx, &col(), None, FetchHint::new(Start::Window(window))));
+    assert_eq!(pages[0].as_ref().unwrap().upserts, vec![created.clone()]);
 
     let target = RemoteRef {
         collection: col(),
@@ -174,16 +197,17 @@ fn fake_provider_writes_through_writer() {
     let update = |validator: &Validator| {
         WriteRequest::new(
             EntityKind::Event,
-            WriteOp::Update {
-                target: target.clone(),
-                base: WriteBase::new(validator.clone()),
-                body: body.clone(),
-            },
+            WriteOp::update(
+                target.clone(),
+                WriteBase::new(validator.clone(), Some(created.raw.clone())),
+                body.clone(),
+            ),
             at,
         )
     };
     let ApplyOutcome::Applied {
         object: Some(updated),
+        ..
     } = block_on(w.apply(&cx, &update(&created.validator))).unwrap()
     else {
         panic!("applies over the stored validator");
@@ -191,31 +215,38 @@ fn fake_provider_writes_through_writer() {
     assert_ne!(updated.validator, created.validator);
     assert_eq!(
         block_on(w.apply(&cx, &update(&created.validator))).unwrap(),
-        ApplyOutcome::Conflict {
-            current: Some(updated.clone())
-        }
+        ApplyOutcome::conflict(Some(updated.clone()))
     );
 
     let delete = WriteRequest::new(
         EntityKind::Event,
-        WriteOp::Delete {
-            target,
-            base: WriteBase::new(updated.validator),
-        },
+        WriteOp::delete(target.clone(), WriteBase::new(updated.validator, None)),
         at,
     );
     assert_eq!(
         block_on(w.apply(&cx, &delete)).unwrap(),
-        ApplyOutcome::Applied { object: None }
+        ApplyOutcome::deleted()
     );
     assert_eq!(
         block_on(w.apply(&cx, &delete)).unwrap(),
-        ApplyOutcome::Conflict { current: None }
+        ApplyOutcome::conflict(None)
     );
     assert_eq!(block_on(w.locate(&cx, &delete)).unwrap(), Located::Absent);
+
+    fake.script_locate(Located::NotVisibleYet);
+    fake.script_locate(Located::ambiguous(vec![target]));
+    assert_eq!(
+        block_on(w.locate(&cx, &create)).unwrap(),
+        Located::NotVisibleYet
+    );
+    assert!(matches!(
+        block_on(w.locate(&cx, &create)).unwrap(),
+        Located::Ambiguous { .. }
+    ));
+    assert_eq!(block_on(w.locate(&cx, &create)).unwrap(), Located::Absent);
 
     fake.fail(Op::Apply, SyncError::Transient("down".into()));
     assert!(block_on(w.apply(&cx, &delete)).is_err());
     let calls = fake.calls();
-    assert_eq!((calls.apply, calls.locate), (7, 3));
+    assert_eq!((calls.apply, calls.locate), (8, 6));
 }

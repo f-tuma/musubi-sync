@@ -97,7 +97,8 @@ DELETE FROM meta WHERE k GLOB 'mapping:*:task:schema' OR k GLOB 'mapping:*:task:
 ///   placement nothing was delivered to (every placement before phase 3).
 /// - `conflicts`: the losing value of each field a merge decided for the
 ///   incoming change. `ours`, `theirs` and `base` are canonical JSON (NULL =
-///   absent), `resolved` the time the application resolved it.
+///   absent); `at` is when the merge decided (µs since the epoch), `resolved`
+///   when the application resolved it (µs since the epoch, NULL while open).
 const MAIN_V4: &str = r#"
 INSERT INTO meta VALUES ('projected', 0);
 ALTER TABLE items ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0;

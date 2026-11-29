@@ -12,14 +12,18 @@
 //! - The delivery worker of the engine calls [`ProviderWrite::apply`] once per
 //!   delivery, after the `Sent` record is durable, and [`ProviderWrite::locate`]
 //!   instead of a second `apply` whenever the outcome of an earlier send is
-//!   unknown ([`ApplyOutcome::Uncertain`], or a delivery still `sent` after a
-//!   restart).
+//!   unknown ([`ApplyOutcome::Uncertain`], [`ApplyOutcome::KeyTaken`], or a
+//!   delivery still `sent` after a restart).
 //! - The engine calls [`CodecWrite::project`], [`CodecWrite::lift`] and
 //!   [`CodecWrite::encode`] on CPU workers to build the body of a delivery and
 //!   to merge a conflicting remote change three ways.
 //!
-//! Public structs and enums are `#[non_exhaustive]` like those of
-//! [`crate::provider`]; the patch newtypes are not.
+//! Room to grow: public structs and enums are `#[non_exhaustive]` like those
+//! of [`crate::provider`], and so is every enum variant that carries data, so
+//! a new field in a variant is additive too. Adapters build such variants with
+//! the constructors ([`ApplyOutcome::applied`], [`Located::found`],
+//! [`WriteOp::create`], …) and match them with `..`. The patch newtypes are
+//! not non-exhaustive.
 
 use std::fmt;
 
@@ -40,18 +44,30 @@ use crate::remote::{CollectionRef, Raw, RemoteKey, RemoteObject, RemoteRef, Vali
 pub trait ProviderWrite: Provider {
     /// Sends one write to the provider.
     ///
-    /// Updates and deletes are conditional on [`WriteOp`]'s `base` validator
-    /// where the kind supports it
+    /// Updates and deletes are conditional on [`WriteBase::validator`] where
+    /// the kind supports it
     /// ([`crate::capability::KindCapabilities::conditional_update`] and
     /// `conditional_delete`); a create uses the client key as the remote id
     /// where the kind allows one ([`crate::capability::KindCapabilities::client_id`])
     /// and otherwise marks the object with it so that `locate` finds it.
     ///
-    /// A [`SyncError`] means the provider certainly did not apply the write
-    /// (`RateLimited`, `Transient` before the request left, `MissingScope`, …):
-    /// the engine retries without a new `Sent` record. When the request may
-    /// have reached the provider and the reply is lost, the result is
-    /// `Ok(ApplyOutcome::Uncertain)`, never an error.
+    /// When the request may have reached the provider and the reply is lost,
+    /// the result is `Ok(ApplyOutcome::Uncertain)`, never an error. An error
+    /// means the provider certainly did not apply the write; the engine never
+    /// records a second `Sent` for it (docs/plan/phase3.md 5.2):
+    ///
+    /// - `RateLimited`, `Transient`: retried with back-off, `RateLimited`
+    ///   through the account's limiter.
+    /// - `Unauthorized`: the engine refreshes the token and retries once, as
+    ///   for reads; a second one counts as `ReauthRequired`.
+    /// - `ReauthRequired`: the delivery fails with `reauth_required` and the
+    ///   account requires sign-in; signing in again resumes it.
+    /// - `MissingScope`: the delivery fails with `missing_scope` and the
+    ///   account reports the scope missing; a new consent resumes it.
+    /// - `Rediscover`: the target collection is gone; the engine rediscovers
+    ///   the account and the delivery fails if the collection stays gone.
+    /// - `Permanent` (and any other variant): the delivery fails, like
+    ///   [`ApplyOutcome::Rejected`] with [`Rejection::Other`].
     async fn apply(&self, cx: &AccountCx, req: &WriteRequest) -> Result<ApplyOutcome, SyncError>;
 
     /// Finds out whether an earlier `apply` of `req` took effect, without
@@ -59,6 +75,17 @@ pub trait ProviderWrite: Provider {
     /// content match from `req.sent_at` on (docs/plan/phase3.md, chapter 5.3).
     /// The engine compares a found object with what it sent; the adapter does
     /// not decide whether the content matches unless it searched by content.
+    ///
+    /// The adapter owns its provider's visibility delay: while a write from
+    /// `req.sent_at` may still be missing from the listing it searches
+    /// (People: up to 10 minutes), a miss is [`Located::NotVisibleYet`], and
+    /// only after that delay [`Located::Absent`]. The engine owns the retry:
+    /// it calls `locate` again with back-off while the answer is
+    /// `NotVisibleYet` and never sends in the meantime.
+    ///
+    /// Errors mean the answer is unknown and nothing was written: the engine
+    /// handles them as for [`ProviderWrite::apply`] and calls `locate` again
+    /// when it retries, never `apply`.
     async fn locate(&self, cx: &AccountCx, req: &WriteRequest) -> Result<Located, SyncError>;
 }
 
@@ -74,20 +101,46 @@ pub struct WriteRequest {
     /// When the engine recorded `Sent` for this delivery. `locate` searches
     /// changes from this instant on (Google Tasks `updatedMin`).
     pub sent_at: Timestamp,
+    /// Whom the provider notifies of an event change with attendees, chosen
+    /// per mutation (docs/plan/phase3.md 5.5). Adapters whose provider does
+    /// not send invitations on request (DAV: the server schedules) ignore it.
+    pub send_updates: SendUpdates,
 }
 
 impl WriteRequest {
-    /// A request for `op` on an object of `kind`, sent at `sent_at`.
+    /// A request for `op` on an object of `kind`, sent at `sent_at`, that
+    /// notifies all attendees.
     pub fn new(kind: EntityKind, op: WriteOp, sent_at: Timestamp) -> Self {
-        WriteRequest { kind, op, sent_at }
+        WriteRequest {
+            kind,
+            op,
+            sent_at,
+            send_updates: SendUpdates::All,
+        }
     }
 }
 
-/// The operation of a [`WriteRequest`] with its target and body.
+/// Whom the provider notifies of a change of an event with attendees (Google
+/// `sendUpdates`). There is no "nobody": the engine never writes an event
+/// with attendees silently (docs/plan/phase3.md 5.5, O5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SendUpdates {
+    /// Every attendee (Google `all`).
+    #[default]
+    All,
+    /// Attendees outside the provider's own calendar system (Google
+    /// `externalOnly`).
+    ExternalOnly,
+}
+
+/// The operation of a [`WriteRequest`] with its target and body. Build it
+/// with [`WriteOp::create`], [`WriteOp::update`] or [`WriteOp::delete`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WriteOp {
     /// A new object in `collection`.
+    #[non_exhaustive]
     Create {
         /// Target collection.
         collection: CollectionRef,
@@ -99,21 +152,44 @@ pub enum WriteOp {
         body: Raw,
     },
     /// A new version of an existing object.
+    #[non_exhaustive]
     Update {
         /// The object.
         target: RemoteRef,
-        /// The state the body was encoded over.
+        /// The state the body was encoded over; its `raw` is always set.
         base: WriteBase,
         /// The encoded object ([`CodecWrite::encode`] over `base.raw`).
         body: Raw,
     },
     /// Deletion of an existing object.
+    #[non_exhaustive]
     Delete {
         /// The object.
         target: RemoteRef,
         /// The last state the engine knows.
         base: WriteBase,
     },
+}
+
+impl WriteOp {
+    /// Creates `body` in `collection` under `client_key`.
+    pub fn create(collection: CollectionRef, client_key: RemoteKey, body: Raw) -> Self {
+        WriteOp::Create {
+            collection,
+            client_key,
+            body,
+        }
+    }
+
+    /// Replaces `target`, last seen as `base`, by `body`.
+    pub fn update(target: RemoteRef, base: WriteBase, body: Raw) -> Self {
+        WriteOp::Update { target, base, body }
+    }
+
+    /// Deletes `target`, last seen as `base`.
+    pub fn delete(target: RemoteRef, base: WriteBase) -> Self {
+        WriteOp::Delete { target, base }
+    }
 }
 
 /// The last stored state of the written object: what a conditional write
@@ -125,46 +201,66 @@ pub struct WriteBase {
     /// Stored validator, sent in `If-Match` unless it is synthetic
     /// ([`Validator`] with the `musubi:` prefix).
     pub validator: Validator,
-    /// Stored raw content, for adapters that send only changed fields
-    /// (Google `events.patch`, People `updatePersonFields`). `None` when the
-    /// engine did not load it.
+    /// Stored raw content. The engine always sets it for an update, so that
+    /// adapters can send only changed fields (Google `events.patch`, People
+    /// `updatePersonFields`); a delete may leave it `None`.
     pub raw: Option<Raw>,
 }
 
 impl WriteBase {
-    /// A base with this validator and no raw content.
-    pub fn new(validator: Validator) -> Self {
-        WriteBase {
-            validator,
-            raw: None,
-        }
+    /// A base with this validator and stored raw content.
+    pub fn new(validator: Validator, raw: Option<Raw>) -> Self {
+        WriteBase { validator, raw }
     }
 }
 
-/// Result of [`ProviderWrite::apply`].
+/// Result of [`ProviderWrite::apply`]. Build the variants with data through
+/// the constructors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ApplyOutcome {
     /// The provider applied the write.
+    #[non_exhaustive]
     Applied {
         /// The object as the provider now stores it, with its new validator
-        /// (and, for a create, the key the provider assigned). `None` after a
-        /// delete, or when the response carried no body; the engine then
-        /// fetches the object ([`crate::provider::Provider::fetch`]).
+        /// and, for a create, the key the provider assigned. `None` after a
+        /// delete, or when the response carried no body.
         object: Option<RemoteObject>,
+        /// The validator the provider returned for our write (DAV `ETag` of
+        /// a `PUT` without a body); `None` after a delete. With `refetch`, the
+        /// engine compares it with the fetched object's validator: a
+        /// different one is a concurrent change, not our write.
+        validator: Option<Validator>,
+        /// The engine fetches the object ([`crate::provider::Provider::fetch`])
+        /// before it stores it: the response carried no body, or the provider
+        /// may have rewritten it (iCloud).
+        refetch: bool,
     },
-    /// The provider holds a different version than `base` (`412`; People
-    /// `400 failedPrecondition`), or the target no longer exists.
+    /// An update or delete met a different version than `base` (`412`;
+    /// People `400 failedPrecondition`), or its target no longer exists. The
+    /// engine merges three ways and sends again (docs/plan/phase3.md 5.2).
+    #[non_exhaustive]
     Conflict {
         /// The current object if the response carried it; otherwise the
         /// engine fetches it, and an absent object means it was deleted.
         current: Option<RemoteObject>,
     },
+    /// A create found its client key already taken (Google `409` on
+    /// `insert`): possibly our own earlier send. Not a merge: the engine calls
+    /// [`ProviderWrite::locate`] and compares the content with what it sent;
+    /// a match is our write, anything else fails the delivery with
+    /// [`Rejection::RemoteIdCollision`] (docs/plan/phase3.md 5.3).
+    #[non_exhaustive]
+    KeyTaken {
+        /// The object under the key if the response carried it.
+        current: Option<RemoteObject>,
+    },
     /// The provider refused the write for good (`400`, `403`): repeating it
-    /// cannot succeed.
+    /// cannot succeed. The delivery fails.
+    #[non_exhaustive]
     Rejected {
-        /// Short reason for the delivery state and logs; no personal data.
-        reason: String,
+        /// Why.
+        rejection: Rejection,
     },
     /// The request may have reached the provider and its reply is lost
     /// (timeout after sending, connection reset). The engine calls
@@ -172,23 +268,113 @@ pub enum ApplyOutcome {
     Uncertain,
 }
 
-/// Result of [`ProviderWrite::locate`].
+impl ApplyOutcome {
+    /// Applied, with the stored object from the response.
+    pub fn applied(object: RemoteObject) -> Self {
+        ApplyOutcome::Applied {
+            validator: Some(object.validator.clone()),
+            object: Some(object),
+            refetch: false,
+        }
+    }
+
+    /// Applied, without a body in the response: the engine fetches the
+    /// object and compares its validator with `validator`.
+    pub fn applied_without_body(validator: Option<Validator>) -> Self {
+        ApplyOutcome::Applied {
+            object: None,
+            validator,
+            refetch: true,
+        }
+    }
+
+    /// Applied delete.
+    pub fn deleted() -> Self {
+        ApplyOutcome::Applied {
+            object: None,
+            validator: None,
+            refetch: false,
+        }
+    }
+
+    /// Conflict of an update or delete with `current`.
+    pub fn conflict(current: Option<RemoteObject>) -> Self {
+        ApplyOutcome::Conflict { current }
+    }
+
+    /// A create whose client key holds `current`.
+    pub fn key_taken(current: Option<RemoteObject>) -> Self {
+        ApplyOutcome::KeyTaken { current }
+    }
+
+    /// Refused for good.
+    pub fn rejected(rejection: Rejection) -> Self {
+        ApplyOutcome::Rejected { rejection }
+    }
+}
+
+/// Why the provider refused a write for good. The engine maps each kind to
+/// the reason of the failed delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Rejection {
+    /// The client-chosen remote id belongs to a different object (Google
+    /// Calendar id collision, O4): `remote_id_collision`.
+    RemoteIdCollision,
+    /// Any other refusal, with a short detail for the delivery state and
+    /// logs; no personal data.
+    Other(String),
+}
+
+/// Result of [`ProviderWrite::locate`]. Its meaning depends on the operation
+/// of the request:
+///
+/// | | create | update | delete |
+/// | --- | --- | --- | --- |
+/// | `Found` | the object at the client key or with its marker: the engine compares content; a match means the create took effect | the target: its validator and projection tell whether the update took effect | the target still exists: the delete did not take effect |
+/// | `Absent` | the create did not take effect; sending again is safe | the target is gone: deleted concurrently | the delete took effect |
+/// | `Ambiguous` | several candidates (Google Tasks content match): the application decides | — | — |
+/// | `NotVisibleYet` | the provider may not list the object yet: ask again later | as for create | as for create |
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Located {
     /// Exactly one object matches the request.
-    Found(RemoteObject),
-    /// No object matches: the write did not take effect.
+    #[non_exhaustive]
+    Found {
+        /// The object.
+        object: RemoteObject,
+    },
+    /// No object matches, and the provider would list it by now.
     Absent,
-    /// Several objects match (two equal Google Tasks after an uncertain
-    /// create). The engine never picks one; the application resolves it.
-    Ambiguous(Vec<RemoteRef>),
+    /// Several objects match. The engine never picks one; the application
+    /// resolves it.
+    #[non_exhaustive]
+    Ambiguous {
+        /// The matching objects.
+        candidates: Vec<RemoteRef>,
+    },
+    /// No object matches yet, but a write from `sent_at` may still be missing
+    /// from what the adapter searched (People listing delay). The engine
+    /// calls `locate` again later.
+    NotVisibleYet,
+}
+
+impl Located {
+    /// One match.
+    pub fn found(object: RemoteObject) -> Self {
+        Located::Found { object }
+    }
+
+    /// Several matches.
+    pub fn ambiguous(candidates: Vec<RemoteRef>) -> Self {
+        Located::Ambiguous { candidates }
+    }
 }
 
 /// A kind that can be written: [`Kind`] with the type of its patches.
 ///
-/// Separate from `Kind` so that adding writes did not change an existing
-/// trait. Contact groups are not writable in phase 3.
+/// Separate from `Kind`, whose implementors need no patch type. Contact
+/// groups are not writable in phase 3.
 pub trait KindWrite: Kind {
     /// A change of the canonical document of this kind. Stored as canonical
     /// JSON (its `serde_json` text) in the outbox and the accept log.

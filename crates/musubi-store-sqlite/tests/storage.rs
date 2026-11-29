@@ -420,7 +420,8 @@ fn phase1_tenant_file_migrates_to_last_version() {
     );
 }
 
-/// Takes a `MAIN_V4` file back to `MAIN_V3`.
+/// Takes a `MAIN_V4` file back to `MAIN_V3`. Keep in step with
+/// `musubi_testkit::store::downgrade_to_main_v3`, which this crate cannot use.
 const V4_UNDO: &str = "DROP TABLE conflicts;
      ALTER TABLE items DROP COLUMN provisional;
      ALTER TABLE placements DROP COLUMN delivered_hash;

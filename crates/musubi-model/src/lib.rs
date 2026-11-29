@@ -68,4 +68,6 @@ pub use remote::{CollectionRef, Cursor, Raw, RawHash, RemoteKey, RemoteObject, V
 pub use store::{Storage, TenantStore};
 pub use task::CalendarTask;
 pub use time::TimeWindow;
-pub use write::{ApplyOutcome, CodecWrite, KindWrite, Located, ProviderWrite, WriteRequest};
+pub use write::{
+    ApplyOutcome, CodecWrite, KindWrite, Located, ProviderWrite, Rejection, WriteRequest,
+};

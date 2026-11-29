@@ -1,5 +1,5 @@
-//! Freeze of the adapter contract (docs/plan/phase2.md, chapter 3.8), now
-//! v0.1 (docs/plan/phase3.md, chapter 6).
+//! Freeze of the adapter contract v0.1 (docs/plan/phase2.md, chapter 3.8;
+//! docs/plan/phase3.md, chapter 6).
 //!
 //! `docs/contract/v0.md` carries a SHA-256 per contract module of
 //! `musubi-model`. Any change to a module's code fails this test until the same
