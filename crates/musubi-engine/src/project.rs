@@ -5,7 +5,7 @@
 //! Step 1 recomputes each mutation's deliveries and writes them through the
 //! outbox (an existing delivery wins; a `pending` one the recomputation no
 //! longer lists is cancelled; one of a mutation that no longer applies is a
-//! `conflict`). Step 2 writes the entities' new state, the
+//! `conflict`, with its losing values in `conflicts`). Step 2 writes the entities' new state, the
 //! journal, the provisional items of creates and the watermark
 //! `meta.projected` in one `main.db` transaction. A crash anywhere repeats
 //! both steps on the next open; step 1 is idempotent and step 2 skips a batch
@@ -17,29 +17,32 @@ use jiff::Timestamp;
 use musubi_model::event::PatchObject;
 use musubi_model::remote::MediaType;
 use musubi_model::store::{
-    CanonicalJson, DeliveryWrite, EntityProjection, Include, ItemView, Mutation, MutationOp,
-    Occurrences, PlacementView, Pos, ProjectionWrite, ProvisionalItem, created_item,
-    created_placement, reserved_key,
+    CanonicalJson, ConflictRow, DeliveryWrite, EntityProjection, Include, ItemView, Mutation,
+    MutationOp, Occurrences, PageWrite, PlacementView, Pos, ProjectionWrite, ProvisionalItem,
+    created_item, created_placement, reserved_key,
 };
 use musubi_model::{
-    EntityId, EntityKind, MutationError, Raw, RemoteKey, StoreError, TenantId, TenantStore,
+    CollectionId, EntityId, EntityKind, MutationError, PlacementId, Raw, RemoteKey, StoreError,
+    TenantId, TenantStore,
 };
 use serde_json::value::RawValue;
 
 use crate::ingest::{self, Index};
-use crate::{Codecs, overlay};
+use crate::{Codecs, merge, overlay};
 
 /// Mutations read and projected per transaction.
 const BATCH: u32 = 256;
 
 /// Projects every mutation above the stored watermark, in batches, and
-/// publishes the position it passed. Returns the watermark.
+/// publishes the position it passed. Returns the watermark and the
+/// placements of the deliveries it inserted, for the delivery worker.
 pub(crate) fn project<T: TenantStore>(
     store: &mut T,
     tenant: TenantId,
     overlay: &overlay::Tenant,
     index: Index,
-) -> Result<Pos, StoreError> {
+) -> Result<(Pos, Vec<(PlacementId, CollectionId)>), StoreError> {
+    let mut due = Vec::new();
     loop {
         let ps = store.projection()?;
         let muts = store.unprojected(ps.projected, BATCH)?;
@@ -47,15 +50,21 @@ pub(crate) fn project<T: TenantStore>(
             // The outbox had every record up to `applied` before this read
             // and holds no mutation above the watermark.
             overlay.projected(ps.projected.max(ps.applied));
-            return Ok(ps.projected);
+            return Ok((ps.projected, due));
         };
         let b = fold(store, tenant, &muts, index)?;
         let recomputed: Vec<Pos> = muts.iter().map(|m| m.pos).collect();
         store.insert_deliveries(&recomputed, &b.deliveries, &b.stale)?;
+        for p in b.due {
+            if !due.contains(&p) {
+                due.push(p);
+            }
+        }
         let w = ProjectionWrite {
             through: Some(through),
             entities: b.entities,
             conflicts: b.conflicts,
+            placements: Vec::new(),
         };
         let mut st = overlay.lock();
         store.project(&w)?;
@@ -72,11 +81,13 @@ pub(crate) fn project<T: TenantStore>(
 /// applies, and the overlay applies its own again over the new state. An
 /// entity whose item is still provisional (a create the provider never
 /// confirmed) starts from nothing, so without such a mutation it is
-/// tombstoned. Moves no watermark.
+/// tombstoned. Mutations in `settled` (answered, their outcome not yet in
+/// the outbox) are not applied. Moves no watermark.
 pub(crate) fn compensate<T: TenantStore>(
     store: &mut T,
     tenant: TenantId,
     entity: EntityId,
+    settled: &[Pos],
     decode: impl FnOnce(ItemView) -> Option<CanonicalJson>,
     overlay: &overlay::Tenant,
     index: Index,
@@ -100,12 +111,20 @@ pub(crate) fn compensate<T: TenantStore>(
         .filter(|i| !i.tombstone && !i.validator.0.is_empty())
         .and_then(decode);
     let projected = store.projection()?.projected;
+    let (mut stale, mut conflicts) = (Vec::new(), Vec::new());
     for m in store.outstanding(entity)? {
         if m.pos > projected {
             break;
         }
-        if let Err(err) = e.apply(m.op, &patch_of(&m)?) {
+        if settled.contains(&m.pos) {
+            continue;
+        }
+        let patch = patch_of(&m)?;
+        if let Err(err) = e.apply(m.op, &patch) {
+            // As in `fold`: it no longer applies, so it is a conflict.
             tracing::warn!(%tenant, %entity, pos = m.pos.0, error = %err, "outstanding mutation no longer applies");
+            stale.push(m.pos);
+            conflicts.extend(stale_rows(&m, &patch, &e));
         }
     }
     e.rev = rev + 1;
@@ -113,12 +132,151 @@ pub(crate) fn compensate<T: TenantStore>(
     let w = ProjectionWrite {
         through: None,
         entities: vec![e.into_projection(entity, index)?],
-        conflicts: Vec::new(),
+        conflicts,
+        placements: Vec::new(),
     };
     let mut st = overlay.lock();
     store.project(&w)?;
     st.rebase(entity, doc, rev);
+    drop(st);
+    // After `main.db`: a crash between leaves them pending, and their
+    // delivery finds nothing of them to send.
+    if !stale.is_empty() {
+        store.insert_deliveries(&[], &[], &stale)?;
+    }
     Ok(())
+}
+
+/// An incoming page meets mutations still on their way (docs/plan/phase3.md
+/// 5.2, plan 12.4 of the proposal): each upserted entity with projected,
+/// undelivered mutations gets the three-way merge of the provider's new
+/// state (theirs) with the entity (ours) over the item's last observed state
+/// (base) into `w.merged`, with the losing values in `w.conflicts`; a removed
+/// one keeps the deletion and loses ours whole. Returns the mutations left
+/// with nothing to deliver (their deliveries become conflicts once the page
+/// is written) and the merged states for the overlay.
+pub(crate) fn rebase_page<T: TenantStore>(
+    store: &T,
+    w: &mut PageWrite,
+    codecs: &Codecs,
+    now: Timestamp,
+    index: Index,
+) -> Result<Rebased, StoreError> {
+    let mut out = Rebased::default();
+    if store.due_deliveries(1)?.is_empty() {
+        return Ok(out);
+    }
+    let projected = store.projection()?.projected;
+    let keys: Vec<RemoteKey> = w
+        .upserts
+        .iter()
+        .map(|u| u.key.clone())
+        .chain(w.removals.iter().cloned())
+        .collect();
+    for st in store.items_by_remote(w.collection, &keys)? {
+        if st.tombstone {
+            continue;
+        }
+        let outs: Vec<Mutation> = store
+            .outstanding(st.entity)?
+            .into_iter()
+            .filter(|m| m.pos <= projected)
+            .collect();
+        let Some(mut f) = (!outs.is_empty())
+            .then(|| load(store, st.entity))
+            .transpose()?
+            .flatten()
+        else {
+            continue;
+        };
+        // The provider's state before this page (`observed` is the entity's).
+        let base = store
+            .item(
+                st.item,
+                Include {
+                    placements: false,
+                    raw: true,
+                },
+            )?
+            .and_then(|i| ingest::provider_state(&i, codecs, index));
+        // `None`: removed, and the incoming deletion wins.
+        let upsert = w
+            .upserts
+            .iter()
+            .find(|u| u.key == st.key)
+            .map(|u| u.canonical.clone());
+        let theirs = upsert.as_ref().and_then(Option::as_ref);
+        let (doc, lost) = merge::merge3(f.kind, base.as_ref(), f.canonical.as_ref(), theirs);
+        if lost.iter().any(|l| l.field.is_empty()) {
+            out.stale.extend(outs.iter().map(|m| m.pos));
+        }
+        for p in &f.placements {
+            w.conflicts.extend(
+                lost.iter()
+                    .map(|l| l.clone().row(st.entity, Some(p.id), now)),
+            );
+        }
+        if upsert.is_some() && doc.as_ref().map(|d| d.get()) != theirs.map(|d| d.get()) {
+            f.canonical = doc.clone();
+            f.rev += 1; // the upsert's revision, written over
+            let rev = f.rev;
+            w.merged.push(f.into_projection(st.entity, index)?);
+            out.merged.push((st.entity, doc, rev));
+        }
+    }
+    Ok(out)
+}
+
+/// What [`rebase_page`] decided.
+#[derive(Debug, Default)]
+pub(crate) struct Rebased {
+    /// Mutations left with nothing to deliver.
+    pub stale: Vec<Pos>,
+    /// Merged entities with their new state and revision.
+    pub merged: Vec<(EntityId, Option<CanonicalJson>, u64)>,
+}
+
+/// The `conflicts` rows of the mutation `m` that no longer applies to `f`:
+/// per placement, one per member of its patch (`""` for a delete), with
+/// the entity's value as theirs.
+fn stale_rows(m: &Mutation, patch: &PatchObject, f: &Fold) -> Vec<ConflictRow> {
+    let doc: Option<serde_json::Value> = f
+        .canonical
+        .as_ref()
+        .and_then(|d| serde_json::from_str(d.get()).ok());
+    let at = |k: &str| {
+        doc.as_ref()
+            .and_then(|d| d.pointer(&format!("/{k}")).cloned())
+    };
+    let lost: Vec<merge::Lost> = match m.op {
+        MutationOp::Delete => vec![merge::Lost {
+            field: String::new(),
+            ours: None,
+            theirs: doc.clone(),
+            base: None,
+        }],
+        _ => patch
+            .iter()
+            .map(|(k, v)| merge::Lost {
+                field: k.clone(),
+                ours: (!v.is_null()).then(|| v.clone()),
+                theirs: at(k),
+                base: None,
+            })
+            .collect(),
+    };
+    // A deleted entity has no live placements: the rows name every one it had.
+    let placements: Vec<Option<PlacementId>> = match f.placements.as_slice() {
+        [] => vec![None],
+        ps => ps.iter().map(|p| Some(p.id)).collect(),
+    };
+    placements
+        .iter()
+        .flat_map(|p| {
+            lost.iter()
+                .map(|l| l.clone().row(m.entity, *p, m.accepted_at))
+        })
+        .collect()
 }
 
 /// The state of one entity while the mutations of a batch are folded in.
@@ -181,8 +339,10 @@ pub(crate) struct Batch {
     pub stale: Vec<Pos>,
     /// Step 2's entities.
     pub entities: Vec<EntityProjection>,
-    /// The entities of the stale mutations.
-    pub conflicts: Vec<EntityId>,
+    /// The losing values of the stale mutations.
+    pub conflicts: Vec<ConflictRow>,
+    /// Placements (with their collection) of the deliveries to make.
+    pub due: Vec<(PlacementId, CollectionId)>,
 }
 
 /// Folds the mutations of a batch over their entities as `main.db` has them.
@@ -214,6 +374,7 @@ pub(crate) fn fold<T: TenantStore>(
             Ok(()) => {
                 let f = slot.as_ref().expect("applied");
                 for p in &f.placements {
+                    b.due.push((p.id, p.collection));
                     b.deliveries.push(DeliveryWrite {
                         mutation: m.pos,
                         placement: p.id,
@@ -227,13 +388,14 @@ pub(crate) fn fold<T: TenantStore>(
             }
             // The entity changed under it since it was accepted (an ingest
             // deleted it or removed the patched part). It is projected as no
-            // change and its deliveries are conflicts, which keep its key and
-            // show on its placements.
-            // shortcut: no `conflicts` row with the losing value yet; K7 writes it (plan 5.2).
+            // change and its deliveries are conflicts, which keep its key,
+            // show on its placements and record its losing values.
             Err(e) => {
                 tracing::warn!(%tenant, entity = %m.entity, pos = m.pos.0, error = %e, "accepted mutation no longer applies");
                 b.stale.push(m.pos);
-                b.conflicts.push(m.entity);
+                if let Some(f) = slot.as_ref() {
+                    b.conflicts.extend(stale_rows(m, &patch, f));
+                }
                 for p in slot.iter().flat_map(|f| &f.placements) {
                     b.deliveries.push(DeliveryWrite {
                         mutation: m.pos,
@@ -282,7 +444,7 @@ fn load<T: TenantStore>(store: &T, id: EntityId) -> Result<Option<Fold>, StoreEr
 }
 
 /// A new entity of the create `m` in `collection`, before its patch.
-fn created(tenant: TenantId, m: &Mutation, collection: musubi_model::CollectionId) -> Fold {
+fn created(tenant: TenantId, m: &Mutation, collection: CollectionId) -> Fold {
     let placement = created_placement(tenant, m.pos, collection);
     let key = reserved_key(placement);
     Fold {
@@ -310,7 +472,7 @@ fn created(tenant: TenantId, m: &Mutation, collection: musubi_model::CollectionI
 }
 
 /// The raw layer of a provisional item: our canonical form as JSON.
-// shortcut: the canonical JSON stands in for the provider encoding until K5/K6 add `CodecWrite::encode`; the echo replaces it.
+// shortcut: the canonical JSON stands in for the provider encoding until the delivery stores the provider's raw state; encode it with `WriteFn::encode` if anything reads it before then.
 pub(crate) fn provisional_raw(doc: &RawValue) -> Raw {
     Raw {
         media_type: MediaType::Json,

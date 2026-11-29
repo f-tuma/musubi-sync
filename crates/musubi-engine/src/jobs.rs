@@ -32,7 +32,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     AccountRt, Codecs, CollectionRt, Engine, EngineError, MISSING_SCOPE, after, blocking,
-    discover_job, gone_ok, ingest, sync_dedup,
+    discover_job, gone_ok, ingest, project, sync_dedup,
 };
 
 /// An account's provider context: the adapter's [`AccountCx`] with the
@@ -40,7 +40,7 @@ use crate::{
 pub(crate) struct Cx {
     cx: AccountCx,
     pub(crate) provider: Arc<dyn Provider>,
-    codecs: Codecs,
+    pub(crate) codecs: Codecs,
     /// The account's reconnect revision before its credentials were loaded.
     rev: u64,
 }
@@ -262,50 +262,10 @@ impl<S: Storage + 'static> Engine<S> {
             }
             EngineError::Sync(SyncError::ReauthRequired { .. } | SyncError::Unauthorized) => {
                 self.with_rt(rec, |rt| rt.unauthorized = false);
-                // A reconnect since the job started wins (it queued a
-                // discovery); a running removal stays `Removing`.
-                let id = rec.id;
-                let marked = self
-                    .write_account(id, rev, move |c, _| {
-                        let state = c.account(id)?.map(|r| r.state);
-                        if matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
-                            c.set_account_state(id, AccountState::ReauthRequired)?;
-                        }
-                        Ok(())
-                    })
-                    .await;
-                match marked {
-                    Ok(true) => {}
-                    Ok(false) => return Outcome::Done,
-                    Err(e) => return self.retry(job, e),
+                match self.require_reauth(rec, rev, &e).await {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => self.retry(job, e),
                 }
-                tracing::warn!(account = %rec.id, error = %e, "account requires sign-in");
-                // The reason's stable name (`endpoint_moved`, `rejected`) on every
-                // collection of the account, also when a discovery raised it.
-                let code = match &e {
-                    EngineError::Sync(SyncError::ReauthRequired { reason }) => {
-                        serde_json::to_value(reason)
-                            .ok()
-                            .and_then(|v| v.as_str().map(str::to_owned))
-                    }
-                    _ => None,
-                }
-                .unwrap_or_else(|| "rejected".into());
-                // A `missing_scope` marker stays: it keeps the collection's
-                // retry guard over the reconnect.
-                let cols = self.collections(rec.tenant).await.unwrap_or_default();
-                for c in cols.iter().filter(|c| {
-                    c.account == rec.id
-                        && !c.gone
-                        && c.status
-                            .error
-                            .as_ref()
-                            .is_none_or(|e| e.message != MISSING_SCOPE)
-                }) {
-                    self.record_error(rec.tenant, Some(c.id), code.clone(), true)
-                        .await;
-                }
-                Outcome::Done
             }
             EngineError::Sync(SyncError::RateLimited { retry_after }) => {
                 let until = after(self.now(), retry_after.unwrap_or(RATE_LIMIT_WAIT));
@@ -382,6 +342,56 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
+    /// Marks the account `ReauthRequired` after `e` (an `Unauthorized` or
+    /// `ReauthRequired` of a job or a delivery that started at revision
+    /// `rev`) and records the reason on its collections; nothing if it was
+    /// reconnected since.
+    pub(crate) async fn require_reauth(
+        &self,
+        rec: &AccountRecord,
+        rev: u64,
+        e: &EngineError,
+    ) -> Result<(), EngineError> {
+        // A reconnect since the job started wins (it queued a
+        // discovery); a running removal stays `Removing`.
+        let id = rec.id;
+        let marked = self.write_account(id, rev, move |c, _| {
+            let state = c.account(id)?.map(|r| r.state);
+            if matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
+                c.set_account_state(id, AccountState::ReauthRequired)?;
+            }
+            Ok(())
+        });
+        if !marked.await? {
+            return Ok(());
+        }
+        tracing::warn!(account = %rec.id, error = %e, "account requires sign-in");
+        // The reason's stable name (`endpoint_moved`, `rejected`) on every
+        // collection of the account, also when a discovery raised it.
+        let code = match e {
+            EngineError::Sync(SyncError::ReauthRequired { reason }) => serde_json::to_value(reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned)),
+            _ => None,
+        }
+        .unwrap_or_else(|| "rejected".into());
+        // A `missing_scope` marker stays: it keeps the collection's
+        // retry guard over the reconnect.
+        let cols = self.collections(rec.tenant).await.unwrap_or_default();
+        for c in cols.iter().filter(|c| {
+            c.account == rec.id
+                && !c.gone
+                && c.status
+                    .error
+                    .as_ref()
+                    .is_none_or(|e| e.message != MISSING_SCOPE)
+        }) {
+            self.record_error(rec.tenant, Some(c.id), code.clone(), true)
+                .await;
+        }
+        Ok(())
+    }
+
     /// A job that panicked: recorded on its collection and retried with
     /// backoff like any failure.
     pub(crate) async fn panicked(&self, job: &Job, message: String) -> Outcome {
@@ -403,7 +413,7 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
-    async fn record_error(
+    pub(crate) async fn record_error(
         &self,
         tenant: TenantId,
         col: Option<CollectionId>,
@@ -537,7 +547,7 @@ impl<S: Storage + 'static> Engine<S> {
         .await
     }
 
-    fn rt(&self, rec: &AccountRecord) -> AccountRt {
+    pub(crate) fn rt(&self, rec: &AccountRecord) -> AccountRt {
         self.with_rt(rec, |rt| rt.clone())
     }
 
@@ -555,7 +565,7 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// The account's in-memory state, made with its provider's limits.
-    fn with_rt<R>(&self, rec: &AccountRecord, f: impl FnOnce(&mut AccountRt) -> R) -> R {
+    pub(crate) fn with_rt<R>(&self, rec: &AccountRecord, f: impl FnOnce(&mut AccountRt) -> R) -> R {
         let mut map = self
             .inner
             .accounts
@@ -1111,8 +1121,10 @@ impl<S: Storage + 'static> Engine<S> {
             upserts,
             unchanged,
             removals,
+            conflicts: Vec::new(),
+            merged: Vec::new(),
         };
-        self.write(tenant, move |s| s.apply_page(&w)).await
+        Ok(self.commit_page(tenant, cx.codecs, w).await?.0)
     }
 
     /// Ends a completed full read: deletes what it did not see. Above the
@@ -1167,8 +1179,38 @@ impl<S: Storage + 'static> Engine<S> {
         self.synced(rec, cx, col, full).await
     }
 
+    /// Writes an incoming page, merged with the mutations still on their way
+    /// ([`project::rebase_page`]). Returns the mutations it left stale.
+    pub(crate) async fn commit_page(
+        &self,
+        tenant: TenantId,
+        codecs: Codecs,
+        mut w: PageWrite,
+    ) -> Result<(Seq, Vec<musubi_model::store::Pos>), EngineError> {
+        let (ov, index, now) = (self.inner.overlays.of(tenant), self.index(), self.now());
+        self.write(tenant, move |s| {
+            let r = project::rebase_page(s, &mut w, &codecs, now, index)?;
+            let mut st = ov.lock();
+            let seq = s.apply_page(&w)?;
+            for (e, doc, rev) in r.merged {
+                st.rebase(e, doc, rev);
+            }
+            drop(st);
+            // After `main.db`, as in `project::compensate`.
+            if !r.stale.is_empty() {
+                s.insert_deliveries(&[], &[], &r.stale)?;
+            }
+            Ok((seq, r.stale))
+        })
+        .await
+    }
+
     /// [`Provider::fetch`] in calls of at most `limits.max_batch` refs.
-    async fn fetch(&self, cx: &Cx, refs: Vec<RemoteRef>) -> Result<Vec<RemoteObject>, EngineError> {
+    pub(crate) async fn fetch(
+        &self,
+        cx: &Cx,
+        refs: Vec<RemoteRef>,
+    ) -> Result<Vec<RemoteObject>, EngineError> {
         let batch = cx
             .provider
             .descriptor()

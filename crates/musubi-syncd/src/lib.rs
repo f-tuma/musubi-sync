@@ -62,11 +62,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use jiff::Timestamp;
 use musubi_dav::{DavConfig, DavProvider, DavSetup, Profile};
-use musubi_engine::{Codecs, DecodeFn, Engine, Providers};
+use musubi_engine::{Codecs, DecodeFn, Engine, Providers, WriteFn};
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::control::{ApiKeyHash, Scope};
 use musubi_model::provider::Clock;
+use musubi_model::{Contact, Event, Task};
 use musubi_model::{ControlStore, Seq, Storage, StoreError, TenantId};
 use musubi_store_sqlite::{SqliteControl, SqliteStorage};
 use reqwest::Url;
@@ -180,6 +181,8 @@ impl App {
                         task: Some(DecodeFn::of::<TasksCodec>()),
                         contact: Some(DecodeFn::of::<PeopleCodec>()),
                         contact_group: None,
+                        // K5 adds the Google writers.
+                        ..Codecs::default()
                     },
                 )
                 .with(dav.clone(), dav_codecs())
@@ -336,6 +339,9 @@ fn dav_codecs() -> Codecs {
         task: Some(DecodeFn::of::<IcalCodec>()),
         contact: Some(DecodeFn::of::<VCardCodec>()),
         contact_group: Some(DecodeFn::of::<VCardCodec>()),
+        event_write: Some(WriteFn::of::<Event, IcalCodec>()),
+        task_write: Some(WriteFn::of::<Task, IcalCodec>()),
+        contact_write: Some(WriteFn::of::<Contact, VCardCodec>()),
     }
 }
 

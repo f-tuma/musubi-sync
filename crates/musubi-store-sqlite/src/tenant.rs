@@ -15,11 +15,11 @@ use musubi_model::placement::{Delivery, Direction, Origin, Projection, Role};
 use musubi_model::remote::{Cursor, MediaType, Raw, RawHash, RemoteKey, Validator};
 use musubi_model::store::{
     CanonicalJson, CheckpointInfo, CheckpointMode, CollectionError, CollectionState,
-    CollectionStatus, Correlation, Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery,
-    EntityProjection, EntityView, Include, ItemState, ItemView, ItemWrite, Mutation,
+    CollectionStatus, ConflictRow, Correlation, Coverage, DeliveryWrite, DiscoveryWrite,
+    DueDelivery, EntityProjection, EntityView, Include, ItemState, ItemView, ItemWrite, Mutation,
     OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView, OccurrenceWrite, PageWrite, PlacementView,
-    Pos, ProjectionState, ProjectionWrite, PruneInfo, RangeCursor, RangePage, RangeQuery,
-    SeriesRef, StoreStats, TenantStore,
+    PlacementWrite, Pos, ProjectionState, ProjectionWrite, PruneInfo, RangeCursor, RangePage,
+    RangeQuery, SeriesRef, StoreStats, TenantStore,
 };
 use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
@@ -465,6 +465,10 @@ fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
             tombstone(c, &mut j, item, entity, now)?;
         }
     }
+    for e in &p.merged {
+        project_entity(c, &mut j, e, false, now)?;
+    }
+    conflict_rows(c, &mut j, &p.conflicts)?;
     c.prepare_cached(
         "UPDATE collections SET cursor = coalesce(?2, cursor), active_read = ?3, read_complete = ?4
          WHERE id = ?1",
@@ -1484,9 +1488,15 @@ impl TenantStore for SqliteTenant {
         d: &[DeliveryWrite],
         stale: &[Pos],
     ) -> Result<(), StoreError> {
-        let w = self.outbox_writer.as_ref().ok_or_else(|| {
-            StoreError::Backend("projection step 1 without the outbox writer".into())
-        })?;
+        // Read now, not at open: a writer set after this handle opened counts.
+        let w = self
+            .outbox_writer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                StoreError::Backend("projection step 1 without the outbox writer".into())
+            })?;
         w(self.tenant, recomputed, d, stale)
     }
 
@@ -1502,6 +1512,18 @@ impl TenantStore for SqliteTenant {
         let projected = Pos(self.shared.read(|c| meta(c, "projected"))? as u64);
         self.shared.outbox(|o| o.due_deliveries(projected, limit))
     }
+
+    fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError> {
+        self.shared.outbox(|o| o.deliveries_of(mutation))
+    }
+
+    fn revivable(&self, reasons: &[&str]) -> Result<Vec<DueDelivery>, StoreError> {
+        self.shared.outbox(|o| o.revivable(reasons))
+    }
+
+    fn conflicts(&self, entity: EntityId) -> Result<Vec<ConflictRow>, StoreError> {
+        Ok(self.shared.read(|c| open_conflicts(c, entity))?)
+    }
 }
 
 /// [`TenantStore::project`] in the writer's transaction.
@@ -1516,23 +1538,10 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     for e in &w.entities {
         project_entity(c, &mut j, e, w.through.is_some(), now)?;
     }
-    let mut conflict = c.prepare_cached(
-        "UPDATE placements SET delivery = ?2 WHERE entity = ?1 AND delivery <> ?2 RETURNING id",
-    )?;
-    for e in &w.conflicts {
-        let changed = conflict
-            .query_map(
-                params![e.to_bytes(), enum_text(&Delivery::Conflict)?],
-                |r| r.get::<_, [u8; 16]>(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for p in changed {
-            j.record(
-                ChangeTarget::Placement(PlacementId::from_bytes(p)),
-                ChangeOp::Updated,
-            );
-        }
+    for p in &w.placements {
+        placement_write(c, &mut j, p, now)?;
     }
+    conflict_rows(c, &mut j, &w.conflicts)?;
     if let Some(t) = w.through {
         let t = i64::try_from(t.0).map_err(|_| corrupt(format!("position {} over i64", t.0)))?;
         c.prepare_cached("UPDATE meta SET v = ?1 WHERE k = 'projected'")?
@@ -1543,6 +1552,156 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     #[cfg(feature = "crash-points")]
     crate::crash::point("project", true);
     Ok(seq)
+}
+
+/// Inserts `rows` into `conflicts` and marks each row's placement
+/// `conflict` (docs/plan/phase3.md 4.2, 5.2).
+fn conflict_rows(c: &Connection, j: &mut Journal, rows: &[ConflictRow]) -> Result<()> {
+    let mut ins = c.prepare_cached(
+        "INSERT INTO conflicts(entity, placement, field, ours, theirs, base, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    // A tombstoned placement too: the journal shows the loss either way.
+    let mut mark =
+        c.prepare_cached("UPDATE placements SET delivery = ?2 WHERE id = ?1 AND delivery <> ?2")?;
+    let mut all = c.prepare_cached("SELECT id FROM placements WHERE entity = ?1 ORDER BY id")?;
+    for r in rows {
+        let placements: Vec<[u8; 16]> = match r.placement {
+            Some(p) => vec![p.to_bytes()],
+            None => all
+                .query_map([r.entity.to_bytes()], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        for placement in placements {
+            conflict_row(&mut ins, &mut mark, j, r, placement)?;
+        }
+    }
+    Ok(())
+}
+
+fn conflict_row(
+    ins: &mut rusqlite::CachedStatement<'_>,
+    mark: &mut rusqlite::CachedStatement<'_>,
+    j: &mut Journal,
+    r: &ConflictRow,
+    placement: [u8; 16],
+) -> Result<()> {
+    {
+        let json = |v: &Option<CanonicalJson>| v.as_ref().map(|v| v.get().to_owned());
+        ins.execute(params![
+            r.entity.to_bytes(),
+            placement,
+            r.field,
+            json(&r.ours),
+            json(&r.theirs),
+            json(&r.base),
+            us(r.at)
+        ])?;
+        if mark.execute(params![placement, enum_text(&Delivery::Conflict)?])? > 0 {
+            j.record(
+                ChangeTarget::Placement(PlacementId::from_bytes(placement)),
+                ChangeOp::Updated,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One [`PlacementWrite`] of the delivery worker.
+fn placement_write(
+    c: &Connection,
+    j: &mut Journal,
+    p: &PlacementWrite,
+    now: Timestamp,
+) -> Result<()> {
+    let id = p.placement.to_bytes();
+    let (item, entity, live): ([u8; 16], [u8; 16], bool) = c
+        .prepare_cached(
+            "SELECT p.item, p.entity, e.tombstone = 0 FROM placements p
+             JOIN entities e ON e.id = p.entity WHERE p.id = ?1",
+        )?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?
+        .ok_or(StoreError::NotFound)?;
+    if let Some(o) = &p.stored {
+        let hash = o.raw.hash();
+        c.prepare_cached("INSERT OR IGNORE INTO raw(hash, media_type, body) VALUES (?1, ?2, ?3)")?
+            .execute(params![hash.0, enum_text(&o.raw.media_type)?, o.raw.body])?;
+        c.prepare_cached(
+            "UPDATE items SET validator = ?2, raw_hash = ?3, schema_version = ?4,
+               mapping_version = ?5, provisional = 0, key = ?6
+             WHERE id = ?1",
+        )?
+        .execute(params![
+            item,
+            o.validator.0,
+            hash.0,
+            o.schema_version,
+            o.mapping_version,
+            o.key.0
+        ])?;
+    }
+    if p.gone {
+        let item_live = c
+            .prepare_cached("SELECT tombstone = 0 FROM items WHERE id = ?1")?
+            .query_row([item], |r| r.get::<_, bool>(0))?;
+        if item_live && live {
+            tombstone(c, j, item, entity, now)?;
+        } else if item_live {
+            // Our delete: the entity is tombstoned already.
+            let at = us(now);
+            c.prepare_cached("UPDATE items SET tombstone = 1, deleted_at = ?2 WHERE id = ?1")?
+                .execute(params![item, at])?;
+            c.prepare_cached("UPDATE placements SET tombstone = 1, deleted_at = ?2 WHERE id = ?1")?
+                .execute(params![id, at])?;
+            j.record(ChangeTarget::Placement(p.placement), ChangeOp::Deleted);
+        }
+    }
+    if let Some(h) = &p.delivered_hash {
+        c.prepare_cached("UPDATE placements SET delivered_hash = ?2 WHERE id = ?1")?
+            .execute(params![id, h.0])?;
+    }
+    if let Some(d) = &p.delivery
+        && c.prepare_cached("UPDATE placements SET delivery = ?2 WHERE id = ?1 AND delivery <> ?2")?
+            .execute(params![id, enum_text(d)?])?
+            > 0
+    {
+        j.record(ChangeTarget::Placement(p.placement), ChangeOp::Updated);
+    }
+    Ok(())
+}
+
+/// The open `conflicts` rows of `entity` ([`TenantStore::conflicts`]).
+fn open_conflicts(c: &Connection, entity: EntityId) -> Result<Vec<ConflictRow>> {
+    let mut st = c.prepare_cached(
+        "SELECT placement, field, ours, theirs, base, at FROM conflicts
+         WHERE entity = ?1 AND resolved IS NULL ORDER BY id",
+    )?;
+    let rows = st
+        .query_map([entity.to_bytes()], |r| {
+            Ok((
+                r.get::<_, [u8; 16]>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|(placement, field, ours, theirs, base, at)| {
+            Ok(ConflictRow {
+                entity,
+                placement: Some(PlacementId::from_bytes(placement)),
+                field,
+                ours: canonical(ours)?,
+                theirs: canonical(theirs)?,
+                base: canonical(base)?,
+                at: ts(at)?,
+            })
+        })
+        .collect()
 }
 
 /// One entity of a projection. `pending` marks its placements' delivery

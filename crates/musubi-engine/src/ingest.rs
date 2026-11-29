@@ -113,6 +113,16 @@ pub(crate) fn redecode_write(view: ItemView, codecs: &Codecs, index: Index) -> O
     Some(w)
 }
 
+/// The provider's last state of an item: its raw layer decoded (`None`
+/// without one or when it does not decode).
+pub(crate) fn provider_state(
+    view: &ItemView,
+    codecs: &Codecs,
+    index: Index,
+) -> Option<CanonicalJson> {
+    redecode_write(view.clone(), codecs, index)?.canonical
+}
+
 fn item_write(
     obj: RemoteObject,
     codecs: &Codecs,

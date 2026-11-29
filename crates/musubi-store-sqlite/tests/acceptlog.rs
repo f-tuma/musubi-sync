@@ -900,6 +900,7 @@ mod killed {
             through: Some(last),
             entities: Vec::new(),
             conflicts: Vec::new(),
+            placements: Vec::new(),
         })
         .unwrap();
     }

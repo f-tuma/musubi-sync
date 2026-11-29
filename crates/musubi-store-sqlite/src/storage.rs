@@ -68,7 +68,7 @@ struct Inner {
     capacity: usize,
     open: Mutex<Open>,
     stop: AtomicBool,
-    outbox_writer: Mutex<Option<OutboxWriter>>,
+    outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
 }
 
 /// Open tenants. `lru` holds the cached ones; `live` every tenant that still
@@ -99,7 +99,7 @@ impl SqliteStorage {
             capacity: capacity.max(1),
             open: Mutex::default(),
             stop: AtomicBool::new(false),
-            outbox_writer: Mutex::default(),
+            outbox_writer: Arc::default(),
         });
         let bg = inner.clone();
         let checkpointer = std::thread::Builder::new()
@@ -112,7 +112,7 @@ impl SqliteStorage {
         })
     }
 
-    /// Projection step 1 of every tenant opened from now on goes through `w`,
+    /// Projection step 1 of every tenant, open handles included, goes through `w`,
     /// the outboxes' one writer (the accept log's applier, plan 4.3). Without
     /// one, [`TenantStore::insert_deliveries`] fails.
     ///
@@ -222,12 +222,7 @@ impl Storage for SqliteStorage {
         Ok(SqliteTenant {
             shared: self.inner.open(t)?,
             tenant: t,
-            outbox_writer: self
-                .inner
-                .outbox_writer
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone(),
+            outbox_writer: self.inner.outbox_writer.clone(),
         })
     }
 
@@ -353,7 +348,8 @@ fn open_existing(path: &Path) -> Result<Connection> {
 pub struct SqliteTenant {
     pub(crate) shared: Arc<Shared>,
     pub(crate) tenant: TenantId,
-    pub(crate) outbox_writer: Option<OutboxWriter>,
+    /// Shared with the storage: read at each call (see [`SqliteStorage::set_outbox_writer`]).
+    pub(crate) outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
 }
 
 impl SqliteTenant {

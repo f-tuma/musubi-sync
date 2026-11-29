@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use common::{TENANT, TempDir, collection, event, page, storage, t};
 use musubi_model::placement::Delivery;
 use musubi_model::store::{
-    AcceptBody, Cmd, CmdKind, DeliveryState, DeliveryWrite, EntityProjection, Include, MutationOp,
-    Occurrences, OutcomeBody, Pos, ProjectionWrite, ProvisionalItem, SentBody,
+    AcceptBody, Cmd, CmdKind, ConflictRow, DeliveryState, DeliveryWrite, EntityProjection, Include,
+    MutationOp, Occurrences, OutcomeBody, Pos, ProjectionWrite, ProvisionalItem, SentBody,
 };
 use musubi_model::{EntityId, EntityKind, ItemId, PlacementId, ReadId, RemoteKey, TenantStore};
 use musubi_store_sqlite::outbox::Outbox;
@@ -131,6 +131,7 @@ fn watermark(tenant: &mut SqliteTenant, through: Pos) {
             through: Some(through),
             entities: Vec::new(),
             conflicts: Vec::new(),
+            placements: Vec::new(),
         })
         .unwrap();
 }
@@ -253,15 +254,21 @@ fn delivery_transitions_follow_the_table() {
         Rec::Outcome(Failed),
         Rec::Outcome(Uncertain),
     ];
-    // Per starting state, the state after each of `records`.
+    // Per starting state, the state after each of `records`; `None`: the
+    // record cannot be of this log (an outcome of an unsent delivery other
+    // than `failed`) and is refused as corrupt.
+    let s = Some;
     let table = [
-        (Pending, [Sent, Pending, Pending, Failed, Pending]),
-        (Sent, [Sent, Synced, Conflict, Failed, Uncertain]),
-        (Uncertain, [Sent, Synced, Conflict, Failed, Uncertain]),
-        (Failed, [Sent, Failed, Failed, Failed, Failed]),
-        (Synced, [Synced; 5]),
-        (Conflict, [Conflict; 5]),
-        (Cancelled, [Cancelled; 5]),
+        (Pending, [s(Sent), None, None, s(Failed), None]),
+        (Sent, [Sent, Synced, Conflict, Failed, Uncertain].map(s)),
+        (
+            Uncertain,
+            [Sent, Synced, Conflict, Failed, Uncertain].map(s),
+        ),
+        (Failed, [Sent, Failed, Failed, Failed, Failed].map(s)),
+        (Synced, [s(Synced); 5]),
+        (Conflict, [s(Conflict); 5]),
+        (Cancelled, [s(Cancelled); 5]),
     ];
     let dir = TempDir::new();
     let (_s, mut tenant, o) = open(&dir);
@@ -297,8 +304,17 @@ fn delivery_transitions_follow_the_table() {
         }
     }
     for (m, from, r, want) in cases {
-        assert_eq!(o.apply(&[(pos(), &to(m, r))]).unwrap(), 1);
-        assert_eq!(o.state(m, P1), want, "{r:?} from {from:?}");
+        let applied = o.apply(&[(pos(), &to(m, r))]);
+        match want {
+            Some(want) => {
+                assert_eq!(applied.unwrap(), 1);
+                assert_eq!(o.state(m, P1), want, "{r:?} from {from:?}");
+            }
+            None => {
+                assert!(applied.is_err(), "{r:?} from {from:?} is refused");
+                assert_eq!(o.state(m, P1), from, "a refused record moves nothing");
+            }
+        }
     }
     // An outcome state no delivery ends in cannot be of this log.
     let m = pos();
@@ -345,6 +361,7 @@ fn project_create(tenant: &mut SqliteTenant) -> (musubi_model::CollectionId, Ent
                 }),
             }],
             conflicts: Vec::new(),
+            placements: Vec::new(),
         })
         .unwrap();
     (col, entity)
@@ -392,30 +409,46 @@ fn the_echo_clears_provisional() {
     assert!(live(&tenant, entity));
 }
 
-/// The placements of a conflict entity of a projection show `conflict` and
-/// are journalled.
+/// A conflict row of a projection is stored, and its placement shows
+/// `conflict`, journalled.
 #[test]
 fn a_conflict_placement_is_journalled() {
     let dir = TempDir::new();
     let (_s, mut tenant, _o) = open(&dir);
     let (_col, entity) = project_create(&mut tenant);
+    let inc = Include {
+        placements: true,
+        raw: false,
+    };
+    let placement = tenant.entity(entity, inc).unwrap().unwrap().placements[0].id;
     let before = tenant.head().unwrap();
+    let row = ConflictRow {
+        entity,
+        placement: Some(placement),
+        field: "title".into(),
+        ours: Some(serde_json::value::to_raw_value("ours").unwrap()),
+        theirs: Some(serde_json::value::to_raw_value("theirs").unwrap()),
+        base: None,
+        at: jiff::Timestamp::from_second(1).unwrap(),
+    };
     let w = ProjectionWrite {
         through: Some(Pos(2)),
         entities: Vec::new(),
-        conflicts: vec![entity],
+        conflicts: vec![row],
+        placements: Vec::new(),
     };
     let after = tenant.project(&w).unwrap();
     assert!(after > before, "the conflict has a journal entry");
-    let v = tenant
-        .entity(
-            entity,
-            Include {
-                placements: true,
-                raw: false,
-            },
-        )
-        .unwrap()
-        .unwrap();
+    let v = tenant.entity(entity, inc).unwrap().unwrap();
     assert_eq!(v.placements[0].delivery, Delivery::Conflict);
+    let rows = tenant.conflicts(entity).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].field.as_str(),
+            rows[0].ours.as_ref().map(|v| v.get())
+        ),
+        ("title", Some("\"ours\""))
+    );
+    assert!(rows[0].base.is_none());
 }

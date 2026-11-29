@@ -65,8 +65,14 @@ impl Log {
         }
     }
 
-    /// Appends an outcome `state` for every due delivery of `h`.
+    /// Appends an outcome `state` for every due delivery of `h`, after a
+    /// `Sent` for a pending one (only a failure may skip it).
     fn outcome(&self, h: &H, state: DeliveryState) {
+        if state != DeliveryState::Failed
+            && h.store().due_deliveries(100).unwrap().iter().any(|d| d.state == DeliveryState::Pending)
+        {
+            self.sent(h);
+        }
         let mut l = self.0.lock().unwrap();
         for d in h.store().due_deliveries(100).unwrap() {
             let pos = Pos(l.len() as u64 + 1);
