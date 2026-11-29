@@ -29,7 +29,11 @@ fn object(patch: Value) -> PatchObject {
 }
 
 fn encode(path: &str, patch: Value) -> Result<Raw, Unsupported> {
-    let base = raw(path);
+    encode_raw(path, &raw(path), patch)
+}
+
+fn encode_raw(path: &str, base: &Raw, patch: Value) -> Result<Raw, Unsupported> {
+    let base = base.clone();
     let patch = object(patch);
     if path.starts_with("events/") {
         <IcalCodec as CodecWrite<Event>>::encode(Some(&base), &EventPatch(patch))
@@ -83,8 +87,24 @@ fn region(before: &[u8], after: &[u8]) -> String {
     out
 }
 
+/// The changed region of `path` under `patch`. The same patch over the CRLF
+/// form of the fixture gives the same body in CRLF: the body's line ending
+/// is kept, on new lines too.
 fn patched(path: &str, patch: Value) -> String {
-    let out = encode(path, patch).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let out = encode(path, patch.clone()).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+    let lf = String::from_utf8(out.body.clone()).expect("utf-8");
+    assert!(!lf.contains('\r'), "{path}: CR in an LF body");
+    let mut crlf = raw(path);
+    crlf.body = String::from_utf8(crlf.body)
+        .expect("utf-8")
+        .replace('\n', "\r\n")
+        .into_bytes();
+    let again = encode_raw(path, &crlf, patch).unwrap_or_else(|e| panic!("{path} CRLF: {e:?}"));
+    assert_eq!(
+        String::from_utf8(again.body).expect("utf-8"),
+        lf.replace('\n', "\r\n"),
+        "{path}: the CRLF body"
+    );
     region(&raw(path).body, &out.body)
 }
 
@@ -113,7 +133,7 @@ golden! {
     event_utc_start: "events/utc.ics", {"start": "2026-11-11T09:00:00"};
     event_all_day_start: "events/all_day.ics", {"start": "2026-12-01T00:00:00"};
     event_floating_title: "events/floating.ics", {"title": "Floating, renamed"};
-    event_rule: "events/series.ics", {"recurrenceRules": ["FREQ=WEEKLY;COUNT=12;BYDAY=MO"]};
+    event_rule: "events/floating.ics", {"recurrenceRules": ["FREQ=DAILY;COUNT=7"]};
     exception_title: "events/series.ics", {"recurrenceOverrides/2026-11-16T09:00:00/title": "Standup (moved again)"};
     exception_start: "events/series.ics", {"recurrenceOverrides/2026-11-16T09:00:00/start": "2026-11-16T11:00:00"};
     exception_added: "events/series.ics", {"recurrenceOverrides/2026-11-09T09:00:00": {"title": "Standup (long)", "duration": "PT1H"}};
@@ -122,6 +142,7 @@ golden! {
     exdate_added: "events/series.ics", {"recurrenceOverrides/2026-11-09T09:00:00": {"excluded": true}};
     exdate_removed: "events/series.ics", {"recurrenceOverrides/2026-11-23T09:00:00": null};
     cancelled_exception_restored: "events/series.ics", {"recurrenceOverrides/2026-11-30T09:00:00": null};
+    cancelled_exception_restored_with_changes: "events/series.ics", {"recurrenceOverrides/2026-11-30T09:00:00": {"title": "Standup (back)"}};
     exceptions_only_title: "events/exceptions_only.ics", {"title": "Renamed"};
     task_title: "tasks/child.ics", {"title": "Draft the outline again"};
     task_description: "tasks/child.ics", {"description": null};
@@ -304,4 +325,281 @@ fn encoded_lines_are_kept_or_refused() {
     }
     let out = encode(json!({"name/full": "Ada L."})).expect("FN is plain");
     assert_eq!(region(&base.body, &out.body), "@4\n-FN:Ada\n+FN:Ada L.\n");
+}
+
+fn event_of(raw: &Raw) -> musubi_model::CalendarEvent {
+    match <IcalCodec as musubi_model::provider::Codec<Event>>::decode(raw) {
+        musubi_model::provider::Decoded::Canonical(i) => i,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn body_raw(body: &str) -> Raw {
+    Raw {
+        media_type: MediaType::Calendar,
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+/// A series with overrides or EXDATEs keeps its start, zone and rules: the
+/// overrides are keyed by the old occurrence times (H1).
+#[test]
+fn moving_a_series_with_overrides_is_refused() {
+    for (patch, fields) in [
+        (
+            json!({"start": "2026-11-02T10:00:00"}),
+            vec!["start", "recurrenceOverrides"],
+        ),
+        (
+            json!({"recurrenceRules": ["FREQ=WEEKLY;COUNT=10;BYDAY=TU"]}),
+            vec!["recurrenceRules", "recurrenceOverrides"],
+        ),
+        (
+            json!({"timeZone": "Europe/London"}),
+            vec!["timeZone", "recurrenceOverrides"],
+        ),
+    ] {
+        let e = refused("events/series.ics", patch.clone());
+        assert_eq!(e.fields, fields, "{patch}");
+    }
+    let e = refused("tasks/recurring.ics", json!({"due": "2026-11-03T08:00:00"}));
+    assert!(
+        e.fields.contains(&"recurrenceOverrides".to_owned()),
+        "{e:?}"
+    );
+}
+
+/// A cancelled exception that comes back is edited in place: its own
+/// properties and its SEQUENCE stay (M2).
+#[test]
+fn a_restored_exception_keeps_its_own_lines() {
+    let body = String::from_utf8(raw("events/series.ics").body)
+        .expect("utf-8")
+        .replace(
+            "SUMMARY:Standup\nSTATUS:CANCELLED\n",
+            "SUMMARY:Standup\nSTATUS:CANCELLED\nSEQUENCE:4\nX-KEEP:yes\n",
+        );
+    let base = body_raw(&body);
+    let patch = json!({"recurrenceOverrides/2026-11-30T09:00:00": {"title": "Back"}});
+    let out = encode_raw("events/series.ics", &base, patch).expect("restores");
+    assert_eq!(
+        region(&base.body, &out.body),
+        "@53\n-SUMMARY:Standup\n-STATUS:CANCELLED\n+SUMMARY:Back\n"
+    );
+    let item = event_of(&out);
+    let back = &item.recurrence_overrides[&"2026-11-30T09:00:00".parse().expect("key")];
+    assert_eq!(back.get("sequence"), Some(&json!(4)), "{back:?}");
+}
+
+/// A new DESCRIPTION drops the HTML twin that would keep the old text (M3).
+#[test]
+fn a_description_edit_drops_x_alt_desc() {
+    let body = String::from_utf8(raw("events/timed.ics").body)
+        .expect("utf-8")
+        .replace(
+            "LOCATION:Room 4\n",
+            "LOCATION:Room 4\nX-ALT-DESC;FMTTYPE=text/html:<p>Quarterly planning</p>\n",
+        );
+    let base = body_raw(&body);
+    let out = encode_raw("events/timed.ics", &base, json!({"description": "New"})).expect("edits");
+    let text = String::from_utf8(out.body).expect("utf-8");
+    assert!(!text.contains("X-ALT-DESC"), "{text}");
+    assert!(text.contains("DESCRIPTION:New\n"), "{text}");
+}
+
+fn create(patch: Value) -> Result<Raw, Unsupported> {
+    <IcalCodec as CodecWrite<Event>>::encode(None, &EventPatch(object(patch)))
+}
+
+/// The VTIMEZONE of a create, renamed so that the decoder must read its
+/// rules (as a POSIX string), gives the tzdb offsets over the years (M4).
+fn assert_vtimezone_matches(zone: &str, start: &str, rules: bool) {
+    let mut patch = json!({
+        "uid": "z@example.com",
+        "start": start,
+        "timeZone": zone,
+        "duration": "PT1H",
+        "updated": "2026-11-20T08:00:00Z",
+    });
+    if rules {
+        patch["recurrenceRules"] = json!(["FREQ=WEEKLY;COUNT=60"]);
+    }
+    let out = create(patch).unwrap_or_else(|e| panic!("{zone}: {e:?}"));
+    let text = String::from_utf8(out.body).expect("utf-8");
+    assert!(text.contains(&format!("TZID:{zone}\r\n")), "{text}");
+    assert_eq!(event_of(&body_raw(&text)).time_zone.as_deref(), Some(zone));
+    let renamed = body_raw(&text.replace(zone, "Musubi Renamed"));
+    let item = event_of(&renamed);
+    assert_eq!(item.time_zone.as_deref(), Some("/Musubi Renamed"), "{text}");
+    let posix = &item.time_zones["/Musubi Renamed"];
+    let ours = jiff::tz::TimeZone::posix(posix).expect("posix");
+    let tzdb = jiff::tz::TimeZone::get(zone).expect("tzdb");
+    let mut t: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().expect("t");
+    while t < "2031-01-01T00:00:00Z".parse().expect("t") {
+        assert_eq!(
+            ours.to_offset(t),
+            tzdb.to_offset(t),
+            "{zone} at {t}: {posix}"
+        );
+        t = t
+            .checked_add(jiff::SignedDuration::from_hours(24 * 7))
+            .expect("t");
+    }
+}
+
+#[test]
+fn a_create_in_a_zone_carries_its_vtimezone() {
+    assert_vtimezone_matches("Europe/Prague", "2026-12-01T10:00:00", true);
+    assert_vtimezone_matches("America/New_York", "2026-07-01T10:00:00", false);
+    assert_vtimezone_matches("Asia/Kolkata", "2026-12-01T10:00:00", true);
+    // Ramadan moves the transitions every year: no yearly rule fits.
+    let single = json!({
+        "uid": "c@example.com",
+        "start": "2027-02-10T10:00:00",
+        "timeZone": "Africa/Casablanca",
+        "duration": "PT1H",
+        "updated": "2026-11-20T08:00:00Z",
+    });
+    let out = create(single.clone()).expect("explicit transitions");
+    let text = String::from_utf8(out.body).expect("utf-8");
+    assert!(
+        text.contains("TZID:Africa/Casablanca") && !text.contains("RRULE:FREQ=YEARLY"),
+        "{text}"
+    );
+    let mut recurring = single;
+    recurring["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
+    let e = create(recurring).expect_err("open span");
+    assert_eq!(e.fields, ["timeZone", "recurrenceRules"]);
+}
+
+/// A time that replaces another keeps the zone form of the body (its
+/// Windows TZID and VTIMEZONE), never a bare IANA TZID (M4).
+#[test]
+fn a_replacing_time_keeps_the_body_s_tzid() {
+    let body = String::from_utf8(raw("tasks/child.ics").body)
+        .expect("utf-8")
+        .replace("Europe/Prague", "\"W. Europe Standard Time\"")
+        .replace("DUE;TZID=\"W. Europe Standard Time\":20261113T170000\n", "");
+    let base = body_raw(&body);
+    let patch = json!({"start": null, "due": "2026-11-14T17:00:00"});
+    let out = <IcalCodec as CodecWrite<Task>>::encode(Some(&base), &TaskPatch(object(patch)))
+        .expect("moves");
+    let text = String::from_utf8(out.body).expect("utf-8");
+    assert!(
+        text.contains("DUE;TZID=\"W. Europe Standard Time\":20261114T170000"),
+        "{text}"
+    );
+}
+
+/// Members the create path does not write, with the reason (M5): the rest
+/// of each fixture's projection is created from the patch alone.
+const NOT_CREATED: &[(&str, &[&str])] = &[
+    // RELATED-TO is not written.
+    ("tasks/child.ics", &["relatedTo"]),
+    // Kinds other than individual, anniversaries, online services and
+    // photos are not written to vCard. A label needs an Apple group
+    // (`itemN.X-ABLabel`); a new card is vCard 3, where only `pref: 1` has a
+    // form.
+    ("contacts/org.vcf", &["kind"]),
+    (
+        "contacts/vcard3_apple.vcf",
+        &[
+            "anniversaries",
+            "onlineServices",
+            "photos",
+            "emails/1",
+            "phones/1",
+            "links/0",
+        ],
+    ),
+    (
+        "contacts/vcard4.vcf",
+        &["anniversaries", "photos", "emails/1", "addresses/0"],
+    ),
+    // An item made only of exceptions has no master to create; attendees
+    // are the organizer flow of K8.
+    (
+        "events/exceptions_only.ics",
+        &["recurrenceId", "recurrenceIdTimeZone", "participants"],
+    ),
+    // EMAIL alarms need a recipient; attendees are the organizer flow of K8.
+    ("events/timed.ics", &["alerts", "participants"]),
+    // RDATEs are not written.
+    (
+        "events/series.ics",
+        &["recurrenceOverrides/2026-11-25T09:00:00"],
+    ),
+    ("events/rdate_moved.ics", &["recurrenceOverrides"]),
+    ("events/rdate_period.ics", &["recurrenceOverrides"]),
+    // Custom zones are not written.
+    ("events/zone_custom.ics", &["timeZone", "timeZones"]),
+    ("events/zone_fixed_offset.ics", &["timeZone", "timeZones"]),
+    ("events/zone_unconvertible.ics", &["timeZone", "timeZones"]),
+];
+
+#[test]
+fn every_fixture_is_created_from_its_projection() {
+    let dir = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+    let mut failures = Vec::new();
+    for kind in ["events", "tasks", "contacts"] {
+        let mut names: Vec<_> = std::fs::read_dir(format!("{dir}/{kind}"))
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+            .collect();
+        names.sort();
+        for name in names {
+            let path = format!("{kind}/{name}");
+            let base = raw(&path);
+            let strip = NOT_CREATED
+                .iter()
+                .find(|(p, _)| *p == path)
+                .map_or(&[][..], |(_, s)| *s);
+            let result = match kind {
+                "events" => create_from::<Event, IcalCodec>(&base, strip),
+                "tasks" => create_from::<Task, IcalCodec>(&base, strip),
+                _ => create_from::<Contact, VCardCodec>(&base, strip),
+            };
+            match result {
+                None => {}
+                Some(Ok(())) => {}
+                Some(Err(e)) => failures.push(format!("{path}: {e:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A create from the canonical JSON of `base` without `strip`, or `None`
+/// when the fixture does not decode to one item of `K`.
+fn create_from<K, C>(base: &Raw, strip: &[&str]) -> Option<Result<(), Unsupported>>
+where
+    K: musubi_model::write::KindWrite,
+    C: CodecWrite<K>,
+{
+    let musubi_model::provider::Decoded::Canonical(item) = C::decode(base) else {
+        return None;
+    };
+    let Ok(Value::Object(mut m)) = serde_json::to_value(C::project(&item)) else {
+        panic!("canonical JSON is an object");
+    };
+    for s in strip {
+        match s.split_once('/') {
+            Some((member, key)) => match m.get_mut(member) {
+                Some(Value::Object(o)) => {
+                    o.remove(key);
+                }
+                Some(Value::Array(a)) => {
+                    a.remove(key.parse::<usize>().expect("an index"));
+                }
+                _ => panic!("{s} is not in the projection"),
+            },
+            None => {
+                m.remove(*s);
+            }
+        }
+    }
+    // The engine stamps every create (plan K7): `encode` has no clock for DTSTAMP.
+    m.entry("updated").or_insert(json!("2026-11-29T12:00:00Z"));
+    let patch: K::Patch = serde_json::from_value(Value::Object(m)).expect("a patch");
+    Some(C::encode(None, &patch).map(|_| ()))
 }

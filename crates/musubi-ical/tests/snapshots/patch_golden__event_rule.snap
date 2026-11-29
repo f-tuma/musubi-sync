@@ -1,7 +1,8 @@
 ---
 source: crates/musubi-ical/tests/patch_golden.rs
-expression: "patched(\"events/series.ics\", json!\n({\"recurrenceRules\": [\"FREQ=WEEKLY;COUNT=12;BYDAY=MO\"]}))"
+assertion_line: 120
+expression: "patched(\"events/floating.ics\", json!\n({\"recurrenceRules\": [\"FREQ=DAILY;COUNT=7\"]}))"
 ---
-@25
--RRULE:FREQ=WEEKLY;COUNT=10;BYDAY=MO
-+RRULE:FREQ=WEEKLY;COUNT=12;BYDAY=MO
+@9
+-RRULE:FREQ=DAILY;COUNT=5
++RRULE:FREQ=DAILY;COUNT=7

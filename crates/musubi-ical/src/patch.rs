@@ -20,9 +20,12 @@
 
 use calcard::icalendar::{ICalendar, ICalendarEntry};
 use calcard::vcard::{VCard, VCardEntry, VCardProperty};
-use musubi_model::event::PatchObject;
 use musubi_model::write::Unsupported;
-use serde_json::Value;
+
+mod json;
+
+pub use json::diff;
+pub(crate) use json::{Map, apply, differing, members, naming, obj, str_of};
 
 pub(crate) type Res<T> = Result<T, Unsupported>;
 
@@ -385,6 +388,21 @@ impl<E: Clone> Block<E> {
         self.insert_after(last, text);
     }
 
+    /// Appends a nested component (its `BEGIN`…`END` lines) before the
+    /// block's `END`.
+    pub fn nest(&mut self, lines: Vec<String>) {
+        let at = self.lines.len().saturating_sub(1);
+        self.lines.splice(
+            at..at,
+            lines.into_iter().map(|text| PLine {
+                text,
+                orig: None,
+                own: false,
+                entry: None,
+            }),
+        );
+    }
+
     /// Sets the value of the first `name`, or inserts `name:value`; `None`
     /// removes every `name`.
     pub fn put(&mut self, name: &str, value: Option<&str>) -> Res<()> {
@@ -556,11 +574,13 @@ fn with_param(line: &str, name: &str, value: Option<&str>) -> Res<String> {
     Ok(format!("{}{}", parts.join(";"), &line[colon..]))
 }
 
-fn param_value(v: &str) -> String {
+/// A parameter value, RFC 6868 caret-encoded and quoted when it has to be.
+pub(crate) fn param_value(v: &str) -> String {
+    let v = v.replace('^', "^^").replace('\n', "^n").replace('"', "^'");
     if v.contains([':', ';', ',']) {
-        format!("\"{}\"", v.replace('"', "'"))
+        format!("\"{v}\"")
     } else {
-        v.to_owned()
+        v
     }
 }
 
@@ -594,84 +614,6 @@ fn fold(line: &str, eol: &str) -> String {
     }
     out.push_str(eol);
     out
-}
-
-/// Applies a JSCalendar/JSContact `PatchObject` to `doc` (RFC 8984 1.4.9):
-/// each key is a JSON pointer without the leading `/`, `null` removes.
-/// Missing intermediate objects are created, so `recurrenceOverrides/<id>/excluded`
-/// works without the override.
-pub(crate) fn apply(doc: &mut Value, patch: &PatchObject) -> Res<()> {
-    for (pointer, value) in patch {
-        let tokens: Vec<String> = pointer
-            .split('/')
-            .map(|t| t.replace("~1", "/").replace("~0", "~"))
-            .collect();
-        let Some((last, path)) = tokens.split_last() else {
-            continue;
-        };
-        let mut at = &mut *doc;
-        for t in path {
-            at = match at {
-                Value::Object(m) => m
-                    .entry(t.clone())
-                    .or_insert_with(|| Value::Object(serde_json::Map::new())),
-                Value::Array(a) => match t.parse::<usize>().ok().and_then(|i| a.get_mut(i)) {
-                    Some(v) => v,
-                    None => return refuse_fields(vec![pointer.clone()], "no such array item"),
-                },
-                _ => return refuse_fields(vec![pointer.clone()], "pointer into a scalar"),
-            };
-        }
-        match (at, value) {
-            (Value::Object(m), Value::Null) => {
-                m.remove(last);
-            }
-            (Value::Object(m), v) => {
-                m.insert(last.clone(), v.clone());
-            }
-            (Value::Array(a), v) => match last.parse::<usize>() {
-                Ok(i) if i < a.len() && v.is_null() => {
-                    a.remove(i);
-                }
-                Ok(i) if i < a.len() => a[i] = v.clone(),
-                Ok(i) if i == a.len() && !v.is_null() => a.push(v.clone()),
-                _ => return refuse_fields(vec![pointer.clone()], "no such array item"),
-            },
-            _ => return refuse_fields(vec![pointer.clone()], "pointer into a scalar"),
-        }
-    }
-    Ok(())
-}
-
-/// The patch from `base` to `current`: top-level members, and one pointer
-/// per entry below the members in `deep` (objects keyed by id), so that a
-/// three-way merge sees per-entry changes.
-pub(crate) fn diff(
-    base: &serde_json::Map<String, Value>,
-    current: &serde_json::Map<String, Value>,
-    deep: &[&str],
-) -> PatchObject {
-    let mut patch = PatchObject::new();
-    let keys: std::collections::BTreeSet<&String> = base.keys().chain(current.keys()).collect();
-    for k in keys {
-        let (b, c) = (base.get(k), current.get(k));
-        if b == c {
-            continue;
-        }
-        if let (true, Some(Value::Object(b)), Some(Value::Object(c))) =
-            (deep.contains(&k.as_str()), b, c)
-        {
-            for (id, v) in diff(b, c, &[]) {
-                patch.insert(
-                    format!("{k}/{}", id.replace('~', "~0").replace('/', "~1")),
-                    v,
-                );
-            }
-        } else {
-            patch.insert(k.clone(), c.cloned().unwrap_or(Value::Null));
-        }
-    }
-    patch
 }
 
 #[cfg(test)]
@@ -727,6 +669,12 @@ mod tests {
     }
 
     #[test]
+    fn param_values_are_caret_encoded() {
+        assert_eq!(param_value("a\"b^c"), "a^'b^^c");
+        assert_eq!(param_value("x:y\nz"), "\"x:y^nz\"");
+    }
+
+    #[test]
     fn params_are_set_and_removed_verbatim() {
         let line = "ATTENDEE;CN=\"Doe; Jan\";PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:a@b";
         assert_eq!(
@@ -751,30 +699,5 @@ mod tests {
         assert!(f.split('\n').all(|l| l.len() <= 75));
         assert!(!f.contains('\r'));
         assert_eq!(logical_lines(&f)[0].2, line);
-    }
-
-    #[test]
-    fn pointers() {
-        let mut doc = serde_json::json!({"title": "a", "list": [1, 2], "m": {}});
-        let patch: PatchObject = serde_json::from_str(
-            r#"{"title": null, "list/1": 3, "list/2": 4, "m/x~1y/excluded": true}"#,
-        )
-        .unwrap();
-        apply(&mut doc, &patch).unwrap();
-        assert_eq!(
-            doc,
-            serde_json::json!({"list": [1, 3, 4], "m": {"x/y": {"excluded": true}}})
-        );
-        let back = diff(
-            serde_json::json!({"title": "a", "m": {}})
-                .as_object()
-                .unwrap(),
-            doc.as_object().unwrap(),
-            &["m"],
-        );
-        assert_eq!(
-            Value::Object(back),
-            serde_json::json!({"title": null, "list": [1, 3, 4], "m/x~1y": {"excluded": true}})
-        );
     }
 }

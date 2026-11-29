@@ -1,6 +1,8 @@
-//! A random patch over a random fixture (plan K4) either gives a body whose
-//! calcard AST differs from the base only in the target properties and
-//! decodes to exactly the patched item, or is refused as `Unsupported`.
+//! A random patch over a random fixture (plan K4), in its LF or CRLF form,
+//! either gives a body with the base's line ending whose calcard AST differs
+//! from the base only in the target properties and decodes to exactly the
+//! patched item, or is refused as `Unsupported`. A known-good subset (text
+//! and times of single items) must not be refused.
 
 use calcard::icalendar::ICalendar;
 use calcard::vcard::VCard;
@@ -44,12 +46,26 @@ fn raw(path: &str) -> Raw {
     Raw { media_type, body }
 }
 
-/// A member and the properties a change of it may touch.
+/// A member and the properties a change of it may touch. An override edit
+/// adds or removes components: only the master is compared, `targets`
+/// apart.
 #[derive(Debug, Clone)]
 struct Edit {
-    pointer: &'static str,
+    pointer: String,
     value: Value,
     targets: &'static [&'static str],
+    master_only: bool,
+}
+
+impl Edit {
+    fn new(pointer: &str, value: Value, targets: &'static [&'static str]) -> Self {
+        Edit {
+            pointer: pointer.into(),
+            value,
+            targets,
+            master_only: false,
+        }
+    }
 }
 
 fn text() -> impl Strategy<Value = Value> {
@@ -61,151 +77,115 @@ fn time() -> impl Strategy<Value = Value> {
         .prop_map(|(y, mo, d, h, q)| json!(format!("{y}-{mo:02}-{d:02}T{h:02}:{:02}:00", q * 15)))
 }
 
+fn day() -> impl Strategy<Value = Value> {
+    (2026..2028i32, 1..13u8, 1..29u8)
+        .prop_map(|(y, mo, d)| json!(format!("{y}-{mo:02}-{d:02}T00:00:00")))
+}
+
 fn duration() -> impl Strategy<Value = Value> {
     (0..48u32, 0..4u32).prop_map(|(h, q)| json!(format!("PT{h}H{}M", q * 15)))
+}
+
+fn text_edit() -> impl Strategy<Value = Edit> {
+    prop_oneof![
+        text().prop_map(|v| Edit::new("title", v, &["SUMMARY"])),
+        text().prop_map(|v| Edit::new("description", v, &["DESCRIPTION"])),
+    ]
 }
 
 const TIMES: &[&str] = &["DTSTART", "DTEND", "DURATION", "DUE"];
 
 fn event_edit() -> impl Strategy<Value = Edit> {
     prop_oneof![
-        text().prop_map(|v| Edit {
-            pointer: "title",
-            value: v,
-            targets: &["SUMMARY"]
-        }),
-        text().prop_map(|v| Edit {
-            pointer: "description",
-            value: v,
-            targets: &["DESCRIPTION"]
-        }),
-        time().prop_map(|v| Edit {
-            pointer: "start",
-            value: v,
-            targets: TIMES
-        }),
-        duration().prop_map(|v| Edit {
-            pointer: "duration",
-            value: v,
-            targets: TIMES
-        }),
-        prop::sample::select(vec!["confirmed", "tentative", "cancelled"]).prop_map(|v| Edit {
-            pointer: "status",
-            value: v.into(),
-            targets: &["STATUS"]
-        }),
-        prop::sample::select(vec!["public", "private", "secret"]).prop_map(|v| Edit {
-            pointer: "privacy",
-            value: v.into(),
-            targets: &["CLASS"]
-        }),
-        (0..100u64).prop_map(|v| Edit {
-            pointer: "sequence",
-            value: v.into(),
-            targets: &["SEQUENCE"]
-        }),
-        prop::sample::select(vec!["accepted", "declined", "tentative"]).prop_map(|v| Edit {
-            pointer: "participants/blake@example.com/participationStatus",
-            value: v.into(),
-            targets: &["ATTENDEE"],
-        }),
-        Just(Edit {
-            pointer: "alerts",
-            value: Value::Null,
-            targets: &[]
-        }),
-        Just(Edit {
-            pointer: "timeZone",
-            value: "Asia/Tokyo".into(),
-            targets: &[]
-        }),
+        text().prop_map(|v| Edit::new("title", v, &["SUMMARY"])),
+        text().prop_map(|v| Edit::new("description", v, &["DESCRIPTION"])),
+        time().prop_map(|v| Edit::new("start", v, TIMES)),
+        duration().prop_map(|v| Edit::new("duration", v, TIMES)),
+        prop::sample::select(vec!["confirmed", "tentative", "cancelled"]).prop_map(|v| Edit::new(
+            "status",
+            v.into(),
+            &["STATUS"]
+        )),
+        prop::sample::select(vec!["public", "private", "secret"]).prop_map(|v| Edit::new(
+            "privacy",
+            v.into(),
+            &["CLASS"]
+        )),
+        (0..100u64).prop_map(|v| Edit::new("sequence", v.into(), &["SEQUENCE"])),
+        prop::sample::select(vec!["accepted", "declined", "tentative"]).prop_map(|v| Edit::new(
+            "participants/blake@example.com/participationStatus",
+            v.into(),
+            &["ATTENDEE"]
+        )),
+        Just(Edit::new("alerts", Value::Null, &[])),
+        Just(Edit::new("timeZone", "Asia/Tokyo".into(), &[])),
     ]
+}
+
+/// Occurrences of `events/series.ics`: moved, cancelled, excluded, and
+/// plain ones.
+const SERIES: &[&str] = &[
+    "2026-11-02T09:00:00",
+    "2026-11-09T09:00:00",
+    "2026-11-16T09:00:00",
+    "2026-11-23T09:00:00",
+    "2026-11-30T09:00:00",
+];
+
+/// An override added, edited, excluded or removed.
+fn override_edit() -> impl Strategy<Value = Edit> {
+    let change = prop_oneof![
+        text().prop_map(|t| json!({"title": t})),
+        Just(json!({"excluded": true})),
+        Just(Value::Null),
+    ];
+    (prop::sample::select(SERIES), change, any::<bool>()).prop_map(|(key, value, member)| {
+        let (pointer, value) = match (member, value.get("title")) {
+            (true, Some(t)) => (format!("recurrenceOverrides/{key}/title"), t.clone()),
+            _ => (format!("recurrenceOverrides/{key}"), value),
+        };
+        Edit {
+            pointer,
+            value,
+            targets: &["EXDATE"],
+            master_only: true,
+        }
+    })
 }
 
 fn task_edit() -> impl Strategy<Value = Edit> {
     prop_oneof![
-        text().prop_map(|v| Edit {
-            pointer: "title",
-            value: v,
-            targets: &["SUMMARY"]
-        }),
-        text().prop_map(|v| Edit {
-            pointer: "description",
-            value: v,
-            targets: &["DESCRIPTION"]
-        }),
-        time().prop_map(|v| Edit {
-            pointer: "start",
-            value: v,
-            targets: TIMES
-        }),
-        time().prop_map(|v| Edit {
-            pointer: "due",
-            value: v,
-            targets: TIMES
-        }),
-        (0..10u64).prop_map(|v| Edit {
-            pointer: "priority",
-            value: v.into(),
-            targets: &["PRIORITY"]
-        }),
-        (0..101u64).prop_map(|v| Edit {
-            pointer: "percentComplete",
-            value: v.into(),
-            targets: &["PERCENT-COMPLETE"],
-        }),
+        text().prop_map(|v| Edit::new("title", v, &["SUMMARY"])),
+        text().prop_map(|v| Edit::new("description", v, &["DESCRIPTION"])),
+        time().prop_map(|v| Edit::new("start", v, TIMES)),
+        time().prop_map(|v| Edit::new("due", v, TIMES)),
+        (0..10u64).prop_map(|v| Edit::new("priority", v.into(), &["PRIORITY"])),
+        (0..101u64).prop_map(|v| Edit::new("percentComplete", v.into(), &["PERCENT-COMPLETE"])),
         prop::sample::select(vec!["needs-action", "in-process", "completed", "cancelled"])
-            .prop_map(|v| Edit {
-                pointer: "progress",
-                value: v.into(),
-                targets: &["STATUS"]
-            }),
-        Just(Edit {
-            pointer: "relatedTo",
-            value: Value::Null,
-            targets: &[]
-        }),
+            .prop_map(|v| Edit::new("progress", v.into(), &["STATUS"])),
+        Just(Edit::new("relatedTo", Value::Null, &[])),
     ]
 }
 
 fn contact_edit() -> impl Strategy<Value = Edit> {
     prop_oneof![
-        text().prop_map(|v| Edit {
-            pointer: "name/full",
-            value: v,
-            targets: &["FN"]
-        }),
-        text().prop_map(|v| Edit {
-            pointer: "notes/0",
-            value: v,
-            targets: &["NOTE"]
-        }),
-        text().prop_map(|v| Edit {
-            pointer: "titles/0",
-            value: v,
-            targets: &["TITLE"]
-        }),
-        "[a-z]{1,12}@example\\.(com|org)".prop_map(|v| Edit {
-            pointer: "emails/0/address",
-            value: v.into(),
-            targets: &["EMAIL"]
-        }),
-        "\\+1 555 0[0-9]{3}".prop_map(|v| Edit {
-            pointer: "phones/0/number",
-            value: v.into(),
-            targets: &["TEL"]
-        }),
-        Just(Edit {
-            pointer: "photos",
-            value: Value::Null,
-            targets: &[]
-        }),
+        text().prop_map(|v| Edit::new("name/full", v, &["FN"])),
+        text().prop_map(|v| Edit::new("notes/0", v, &["NOTE"])),
+        text().prop_map(|v| Edit::new("titles/0", v, &["TITLE"])),
+        "[a-z]{1,12}@example\\.(com|org)".prop_map(|v| Edit::new(
+            "emails/0/address",
+            v.into(),
+            &["EMAIL"]
+        )),
+        "\\+1 555 0[0-9]{3}".prop_map(|v| Edit::new("phones/0/number", v.into(), &["TEL"])),
+        Just(Edit::new("photos", Value::Null, &[])),
     ]
 }
 
 /// The (component, property) entries of `body` outside `targets`, per
 /// component, as calcard reads them.
-fn untouched(body: &[u8], card: bool, targets: &[&str]) -> Vec<(String, Vec<String>)> {
+fn untouched(body: &[u8], card: bool, edit: &Edit) -> Vec<(String, Vec<String>)> {
+    let targets = edit.targets;
     let text = String::from_utf8_lossy(body);
     let keep = |name: &str| !targets.iter().any(|t| t.eq_ignore_ascii_case(name));
     if card {
@@ -221,6 +201,13 @@ fn untouched(body: &[u8], card: bool, targets: &[&str]) -> Vec<(String, Vec<Stri
     let cal = ICalendar::parse(&*text).expect("iCalendar");
     cal.components
         .iter()
+        .filter(|c| {
+            !edit.master_only
+                || c.entries.iter().any(|e| {
+                    e.name.as_str() == "RRULE"
+                        && c.entries.iter().all(|e| e.name.as_str() != "TZOFFSETTO")
+                })
+        })
         .map(|c| {
             let entries = c
                 .entries
@@ -233,9 +220,18 @@ fn untouched(body: &[u8], card: bool, targets: &[&str]) -> Vec<(String, Vec<Stri
         .collect()
 }
 
+/// Whether a refusal fails the case.
+#[derive(Clone, Copy, PartialEq)]
+enum Expect {
+    Any,
+    Written,
+}
+
 fn check<K, C>(
     path: &str,
+    crlf: bool,
     edit: &Edit,
+    expect: Expect,
     wrap: impl Fn(PatchObject) -> C::Patch,
 ) -> Result<(), TestCaseError>
 where
@@ -243,17 +239,46 @@ where
     C: Codec<K> + Patching<K>,
     K::Canonical: serde::Serialize + serde::de::DeserializeOwned,
 {
-    let base = raw(path);
+    let mut base = raw(path);
+    if crlf {
+        let text = String::from_utf8(base.body).expect("utf-8");
+        base.body = text
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
+            .into_bytes();
+    }
     let mut patch = PatchObject::new();
-    patch.insert(edit.pointer.into(), edit.value.clone());
+    patch.insert(edit.pointer.clone(), edit.value.clone());
     let out = match C::encode(Some(&base), &wrap(patch)) {
-        Err(Unsupported { .. }) => return Ok(()),
+        Err(e) if expect == Expect::Any => {
+            prop_assert!(
+                !e.fields.is_empty(),
+                "{} {:?}: a refusal names no member",
+                path,
+                edit
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(TestCaseError::fail(format!(
+                "{path} {edit:?}: refused: {e:?}"
+            )));
+        }
         Ok(out) => out,
     };
+    let text = String::from_utf8_lossy(&out.body);
+    let lf = text.matches('\n').count();
+    let cr = text.matches("\r\n").count();
+    prop_assert!(
+        if crlf { cr == lf } else { cr == 0 },
+        "{} {:?}: the line ending of the base is not kept",
+        path,
+        edit
+    );
     let card = base.media_type == MediaType::VCard;
     prop_assert_eq!(
-        untouched(&base.body, card, edit.targets),
-        untouched(&out.body, card, edit.targets),
+        untouched(&base.body, card, edit),
+        untouched(&out.body, card, edit),
         "{} {:?}: a property outside the target changed",
         path,
         edit
@@ -328,17 +353,53 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     #[test]
-    fn event_patches_touch_only_their_target(name in prop::sample::select(EVENTS), edit in event_edit()) {
-        check::<Event, IcalCodec>(&format!("events/{name}.ics"), &edit, EventPatch)?;
+    fn event_patches_touch_only_their_target(name in prop::sample::select(EVENTS), crlf in any::<bool>(), edit in event_edit()) {
+        check::<Event, IcalCodec>(&format!("events/{name}.ics"), crlf, &edit, Expect::Any, EventPatch)?;
     }
 
     #[test]
-    fn task_patches_touch_only_their_target(name in prop::sample::select(TASKS), edit in task_edit()) {
-        check::<Task, IcalCodec>(&format!("tasks/{name}.ics"), &edit, TaskPatch)?;
+    fn override_patches_touch_only_the_occurrences(crlf in any::<bool>(), edit in override_edit()) {
+        check::<Event, IcalCodec>("events/series.ics", crlf, &edit, Expect::Any, EventPatch)?;
     }
 
     #[test]
-    fn contact_patches_touch_only_their_target(name in prop::sample::select(CONTACTS), edit in contact_edit()) {
-        check::<Contact, VCardCodec>(&format!("contacts/{name}.vcf"), &edit, ContactPatch)?;
+    fn task_patches_touch_only_their_target(name in prop::sample::select(TASKS), crlf in any::<bool>(), edit in task_edit()) {
+        check::<Task, IcalCodec>(&format!("tasks/{name}.ics"), crlf, &edit, Expect::Any, TaskPatch)?;
+    }
+
+    #[test]
+    fn contact_patches_touch_only_their_target(name in prop::sample::select(CONTACTS), crlf in any::<bool>(), edit in contact_edit()) {
+        check::<Contact, VCardCodec>(&format!("contacts/{name}.vcf"), crlf, &edit, Expect::Any, ContactPatch)?;
+    }
+
+    #[test]
+    fn text_and_times_of_single_events_are_written(
+        (name, edit) in prop_oneof![
+            (prop::sample::select(vec!["all_day", "dst_crossing", "utc"]), text_edit()),
+            (prop::sample::select(vec!["dst_crossing", "utc"]), time().prop_map(|v| Edit::new("start", v, TIMES))),
+        ],
+        crlf in any::<bool>(),
+    ) {
+        check::<Event, IcalCodec>(&format!("events/{name}.ics"), crlf, &edit, Expect::Written, EventPatch)?;
+    }
+
+    #[test]
+    fn text_and_times_of_single_tasks_are_written(
+        (name, edit) in prop_oneof![
+            (Just("child"), prop_oneof![
+                text_edit(),
+                time().prop_map(|v| Edit::new("start", v, TIMES)),
+                time().prop_map(|v| Edit::new("due", v, TIMES)),
+            ]),
+            // An all-day task: its times are dates.
+            (Just("completed"), prop_oneof![
+                text_edit(),
+                day().prop_map(|v| Edit::new("start", v, TIMES)),
+                day().prop_map(|v| Edit::new("due", v, TIMES)),
+            ]),
+        ],
+        crlf in any::<bool>(),
+    ) {
+        check::<Task, IcalCodec>(&format!("tasks/{name}.ics"), crlf, &edit, Expect::Written, TaskPatch)?;
     }
 }

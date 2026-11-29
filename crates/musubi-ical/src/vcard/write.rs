@@ -21,13 +21,14 @@ use musubi_model::write::{CodecWrite, ContactPatch, Unsupported};
 use serde_json::Value;
 
 use super::{Contact, ContactCard, MediaType, Raw, VCardCodec, card, non_empty, texts};
-use crate::patch::{self, Block, Doc, Res, escape, raw_value, refuse, refuse_fields};
-
-type Map = serde_json::Map<String, Value>;
+use crate::patch::{
+    self, Block, Doc, Map, Res, differing, escape, members, naming, obj, raw_value, refuse,
+    refuse_fields, str_of,
+};
 
 impl CodecWrite<Contact> for VCardCodec {
     fn encode(base: Option<&Raw>, patch: &ContactPatch) -> Result<Raw, Unsupported> {
-        encode(base, &patch.0)
+        encode(base, &patch.0).map_err(|e| naming(e, || members(&patch.0)))
     }
 
     fn project(canonical: &ContactCard) -> ContactCard {
@@ -38,7 +39,7 @@ impl CodecWrite<Contact> for VCardCodec {
         let current = super::parse(current)
             .and_then(|c| card(&c))
             .map_err(Unsupported::new)?;
-        Ok(ContactPatch(patch::diff(&obj(base)?, &obj(&current)?, &[])))
+        Ok(ContactPatch(patch::diff(&obj(base)?, &obj(&current)?)))
     }
 }
 
@@ -54,13 +55,6 @@ const FIELDS: &[&str] = &[
     "notes",
     "updated",
 ];
-
-fn obj(card: &ContactCard) -> Res<Map> {
-    match serde_json::to_value(card) {
-        Ok(Value::Object(m)) => Ok(m),
-        _ => refuse("card is not an object"),
-    }
-}
 
 fn encode(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let body = match base {
@@ -94,20 +88,26 @@ fn encode(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     if !fields.is_empty() {
         return refuse_fields(fields, "not written to vCard");
     }
+    let changed = || differing(&old_json, &new_json);
     let mut b = doc.block(0);
     let v4 = b
         .first("VERSION")
         .is_some_and(|i| raw_value(b.text(i)).trim().starts_with('4'));
-    edit(&mut b, v4, &old_json, &new_json)?;
+    edit(&mut b, v4, &old_json, &new_json).map_err(|e| naming(e, changed))?;
     let c = &doc.comps[0];
-    let out = raw(doc
-        .render(vec![(c.begin, c.end + 1, b.lines)])?
-        .into_bytes());
+    let out = doc
+        .render(vec![(c.begin, c.end + 1, b.lines)])
+        .map_err(|e| naming(e, changed))?;
+    let out = raw(out.into_bytes());
     let got = super::parse(&out)
         .and_then(|c| card(&c))
-        .map_err(Unsupported::new)?;
-    if obj(&got)? != new_json {
-        return refuse("the patched body does not decode to the patched card");
+        .map_err(|e| naming(Unsupported::new(e), changed))?;
+    let wrong = differing(&obj(&got)?, &new_json);
+    if !wrong.is_empty() {
+        return refuse_fields(
+            wrong,
+            "the patched body does not decode to the patched card",
+        );
     }
     Ok(out)
 }
@@ -116,10 +116,6 @@ fn items<'a>(m: &'a Map, k: &str) -> &'a [Value] {
     m.get(k)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
-}
-
-fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
-    v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 fn edit(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new: &Map) -> Res<()> {
@@ -153,7 +149,7 @@ fn edit(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new: &Map) -> Res<()> {
     }
     if changed("organizations") {
         let org = |v: &Value| {
-            let mut parts = vec![escape(str_of(v, "name"))];
+            let mut parts = vec![escape(str_of(v.get("name")))];
             parts.extend(
                 v.get("units")
                     .and_then(Value::as_array)
@@ -168,7 +164,7 @@ fn edit(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new: &Map) -> Res<()> {
         list(b, ("organizations", "ORG", ""), old, new, &org, &to_line)?;
     }
     if changed("emails") {
-        let value = |v: &Value| Ok(escape(str_of(v, "address")));
+        let value = |v: &Value| Ok(escape(str_of(v.get("address"))));
         let to_line = |v: &Value| typed(v4, "EMAIL", v, &value(v)?);
         list(
             b,
@@ -180,12 +176,12 @@ fn edit(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new: &Map) -> Res<()> {
         )?;
     }
     if changed("phones") {
-        let value = |v: &Value| Ok(escape(str_of(v, "number")));
+        let value = |v: &Value| Ok(escape(str_of(v.get("number"))));
         let to_line = |v: &Value| typed(v4, "TEL", v, &value(v)?);
         list(b, ("phones", "TEL", "number"), old, new, &value, &to_line)?;
     }
     if changed("links") {
-        let value = |v: &Value| Ok(str_of(v, "uri").to_owned());
+        let value = |v: &Value| Ok(str_of(v.get("uri")).to_owned());
         let to_line = |v: &Value| typed(v4, "URL", v, &value(v)?);
         list(b, ("links", "URL", "uri"), old, new, &value, &to_line)?;
     }
@@ -240,10 +236,10 @@ fn name(b: &mut Block<VCardEntry>, old: Option<&Value>, new: Option<&Value>) -> 
             .into_iter()
             .flatten()
         {
-            let Some(slot) = SLOTS.iter().position(|s| *s == str_of(c, "kind")) else {
+            let Some(slot) = SLOTS.iter().position(|s| *s == str_of(c.get("kind"))) else {
                 return refuse_fields(vec!["name/components".into()], "unknown name component");
             };
-            slots[slot].push(escape(str_of(c, "value")));
+            slots[slot].push(escape(str_of(c.get("value"))));
         }
         let used = slots
             .iter()
@@ -394,14 +390,18 @@ fn addresses(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new: &Map) -> Res<(
     const PARTS: [&str; 4] = ["locality", "region", "postcode", "country"];
     let value = |raw: Option<&str>, o: Option<&Value>, v: &Value| -> String {
         let kept: Vec<String> = match (raw, o) {
-            (Some(raw), Some(o)) if str_of(o, "street") == str_of(v, "street") => {
+            (Some(raw), Some(o)) if str_of(o.get("street")) == str_of(v.get("street")) => {
                 split_unescaped(raw).into_iter().take(3).collect()
             }
-            _ => vec![String::new(), String::new(), escape(str_of(v, "street"))],
+            _ => vec![
+                String::new(),
+                String::new(),
+                escape(str_of(v.get("street"))),
+            ],
         };
         let mut parts = kept;
         parts.resize(3, String::new());
-        parts.extend(PARTS.iter().map(|p| escape(str_of(v, p))));
+        parts.extend(PARTS.iter().map(|p| escape(str_of(v.get(p)))));
         parts.join(";")
     };
     let (o, n) = (items(old, "addresses"), items(new, "addresses"));

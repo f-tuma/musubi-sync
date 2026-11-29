@@ -597,7 +597,9 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
   - `Uncertain` a `sent` po restartu → `locate`, nikdy `apply` bez předchozího `locate` (FakeProvider počítá volání);
   - `Rejected` u jediného umístění → kompenzační projekce a záznam v žurnálu;
   - ozvěna vlastního zápisu v deltě nepřidá záznam do žurnálu;
-  - režie jádra na doručení (Z7) v malém.
+  - režie jádra na doručení (Z7) v malém;
+  - záplata vytvoření nese `updated` (a změna `updated`, pokud ji klient nedal): `CodecWrite::encode` nemá hodiny a iCalendar bez `DTSTAMP` odmítne s polem `updated` (K4); test, že engine razítko doplní z pevných hodin;
+  - `musubi_ical::diff` je jediný zdroj záplaty mezi dvěma kanonickými položkami (`lift` kodeků i sloučení), po položkách jen u map s id (výjimky, účastníci, připomínky).
 - **Závisí na:** K1, K3.
 - **Souběžně:** K4, K5, K6. Dva pracovníci: doručování a nejistota (`deliver.rs`) a sloučení (`merge.rs`).
 
@@ -605,7 +607,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
 
 - **Cíl:** kapitola 5.5.
 - **Crates:** `musubi-engine`, `musubi-google`, `musubi-dav`, `musubi-ical` (záplata `PARTSTAT`).
-- **Přijetí:** scénáře `rsvp_*` a `organizer_*` (kapitola 8); `no_scheduling_channel` před přijetím u kolekce bez plánování s účastníky; Google nikdy `sendUpdates=none` u události s účastníky (test na falešném serveru čte parametr); kanál účastníka v odpovědi API; chování podle výsledků T9 zapsané do kapitoly 14.6 návrhu.
+- **Přijetí:** scénáře `rsvp_*` a `organizer_*` (kapitola 8); API povolí změnu `participationStatus` jen u `ATTENDEE` vlastního účtu (kodek K4 zapíše `PARTSTAT` libovolného existujícího účastníka, adresu účtu nezná) — test, že změna cizího účastníka vrátí chybu dřív, než dojde ke kodeku; `no_scheduling_channel` před přijetím u kolekce bez plánování s účastníky; Google nikdy `sendUpdates=none` u události s účastníky (test na falešném serveru čte parametr); kanál účastníka v odpovědi API; chování podle výsledků T9 zapsané do kapitoly 14.6 návrhu.
 - **Závisí na:** K5, K6, K7, T9.
 
 ### K9. Server
@@ -617,6 +619,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
   - `GET /v1/mutations/{id}` (stav po umístěních; `410 lost_in_restore` pro pozici ztracenou obnovou, kapitola 3.5);
   - `POST /v1/mutations/{id}/resolve` pro doručení `uncertain` s kandidáty (Tasks, kapitola 5.3): `adopt` = spárovat s vybranou kopií, `resend` = poslat znovu s rizikem duplicity. Jiné doručení než `uncertain` vrátí `409`;
   - stav doručení u umístění a souhrn u entity v `GET /v1/entities` a v proudu změn (záznam žurnálu `ChangeTarget` placement, už v modelu);
+  - kontrola mutací: `participants/*/participationStatus` jen u vlastního `ATTENDEE` účtu (K8), jinak `422` s polem;
   - `GET /v1/conflicts?entity=…` a `POST /v1/conflicts/{id}/resolve` (vrátit poraženou hodnotu = nová mutace);
   - `?after=<position>` u `range`, `changes` a výpisů (kapitola 4.4);
   - přijetí jen po skončení replaye tenanta (do té doby `503`).
