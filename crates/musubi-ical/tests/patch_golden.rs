@@ -585,22 +585,77 @@ fn a_new_series_rebuilds_or_refuses_its_vtimezone() {
     );
 }
 
-/// A VTIMEZONE from elsewhere stays as it is, even one that disagrees with
-/// tzdb: the zone is resolved by its IANA name.
+fn vtimezone_of(t: &str) -> String {
+    let (a, b) = (
+        t.find("BEGIN:VTIMEZONE").expect("begin"),
+        t.find("END:VTIMEZONE").expect("end"),
+    );
+    t[a..b].to_owned()
+}
+
+fn moved(base: &Raw, start: &str) -> Result<Raw, Unsupported> {
+    let patch = EventPatch(object(json!({"start": start})));
+    <IcalCodec as CodecWrite<Event>>::encode(Some(base), &patch)
+}
+
+/// A VTIMEZONE from elsewhere that matches tzdb over the moved item stays
+/// byte for byte.
 #[test]
 fn a_client_vtimezone_is_left_alone() {
+    let body = text_of(raw("events/timed.ics"));
+    let out = moved(&body_raw(&body), "2027-03-01T10:00:00").expect("moves");
+    assert_eq!(vtimezone_of(&text_of(out)), vtimezone_of(&body));
+}
+
+/// A VTIMEZONE not recognised as ours is checked against tzdb when the item
+/// moves: a wrong client offset, or a generated one changed by a byte (a
+/// tzdb or format change does that) that is stale for the new start.
+#[test]
+fn an_unrecognised_vtimezone_is_checked_when_the_item_moves() {
     let body = text_of(raw("events/timed.ics")).replacen("TZOFFSETTO:+0100", "TZOFFSETTO:+0300", 1);
-    let block = |t: &str| {
-        let (a, b) = (
-            t.find("BEGIN:VTIMEZONE").expect("begin"),
-            t.find("END:VTIMEZONE").expect("end"),
-        );
-        t[a..b].to_owned()
-    };
-    let patch = EventPatch(object(json!({"start": "2027-03-01T10:00:00"})));
-    let out =
-        <IcalCodec as CodecWrite<Event>>::encode(Some(&body_raw(&body)), &patch).expect("moves");
-    assert_eq!(block(&text_of(out)), block(&body));
+    let e = moved(&body_raw(&body), "2027-03-01T10:00:00").expect_err("wrong offset");
+    assert_eq!(e.fields, ["start", "timeZone"]);
+    let created =
+        text_of(create(zoned("America/Asuncion", "2024-09-01T10:00:00")).expect("creates"));
+    assert!(created.contains("TZNAME:-04"), "{created}");
+    let mutated = created.replacen("TZNAME:-04", "TZNAME:PYT", 1);
+    let e = moved(&body_raw(&mutated), "2024-11-01T10:00:00").expect_err("stale");
+    assert_eq!(e.fields, ["start", "timeZone"]);
+    let out = moved(&body_raw(&mutated), "2024-09-02T10:00:00").expect("still matches");
+    assert_eq!(vtimezone_of(&text_of(out)), vtimezone_of(&mutated));
+}
+
+/// An open series is checked 30 years past its last modification, not its
+/// start: these zones changed their rules after 1972.
+#[test]
+fn an_old_open_series_is_checked_up_to_now() {
+    for zone in [
+        "America/Indiana/Indianapolis",
+        "Pacific/Apia",
+        "Pacific/Fakaofo",
+    ] {
+        let mut patch = zoned(zone, "1972-03-01T10:00:00");
+        patch["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
+        match create(patch) {
+            Ok(out) => assert_offsets(
+                &text_of(out),
+                zone,
+                "2026-01-01T00:00:00Z",
+                "2036-01-01T00:00:00Z",
+            ),
+            Err(e) => assert_eq!(e.fields, ["timeZone", "recurrenceRules"], "{zone}"),
+        }
+    }
+}
+
+/// A rule is client text: one that is no recurrence rule is refused, never
+/// a panic.
+#[test]
+fn a_malformed_rule_is_refused() {
+    let mut patch = zoned("Europe/Prague", "2026-12-01T10:00:00");
+    patch["recurrenceRules"] = json!(["FREQ=DAILY;UNTIL=2027010é"]);
+    let e = create(patch).expect_err("not a rule");
+    assert!(e.fields.contains(&"recurrenceRules".to_owned()), "{e:?}");
 }
 
 /// A time that replaces another keeps the zone form of the body (its

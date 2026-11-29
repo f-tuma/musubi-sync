@@ -486,7 +486,7 @@ fn value_colon(line: &str) -> Option<usize> {
 }
 
 /// Name and parameters, split at `;` outside quotes.
-fn head_parts(head: &str) -> Vec<&str> {
+pub(crate) fn head_parts(head: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut quoted, mut from) = (false, 0);
     for (i, c) in head.char_indices() {

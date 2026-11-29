@@ -51,6 +51,7 @@ use value::{changed, flag, is_utc, member, moment};
 mod create;
 mod members;
 mod value;
+mod zone;
 
 impl CodecWrite<Event> for IcalCodec {
     fn encode(base: Option<&Raw>, patch: &EventPatch) -> Result<Raw, Unsupported> {
@@ -322,7 +323,8 @@ fn edit<T: Writable>(
         }
         changes.push((last + 1, last + 1, added));
     }
-    if let Some((begin, end, lines)) = create::regenerated(doc, T::TEMPLATE.1, old, new)? {
+    if let Some((begin, end, lines)) = zone::regenerated(doc, master_comp, T::TEMPLATE.1, old, new)?
+    {
         let lines = lines.into_iter().map(|text| PLine {
             text,
             orig: None,

@@ -48,6 +48,14 @@ fn edit_common(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
                 .collect()
         };
         let (o, n) = (rules(old), rules(new));
+        let recur = |r: &String| {
+            !r.is_empty()
+                && r.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"=;,:+-".contains(&c))
+        };
+        if !n.iter().all(recur) {
+            return refuse_fields(vec!["recurrenceRules".into()], "not a recurrence rule");
+        }
         let lines = b.all("RRULE");
         if lines.len() != o.len() {
             return refuse_fields(
