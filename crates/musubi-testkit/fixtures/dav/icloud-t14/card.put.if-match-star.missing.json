@@ -1,0 +1,9 @@
+{
+  "status": 404,
+  "headers": {
+    "content-type": "text/plain; charset=UTF-8",
+    "content-length": "173"
+  },
+  "body": "card user is trying to update a card which doesn't exist, lastSegment = musubi-t14-10c5a781-0f3a-489c-b574-41a7f8b0cdee uid = musubi-t14-10c5a781-0f3a-489c-b574-41a7f8b0cdee",
+  "request": "BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//musubi-sync//musubi-ical//EN\r\nUID:musubi-t14-10c5a781-0f3a-489c-b574-41a7f8b0cdee\r\nFN:musubi-t14 C\r\nN:;;;;\r\nEMAIL;TYPE=INTERNET:c@example.invalid\r\nEND:VCARD\r\n"
+}
