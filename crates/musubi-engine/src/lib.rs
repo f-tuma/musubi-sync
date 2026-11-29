@@ -21,7 +21,9 @@ use musubi_model::capability::ProviderId;
 use musubi_model::control::{
     AccountRecord, AccountState, ChannelRecord, Job, JobKind, JobSpec, Lane,
 };
+use musubi_model::event::PatchObject;
 use musubi_model::provider::{Clock, Limiter};
+use musubi_model::write::{CodecWrite, KindWrite, Unsupported};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, Event, Kind,
     MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId, TenantStore,
@@ -99,8 +101,37 @@ impl<K: Kind> Clone for DecodeFn<K> {
 }
 impl<K: Kind> Copy for DecodeFn<K> {}
 
+/// A typed writer of one kind: the [`CodecWrite`] of a provider without its
+/// types, over canonical JSON and `PatchObject`s.
+#[derive(Clone, Copy)]
+pub struct WriteFn {
+    /// [`CodecWrite::encode`].
+    pub encode: fn(Option<&Raw>, &PatchObject) -> Result<Raw, Unsupported>,
+    /// [`CodecWrite::project`]; `None` for JSON that is not a document of
+    /// the kind.
+    pub project: fn(&serde_json::Value) -> Option<serde_json::Value>,
+}
+
+impl WriteFn {
+    /// The writer of codec `C` for kind `K`.
+    pub fn of<K: KindWrite, C: CodecWrite<K>>() -> Self {
+        Self {
+            encode: |base, patch| {
+                let patch = serde_json::from_value(serde_json::Value::Object(patch.clone()))
+                    .map_err(|e| Unsupported::new(e.to_string()))?;
+                C::encode(base, &patch)
+            },
+            project: |doc| {
+                let c: K::Canonical = serde_json::from_value(doc.clone()).ok()?;
+                serde_json::to_value(C::project(&c)).ok()
+            },
+        }
+    }
+}
+
 /// A provider's decoders by kind. An object of a kind without one is stored
-/// raw only (`canonical: None`), as for [`Decoded::Unsupported`].
+/// raw only (`canonical: None`), as for [`Decoded::Unsupported`]. A kind
+/// without a writer is not delivered (its deliveries wait).
 #[derive(Clone, Copy, Default)]
 pub struct Codecs {
     /// Events.
@@ -111,6 +142,12 @@ pub struct Codecs {
     pub contact: Option<DecodeFn<Contact>>,
     /// Contact groups.
     pub contact_group: Option<DecodeFn<ContactGroup>>,
+    /// Writer of events.
+    pub event_write: Option<WriteFn>,
+    /// Writer of tasks.
+    pub task_write: Option<WriteFn>,
+    /// Writer of contacts.
+    pub contact_write: Option<WriteFn>,
 }
 
 /// The providers an engine serves, by [`ProviderId`]; an account's provider

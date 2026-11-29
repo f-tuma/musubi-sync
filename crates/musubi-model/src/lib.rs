@@ -43,6 +43,7 @@ pub mod id;
 pub mod journal;
 pub mod kind;
 pub mod mutation;
+pub mod patch;
 pub mod placement;
 pub mod provider;
 pub mod remote;

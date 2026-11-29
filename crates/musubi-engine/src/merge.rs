@@ -1,10 +1,15 @@
 //! Patches over canonical documents: the one function the projection and the
 //! overlay of accepted mutations both apply (docs/plan/phase3.md 4.4), so a
-//! read from the overlay is byte for byte what the projection writes.
+//! read from the overlay is byte for byte what the projection writes; and
+//! the three-way merge of an incoming change with ours (5.2).
 
+use jiff::Timestamp;
 use musubi_model::event::PatchObject;
-use musubi_model::store::{CanonicalJson, MutationOp};
-use musubi_model::{CalendarEvent, CalendarTask, ContactCard, EntityKind, MutationError};
+use musubi_model::patch;
+use musubi_model::store::{CanonicalJson, ConflictRow, MutationOp};
+use musubi_model::{
+    CalendarEvent, CalendarTask, ContactCard, EntityId, EntityKind, MutationError, PlacementId,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -117,6 +122,135 @@ fn empty(v: &Value) -> bool {
     }
 }
 
+/// A losing value of a merge: `field` (a pointer, `""` for the whole
+/// document) as ours, theirs and the base had it; `None` = absent.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Lost {
+    pub field: String,
+    pub ours: Option<Value>,
+    pub theirs: Option<Value>,
+    pub base: Option<Value>,
+}
+
+impl Lost {
+    /// The row of `conflicts` for `placement`.
+    pub(crate) fn row(
+        self,
+        entity: EntityId,
+        placement: Option<PlacementId>,
+        at: Timestamp,
+    ) -> ConflictRow {
+        let json = |v: Option<Value>| v.and_then(|v| serde_json::value::to_raw_value(&v).ok());
+        ConflictRow {
+            entity,
+            placement,
+            field: self.field,
+            ours: json(self.ours),
+            theirs: json(self.theirs),
+            base: json(self.base),
+            at,
+        }
+    }
+}
+
+/// The three-way merge of docs/plan/phase3.md 5.2: `theirs` (an incoming
+/// change) with the changes of `ours` since `base` that do not overlap
+/// theirs. Where both changed the same field differently, theirs wins and
+/// ours is [`Lost`]. Both see per-entry changes of the maps with ids
+/// ([`musubi_model::patch::diff`]: one exception per occurrence, one
+/// participant, one alert); a list both changed (a contact's emails) merges
+/// per element: theirs, without the elements ours removed, with those ours
+/// added. A change against a deletion loses the whole document (`""`).
+pub(crate) fn merge3(
+    kind: EntityKind,
+    base: Option<&CanonicalJson>,
+    ours: Option<&CanonicalJson>,
+    theirs: Option<&CanonicalJson>,
+) -> (Option<CanonicalJson>, Vec<Lost>) {
+    let val =
+        |d: Option<&CanonicalJson>| d.and_then(|d| serde_json::from_str::<Value>(d.get()).ok());
+    let (b, o, t) = (val(base), val(ours), val(theirs));
+    if o == b || o == t {
+        return (theirs.cloned(), Vec::new());
+    }
+    if t == b {
+        return (ours.cloned(), Vec::new());
+    }
+    let (Some(Value::Object(bm)), Some(Value::Object(om)), Some(Value::Object(tm))) = (&b, &o, &t)
+    else {
+        let lost = Lost {
+            field: String::new(),
+            ours: o,
+            theirs: t,
+            base: b,
+        };
+        return (theirs.cloned(), vec![lost]);
+    };
+    // A map both sides started (the first exception, participant or alert)
+    // merges per member, as if the base had it empty.
+    let mut bm = bm.clone();
+    for (k, v) in om {
+        if v.is_object() && tm.get(k).is_some_and(Value::is_object) {
+            bm.entry(k.clone())
+                .or_insert_with(|| Value::Object(Default::default()));
+        }
+    }
+    let bm = &bm;
+    let (op, tp) = (patch::diff(bm, om), patch::diff(bm, tm));
+    let at = |doc: &Value, k: &str| doc.pointer(&format!("/{k}")).cloned();
+    let mut keep = PatchObject::new();
+    let mut lost = Vec::new();
+    for (k, ov) in op {
+        let overlap = |tk: &String| {
+            tk == &k || tk.starts_with(&format!("{k}/")) || k.starts_with(&format!("{tk}/"))
+        };
+        if tp.get(&k) == Some(&ov) {
+            continue; // the same change on both sides
+        }
+        match (bm.get(&k), om.get(&k), tm.get(&k)) {
+            (Some(Value::Array(ba)), Some(Value::Array(oa)), Some(Value::Array(ta)))
+                if tp.contains_key(&k) =>
+            {
+                let mut merged: Vec<Value> = ta
+                    .iter()
+                    .filter(|v| !ba.contains(v) || oa.contains(v))
+                    .cloned()
+                    .collect();
+                merged.extend(
+                    oa.iter()
+                        .filter(|v| !ba.contains(v) && !ta.contains(v))
+                        .cloned(),
+                );
+                keep.insert(k, Value::Array(merged));
+            }
+            _ if tp.keys().any(overlap) => lost.push(Lost {
+                ours: at(o.as_ref().expect("object"), &k),
+                theirs: at(t.as_ref().expect("object"), &k),
+                base: at(b.as_ref().expect("object"), &k),
+                field: k,
+            }),
+            _ => {
+                keep.insert(k, ov);
+            }
+        }
+    }
+    // One pointer at a time: one that no longer fits theirs is lost alone.
+    let mut doc = theirs.cloned();
+    for (k, v) in keep {
+        let one = PatchObject::from_iter([(k.clone(), v)]);
+        match apply_patch(kind, doc.as_ref(), &one) {
+            Ok(d) => doc = Some(d),
+            Err(_) => lost.push(Lost {
+                ours: at(o.as_ref().expect("object"), &k),
+                theirs: at(t.as_ref().expect("object"), &k),
+                base: at(b.as_ref().expect("object"), &k),
+                field: k,
+            }),
+        }
+    }
+    (doc, lost)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -184,5 +318,112 @@ mod tests {
             apply_patch(EntityKind::ContactGroup, None, &PatchObject::new()).is_err(),
             "contact groups are not writable"
         );
+    }
+
+    fn doc(kind: EntityKind, v: Value) -> CanonicalJson {
+        apply_patch(kind, None, &patch(v)).expect("create")
+    }
+
+    fn ev(extra: Value) -> CanonicalJson {
+        let mut v = json!({
+            "uid": "u1", "title": "Standup", "start": "2026-12-01T09:00:00",
+            "duration": "PT30M", "timeZone": "Europe/Prague",
+        });
+        v.as_object_mut().unwrap().extend(patch(extra));
+        doc(EntityKind::Event, v)
+    }
+
+    fn json_of(d: &Option<CanonicalJson>) -> Value {
+        serde_json::from_str(d.as_ref().expect("a document").get()).unwrap()
+    }
+
+    #[test]
+    fn different_fields_both_stay() {
+        let base = ev(json!({}));
+        let ours = ev(json!({ "title": "Retro" }));
+        let theirs = ev(json!({ "description": "room 2" }));
+        let (d, lost) = merge3(EntityKind::Event, Some(&base), Some(&ours), Some(&theirs));
+        let v = json_of(&d);
+        assert_eq!(
+            (v["title"].as_str(), v["description"].as_str()),
+            (Some("Retro"), Some("room 2"))
+        );
+        assert!(lost.is_empty());
+    }
+
+    #[test]
+    fn the_same_field_keeps_theirs_and_loses_ours() {
+        let base = ev(json!({}));
+        let ours = ev(json!({ "title": "Retro" }));
+        let theirs = ev(json!({ "title": "Planning" }));
+        let (d, lost) = merge3(EntityKind::Event, Some(&base), Some(&ours), Some(&theirs));
+        assert_eq!(json_of(&d)["title"], "Planning");
+        assert_eq!(lost.len(), 1);
+        let l = &lost[0];
+        assert_eq!(l.field, "title");
+        assert_eq!(
+            (l.ours.clone(), l.theirs.clone(), l.base.clone()),
+            (
+                Some(json!("Retro")),
+                Some(json!("Planning")),
+                Some(json!("Standup"))
+            )
+        );
+    }
+
+    #[test]
+    fn an_update_against_a_delete_loses_the_whole_document() {
+        let base = ev(json!({}));
+        let ours = ev(json!({ "title": "Retro" }));
+        let (d, lost) = merge3(EntityKind::Event, Some(&base), Some(&ours), None);
+        assert!(d.is_none(), "the deletion wins");
+        assert_eq!(lost.len(), 1);
+        assert_eq!(
+            (lost[0].field.as_str(), lost[0].theirs.is_none()),
+            ("", true)
+        );
+        // And ours deleted against their update.
+        let theirs = ev(json!({ "title": "Planning" }));
+        let (d, lost) = merge3(EntityKind::Event, Some(&base), None, Some(&theirs));
+        assert_eq!(json_of(&d)["title"], "Planning");
+        assert_eq!((lost[0].field.as_str(), lost[0].ours.is_none()), ("", true));
+    }
+
+    #[test]
+    fn contact_lists_merge_per_element() {
+        let card = |emails: &[&str]| {
+            let emails: Vec<Value> = emails.iter().map(|a| json!({ "address": a })).collect();
+            doc(
+                EntityKind::Contact,
+                json!({ "uid": "c1", "emails": emails }),
+            )
+        };
+        let base = card(&["a@x", "b@x"]);
+        let ours = card(&["a@x", "c@x"]); // removed b, added c
+        let theirs = card(&["a@x", "b@x", "d@x"]); // added d
+        let (d, lost) = merge3(EntityKind::Contact, Some(&base), Some(&ours), Some(&theirs));
+        let v = json_of(&d);
+        let got: Vec<&str> = v["emails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["address"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, ["a@x", "d@x", "c@x"]);
+        assert!(lost.is_empty());
+    }
+
+    #[test]
+    fn exceptions_merge_per_occurrence() {
+        let base = ev(json!({ "recurrenceRules": ["FREQ=DAILY"] }));
+        let with =
+            |o: Value| ev(json!({ "recurrenceRules": ["FREQ=DAILY"], "recurrenceOverrides": o }));
+        let ours = with(json!({ "2026-12-02T09:00:00": { "title": "Ours" } }));
+        let theirs = with(json!({ "2026-12-03T09:00:00": { "title": "Theirs" } }));
+        let (d, lost) = merge3(EntityKind::Event, Some(&base), Some(&ours), Some(&theirs));
+        let o = &json_of(&d)["recurrenceOverrides"];
+        assert_eq!(o["2026-12-02T09:00:00"]["title"], "Ours");
+        assert_eq!(o["2026-12-03T09:00:00"]["title"], "Theirs");
+        assert!(lost.is_empty());
     }
 }

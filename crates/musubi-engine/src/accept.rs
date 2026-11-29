@@ -193,14 +193,26 @@ impl<S: Storage + 'static> Engine<S> {
     /// Returns the watermark.
     pub async fn project(&self, tenant: TenantId) -> Result<Pos, EngineError> {
         let (ov, index) = (self.inner.overlays.of(tenant), self.index());
-        self.write(tenant, move |s| project::project(s, tenant, &ov, index))
-            .await
+        let (pos, _) = self
+            .write(tenant, move |s| project::project(s, tenant, &ov, index))
+            .await?;
+        Ok(pos)
     }
 
     /// The compensating projection of `entity` after a `Rejected` outcome
     /// (plan K3): its state from its last raw state again, with its
     /// mutations still on their way applied over it.
     pub async fn compensate(&self, tenant: TenantId, entity: EntityId) -> Result<(), EngineError> {
+        self.compensate_settled(tenant, entity, Vec::new()).await
+    }
+
+    /// [`Engine::compensate`] without the mutations in `settled`.
+    pub(crate) async fn compensate_settled(
+        &self,
+        tenant: TenantId,
+        entity: EntityId,
+        settled: Vec<Pos>,
+    ) -> Result<(), EngineError> {
         let accounts = self.ctl(move |c| c.accounts(tenant)).await?;
         let cols = self.collections(tenant).await?;
         let (ov, index, inner) = (
@@ -218,7 +230,7 @@ impl<S: Storage + 'static> Engine<S> {
                     .map(|(_, c)| *c)?;
                 crate::ingest::redecode_write(item, &codecs, index)?.canonical
             };
-            project::compensate(s, tenant, entity, decode, &ov, index)
+            project::compensate(s, tenant, entity, &settled, decode, &ov, index)
         })
         .await
     }

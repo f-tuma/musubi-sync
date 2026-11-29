@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use common::{TENANT, TempDir, collection, event, page, storage, t};
 use musubi_model::placement::Delivery;
 use musubi_model::store::{
-    AcceptBody, Cmd, CmdKind, DeliveryState, DeliveryWrite, EntityProjection, Include, MutationOp,
-    Occurrences, OutcomeBody, Pos, ProjectionWrite, ProvisionalItem, SentBody,
+    AcceptBody, Cmd, CmdKind, ConflictRow, DeliveryState, DeliveryWrite, EntityProjection, Include,
+    MutationOp, Occurrences, OutcomeBody, Pos, ProjectionWrite, ProvisionalItem, SentBody,
 };
 use musubi_model::{EntityId, EntityKind, ItemId, PlacementId, ReadId, RemoteKey, TenantStore};
 use musubi_store_sqlite::outbox::Outbox;
@@ -131,6 +131,7 @@ fn watermark(tenant: &mut SqliteTenant, through: Pos) {
             through: Some(through),
             entities: Vec::new(),
             conflicts: Vec::new(),
+            placements: Vec::new(),
         })
         .unwrap();
 }
@@ -213,6 +214,103 @@ fn sent_and_settled_deliveries_survive_recomputation() {
     assert!(states(&tenant, Pos(9)).is_empty());
 }
 
+/// An outcome with the JSON `o`.
+fn outcome_with(m: Pos, state: DeliveryState, o: serde_json::Value) -> Cmd {
+    let body = OutcomeBody {
+        mutation: m,
+        placement: P1,
+        state,
+        outcome: Some(serde_json::value::to_raw_value(&o).unwrap()),
+    };
+    Cmd {
+        tenant: TENANT,
+        kind: CmdKind::Outcome,
+        body: body.encode().unwrap(),
+    }
+}
+
+#[test]
+fn stale_deliveries_follow_what_reached_the_provider() {
+    use serde_json::json;
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    let m: Vec<Pos> = (1..=5).map(Pos).collect();
+    let acc: Vec<Cmd> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .map(|k| accept(k, vec![P1]))
+        .collect();
+    let (s2, s3, s4, s5) = (
+        sent(m[1], P1),
+        sent(m[2], P1),
+        sent(m[3], P1),
+        sent(m[4], P1),
+    );
+    let scope = outcome_with(
+        m[2],
+        DeliveryState::Failed,
+        json!({ "reason": "missing_scope" }),
+    );
+    let rejected = outcome_with(m[3], DeliveryState::Failed, json!({ "reason": "rejected" }));
+    let ambiguous = json!({ "reason": "ambiguous", "candidates": ["x"] });
+    let unsure = outcome_with(m[4], DeliveryState::Uncertain, ambiguous);
+    let mut recs: Vec<(Pos, &Cmd)> = m.iter().copied().zip(acc.iter()).collect();
+    for (i, c) in [&s2, &s3, &s4, &s5, &scope, &rejected, &unsure]
+        .into_iter()
+        .enumerate()
+    {
+        recs.push((Pos(6 + i as u64), c));
+    }
+    o.apply(&recs).unwrap();
+    watermark(&mut tenant, Pos(5));
+    // A failure a sign-in revives is still on its way; a rejection is not.
+    let out: Vec<Pos> = tenant
+        .outstanding(EntityId::from_u128(1))
+        .unwrap()
+        .iter()
+        .map(|x| x.pos)
+        .collect();
+    assert_eq!(out, [m[0], m[1], m[2], m[4]]);
+
+    tenant.insert_deliveries(&[], &[], &m).unwrap();
+    // Nothing of these reached the provider: lost now.
+    assert_eq!(o.state(m[0], P1), DeliveryState::Conflict);
+    assert_eq!(o.state(m[2], P1), DeliveryState::Conflict);
+    assert_eq!(o.state(m[3], P1), DeliveryState::Failed);
+    // These may have: flagged, settled once resolved.
+    let due = tenant.due_deliveries(10).unwrap();
+    let flags: Vec<(Pos, DeliveryState, bool)> =
+        due.iter().map(|d| (d.mutation, d.state, d.stale)).collect();
+    assert_eq!(
+        flags,
+        [
+            (m[1], DeliveryState::Sent, true),
+            (m[4], DeliveryState::Uncertain, true)
+        ]
+    );
+    // The flag keeps what the application needs of an uncertain delivery.
+    let kept: String = rusqlite::Connection::open(&o.1)
+        .unwrap()
+        .query_row(
+            "SELECT CAST(outcome AS TEXT) FROM deliveries WHERE mutation = 5",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept["candidates"], json!(["x"]));
+    // A `sent` one found ambiguous stays flagged; its settlement replaces the flag.
+    let unsure = outcome_with(
+        m[1],
+        DeliveryState::Uncertain,
+        json!({ "reason": "ambiguous" }),
+    );
+    let settled = outcome(m[1], P1, DeliveryState::Conflict);
+    o.apply(&[(Pos(13), &unsure)]).unwrap();
+    assert!(tenant.due_deliveries(10).unwrap().iter().all(|d| d.stale));
+    o.apply(&[(Pos(14), &settled)]).unwrap();
+    assert_eq!(o.state(m[1], P1), DeliveryState::Conflict);
+}
+
 #[test]
 fn due_deliveries_stop_at_the_projection_watermark() {
     let dir = TempDir::new();
@@ -253,15 +351,21 @@ fn delivery_transitions_follow_the_table() {
         Rec::Outcome(Failed),
         Rec::Outcome(Uncertain),
     ];
-    // Per starting state, the state after each of `records`.
+    // Per starting state, the state after each of `records`; `None`: the
+    // record cannot be of this log (an outcome of an unsent delivery other
+    // than `failed`) and is refused as corrupt.
+    let s = Some;
     let table = [
-        (Pending, [Sent, Pending, Pending, Failed, Pending]),
-        (Sent, [Sent, Synced, Conflict, Failed, Uncertain]),
-        (Uncertain, [Sent, Synced, Conflict, Failed, Uncertain]),
-        (Failed, [Sent, Failed, Failed, Failed, Failed]),
-        (Synced, [Synced; 5]),
-        (Conflict, [Conflict; 5]),
-        (Cancelled, [Cancelled; 5]),
+        (Pending, [s(Sent), None, None, s(Failed), None]),
+        (Sent, [Sent, Synced, Conflict, Failed, Uncertain].map(s)),
+        (
+            Uncertain,
+            [Sent, Synced, Conflict, Failed, Uncertain].map(s),
+        ),
+        (Failed, [Sent, Failed, Failed, Failed, Failed].map(s)),
+        (Synced, [s(Synced); 5]),
+        (Conflict, [s(Conflict); 5]),
+        (Cancelled, [s(Cancelled); 5]),
     ];
     let dir = TempDir::new();
     let (_s, mut tenant, o) = open(&dir);
@@ -297,8 +401,17 @@ fn delivery_transitions_follow_the_table() {
         }
     }
     for (m, from, r, want) in cases {
-        assert_eq!(o.apply(&[(pos(), &to(m, r))]).unwrap(), 1);
-        assert_eq!(o.state(m, P1), want, "{r:?} from {from:?}");
+        let applied = o.apply(&[(pos(), &to(m, r))]);
+        match want {
+            Some(want) => {
+                assert_eq!(applied.unwrap(), 1);
+                assert_eq!(o.state(m, P1), want, "{r:?} from {from:?}");
+            }
+            None => {
+                assert!(applied.is_err(), "{r:?} from {from:?} is refused");
+                assert_eq!(o.state(m, P1), from, "a refused record moves nothing");
+            }
+        }
     }
     // An outcome state no delivery ends in cannot be of this log.
     let m = pos();
@@ -345,6 +458,7 @@ fn project_create(tenant: &mut SqliteTenant) -> (musubi_model::CollectionId, Ent
                 }),
             }],
             conflicts: Vec::new(),
+            placements: Vec::new(),
         })
         .unwrap();
     (col, entity)
@@ -392,30 +506,46 @@ fn the_echo_clears_provisional() {
     assert!(live(&tenant, entity));
 }
 
-/// The placements of a conflict entity of a projection show `conflict` and
-/// are journalled.
+/// A conflict row of a projection is stored, and its placement shows
+/// `conflict`, journalled.
 #[test]
 fn a_conflict_placement_is_journalled() {
     let dir = TempDir::new();
     let (_s, mut tenant, _o) = open(&dir);
     let (_col, entity) = project_create(&mut tenant);
+    let inc = Include {
+        placements: true,
+        raw: false,
+    };
+    let placement = tenant.entity(entity, inc).unwrap().unwrap().placements[0].id;
     let before = tenant.head().unwrap();
+    let row = ConflictRow {
+        entity,
+        placement: Some(placement),
+        field: "title".into(),
+        ours: Some(serde_json::value::to_raw_value("ours").unwrap()),
+        theirs: Some(serde_json::value::to_raw_value("theirs").unwrap()),
+        base: None,
+        at: jiff::Timestamp::from_second(1).unwrap(),
+    };
     let w = ProjectionWrite {
         through: Some(Pos(2)),
         entities: Vec::new(),
-        conflicts: vec![entity],
+        conflicts: vec![row],
+        placements: Vec::new(),
     };
     let after = tenant.project(&w).unwrap();
     assert!(after > before, "the conflict has a journal entry");
-    let v = tenant
-        .entity(
-            entity,
-            Include {
-                placements: true,
-                raw: false,
-            },
-        )
-        .unwrap()
-        .unwrap();
+    let v = tenant.entity(entity, inc).unwrap().unwrap();
     assert_eq!(v.placements[0].delivery, Delivery::Conflict);
+    let rows = tenant.conflicts(entity).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].field.as_str(),
+            rows[0].ours.as_ref().map(|v| v.get())
+        ),
+        ("title", Some("\"ours\""))
+    );
+    assert!(rows[0].base.is_none());
 }

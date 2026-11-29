@@ -259,17 +259,17 @@ CREATE TABLE lost_in_restore(       -- klíče mutací ztracených obnovou (kapi
   idem_key TEXT PRIMARY KEY, pos INTEGER NOT NULL, restored_at INTEGER NOT NULL);
 ```
 
-**Stavy doručení.** Doručení vzniká `pending` (aplikace `Accept`, krok 1). Trvalý záznam `Sent` nebo `Outcome` ho posune podle tabulky; záznam, který ve výchozím stavu neplatí, je předběhnutý (zrušením v kroku 1 nebo dřívějším výsledkem) a stav nechá beze změny. `Corrupt` je jen záznam, který nemůže pocházet z tohoto logu: doručení, které outbox nemá, nebo `Outcome` se stavem `pending`, `sent` či `cancelled`.
+**Stavy doručení.** Doručení vzniká `pending` (aplikace `Accept`, krok 1). Trvalý záznam `Sent` nebo `Outcome` ho posune podle tabulky; záznam, který ve výchozím stavu neplatí, je předběhnutý (zrušením v kroku 1 nebo dřívějším výsledkem) a stav nechá beze změny. `Corrupt` je jen záznam, který nemůže pocházet z tohoto logu: doručení, které outbox nemá, `Outcome` se stavem `pending`, `sent` či `cancelled`, nebo jiný `Outcome` než `failed` u doručení `pending` (výsledek bez `Sent` pracovník nezapisuje, takže ho nic nepředběhne; K7).
 
 | Ze stavu | `Sent` | `Outcome` `synced` | `conflict` | `failed` | `uncertain` |
 | --- | --- | --- | --- | --- | --- |
-| `pending` | `sent` | – | – | `failed` (odmítnuto před odesláním: `reauth_required`, `missing_scope`, zmizelá kolekce) | – |
+| `pending` | `sent` | `Corrupt` | `Corrupt` | `failed` (odmítnuto před odesláním: `reauth_required`, `missing_scope`, zmizelá kolekce) | `Corrupt` |
 | `sent` | `sent` (nové odeslání po `Conflict` nebo po „nic" z `locate`) | `synced` | `conflict` | `failed` | `uncertain` |
 | `uncertain` | `sent` (nové odeslání, `resend` aplikace) | `synced` | `conflict` | `failed` | `uncertain` |
-| `failed` | `sent` (nové přihlášení nebo souhlas doručení obnoví, kapitola 5.2) | – | – | – | – |
+| `failed` | `sent` (obnova, kapitola 5.2: `reauth_required` po discovery, která účet vrátí do `Active`; `missing_scope`, když kolekce chybu `missing_scope` už nenese) | – | – | – | – |
 | `synced`, `conflict`, `cancelled` | – | – | – | – | – |
 
-`–` = beze změny. `Sent` zvýší `attempts` a nastaví `sent_at`. `cancelled` nastavuje jen krok 1 (čekající doručení mimo nový výpočet). Krok 1 také vkládá rovnou jako `conflict` doručení mutace, která se při promítnutí už na entitu nedá použít (entitu mezitím smazal nebo změnil příjem): klíč zůstává obsazený, umístění v `main.db` dostane `delivery = conflict` se záznamem v žurnálu a záznam v `conflicts` doplní K7.
+`–` = beze změny. `Sent` zvýší `attempts` a nastaví `sent_at`. `cancelled` nastavuje jen krok 1 (čekající doručení mimo nový výpočet). Krok 1 také vkládá rovnou jako `conflict` doručení mutace, která se při promítnutí už na entitu nedá použít (entitu mezitím smazal nebo změnil příjem): klíč zůstává obsazený, umístění v `main.db` dostane `delivery = conflict` se záznamem v žurnálu a do `conflicts` se zapíše poražená hodnota po polích (smazaná entita: řádek pro každé umístění, které měla; entita, která umístění nikdy neměla, řádek nedostane, protože její mutace potkávají jen sebe navzájem, ne poskytovatele; K7). Existující doručení takové mutace se řídí tím, zda mohlo k poskytovateli dorazit (K7): `pending` a `failed` s důvodem z `REVIVABLE` (`reauth_required`, `missing_scope`) se stanou `conflict` hned; `sent` a `uncertain` dostanou jen příznak `stale` (`outcome.stale`, ostatní obsah výsledku zůstává; drží i přes výsledek `uncertain`) a pracovník je usadí jako `conflict` až po vyřešení: `sent` po `locate`, `uncertain` po rozhodnutí aplikace (K9). Příznak nic nepřesouvá, takže tabulka výše platí beze změny. Pravidlo „bez umístění = každé umístění, které entita měla“ platí pro fázi 3 (jedno umístění na entitu); fáze 4 musí jmenovat umístění, jejichž doručení prohrálo.
 
 Klíč v `mutations_idem` je obsazený, dokud mutace není vyřízená (každé její doručení `synced` nebo `cancelled`; mutace bez doručení, tedy úprava entity bez umístění, je vyřízená hned); prořezávají se jen vyřízené mutace starší než okno deduplikace (kapitola 3.3). `OUTBOX_V1` vzniká v K0 (accept log ho potřebuje pro aplikaci `Accept`, okno deduplikace a značku obnovy), K3 ho jen používá.
 
@@ -328,6 +328,15 @@ Potvrzení předchází řádku v `outbox.db` i v `main.db` (kapitola 3.5 návrh
 | `SyncError::Rediscover` | cílová kolekce zmizela: discovery účtu; zůstane-li kolekce pryč, doručení `failed` |
 | `SyncError::Permanent` a ostatní | doručení `failed` jako `Rejected` s `Rejection::Other` |
 | chyba z `locate` (jakákoli) | odpověď neznámá, nic nezapsáno; zápis mohl projít, proto doručení **nikdy** neselže ani se nevrátí: zůstává `sent` (nebo `uncertain`, kde rozhoduje aplikace). Po back-offu, obnově tokenu, novém přihlášení nebo souhlasu engine pokračuje `locate`, nikdy `apply` |
+
+Upřesnění K7 (`musubi-engine/src/deliver.rs`):
+
+- Základ rozdílu i třícestného sloučení je poslední surový stav položky dekódovaný kodekem poskytovatele (`ingest::provider_state`), ne dokument uložený pod `delivered_hash`: `items.observed` ve fázi 1–3 nese kanonický stav entity a průmět se pod hashem neukládá. Je to tentýž stav, který poskytovatel naposledy potvrdil nebo poslal.
+- Příchozí stránka, která potká promítnuté a nedoručené mutace (i `failed` čekající na obnovu; `TenantStore::outstanding` je zahrnuje), se sloučí stejně (`project::rebase_page`): entita dostane sloučený stav, poražené hodnoty jdou do `conflicts`, a mutace, kterou příchozí smazání ztratí celou, má doručení `conflict`. Doručení tak nikdy nepošle verzi poskytovatele přes naši. Provizorní položka (náš create bez potvrzení) základ nemá: co přijde na její klíč, je ozvěna našeho vytvoření, a naše entita nad ní zůstává celá.
+- Stejný klíč s mapou, kterou obě strany založily (první výjimka, účastník, upozornění), se slučuje po členech; seznam, který změnily obě strany (e-maily kontaktu), po prvcích. Sloučení seznamu ztrátu nezapisuje: prvek, který jsme odebrali a poskytovatel upravil, zůstane v upravené podobě (pro seznam je to jiný prvek) bez řádku v `conflicts`.
+- `updated` patří enginu: rozdíl ho nebere v úvahu a vytvoření ho nese z hodin enginu (K4 z něj dělá `DTSTAMP`).
+- Obnova `failed`: pracovník bere spolu s čekajícími i doručení `failed` s důvodem `reauth_required` nebo `missing_scope` (`TenantStore::revivable`) a pošle je znovu, jakmile je účet `Active` a kolekce bez chyby `missing_scope`; dokončená discovery pracovníka probudí.
+- shortcut: `Transient`, `NotVisibleYet` a čekání na omezovač zopakuje až obnovovací průchod (15 s), bez back-offu po umístění; doplnit, kdyby výpadek poskytovatele zahltil log.
 
 Ochrana proti smyčce u jednoho umístění: ozvěna vlastního zápisu se pozná podle validátoru; když poskytovatel validátor v deltě změní bez změny obsahu (iCloud po `PUT`), `lift` dá prázdnou záplatu a nic se nedoručuje.
 

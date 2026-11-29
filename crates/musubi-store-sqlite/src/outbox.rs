@@ -14,7 +14,7 @@ use musubi_model::id::{CollectionId, EntityId, PlacementId, TenantId};
 use musubi_model::remote::RemoteKey;
 use musubi_model::store::{
     AcceptBody, Cmd, CmdKind, DeliveryState, DeliveryWrite, DueDelivery, Mutation, MutationOp,
-    OutcomeBody, Pos, SentBody, created_placement, reserved_key,
+    OutcomeBody, Pos, REVIVABLE, SentBody, created_placement, reserved_key,
 };
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde_json::value::RawValue;
@@ -185,6 +185,19 @@ fn delivery_state(
     parse_enum(s)
 }
 
+/// SQL: the delivery `d` failed for a reason in [`REVIVABLE`], whose JSON
+/// list is parameter `?n` ([`revivable_json`]).
+fn revived(n: usize) -> String {
+    format!(
+        "(d.state = 'failed' AND json_extract(CAST(d.outcome AS TEXT), '$.reason')
+           IN (SELECT value FROM json_each(?{n})))"
+    )
+}
+
+fn revivable_json() -> Result<String> {
+    serde_json::to_string(REVIVABLE).map_err(corrupt)
+}
+
 /// A record that moves a delivery.
 #[derive(Debug, Clone, Copy)]
 enum Move {
@@ -192,30 +205,39 @@ enum Move {
     Outcome(DeliveryState),
 }
 
-/// The delivery state machine (docs/plan/phase3.md 4.2): the state a durable
-/// `Sent` or `Outcome` moves a delivery in state `from` to, or `None` if the
-/// record does not apply there and the delivery keeps its state.
+/// The delivery state machine (docs/plan/phase3.md 4.2): where a durable
+/// `Sent` or `Outcome` moves a delivery in state `from`.
 ///
 /// - `Sent` from `pending`, `sent` (a resend after `Conflict` or a 'nothing
 ///   there' from `locate`), `uncertain` (a resend the app chose) and `failed`
-///   (revived by a new login or consent, plan 5.2).
+///   (revived by a new login or consent: `Engine::connect`, plan 5.2).
 /// - An outcome from `sent` and `uncertain`; from `pending` only `failed`
 ///   (refused before anything was sent: `reauth_required`, `missing_scope`,
-///   a gone collection).
+///   a gone collection). Any other outcome of a `pending` delivery needs a
+///   `Sent` before it, which the log orders first: it cannot be of this log.
 /// - Nothing moves `synced`, `conflict` or `cancelled`: a record that reaches
 ///   one was overtaken (by a cancel in step 1 or an earlier outcome).
-fn transition(from: DeliveryState, m: Move) -> Option<DeliveryState> {
+fn transition(from: DeliveryState, m: Move) -> Step {
     use DeliveryState::*;
     match (from, m) {
-        (Pending | Sent | Uncertain | Failed, Move::Sent) => Some(Sent),
-        (Sent | Uncertain, Move::Outcome(to)) => Some(to),
-        (Pending, Move::Outcome(Failed)) => Some(Failed),
-        _ => None,
+        (Pending | Sent | Uncertain | Failed, Move::Sent) => Step::To(Sent),
+        (Sent | Uncertain, Move::Outcome(to)) => Step::To(to),
+        (Pending, Move::Outcome(Failed)) => Step::To(Failed),
+        (Pending, Move::Outcome(_)) => Step::Impossible,
+        _ => Step::Overtaken,
     }
 }
 
+/// What a record does to a delivery ([`transition`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    To(DeliveryState),
+    Overtaken,
+    Impossible,
+}
+
 /// Moves the delivery a `Sent` or `Outcome` names. A delivery the outbox
-/// does not have is `Corrupt`: the record cannot be of this log.
+/// does not have, or a move no history of this log makes, is `Corrupt`.
 fn move_delivery(
     tx: &Connection,
     pos: Pos,
@@ -226,8 +248,12 @@ fn move_delivery(
 ) -> Result<()> {
     let from = delivery_state(tx, pos, mutation, placement)?;
     match transition(from, m) {
-        Some(to) => set(to),
-        None => {
+        Step::To(to) => set(to),
+        Step::Impossible => Err(corrupt(format!(
+            "position {}: {m:?} of mutation {} to {placement} in state {from:?}",
+            pos.0, mutation.0
+        ))),
+        Step::Overtaken => {
             tracing::warn!(
                 "position {}: {m:?} of mutation {} to {placement} overtaken in state {from:?}",
                 pos.0,
@@ -265,8 +291,13 @@ fn outcome(tx: &Connection, pos: Pos, b: &OutcomeBody) -> Result<()> {
     }
     let m = Move::Outcome(b.state);
     move_delivery(tx, pos, b.mutation, b.placement, m, |to| {
+        // An uncertain delivery keeps the `stale` flag until it is resolved.
         tx.prepare_cached(
-            "UPDATE deliveries SET state = ?3, outcome = ?4 WHERE mutation = ?1 AND placement = ?2",
+            "UPDATE deliveries SET state = ?3, outcome = CASE
+               WHEN ?3 = 'uncertain' AND json_extract(CAST(outcome AS TEXT), '$.stale')
+                 THEN CAST(json_set(COALESCE(CAST(?4 AS TEXT), '{}'), '$.stale', json('true')) AS BLOB)
+               ELSE ?4 END
+             WHERE mutation = ?1 AND placement = ?2",
         )?
         .execute(params![
             pos_sql(b.mutation.0)?,
@@ -378,10 +409,13 @@ impl Outbox {
     /// [`TenantStore::outstanding`]: musubi_model::store::TenantStore::outstanding
     pub fn outstanding(&self, entity: EntityId) -> Result<Vec<Mutation>, StoreError> {
         Ok(self.mutations(
-            "WHERE entity = ?1 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = pos
-               AND d.state IN ('pending', 'sent', 'uncertain'))
-             ORDER BY pos",
-            params![entity.to_bytes()],
+            &format!(
+                "WHERE entity = ?1 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = pos
+                   AND (d.state IN ('pending', 'sent', 'uncertain') OR {}))
+                 ORDER BY pos",
+                revived(2)
+            ),
+            params![entity.to_bytes(), revivable_json()?],
         )?)
     }
 
@@ -437,37 +471,87 @@ impl Outbox {
         projected: Pos,
         limit: u32,
     ) -> Result<Vec<DueDelivery>, StoreError> {
+        self.deliveries(
+            "d.state IN ('pending', 'sent', 'uncertain') AND d.mutation <= ?1
+             ORDER BY d.mutation, d.id LIMIT ?2",
+            params![pos_sql(projected.0)?, limit],
+        )
+    }
+
+    /// Every delivery of `mutation`, whatever its state
+    /// ([`TenantStore::deliveries_of`]).
+    ///
+    /// [`TenantStore::deliveries_of`]: musubi_model::store::TenantStore::deliveries_of
+    pub fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError> {
+        self.deliveries(
+            "d.mutation = ?1 ORDER BY d.id",
+            params![pos_sql(mutation.0)?],
+        )
+    }
+
+    /// The `failed` deliveries whose outcome `reason` is one of `reasons`
+    /// ([`TenantStore::revivable`]).
+    ///
+    /// [`TenantStore::revivable`]: musubi_model::store::TenantStore::revivable
+    pub fn revivable(&self) -> Result<Vec<DueDelivery>, StoreError> {
+        self.deliveries(
+            &format!("{} ORDER BY d.mutation, d.id", revived(1)),
+            params![revivable_json()?],
+        )
+    }
+
+    fn deliveries(
+        &self,
+        filter: &str,
+        p: impl rusqlite::Params,
+    ) -> Result<Vec<DueDelivery>, StoreError> {
         let r = (|| -> Result<Vec<DueDelivery>> {
-            let mut st = self.c.prepare_cached(
-                "SELECT id, mutation, placement, remote_key, state, attempts, sent_at FROM deliveries
-                 WHERE state IN ('pending', 'sent', 'uncertain') AND mutation <= ?1
-                 ORDER BY mutation, id LIMIT ?2",
-            )?;
+            let mut st = self.c.prepare_cached(&format!(
+                "SELECT d.id, d.mutation, d.placement, d.remote_key, d.state, d.attempts, d.sent_at,
+                   m.entity, m.kind,
+                   COALESCE(json_extract(CAST(d.outcome AS TEXT), '$.stale'), 0)
+                 FROM deliveries d JOIN mutations m ON m.pos = d.mutation WHERE {filter}"
+            ))?;
             let rows = st
-                .query_map(params![pos_sql(projected.0)?, limit], |r| {
+                .query_map(p, |r| {
                     Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, [u8; 16]>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, u32>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
+                        (
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, [u8; 16]>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ),
+                        (
+                            r.get::<_, String>(4)?,
+                            r.get::<_, u32>(5)?,
+                            r.get::<_, Option<i64>>(6)?,
+                            r.get::<_, [u8; 16]>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, bool>(9)?,
+                        ),
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows.into_iter()
-                .map(|(id, mutation, placement, key, state, attempts, sent_at)| {
-                    Ok(DueDelivery {
-                        id: id as u64,
-                        mutation: Pos(mutation as u64),
-                        placement: PlacementId::from_bytes(placement),
-                        remote_key: key.map(RemoteKey),
-                        state: parse_enum(state)?,
-                        attempts,
-                        sent_at: crate::opt_ts(sent_at)?,
-                    })
-                })
+                .map(
+                    |(
+                        (id, mutation, placement, key),
+                        (state, attempts, sent_at, entity, kind, stale),
+                    )| {
+                        Ok(DueDelivery {
+                            id: id as u64,
+                            mutation: Pos(mutation as u64),
+                            placement: PlacementId::from_bytes(placement),
+                            remote_key: key.map(RemoteKey),
+                            state: parse_enum(state)?,
+                            attempts,
+                            sent_at: crate::opt_ts(sent_at)?,
+                            entity: EntityId::from_bytes(entity),
+                            kind: parse_enum(kind)?,
+                            stale,
+                        })
+                    },
+                )
                 .collect()
         })();
         Ok(r?)
@@ -500,11 +584,22 @@ impl Outbox {
                         w.remote_key.as_ref().map(|k| &k.0)
                     ])?;
                 }
-                let mut conflict = tx.prepare_cached(
-                    "UPDATE deliveries SET state = 'conflict' WHERE mutation = ?1 AND state = 'pending'",
+                // Nothing of these reached the provider: lost now.
+                let mut conflict = tx.prepare_cached(&format!(
+                    "UPDATE deliveries AS d SET state = 'conflict'
+                     WHERE d.mutation = ?1 AND (d.state = 'pending' OR {})",
+                    revived(2)
+                ))?;
+                // These may have: the worker settles them once resolved.
+                let mut flag = tx.prepare_cached(
+                    "UPDATE deliveries SET outcome = CAST(json_set(
+                       COALESCE(CAST(outcome AS TEXT), '{}'), '$.stale', json('true')) AS BLOB)
+                     WHERE mutation = ?1 AND state IN ('sent', 'uncertain')",
                 )?;
+                let revivable = revivable_json()?;
                 for &m in stale {
-                    conflict.execute([pos_sql(m.0)?])?;
+                    conflict.execute(params![pos_sql(m.0)?, revivable])?;
+                    flag.execute([pos_sql(m.0)?])?;
                 }
                 let mut pending = tx.prepare_cached(
                     "SELECT placement FROM deliveries WHERE mutation = ?1 AND state = 'pending'",

@@ -286,7 +286,8 @@ pub trait TenantStore: Send {
     fn unprojected(&self, after: Pos, limit: u32) -> Result<Vec<Mutation>, StoreError>;
 
     /// Accepted mutations of `entity` with a delivery that may still reach
-    /// the provider (`pending`, `sent` or `uncertain`), in position order
+    /// the provider (`pending`, `sent`, `uncertain`, or `failed` for a
+    /// reason in [`REVIVABLE`]), in position order
     /// (reads `outbox.db`): what the entity holds on top of its raw layer,
     /// replayed by a compensating projection.
     fn outstanding(&self, entity: EntityId) -> Result<Vec<Mutation>, StoreError>;
@@ -298,8 +299,12 @@ pub trait TenantStore: Send {
     /// that `d` no longer lists; one transaction. The deliveries in `d` of
     /// the mutations in `stale` (accepted, but no longer applicable to the
     /// entity) are inserted as `conflict`: the key stays taken and the loss
-    /// is visible. A delivery that was sent or has an outcome is never
-    /// changed.
+    /// is visible. Their existing deliveries that cannot have reached the
+    /// provider (`pending`, `failed` for a reason in [`REVIVABLE`]) become
+    /// `conflict`; a `sent` or `uncertain` one may have reached it and is
+    /// only flagged [`DueDelivery::stale`]: the delivery worker settles it as
+    /// `conflict` once `locate` (or, for `uncertain`, the application) has
+    /// resolved it (docs/plan/phase3.md 4.2). Other deliveries never change.
     fn insert_deliveries(
         &mut self,
         recomputed: &[Pos],
@@ -319,7 +324,23 @@ pub trait TenantStore: Send {
     /// at or below the projection watermark, at most `limit` (reads
     /// `outbox.db`). Called by the delivery worker.
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError>;
+
+    /// Every delivery of `mutation`, whatever its state (reads `outbox.db`).
+    fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError>;
+
+    /// The `failed` deliveries whose outcome reason ([`OutcomeBody::outcome`]
+    /// `{"reason": …}`) is in [`REVIVABLE`] (reads `outbox.db`): what a new
+    /// login or consent revives (docs/plan/phase3.md 5.2).
+    fn revivable(&self) -> Result<Vec<DueDelivery>, StoreError>;
+
+    /// The open (unresolved) `conflicts` rows of `entity`, oldest first.
+    fn conflicts(&self, entity: EntityId) -> Result<Vec<ConflictRow>, StoreError>;
 }
+
+/// Failure reasons of a delivery that a new sign-in or consent revives
+/// (docs/plan/phase3.md 5.2): nothing reached the provider, and the mutation
+/// is still on its way ([`TenantStore::outstanding`]).
+pub const REVIVABLE: &[&str] = &["reauth_required", "missing_scope"];
 
 /// Where the projection of a tenant stands ([`TenantStore::projection`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -399,10 +420,77 @@ pub struct ProjectionWrite {
     pub through: Option<Pos>,
     /// New state of every entity the mutations up to `through` changed.
     pub entities: Vec<EntityProjection>,
-    /// Entities whose placements' delivery becomes `conflict`, deleted ones
-    /// included: those of a mutation that no longer applies to its entity
-    /// (docs/plan/phase3.md 5.2).
-    pub conflicts: Vec<EntityId>,
+    /// Losing values to record in `conflicts` (docs/plan/phase3.md 5.2): of
+    /// a mutation that no longer applies to its entity, or of a merge. Each
+    /// row's placement, tombstoned or not, gets delivery `conflict` (after
+    /// `entities` marked it `pending`); a later projection of the entity
+    /// marks it `pending` again while the row stays open until the
+    /// application resolves it.
+    pub conflicts: Vec<ConflictRow>,
+    /// What the delivery worker learnt of placements from the provider.
+    pub placements: Vec<PlacementWrite>,
+}
+
+/// One row of `main.db` `conflicts`: the losing value of `field`.
+#[derive(Debug, Clone)]
+pub struct ConflictRow {
+    /// The entity.
+    pub entity: EntityId,
+    /// The placement whose delivery lost; `None` for every placement the
+    /// entity had (a deleted entity lists none). An entity that never had a
+    /// placement gets no row (`conflicts.placement` is per placement): its
+    /// mutations only meet each other, never a provider.
+    ///
+    /// Phase 4 (several placements per entity) must name the placements
+    /// whose delivery lost: `None` then would blame placements that never
+    /// carried the mutation.
+    pub placement: Option<PlacementId>,
+    /// JSON pointer of the field (without the leading `/`); `""` for the
+    /// whole entity (an update against a delete, a delete against an update).
+    pub field: String,
+    /// Our value; `None` when absent (removed or deleted).
+    pub ours: Option<CanonicalJson>,
+    /// The provider's value; `None` when absent.
+    pub theirs: Option<CanonicalJson>,
+    /// The value both started from; `None` when absent or unknown.
+    pub base: Option<CanonicalJson>,
+    /// When it was decided.
+    pub at: Timestamp,
+}
+
+/// What a delivery learnt of one placement ([`ProjectionWrite::placements`]).
+#[derive(Debug, Clone)]
+pub struct PlacementWrite {
+    /// The placement.
+    pub placement: PlacementId,
+    /// The provider's state of its item, stored as the raw layer (the
+    /// canonical view is the entity's): after an applied write the echo of
+    /// that state in a delta is a no-op. Clears `provisional`.
+    pub stored: Option<StoredObject>,
+    /// The provider no longer has the item: item, placement and entity are
+    /// tombstoned.
+    pub gone: bool,
+    /// New `placements.delivered_hash`.
+    pub delivered_hash: Option<RawHash>,
+    /// New delivery state of the placement.
+    pub delivery: Option<Delivery>,
+}
+
+/// A provider's state of an item ([`PlacementWrite::stored`]).
+#[derive(Debug, Clone)]
+pub struct StoredObject {
+    /// Its remote key (a provider that ignores the client key, Google
+    /// Tasks, names the created object itself).
+    pub key: RemoteKey,
+    /// Its validator.
+    pub validator: Validator,
+    /// Its raw content.
+    pub raw: Raw,
+    /// The decoder versions it was read with, as an [`ItemWrite`] has them:
+    /// the echo of the same validator is then current and changes nothing.
+    pub schema_version: u32,
+    /// See `schema_version`.
+    pub mapping_version: u32,
 }
 
 /// One entity in a [`ProjectionWrite`].
@@ -477,12 +565,21 @@ pub struct DueDelivery {
     pub placement: PlacementId,
     /// Remote key reserved for a create.
     pub remote_key: Option<RemoteKey>,
-    /// `Pending`, `Sent` or `Uncertain`.
+    /// `Pending`, `Sent` or `Uncertain` (`Failed` from
+    /// [`TenantStore::revivable`]).
     pub state: DeliveryState,
+    /// The mutation no longer applies to its entity; a `sent` or `uncertain`
+    /// delivery is settled as `conflict` once resolved
+    /// ([`TenantStore::insert_deliveries`]).
+    pub stale: bool,
     /// Sends so far.
     pub attempts: u32,
     /// When the last `Sent` was recorded.
     pub sent_at: Option<Timestamp>,
+    /// The mutation's entity.
+    pub entity: EntityId,
+    /// The entity's kind.
+    pub kind: EntityKind,
 }
 
 /// What to include in a view.
@@ -601,6 +698,13 @@ pub struct PageWrite {
     /// Keys the provider reported deleted: their items, entities and
     /// occurrences are tombstoned. Unknown keys are ignored.
     pub removals: Vec<RemoteKey>,
+    /// Losing values of the merges of incoming changes with mutations still
+    /// on their way (docs/plan/phase3.md 5.2), written with the page.
+    pub conflicts: Vec<ConflictRow>,
+    /// The merged state of the upserted entities with mutations still on
+    /// their way, written over what the upserts gave them (an upsert stores
+    /// the provider's state in `items.observed` and the entity alike).
+    pub merged: Vec<EntityProjection>,
 }
 
 /// One new or changed item of a page.
