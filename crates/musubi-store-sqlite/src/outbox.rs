@@ -721,10 +721,10 @@ impl Outbox {
     }
 
     /// Writes the restore marker into the outbox at `path` (plan 3.5), creating
-    /// an empty `OUTBOX_V1` for a phase-2 backup: `restored_from` = its
-    /// `applied`, `restored_at_pos` = `applied` = `durable` = `r`, and the keys
-    /// the restore lost. The file is checkpointed and synced. Returns the meta
-    /// before the marker.
+    /// an empty outbox of the latest version for a phase-2 backup:
+    /// `restored_from` = its `applied`, `restored_at_pos` = `applied` =
+    /// `durable` = `r`, and the keys the restore lost. The file is
+    /// checkpointed and synced. Returns the meta before the marker.
     pub fn mark_restored(
         path: &Path,
         r: Pos,

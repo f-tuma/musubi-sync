@@ -327,7 +327,7 @@ Potvrzení předchází řádku v `outbox.db` i v `main.db` (kapitola 3.5 návrh
 | `SyncError::MissingScope` | účet bez zápisových scope (připojený před #47): doručení `failed` s `missing_scope`, účet hlásí `missing`, opětovný souhlas doručení obnoví |
 | `SyncError::Rediscover` | cílová kolekce zmizela: discovery účtu; zůstane-li kolekce pryč, doručení `failed` |
 | `SyncError::Permanent` a ostatní | doručení `failed` jako `Rejected` s `Rejection::Other` |
-| chyba z `locate` (jakákoli) | odpověď neznámá, nic nezapsáno; zápis mohl projít, proto doručení **nikdy** neselže ani se nevrátí: zůstává `sent` (nebo `uncertain`, kde rozhoduje aplikace). Po back-offu, obnově tokenu, novém přihlášení nebo souhlasu engine pokračuje `locate`, nikdy `apply` |
+| chyba z `locate` (jakákoli) | odpověď neznámá, nic nezapsáno; zápis mohl projít, proto doručení **nikdy** neselže ani se nevrátí: zůstává `sent` (nebo `uncertain`, kde rozhoduje aplikace). `Permanent`, který nepomine, doručení předá aplikaci jako `uncertain` s důvodem `locate_failed` a textem chyby, aby nečekalo neviditelně. Po back-offu, obnově tokenu, novém přihlášení nebo souhlasu engine pokračuje `locate`, nikdy `apply` |
 
 Upřesnění K7 (`musubi-engine/src/deliver.rs`):
 

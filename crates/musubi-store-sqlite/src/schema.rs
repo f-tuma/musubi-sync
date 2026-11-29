@@ -500,4 +500,61 @@ mod tests {
             }
         ));
     }
+
+    /// `OUTBOX_V2` keeps every row of an `OUTBOX_V1` file; existing
+    /// deliveries have no sent write. A binary that knows only `OUTBOX_V1`
+    /// refuses the result.
+    #[test]
+    fn outbox_v2_adds_sent_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &OUTBOX_MIGRATIONS[..1]).unwrap();
+        c.execute_batch(
+            "INSERT INTO meta VALUES ('applied', 7), ('durable', 7);
+             INSERT INTO mutations(pos, entity, kind, op, collection, base_rev, patch, idem_key,
+               request_hash, accepted_at) VALUES
+               (5, x'e1', 'event', 'update', NULL, 3, x'7b7d', 'k5', x'00', 100);
+             INSERT INTO deliveries(mutation, placement, remote_key, state, attempts, sent_at,
+               outcome) VALUES
+               (5, x'a1', NULL, 'pending', 0, NULL, NULL),
+               (5, x'a2', 'r', 'failed', 1, 200, x'7b7d');
+             INSERT INTO lost_in_restore VALUES ('k1', 1, 50);",
+        )
+        .unwrap();
+        migrate(&mut c, OUTBOX_MIGRATIONS).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 2);
+        let rows: Vec<(String, i64, Option<i64>, bool, bool)> = c
+            .prepare(
+                "SELECT state, attempts, sent_at, outcome IS NOT NULL, sent IS NULL
+                 FROM deliveries ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("pending".into(), 0, None, false, true),
+                ("failed".into(), 1, Some(200), true, true),
+            ]
+        );
+        let one = |q: &str| -> i64 { c.query_row(q, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT v FROM meta WHERE k = 'applied'"), 7);
+        assert_eq!(
+            one("SELECT count(*) FROM mutations WHERE idem_key = 'k5'"),
+            1
+        );
+        assert_eq!(one("SELECT count(*) FROM lost_in_restore"), 1);
+        let err = migrate(&mut c, &OUTBOX_MIGRATIONS[..1]).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 2,
+                supported: 1
+            }
+        ));
+    }
 }
