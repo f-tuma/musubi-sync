@@ -24,15 +24,23 @@ use musubi_model::control::{
 use musubi_model::provider::{Clock, Limiter};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, Event, Kind,
-    Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId, TenantStore, TokenVault,
+    MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId, TenantStore,
+    TokenVault,
 };
 use tokio::sync::{Notify, Semaphore};
 
+mod accept;
 mod ingest;
 mod jobs;
+mod merge;
+mod overlay;
+mod project;
 mod redecode;
 mod task_index;
 mod writer;
+
+pub use accept::{Acceptance, Body, Proposal, Submitted};
+pub use overlay::OVERLAY_CAP;
 
 use writer::Writer;
 
@@ -57,6 +65,9 @@ pub enum EngineError {
     /// The provider failed.
     #[error(transparent)]
     Sync(#[from] SyncError),
+    /// A mutation was refused, or a read cannot answer yet.
+    #[error(transparent)]
+    Mutation(#[from] MutationError),
     /// The engine or a tenant writer is shutting down.
     #[error("engine stopped")]
     Stopped,
@@ -177,6 +188,10 @@ pub struct Config {
     pub active_for: Duration,
     /// A tenant not touched for this long sleeps (counted from the start).
     pub sleep_after: Duration,
+    /// Longest wait of a read with `?after=` for the projection (plan 4.4).
+    pub projection_wait: Duration,
+    /// Most accepted, unprojected mutations per tenant (plan 4.4).
+    pub overlay_cap: usize,
 }
 
 /// Bounds of an adaptive poll interval: `min · 2^quiet`, at most `max`.
@@ -224,6 +239,8 @@ impl Default for Config {
             },
             active_for: Duration::from_secs(120),
             sleep_after: 7 * DAY,
+            projection_wait: Duration::from_secs(2),
+            overlay_cap: OVERLAY_CAP,
         }
     }
 }
@@ -268,6 +285,8 @@ struct Inner<S: Storage> {
     interest: Mutex<HashMap<TenantId, Timestamp>>,
     /// Start of this process: interest is counted from it (plan 7.2).
     started: Timestamp,
+    /// Accepted, unprojected mutations per tenant (plan 4.4).
+    overlays: overlay::Overlays,
 }
 
 /// In-memory per-account state: request pacing, a rate-limit block and
@@ -359,6 +378,7 @@ impl<S: Storage + 'static> Engine<S> {
                 reconnects: Default::default(),
                 collections: Default::default(),
                 interest: Default::default(),
+                overlays: Default::default(),
             }),
         }
     }
@@ -546,6 +566,7 @@ impl<S: Storage + 'static> Engine<S> {
     /// unlinked files behind it) is released. Call after removing its accounts.
     pub fn forget_tenant(&self, tenant: TenantId) {
         self.writers().remove(&tenant);
+        self.inner.overlays.forget(tenant);
     }
 
     /// Tenants with a writer (an open store handle); an idle one is dropped
@@ -744,14 +765,21 @@ impl<S: Storage + 'static> Engine<S> {
         blocking(move || Ok(f(&storage.open(tenant)?)?)).await
     }
 
-    /// Runs a write on the tenant's writer.
+    /// Runs a write on the tenant's writer. Opening the writer replays the
+    /// tenant's outbox first (plan 4.1): no ingest page is written before.
     async fn write<R: Send + 'static>(
         &self,
         tenant: TenantId,
         f: impl FnOnce(&mut S::Tenant) -> Result<R, StoreError> + Send + 'static,
     ) -> Result<R, EngineError> {
         let storage = self.inner.storage.clone();
-        let open = move || storage.open(tenant);
+        let (ov, index) = (self.inner.overlays.of(tenant), self.index());
+        let open = move || {
+            let mut s = storage.open(tenant)?;
+            let head = s.head()?;
+            project::project(&mut s, tenant, &ov, index)?;
+            Ok((s, head))
+        };
         writer::run(
             self.writer(tenant),
             tenant,

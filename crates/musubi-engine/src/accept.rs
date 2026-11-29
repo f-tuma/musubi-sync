@@ -1,0 +1,329 @@
+//! Accepting mutations and reading one's own writes (docs/plan/phase3.md
+//! 4.1 and 4.4): the base revision check under the tenant's accept lock,
+//! the overlay, projection on the applier's cue, and reads that wait for it.
+
+use std::time::Duration;
+
+use musubi_model::event::PatchObject;
+use musubi_model::store::{AcceptBody, EntityView, Include, MutationOp, Pos, created_placement};
+use musubi_model::{
+    EntityId, EntityKind, MutationError, Storage, StoreError, TenantId, TenantStore,
+};
+
+use crate::overlay::Entry;
+use crate::{Engine, EngineError, blocking, merge, project};
+
+/// A mutation a client asks for.
+#[derive(Debug, Clone)]
+pub struct Proposal {
+    /// The entity; for a create a new id the caller drew.
+    pub entity: EntityId,
+    /// Its kind.
+    pub kind: EntityKind,
+    /// What the mutation does.
+    pub op: MutationOp,
+    /// The revision the client based it on; `None` for a create.
+    pub base_rev: Option<u64>,
+    /// The change (the whole document for a create, empty for a delete).
+    pub patch: PatchObject,
+}
+
+/// What the accept log did with a mutation ([`Engine::accept`]).
+pub enum Submitted<E> {
+    /// A new record at `pos`; `wait` returns once it is durable.
+    New {
+        /// Its position.
+        pos: Pos,
+        /// Blocks until the log acknowledged it.
+        wait: Box<dyn FnOnce() -> Result<(), E> + Send>,
+    },
+    /// The idempotency key holds the mutation at this position; `wait`
+    /// returns once it is durable.
+    Duplicate {
+        /// Its position.
+        pos: Pos,
+        /// Blocks until the log acknowledged it.
+        wait: Box<dyn FnOnce() -> Result<(), E> + Send>,
+    },
+}
+
+/// The body producer handed to the submit function of [`Engine::accept`].
+pub type Body<'a> = &'a mut dyn FnMut() -> Result<Vec<u8>, EngineError>;
+
+/// An accepted mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Acceptance {
+    /// Its position: the mutation id.
+    pub pos: Pos,
+    /// The entity's revision after it; `None` for a repeated request, whose
+    /// original answer the caller reads from the mutation at `pos`.
+    pub rev: Option<u64>,
+}
+
+impl<S: Storage + 'static> Engine<S> {
+    /// Accepts `p` for `tenant` (plan 4.1). Under the tenant's accept lock
+    /// it calls `submit`, which runs the log's idempotency check and calls
+    /// the body producer only for a new key: the producer checks the base
+    /// revision against `main.db` and the overlay, applies the patch
+    /// (refusing what it cannot carry) and encodes the record. The new
+    /// mutation joins the overlay reserved; the lock is released before
+    /// waiting for the log, and the mutation shows in reads once durable.
+    ///
+    /// Refusals: `StaleRevision`, `UnsupportedField`, `AcceptBackpressure`
+    /// ([`crate::Config::overlay_cap`]), `NotFound` (no such live entity or
+    /// collection), `AlreadyExists` (a create of a known id).
+    pub async fn accept<E>(
+        &self,
+        tenant: TenantId,
+        p: Proposal,
+        submit: impl FnOnce(Body<'_>) -> Result<Submitted<E>, E> + Send + 'static,
+    ) -> Result<Acceptance, E>
+    where
+        E: From<EngineError> + Send + 'static,
+    {
+        self.replayed(tenant).await?;
+        let ov = self.inner.overlays.of(tenant);
+        let (storage, cap, entity) = (
+            self.inner.storage.clone(),
+            self.inner.config.overlay_cap,
+            p.entity,
+        );
+        let locked = ov.clone();
+        let submitted = blocking(move || {
+            let mut st = locked.lock();
+            let store = storage.open(tenant)?;
+            let mut prepared = None;
+            let mut body = || {
+                if st.len() >= cap {
+                    return Err(MutationError::AcceptBackpressure.into());
+                }
+                let (entry, body) = prepare(&store, &st, tenant, &p)?;
+                prepared = Some(entry);
+                Ok(body.encode()?)
+            };
+            let r = submit(&mut body);
+            Ok(match r {
+                Ok(Submitted::New { pos, wait }) => match prepared {
+                    Some(mut entry) => {
+                        entry.pos = pos;
+                        let rev = entry.rev;
+                        st.reserve(entity, entry);
+                        Ok((pos, wait, Some(rev)))
+                    }
+                    None => Err(E::from(
+                        StoreError::Corrupt(format!(
+                            "record at position {} submitted without its body",
+                            pos.0
+                        ))
+                        .into(),
+                    )),
+                },
+                // The original request may have given up before marking it
+                // durable: the retry marks it once the log has it.
+                Ok(Submitted::Duplicate { pos, wait }) => Ok((pos, wait, None)),
+                Err(e) => Err(e),
+            })
+        })
+        .await
+        .map_err(E::from)??;
+        let (pos, wait, rev) = submitted;
+        // Outside the lock: no fdatasync is waited for under it (plan 4.1).
+        let r = blocking(move || Ok(wait())).await.map_err(E::from)?;
+        let mut st = ov.lock();
+        match r {
+            Ok(()) => {
+                st.acked(entity, pos);
+                Ok(Acceptance { pos, rev })
+            }
+            Err(e) => {
+                if rev.is_some() {
+                    st.remove(entity, pos);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The entity as a client that wrote it sees it (plan 4.4): `main.db`
+    /// with the durable mutations of the overlay applied and delivery
+    /// `pending` on its placements. `None` if neither knows it.
+    pub async fn entity(
+        &self,
+        tenant: TenantId,
+        id: EntityId,
+    ) -> Result<Option<EntityView>, EngineError> {
+        self.replayed(tenant).await?;
+        let ov = self.inner.overlays.of(tenant);
+        let storage = self.inner.storage.clone();
+        blocking(move || {
+            let st = ov.lock();
+            let base = storage.open(tenant)?.entity(id, PLACEMENTS)?;
+            Ok(st.view(tenant, id, base))
+        })
+        .await
+    }
+
+    /// Waits until the projection of `tenant` passed `after` (`?after=`,
+    /// plan 4.4), at most [`crate::Config::projection_wait`]; then
+    /// `ProjectionLagging`. Passed means every record of the tenant up to
+    /// `after` is in `outbox.db` and its mutations are projected, so a
+    /// position of another record of the tenant (a `Sent`, an `Outcome`)
+    /// returns too. A position settled by a restore (`meta.restored_at_pos`)
+    /// is reached at once. Meant for positions of the tenant's own records.
+    pub async fn wait_projected(&self, tenant: TenantId, after: Pos) -> Result<(), EngineError> {
+        self.replayed(tenant).await?;
+        let st = self.read(tenant, |s| s.projection()).await?;
+        if after <= st.projected || after <= st.restored_at_pos {
+            return Ok(());
+        }
+        let mut rx = self.inner.overlays.of(tenant).watch();
+        let wait = self.inner.config.projection_wait;
+        match tokio::time::timeout(wait, rx.wait_for(|p| p.is_some_and(|p| p >= after))).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(EngineError::Stopped),
+            Err(_) => Err(MutationError::ProjectionLagging {
+                retry_after: RETRY_AFTER,
+            }
+            .into()),
+        }
+    }
+
+    /// Projects the tenant's applied mutations now: the cue of the applier's
+    /// commit (`AcceptorOptions::on_applied` of `musubi-store-sqlite`).
+    /// Returns the watermark.
+    pub async fn project(&self, tenant: TenantId) -> Result<Pos, EngineError> {
+        let (ov, index) = (self.inner.overlays.of(tenant), self.index());
+        self.write(tenant, move |s| project::project(s, tenant, &ov, index))
+            .await
+    }
+
+    /// The compensating projection of `entity` after a `Rejected` outcome
+    /// (plan K3): its state from its last raw state again, with its
+    /// mutations still on their way applied over it.
+    pub async fn compensate(&self, tenant: TenantId, entity: EntityId) -> Result<(), EngineError> {
+        let accounts = self.ctl(move |c| c.accounts(tenant)).await?;
+        let cols = self.collections(tenant).await?;
+        let (ov, index, inner) = (
+            self.inner.overlays.of(tenant),
+            self.index(),
+            self.inner.clone(),
+        );
+        self.write(tenant, move |s| {
+            let decode = |item: musubi_model::store::ItemView| {
+                let codecs = cols
+                    .iter()
+                    .find(|c| c.id == item.collection)
+                    .and_then(|c| accounts.iter().find(|a| a.id == c.account))
+                    .and_then(|a| inner.providers.get(&a.provider))
+                    .map(|(_, c)| *c)?;
+                crate::ingest::redecode_write(item, &codecs, index)?.canonical
+            };
+            project::compensate(s, tenant, entity, decode, &ov, index)
+        })
+        .await
+    }
+
+    /// Opens the tenant's writer once, which replays its outbox, so the
+    /// overlay is complete before it is read or checked.
+    async fn replayed(&self, tenant: TenantId) -> Result<(), EngineError> {
+        if self.inner.overlays.of(tenant).watch().borrow().is_none() {
+            self.write(tenant, |_| Ok(())).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Suggested wait after `ProjectionLagging`.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+const PLACEMENTS: Include = Include {
+    placements: true,
+    raw: false,
+};
+
+/// Checks `p` against the entity's current state (the overlay's last
+/// mutation, else `main.db`) and builds its overlay entry and record body.
+fn prepare<T: TenantStore>(
+    store: &T,
+    st: &crate::overlay::State,
+    tenant: TenantId,
+    p: &Proposal,
+) -> Result<(Entry, AcceptBody), EngineError> {
+    let main = store.entity(p.entity, PLACEMENTS)?;
+    let last = st.last(p.entity);
+    let (rev, doc, known) = match (last, &main) {
+        (Some(e), _) => (e.rev, e.canonical.clone(), true),
+        (None, Some(m)) => (m.rev, m.canonical.clone().filter(|_| !m.tombstone), true),
+        (None, None) => (0, None, false),
+    };
+    let placements = match p.op {
+        MutationOp::Create { collection } => {
+            if known {
+                return Err(StoreError::AlreadyExists.into());
+            }
+            if !store
+                .collections()?
+                .iter()
+                .any(|c| c.id == collection && !c.gone)
+            {
+                return Err(StoreError::NotFound.into());
+            }
+            if p.base_rev.is_some() {
+                return Err(MutationError::StaleRevision { current: 0 }.into());
+            }
+            Vec::new()
+        }
+        MutationOp::Update | MutationOp::Delete => {
+            let kind = last.map(|e| e.kind).or(main.as_ref().map(|m| m.kind));
+            if doc.is_none() || kind != Some(p.kind) {
+                return Err(StoreError::NotFound.into());
+            }
+            if p.base_rev != Some(rev) {
+                return Err(MutationError::StaleRevision { current: rev }.into());
+            }
+            match st.create_of(p.entity) {
+                Some(c) => match c.op {
+                    MutationOp::Create { collection } => {
+                        vec![created_placement(tenant, c.pos, collection)]
+                    }
+                    _ => unreachable!("create_of finds creates"),
+                },
+                None => main
+                    .as_ref()
+                    .map(|m| m.placements.iter().map(|pl| pl.id).collect())
+                    .unwrap_or_default(),
+            }
+        }
+    };
+    let canonical = match p.op {
+        MutationOp::Delete if !p.patch.is_empty() => {
+            return Err(MutationError::UnsupportedField {
+                fields: p.patch.keys().cloned().collect(),
+            }
+            .into());
+        }
+        _ => merge::apply_op(p.kind, p.op, doc.as_ref(), &p.patch)?,
+    };
+    let patch =
+        serde_json::value::to_raw_value(&p.patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
+    Ok((
+        Entry {
+            pos: Pos::default(),
+            kind: p.kind,
+            op: p.op,
+            rev: rev + 1,
+            patch: p.patch.clone(),
+            canonical,
+            durable: false,
+        },
+        AcceptBody {
+            entity: p.entity,
+            kind: p.kind,
+            op: p.op,
+            base_rev: p.base_rev,
+            patch,
+            placements,
+            at: jiff::Timestamp::now(),
+        },
+    ))
+}
