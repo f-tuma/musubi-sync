@@ -47,6 +47,7 @@ fn sent(mutation: Pos, placement: PlacementId) -> Cmd {
         mutation,
         placement,
         at: t(1),
+        write: None,
     };
     Cmd {
         tenant: TENANT,

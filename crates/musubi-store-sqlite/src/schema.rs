@@ -217,7 +217,7 @@ ALTER TABLE tenants ADD COLUMN deleted_at INTEGER;
 "#;
 
 /// `OUTBOX_MIGRATIONS[i]` takes a tenant's `outbox.db` from version `i` to `i + 1`.
-pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1];
+pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1, OUTBOX_V2];
 
 /// `outbox.db` (docs/plan/phase3.md 4.2). `meta` keys: `schema`, `applied`,
 /// `durable`, `restored_from`, `restored_at_pos`. A key in `mutations_idem`
@@ -244,6 +244,12 @@ CREATE INDEX deliveries_due ON deliveries(state, placement)
   WHERE state IN ('pending','sent','uncertain');
 CREATE TABLE lost_in_restore(
   idem_key TEXT PRIMARY KEY, pos INTEGER NOT NULL, restored_at INTEGER NOT NULL);
+"#;
+
+/// `deliveries.sent`: what the last `Sent` handed to the provider
+/// ([`SentBody::write`](musubi_model::store::SentBody::write)), for `locate`.
+const OUTBOX_V2: &str = r#"
+ALTER TABLE deliveries ADD COLUMN sent BLOB;
 "#;
 
 /// Brings a `control.db` to the last of [`CONTROL_MIGRATIONS`]. A phase-1 file

@@ -1,0 +1,536 @@
+// Delivery, conflicts and uncertainty (docs/plan/phase3.md ch. 5, K7). Uses
+// the accept log of `k3.rs`; the worker's `Sent` and outcome records reach
+// `outbox.db` as soon as they are written (the applier never lags here).
+
+use musubi_engine::RecordLog;
+use musubi_model::write::{ApplyOutcome, Rejection};
+
+/// A record log appending to `log` and applying each record at once.
+fn records(log: &Log, h: &H) -> RecordLog {
+    let (log, outbox) = (log.0.clone(), h.outbox.clone());
+    Arc::new(move |cmd: Cmd| {
+        let mut l = log.lock().unwrap();
+        let pos = Pos(l.len() as u64 + 1);
+        outbox
+            .lock()
+            .unwrap()
+            .apply(TENANT, &[(pos, &cmd)])
+            .map_err(EngineError::Store)?;
+        l.push((pos, cmd));
+        Ok(pos)
+    })
+}
+
+/// A synced event `a` whose engine delivers through `log`.
+async fn delivering() -> (H, EntityId, u64, Log) {
+    let (h, e, rev) = synced().await;
+    let log = Log::default();
+    h.engine.record_log(records(&log, &h));
+    (h, e, rev, log)
+}
+
+/// Accepts `p`, applies it and projects it.
+async fn projected(h: &H, log: &Log, p: Proposal) -> Pos {
+    let acc = h.engine.accept(TENANT, p, log.submit()).await.unwrap();
+    log.apply(h);
+    h.engine.project(TENANT).await.unwrap();
+    acc.pos
+}
+
+fn remote(h: &H, key: &str) -> serde_json::Value {
+    let o = h.fake.object(&cal("cal1"), &RemoteKey(key.into())).expect("on the provider");
+    serde_json::from_slice(&o.raw.body).unwrap()
+}
+
+/// The provider's copy of `key` changed by `f`, under validator `v`.
+fn change_remote(h: &H, key: &str, v: &str, f: impl FnOnce(&mut serde_json::Value)) {
+    let mut doc = remote(h, key);
+    f(&mut doc);
+    h.put("cal1", key, v, &ev(doc), None);
+}
+
+fn states(h: &H, m: Pos) -> Vec<DeliveryState> {
+    h.store().deliveries_of(m).unwrap().into_iter().map(|d| d.state).collect()
+}
+
+fn delivery(h: &H, e: EntityId) -> Delivery {
+    stored(h, e).placements[0].delivery
+}
+
+#[tokio::test]
+async fn an_update_is_delivered_and_its_echo_is_no_change() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.engine.deliver(TENANT).await.unwrap();
+
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(delivery(&h, e), Delivery::Synced);
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 0));
+    let item = h.item("cal1", "a");
+    let on_provider = h.fake.object(&cal("cal1"), &RemoteKey("a".into())).unwrap();
+    assert_eq!(item.validator, on_provider.validator, "the stored state is the provider's");
+
+    // The provider's echo of our write: nothing changes, nothing is journalled.
+    let head = h.store().head().unwrap();
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    assert!(h.fake.calls().deltas > calls.deltas, "the echo was read");
+    assert_eq!(h.store().head().unwrap(), head, "the echo adds no journal entry");
+}
+
+#[tokio::test]
+async fn pending_mutations_of_a_placement_leave_as_one_write() {
+    let (h, e, rev, log) = delivering().await;
+    let one = projected(&h, &log, retitle(e, rev, "one")).await;
+    let two = projected(&h, &log, retitle(e, rev + 1, "two")).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 1, "coalesced");
+    assert_eq!(remote(&h, "a")["title"], "two");
+    assert_eq!(states(&h, one), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, two), vec![DeliveryState::Synced]);
+}
+
+#[tokio::test]
+async fn placements_deliver_concurrently() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.put_at("b", 2);
+    h.connect_and_sync().await;
+    let log = Log::default();
+    h.engine.record_log(records(&log, &h));
+    for key in ["a", "b"] {
+        let e = h.entity_of("cal1", key);
+        projected(&h, &log, retitle(e, stored(&h, e).rev, "renamed")).await;
+    }
+    h.fake.hold(Op::Apply);
+    let engine = h.engine.clone();
+    let run = tokio::spawn(async move { engine.deliver(TENANT).await });
+    // Both writes are at the provider at once.
+    h.fake.reached(Op::Apply, 2).await;
+    h.fake.release(Op::Apply);
+    run.await.unwrap().unwrap();
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+    assert_eq!(remote(&h, "b")["title"], "renamed");
+}
+
+#[tokio::test]
+async fn different_fields_merge_and_are_sent_again() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    change_remote(&h, "a", "v2", |d| d["description"] = json!("theirs"));
+    h.engine.deliver(TENANT).await.unwrap();
+
+    assert_eq!(h.fake.calls().apply, 2, "a conflict, then the merged write");
+    let doc = remote(&h, "a");
+    assert_eq!((doc["title"].as_str(), doc["description"].as_str()), (Some("ours"), Some("theirs")));
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert!(h.store().conflicts(e).unwrap().is_empty(), "nothing lost");
+    let v = stored(&h, e);
+    assert_eq!(title(&v), "ours");
+}
+
+#[tokio::test]
+async fn the_same_field_keeps_theirs_and_records_ours() {
+    let (h, e, rev, log) = delivering().await;
+    projected(&h, &log, retitle(e, rev, "ours")).await;
+    change_remote(&h, "a", "v2", |d| d["title"] = json!("theirs"));
+    h.engine.deliver(TENANT).await.unwrap();
+
+    assert_eq!(remote(&h, "a")["title"], "theirs");
+    assert_eq!(title(&stored(&h, e)), "theirs");
+    let rows = h.store().conflicts(e).unwrap();
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!(r.field, "title");
+    assert_eq!(r.ours.as_ref().map(|v| v.get()), Some("\"ours\""));
+    assert_eq!(r.theirs.as_ref().map(|v| v.get()), Some("\"theirs\""));
+}
+
+#[tokio::test]
+async fn an_update_against_a_delete_is_a_conflict() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+
+    assert!(stored(&h, e).tombstone, "the deletion wins");
+    assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
+    let rows = h.store().conflicts(e).unwrap();
+    assert!(rows.iter().any(|r| r.field.is_empty()), "{rows:?}");
+    assert!(h.store().due_deliveries(100).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn conflicts_stop_after_three_rounds() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    for _ in 0..4 {
+        h.fake.script_apply(ApplyOutcome::conflict(None));
+    }
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 3);
+    assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
+    assert_eq!(delivery(&h, e), Delivery::Conflict);
+}
+
+#[tokio::test]
+async fn an_uncertain_write_is_located_not_sent_again() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.lose_apply_reply();
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 1));
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+}
+
+#[tokio::test]
+async fn a_sent_delivery_after_a_restart_is_located_first() {
+    // The write went through, the process died before the answer.
+    let (mut h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    log.sent(&h);
+    log.apply(&h);
+    change_remote(&h, "a", "v9", |d| d["title"] = json!("renamed"));
+    h.engine = h.restart();
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (0, 1), "found, not applied");
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(h.item("cal1", "a").validator.0, "v9");
+
+    // It did not go through: `locate` finds the old state, then `apply`.
+    let rev = stored(&h, e).rev;
+    let m = projected(&h, &log, retitle(e, rev, "again")).await;
+    log.sent(&h);
+    log.apply(&h);
+    h.engine = h.restart();
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 2));
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "again");
+}
+
+#[tokio::test]
+async fn a_rejected_delivery_compensates() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "refused")).await;
+    let head = h.store().head().unwrap();
+    h.fake
+        .script_apply(ApplyOutcome::rejected(Rejection::Other("no".into())));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    let v = stored(&h, e);
+    assert_eq!(title(&v), "", "back to the provider's state");
+    assert_eq!(v.placements[0].delivery, Delivery::Failed);
+    let changed = h.store().changes(head, 100).unwrap().changes;
+    assert!(
+        changed.iter().any(|c| c.target == ChangeTarget::Entity(e)),
+        "{changed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_create_carries_updated_from_the_clock() {
+    let (h, _, _, log) = delivering().await;
+    let id = EntityId::from_u128(0x7001);
+    let doc = json!({
+        "uid": "new", "start": "2026-01-02T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H"
+    });
+    let m = projected(
+        &h,
+        &log,
+        Proposal {
+            entity: id,
+            kind: EntityKind::Event,
+            op: MutationOp::Create { collection: h.col("cal1") },
+            base_rev: None,
+            patch: patch(doc),
+        },
+    )
+    .await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    let key = h.store().deliveries_of(m).unwrap()[0]
+        .remote_key
+        .clone()
+        .expect("a create names its key");
+    let sent = remote(&h, &key.0);
+    assert_eq!(sent["uid"], "new");
+    assert_eq!(sent["updated"], json!(h.clock_now()));
+    assert!(!h.item("cal1", &key.0).validator.0.is_empty(), "no longer provisional");
+}
+
+#[tokio::test]
+async fn reauth_after_sent_waits_and_resumes_with_locate() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.fail(
+        Op::Apply,
+        SyncError::ReauthRequired {
+            reason: ReauthReason::Rejected,
+        },
+    );
+    h.engine.deliver(TENANT).await.unwrap();
+    // `Sent` is durable: the delivery never fails, the account is marked.
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
+    let state = h.control.account(ACCOUNT).unwrap().unwrap().state;
+    assert_ne!(state, musubi_model::control::AccountState::Active);
+
+    // A new sign-in: the discovery activates the account; `locate` first.
+    sign_in_again(&h).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (2, 1));
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+}
+
+async fn sign_in_again(h: &H) {
+    h.control
+        .set_account_state(ACCOUNT, musubi_model::control::AccountState::Connecting)
+        .unwrap();
+    h.connect_and_sync().await;
+}
+
+/// The write went through and its answer was lost; `locate` could not tell
+/// yet: the delivery stays `sent`, its write in the accept log.
+async fn sent_and_unresolved(h: &H) {
+    h.fake.lose_apply_reply();
+    h.fake.fail(Op::Locate, SyncError::Transient("down".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_locate_error_never_fails_the_delivery() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.lose_apply_reply();
+    h.fake.fail(
+        Op::Locate,
+        SyncError::ReauthRequired {
+            reason: ReauthReason::Rejected,
+        },
+    );
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
+    let state = h.control.account(ACCOUNT).unwrap().unwrap().state;
+    assert_ne!(state, musubi_model::control::AccountState::Active, "marked like apply");
+    sign_in_again(&h).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 2), "found, never applied again");
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+}
+
+#[tokio::test]
+async fn locate_asks_about_the_write_that_was_sent() {
+    let (mut h, e, rev, log) = delivering().await;
+    let first = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    sent_and_unresolved(&h).await;
+    let sent = h.store().deliveries_of(first).unwrap().remove(0);
+    assert!(sent.sent.is_some(), "the write is in the accept log");
+    // A newer edit before the restart: the entity no longer is what was sent.
+    let second = projected(&h, &log, retitle(e, stored(&h, e).rev, "again")).await;
+    h.advance(Duration::from_secs(60));
+    h.engine = h.restart();
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    // Found as sent, then the newer edit goes out: no second write of the first.
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (2, 2));
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, second), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "again");
+}
+
+#[tokio::test]
+async fn a_revert_of_a_sent_edit_is_sent() {
+    let (h, e, rev, log) = delivering().await;
+    let edit = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    sent_and_unresolved(&h).await;
+    assert_eq!(remote(&h, "a")["title"], "renamed", "it went through");
+    let revert = projected(&h, &log, retitle(e, stored(&h, e).rev, "")).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(remote(&h, "a")["title"], "", "the revert reached the provider");
+    assert_eq!(states(&h, edit), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, revert), vec![DeliveryState::Synced]);
+}
+
+#[tokio::test]
+async fn a_sent_create_deleted_since_is_deleted_on_the_provider() {
+    let (h, _, _, log) = delivering().await;
+    let id = EntityId::from_u128(0x7002);
+    let doc = serde_json::to_value(single("new", h.clock_now())).unwrap();
+    let create = Proposal {
+        entity: id,
+        kind: EntityKind::Event,
+        op: MutationOp::Create { collection: h.col("cal1") },
+        base_rev: None,
+        patch: patch(doc),
+    };
+    let m = projected(&h, &log, create).await;
+    let key = h.store().deliveries_of(m).unwrap()[0].remote_key.clone().unwrap();
+    sent_and_unresolved(&h).await;
+    assert!(h.fake.object(&cal("cal1"), &key).is_some(), "it went through");
+    let delete = Proposal {
+        entity: id,
+        kind: EntityKind::Event,
+        op: MutationOp::Delete,
+        base_rev: Some(stored(&h, id).rev),
+        patch: serde_json::Map::new(),
+    };
+    let d = projected(&h, &log, delete).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert!(h.fake.object(&cal("cal1"), &key).is_none(), "deleted on the provider");
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, d), vec![DeliveryState::Synced]);
+}
+
+#[tokio::test]
+async fn a_stale_sent_delivery_is_a_conflict_once_resolved() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.script_apply(ApplyOutcome::Uncertain);
+    h.fake.fail(Op::Locate, SyncError::Transient("down".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    // The provider deletes the event: our update no longer applies.
+    h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let flagged = h.store().deliveries_of(m).unwrap().remove(0);
+    assert_eq!((flagged.state, flagged.stale), (DeliveryState::Sent, true));
+    h.engine.deliver(TENANT).await.unwrap();
+    // The object is gone: nothing to locate, and never sent again.
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 1));
+    assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
+    assert!(!h.store().conflicts(e).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_applied_write_not_read_back_stays_sent() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    // Answered without a body (not written here), and the read back fails.
+    h.fake.script_apply(ApplyOutcome::applied_without_body(None));
+    h.fake.fail(Op::Fetch, SyncError::Transient("down".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent], "not settled blind");
+    // `locate` finds the old state: sent again.
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+}
+
+#[tokio::test]
+async fn a_permanent_error_compensates_like_a_rejection() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "refused")).await;
+    h.fake.fail(Op::Apply, SyncError::Permanent("no".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    assert_eq!(title(&stored(&h, e)), "", "back to the provider's state");
+}
+
+/// An edit that failed for want of consent survives a provider change and
+/// goes out on revival (docs/plan/phase3.md 5.2, the `failed → sent` move).
+#[tokio::test]
+async fn a_revived_edit_is_sent_after_an_incoming_change() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    let failed = OutcomeBody {
+        mutation: m,
+        placement: stored(&h, e).placements[0].id,
+        state: DeliveryState::Failed,
+        outcome: Some(serde_json::value::to_raw_value(&json!({ "reason": "missing_scope" })).unwrap()),
+    };
+    records(&log, &h)(Cmd {
+        tenant: TENANT,
+        kind: CmdKind::Outcome,
+        body: failed.encode().unwrap(),
+    })
+    .unwrap();
+    change_remote(&h, "a", "v2", |d| d["description"] = json!("theirs"));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    let doc = remote(&h, "a");
+    assert_eq!((doc["title"].as_str(), doc["description"].as_str()), (Some("renamed"), Some("theirs")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_worker_wakes_on_projection() {
+    let (h, e, rev) = synced().await;
+    let log = Log::default();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let inner = records(&log, &h);
+    h.engine.record_log(Arc::new(move |cmd: Cmd| {
+        let outcome = matches!(cmd.kind, CmdKind::Outcome);
+        let pos = inner(cmd)?;
+        if outcome {
+            let _ = tx.send(tokio::time::Instant::now());
+        }
+        Ok(pos)
+    }));
+    let _worker = h.engine.start_delivery();
+    let acc = h.engine.accept(TENANT, retitle(e, rev, "woken"), log.submit()).await.unwrap();
+    log.apply(&h);
+    let start = tokio::time::Instant::now();
+    h.engine.project(TENANT).await.unwrap();
+    let done = rx.recv().await.unwrap();
+    // Paused time moves only to a due timer: the recovery pass (15 s) did not run.
+    assert!(done - start < Duration::from_secs(15), "{:?}", done - start);
+    assert_eq!(states(&h, acc.pos), vec![DeliveryState::Synced]);
+}
+
+#[tokio::test]
+async fn an_incoming_change_before_delivery_merges_with_ours() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    // The provider's change arrives before the delivery: it must not
+    // replace ours, and ours must not undo it.
+    change_remote(&h, "a", "v2", |d| d["description"] = json!("theirs"));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let v = stored(&h, e);
+    assert_eq!(title(&v), "ours", "the incoming page kept ours");
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 1, "based on the provider's new state");
+    let doc = remote(&h, "a");
+    assert_eq!((doc["title"].as_str(), doc["description"].as_str()), (Some("ours"), Some("theirs")));
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+}
+
+#[tokio::test]
+async fn the_first_exception_is_sent_as_a_whole_member() {
+    let (h, _, _, log) = delivering().await;
+    h.put(
+        "cal1",
+        "r",
+        "v1",
+        &ev(json!({
+            "uid": "r", "start": "2026-12-01T09:00:00", "timeZone": "Etc/UTC",
+            "duration": "PT1H", "recurrenceRules": ["FREQ=DAILY"]
+        })),
+        None,
+    );
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let e = h.entity_of("cal1", "r");
+    let p = Proposal {
+        patch: patch(json!({ "recurrenceOverrides": { "2026-12-02T09:00:00": { "title": "Moved" } } })),
+        ..retitle(e, stored(&h, e).rev, "")
+    };
+    let m = projected(&h, &log, p).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "r")["recurrenceOverrides"]["2026-12-02T09:00:00"]["title"], "Moved");
+}

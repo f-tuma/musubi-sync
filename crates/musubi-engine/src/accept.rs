@@ -193,9 +193,12 @@ impl<S: Storage + 'static> Engine<S> {
     /// Returns the watermark.
     pub async fn project(&self, tenant: TenantId) -> Result<Pos, EngineError> {
         let (ov, index) = (self.inner.overlays.of(tenant), self.index());
-        let (pos, _) = self
+        let (pos, due) = self
             .write(tenant, move |s| project::project(s, tenant, &ov, index))
             .await?;
+        if !due.is_empty() {
+            self.wake_delivery(tenant);
+        }
         Ok(pos)
     }
 

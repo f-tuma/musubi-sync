@@ -25,13 +25,14 @@ use musubi_model::event::PatchObject;
 use musubi_model::provider::{Clock, Limiter};
 use musubi_model::write::{CodecWrite, KindWrite, Unsupported};
 use musubi_model::{
-    AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, Event, Kind,
-    MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId, TenantStore,
-    TokenVault,
+    AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, EntityKind,
+    Event, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId,
+    TenantStore, TokenVault,
 };
 use tokio::sync::{Notify, Semaphore};
 
 mod accept;
+mod deliver;
 mod ingest;
 mod jobs;
 mod merge;
@@ -42,6 +43,7 @@ mod task_index;
 mod writer;
 
 pub use accept::{Acceptance, Body, Proposal, Submitted};
+pub use deliver::RecordLog;
 pub use overlay::OVERLAY_CAP;
 
 use writer::Writer;
@@ -148,6 +150,18 @@ pub struct Codecs {
     pub task_write: Option<WriteFn>,
     /// Writer of contacts.
     pub contact_write: Option<WriteFn>,
+}
+
+impl Codecs {
+    /// The writer of `kind`.
+    pub(crate) fn writer(&self, kind: EntityKind) -> Option<WriteFn> {
+        match kind {
+            EntityKind::Event => self.event_write,
+            EntityKind::Task => self.task_write,
+            EntityKind::Contact => self.contact_write,
+            _ => None,
+        }
+    }
 }
 
 /// The providers an engine serves, by [`ProviderId`]; an account's provider
@@ -324,6 +338,7 @@ struct Inner<S: Storage> {
     started: Timestamp,
     /// Accepted, unprojected mutations per tenant (plan 4.4).
     overlays: overlay::Overlays,
+    delivery: Arc<deliver::Worker>,
 }
 
 /// In-memory per-account state: request pacing, a rate-limit block and
@@ -416,6 +431,7 @@ impl<S: Storage + 'static> Engine<S> {
                 collections: Default::default(),
                 interest: Default::default(),
                 overlays: Default::default(),
+                delivery: Default::default(),
             }),
         }
     }
@@ -811,10 +827,13 @@ impl<S: Storage + 'static> Engine<S> {
     ) -> Result<R, EngineError> {
         let storage = self.inner.storage.clone();
         let (ov, index) = (self.inner.overlays.of(tenant), self.index());
+        let delivery = self.inner.delivery.clone();
         let open = move || {
             let mut s = storage.open(tenant)?;
             let head = s.head()?;
             project::project(&mut s, tenant, &ov, index)?;
+            // Replayed: deliveries cut short by a restart resume now.
+            delivery.wake(tenant);
             Ok((s, head))
         };
         writer::run(

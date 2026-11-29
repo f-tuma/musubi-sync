@@ -200,6 +200,7 @@ impl H {
             vault,
             Codecs {
                 event: Some(DecodeFn::of::<C>()),
+                event_write: Some(musubi_engine::WriteFn::of::<Event, CanonicalCodec>()),
                 ..Codecs::default()
             },
         )

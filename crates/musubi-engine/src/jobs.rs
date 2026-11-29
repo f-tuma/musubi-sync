@@ -713,6 +713,8 @@ impl<S: Storage + 'static> Engine<S> {
             self.enqueue(sync_job(tenant, account, col.id, Lane::Sync, now))
                 .await?;
         }
+        // A new sign-in or consent revives deliveries failed for its lack.
+        self.wake_delivery(tenant);
         let c = &self.inner.config;
         // A kind skipped this round is asked again soon, not in hours.
         let every = if skipped {
