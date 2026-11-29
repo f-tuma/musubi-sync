@@ -45,7 +45,7 @@ fn main() {
         assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
         println!("<!-- SQLITE_MEMSTATUS={on} -->");
     }
-    for k in ["SQLITE_CKPT", "SQLITE_WAL_HARD_MB"] {
+    for k in ["SQLITE_CKPT", "SQLITE_WAL_HARD_MB", "DIAG_MAIN_CKPT_NOSYNC"] {
         if let Ok(v) = std::env::var(k) {
             println!("<!-- {k}={v} -->");
         }
@@ -345,6 +345,8 @@ fn sqlite_phase(cfg: &Cfg, ph: &str) {
         "coldopen" => sqlite_coldopen(cfg),
         "acceptmix" => sqlite_acceptmix(cfg, &dir),
         "acceptgc" => acceptgc::run(&dir, cfg.events),
+        "filelog-crash" => acceptgc::crash(&dir, cfg.events),
+        "filelog-child" => acceptgc::child(&dir, cfg.events),
         _ => panic!("unknown sqlite phase {ph}"),
     }
 }
@@ -521,6 +523,9 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                 }
             }
             let ck = sqlite::Checkpointer::start(files, 1);
+            // gc modes: concurrent fdatasync probe for the accept rule, and a trace of what slow accepts overlap
+            let probe = gc.map(|_| acceptgc::Probe::start(dir));
+            let tracer = gc.map(|_| acceptgc::trace_start());
             let done = AtomicBool::new(false);
             let (tx, rx) = std::sync::mpsc::channel::<Instant>();
             let (ptx, prx) = std::sync::mpsc::channel::<(i64, i64)>(); // split: accepted (mutation id, entity) to project
@@ -575,6 +580,7 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                         let st = Instant::now();
                         w.apply_page(&unit[0]).unwrap();
                         ilat.push(ms(st));
+                        acceptgc::trace("page", st);
                     }
                     done.store(true, Ordering::Relaxed);
                     (alat, gcnote) = acc.join().unwrap();
@@ -615,8 +621,15 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                 "same" => "same writer as ingest".to_string(),
                 "split" => "separate outbox file and writer, projected by the ingest writer".to_string(),
                 "chunked" => "same writer, ingest page split into 25-item txns".to_string(),
-                _ => format!("like split, through the acceptgc outbox writer with sent + result writes; {gcnote}; load1 at end {}", acceptgc::load1()),
+                _ => format!(
+                    "like split, through the acceptgc outbox writer with sent + result writes; {gcnote}; load1 at end {}; {}",
+                    acceptgc::load1(),
+                    acceptgc::rule(&mut alat, &probe.unwrap().finish())
+                ),
             };
+            if let Some(t) = tracer {
+                println!("<!-- acceptmix[{mode}] {tag}: {} -->", acceptgc::trace_report(t, 20.0));
+            }
             row("sqlite", &format!("acceptmix[{mode}] accept during ingest, {tag}"), &mut alat, &format!("enqueue->commit, synchronous=FULL, {how}; {}", ck.summary()));
             row("sqlite", &format!("acceptmix[{mode}] ingest page=250, {tag}"), &mut ilat, &format!("{:.0} items/s incl. accepts", n as f64 / wall));
         }

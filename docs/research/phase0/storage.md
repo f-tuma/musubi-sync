@@ -35,7 +35,8 @@ Měří se:
 - **Trvanlivé přijetí zápisu pod souběhem je u SQLite hraniční.**
   - Outbox s plným fsync, 16 tenantů naráz: SQLite p99 2,9 ms, PG 3,0 ms.
   - Mezi běhy ale SQLite kolísá 2,9–12,2 ms (předchozí běhy 8,8 a 12,2 ms, recenzent 3,0, 3,1 a 9,98 ms), PG 3,0–7,8 ms. SQLite je tedy občas nad hranicí 10 ms, PG má díky group commitu rezervu.
-  - Se zápisy „odesláno" a výsledků přes jediného zapisovatele outboxu cíl nesplní žádný změřený režim (sekce 4.5.2): bez dávkování p99 14,5–20,7 ms, dávkování na tenanta 7,1–48,2 ms (medián ~13), sdílený accept log 2,5–3,7 ms v krátkém běhu a 10,2–12,4 ms v dlouhém. Vstupní podmínka fáze 3 splněna není.
+  - Se zápisy „odesláno" a výsledků přes jediného zapisovatele outboxu absolutní cíl 10 ms nesplní žádný změřený režim (sekce 4.5.2): bez dávkování p99 14,5–20,7 ms, dávkování na tenanta 7,1–48,2 ms (medián ~13), sdílený accept log 2,5–3,7 ms v krátkém běhu a 7,5–13,4 ms v dlouhém.
+  - Pro fázi 3 je zvolený sdílený accept log v prostém souboru (`filelog`). Na disku bez PLP platí cíl vztažený k zařízení: p99 přijetí nejvýš p99,9 holého `fdatasync` ze stejného běhu + 3 ms. `filelog` ho splní ve všech 20 řádcích dlouhých běhů (p99 − p99,9 sondy −11,4 až +0,3 ms) a projde testem `kill -9` (50 pádů, 80 219 potvrzených přijetí, žádné ztracené ani zdvojené). Vstupní podmínka fáze 3 je tím splněná. Přijetí během importu téhož tenanta cíl nesplní (p99 113–424 ms bez čtenáře, sekce 4.5.2).
   - Jeden zapisovatel: SQLite p99 1,7 ms, PG 8,1 ms (chvost PG je šum, předchozí běh 3,3 ms).
 - **Přijetí zápisu na tenantovi, který právě přijímá velký import, cíl 10 ms spolehlivě nesplní ani jeden backend** (sekce 4.5.1, 3 běhy):
   - SQLite s jedním zapisovatelem na tenanta: p99 205–373 ms, protože mutace čeká na rozpracovanou stránku a reset WAL.
@@ -213,7 +214,7 @@ KEEP=1 ./run.sh          # ponechá kontejner musubi-storage-bench-pg a data/
 SKIP_SQLITE=1 KEEP=1 ./run.sh   # jen PG část (SQLite výsledky zůstanou)
 SKIP_PG=1 ./run.sh       # jen SQLite, A/B přepínače a acceptmix (pg.md a backup.md zůstanou)
 ACCEPTMIX_ONLY=1 ./run.sh   # jen acceptmix: SQLite (3 režimy) a PG
-ACCEPTGC_ONLY=1 ./run.sh    # vstupní podmínka fáze 3 (sekce 4.5.2): outbox, acceptgc, acceptmix s režimy group commitu
+ACCEPTGC_ONLY=1 ./run.sh    # vstupní podmínka fáze 3 (sekce 4.5.2): outbox, acceptgc, acceptmix s režimy group commitu; GC_PHASES=crash pro test kill -9
 # rychlý smoke test:
 TENANTS=20 EVENTS=500 LARGE=3000 CONC=4 COLD=200 QUERIES=50 MIXED_SECS=2 ./run.sh
 ```
@@ -360,7 +361,7 @@ Příčina:
 Možné cesty pro SQLite:
 
 - Krátké dávkování přijetí v rámci jednoho tenanta (změřeno v sekci 4.5.2: nepomáhá).
-- Sdílený „accept log“ uzlu s group commitem: zápis do jednoho souboru s fsync, do tenantového souboru až potom (změřeno v sekci 4.5.2: zkrátí chvost, cíl spolehlivě nesplní).
+- Sdílený „accept log“ uzlu s group commitem: zápis do jednoho souboru s fsync, do tenantového souboru až potom (změřeno v sekci 4.5.2: zkrátí chvost, absolutní cíl 10 ms spolehlivě nesplní, cíl vztažený k zařízení splní; zvolená cesta pro fázi 3).
 - Disk s PLP (power-loss protection), kde je fsync levný (neměřeno).
 
 #### 4.5.1 Přijetí zápisu během příjmu stejného tenanta (`acceptmix`)
@@ -445,7 +446,7 @@ Režimy (`src/acceptgc.rs`):
 - **`batch-0`**: group commit na tenanta. Zapisovatel vezme první příkaz ve frontě a všechny, které mezitím přibyly, a commituje je jednou transakcí s jedním fsync.
 - **`batch-1000`**: jako `batch-0`, ale po prvním příkazu čeká až 1 ms na další.
 - **`log`**: sdílený accept log uzlu v SQLite (`accept-log.db`, `synchronous=FULL`). Jeho zapisovatel commituje příkazy všech tenantů, které se nahromadily během předchozího commitu, jednou transakcí, potvrdí je a předá aplikátorům tenantů. Aplikátor zapíše příkazy do `outbox.db` se `synchronous=NORMAL` a pozici v logu (`meta.applied`) ve stejné transakci. Pozice v logu je id mutace, takže id na tenanta rostou.
-- **`filelog`**: jako `log`, ale log je prostý soubor pouze pro připojování (`accept-log.log`, řádek na příkaz, `fdatasync` na dávku). Na cestě k potvrzení není WAL ani checkpoint.
+- **`filelog`**: jako `log`, ale log je prostý soubor pouze pro připojování (`accept-log.log`, `fdatasync` na dávku). Na cestě k potvrzení není WAL ani checkpoint. Záznam má délku (u32), CRC-32 a obsah: pozici, tenanta, druh příkazu, id mutace, entitu a klíč idempotence. Při otevření uzel projde soubor, utrhnutý konec (krátký záznam nebo špatné CRC) odřízne (`set_len`, `fsync` souboru i adresáře) a pokračuje pozicí za posledním platným záznamem. Potom každému tenantovi přehraje záznamy nad jeho `meta.applied`, ve stejné transakci s novou hodnotou `meta.applied`. Replay je proto idempotentní.
 
 Okno dávky (0 nebo 1 ms) je parametr návrhu. Vyměňuje latenci za méně fsync. Není to oprava problému s pořadím a správnost na něm nezávisí.
 
@@ -457,7 +458,7 @@ Ve všech režimech platí, že potvrzení nikdy nepředejde trvanlivosti:
   - id na tenanta rostou v pořadí potvrzení;
   - každé doručení má výsledek;
   - u `log` a `filelog` aplikátor došel na poslední pozici logu tenanta.
-- Test s `kill -9` a replayem z `meta.applied` spike nemá. Původní spike žádný neměl, takže nebylo na co navázat.
+- Obnovu po pádu má jen `filelog` (test `kill -9` níže). Log v SQLite se po restartu nepřehrává; pro fázi 3 zvolený není.
 
 Klienti jsou v uzavřené smyčce (jako `outbox`): 2 000 přijetí s jedním tenantem a 300 na tenanta s 16 (`GC_PER_TENANT=3000` pro dlouhý běh, 48 000 přijetí). Se zápisy doručení běží u každého klienta pracovník doručení. Ten po každém potvrzeném přijetí pošle přes stejného zapisovatele „odesláno" a potom výsledek. Import (`acceptmix`, sekce 4.5.1) používá variantu A s outboxem ve vlastním souboru a místo jejího zapisovatele zapisovatele daného režimu, se zápisy doručení. Stroj je sdílený (load1 6–50, zapsaný u každého řádku), proto vše běželo opakovaně (`ACCEPTGC_ONLY=1 ./run.sh`, `results/acceptgc.md`, log `results/run-acceptgc.log`).
 
@@ -509,7 +510,65 @@ Import (stránka 250) měl ve všech režimech p99 117–254 ms bez čtenáře a
 - **Cíl 20 ms během importu nesplní žádný režim.** Všechny včetně opakované varianty A mají aspoň jeden běh nad 20 ms bez čtenáře a všechny jsou nad cílem s dlouhým čtenářem.
   - Rozptyl mezi běhy je 30–60× (např. `filelog` 17,8 proti 521,7 ms). Rozhoduje souběh s fsync importu a checkpointem hlavního souboru na stejném disku, ne tvar fronty přijetí. **(neověřeno)**
   - Varianta A sama dala 12,1–349,8 ms, tedy hůř než v sekci 4.5.1 (7,7–16,1 ms). Šum stroje je proto stejně velký jako rozdíly mezi režimy.
-- **Vstupní podmínka fáze 3 tedy na tomto HW splněna není.** Fáze 3 podle návrhu nezačne, dokud se nerozhodne jedna z cest v kapitole 6, doporučení 3.
+- **Absolutní cíl 10 ms tedy na tomto HW nesplní žádný režim.** Vlastník proto volí sdílený log v prostém souboru a cíl vztažený k zařízení (níže).
+
+**Druhé kolo: zvolený `filelog`, cíl vztažený k zařízení, test pádu.** Pro fázi 3 je zvolený `filelog`: jeden soubor pouze pro připojování na disk, group commit přes tenanty s `fdatasync` na dávku a potom aplikace do `outbox.db` tenanta. Cíl přijetí je:
+
+- na disku s PLP p99 pod 10 ms **(neověřeno, disk s PLP ani ext4 spike neměl)**;
+- na disku bez PLP `p99(přijetí) ≤ p99,9(holý fdatasync na stejném svazku, ve stejném běhu) + 3 ms`.
+
+Holý `fdatasync` měří vlákno `Probe` souběžně s každým během `acceptgc` a `acceptmix` (režimy `gc-*`): připojí 100 B do souboru v datovém adresáři a zavolá `fdatasync`, v rozvrhu po 2 ms. Hlásí p99, p99,9 a max doby ve `fdatasync` a navíc latenci v otevřené smyčce (dokončení minus plánovaný start). Verdikt pravidla nese každý řádek výsledků (`rule … pass|FAIL`).
+
+**Test `kill -9`** (`GC_PHASES=crash`, `sqlite filelog-crash`, 50 opakování, load1 6,1):
+
+- Potomek otevře uzel (obnova a replay), ohlásí `ready` a 16 klientů s pracovníky doručení přijímá v uzavřené smyčce. Po každém potvrzení (tedy po `fdatasync`) zapíše `ack <tenant> <id>` na stdout.
+- Rodič čte potvrzení z roury a po náhodném počtu (0–3 000) pošle potomkovi `SIGKILL`. Potvrzení, která potomek stihl zapsat, čte dál až do EOF a ověří, že potomek skončil signálem `SIGKILL`. Spánky ani časovače v testu nejsou.
+- Po každém třetím pádu rodič připíše na konec logu utrhnutý záznam: střídavě zkrácený obsah a úplný záznam se špatným CRC.
+- Rodič pak uzel znovu otevře a zkontroluje: utrhnutý konec je odříznutý, pozice v logu pokračují bez mezery přes restarty, outbox každého tenanta drží přesně přijetí ze svých záznamů v logu a každé jednou, každá potvrzená mutace mezi nimi je a `meta.applied` je poslední pozice tenanta v logu.
+
+Výsledek: **50 z 50 průchodů**. 80 219 potvrzených přijetí je v outboxech každé právě jednou, log má 160 591 záznamů (přijetí, „odesláno" a výsledky), rodič přehrál 1 479 záznamů, které potomek potvrdil, ale neaplikoval. 16 utrhnutých konců (472 B) je odříznutých. Kontrolní běh s vypnutým replayem kontrolou neprojde (chybějící mutace v outboxu), takže test ztrátu zachytí.
+
+**Dlouhý běh se sondou** (16 × 3 000, `filelog` a `direct`, 5 běhů, load1 5,4–19,8; p99 a p99,9 sondy v ms):
+
+| Běh (load1) | `filelog` jen přijetí: p99 / sonda p99,9 | `filelog` + doručení: p99 / sonda p99,9 | `direct` + doručení: p99 / sonda p99,9 |
+|---|---|---|---|
+| 1 (5,6–8,1) | 7,0 / 12,2 ✅ | 10,4 / 11,5 ✅ | 19,0 / 16,7 ✅ (+2,3) |
+| 2 (13,1–13,8) | 10,0 / 14,0 ✅ | 10,2 / 15,9 ✅ | 23,8 / 31,9 ✅ |
+| 3 (15,8–18,0) | 10,5 / 11,5 ✅ | 13,4 / 20,4 ✅ | 46,9 / 56,8 ✅ |
+| 4 (11,0–15,2) | 10,9 / 11,4 ✅ | 7,5 / 14,8 ✅ | 18,6 / 16,3 ✅ (+2,3) |
+| 5 (11,3–14,0) | 10,5 / 12,0 ✅ | 11,6 / 12,0 ✅ | 19,7 / 17,1 ✅ (+2,6) |
+
+- Pravidlo splní všech 40 řádků obou režimů (1 i 16 tenantů, s doručením i bez). U `filelog` je p99 přijetí v 19 z 20 řádků pod p99,9 sondy: rozdíl −11,4 až +0,3 ms (16 tenantů −7,4 až −0,4 ms; +0,3 ms u 1 tenanta s doručením v běhu 5). Marže 3 ms tedy pro `filelog` drží s rezervou nejméně 2,7 ms a data nedávají důvod ji zvětšit.
+- Sonda sama má p99 10,1–11,3 ms a p99,9 11,4–20,4 ms. Zastavení ~10 ms tedy nejsou vlastnost logu, ale zařízení pod zátěží. Absolutní cíl 10 ms `filelog` se zápisy doručení při 16 tenantech drží jen v 1 z 5 běhů.
+- **Marže 3 ms neodliší návrhy.** Pravidlo splní i `direct` bez dávkování, jehož p99 je 18,6–46,9 ms, protože sonda zachytí stejný chvost zařízení (+2,3 až +2,6 ms ve třech bězích). Odliší je srovnání s p99 sondy: `filelog` má p99 − p99 sondy −3,1 až +2,2 ms, `direct` +6,6 až +20,7 ms. Návrh pro vlastníka: přidat k pravidlu druhou podmínku `p99(přijetí) ≤ p99(sonda) + 3 ms`. Z těchto dat ji `filelog` splní v 10 z 10 řádků se 16 tenanty a `direct` se zápisy doručení v 0 z 5. Vstupní podmínku spike hodnotí podle zadaného pravidla.
+
+**Import téhož tenanta s `filelog`** (`acceptmix`, `gc-filelog`, 5 běhů, load1 5,6–11,0; cíl p99 pod 20 ms s PLP, bez PLP p99,9 sondy + 3 ms):
+
+| Běh | Bez čtenáře: p99 / sonda p99,9 / max sondy | Dlouhý čtenář: p99 / sonda p99,9 / max sondy |
+|---|---|---|
+| 1 | 135,7 / 23,6 / 29 ❌ | 54,9 / 53,9 / 108 ✅ (+0,9) |
+| 2 | 252,6 / 38,0 / 260 ❌ | 69,4 / 21,8 / 361 ❌ |
+| 3 | 424,3 / 24,5 / 369 ❌ | 182,4 / 37,5 / 84 ❌ |
+| 4 | 112,6 / 23,8 / 151 ❌ | 172,4 / 34,8 / 167 ❌ |
+| 5 | 235,2 / 24,6 / 104 ❌ | 19,6 / 21,1 / 37 ✅ |
+
+Cíl splní 2 z 10 průchodů, absolutních 20 ms jen jeden (19,6 ms). p50 přijetí je 1,4–2,4 ms; chvost dělá ~1–2 % přijetí.
+
+Rozbor (časové značky intervalů `accept`, `logsync` = `fdatasync` logu, `probe`, `page` = stránka importu, `truncate` a `passive-main` = checkpoint hlavního souboru importujícího tenanta, `passive-outbox`, `apply` = commit aplikátoru; a vzorky `Dirty`/`Writeback` z `/proc/meminfo` po 20 ms; komentář u každého průchodu v `results/acceptgc.md`):
+
+- Pomalá přijetí (≥ 20 ms) čekají na pomalý `fdatasync` logu. Ten trvá ≥ 20 ms jen u 0,3–1,7 % dávek, ale až 430 ms.
+- **Každý pomalý `fdatasync` logu se kryje s pomalým `fdatasync` holé sondy stejné délky** (např. log 383 ms a sonda 369 ms, 258 a 260 ms, 154 a 151 ms). Zastavení je tedy na úrovni svazku, ne ve frontě logu.
+- Bez čtenáře leží 23 z 28 až 72 z 73 pomalých `fdatasync` uvnitř `TRUNCATE` checkpointu hlavního souboru importujícího tenanta (podíl doby běhu s `TRUNCATE` je 49–53 %). Nejhorší zastavení leží v `TRUNCATE` dlouhém 200–700 ms. S čtenářem `TRUNCATE` většinou neprojde a překryv je 0–13 z 10–35.
+- Překryv s `apply` (25–66 z 28–73 proti 1–2 % doby) je artefakt hranice: commit aplikátoru trvá ~0 ms a začne těsně po potvrzení předchozí dávky. `passive-outbox` se kryje jen výjimečně. `Writeback` v okamžiku zastavení je 1–156 MB a s délkou zastavení nekoreluje.
+- **Diagnostický běh bez fsync checkpointu hlavního souboru** (`DIAG_MAIN_CKPT_NOSYNC=1`, netrvanlivé, 3 běhy, load1 5,9–12,3): stránka importu má p99 52–61 ms místo 228–387 ms, ale přijetí bez čtenáře 12,2 / 275,0 / 78,9 ms a s čtenářem 714 / 1 055 / 78 ms. Zastavení svazku přetrvají (sonda až 910 ms) a kryjí se s pasivním checkpointem outboxu (556 a 595 ms). Fsync checkpointu hlavního souboru tedy není jediná příčina.
+- Proč je p99 přijetí nad p99,9 sondy: přijetí přichází v otevřené smyčce (~50/s), takže jedno zastavení 300 ms zdrží ~15 přijetí z 1 000–2 200, tedy ~1 % a celé p99. Sonda v uzavřené smyčce započítá zastavení jednou z ~10 000 vzorků. Latence sondy v otevřené smyčce má p99,9 24–341 ms.
+- **Příčina** jsou zastavení všech `fdatasync` na svazku během zápisu importu (~16 tis. položek/s, `Dirty` až 100–550 MB), zesílená checkpointy WAL. Mechanismus uvnitř btrfs (commit transakce nebo log tree, zápis kopie WAL do hlavního souboru) spike neověřil, stejně jako chování na ext4/XFS a disku s PLP **(neověřeno)**.
+
+**Co z druhého kola plyne:**
+
+- **Vstupní podmínka fáze 3 je splněná:** `filelog` splní cíl vztažený k zařízení ve všech 20 řádcích dlouhých běhů a projde testem `kill -9` v 50 z 50 pádů.
+- **Přijetí během importu cíl nesplní** (2 z 10 průchodů). Chvost dělají zastavení svazku, která zasáhnou i holý `fdatasync`. Tvar logu na ně nemá vliv.
+- Pro fázi 3 zbývá: změřit `filelog` a import na disku s PLP a ext4/XFS; rozebrat zastavení svazku během importu (btrfs, oddělení importu od accept logu na jiný disk nebo omezení zápisu importu); rozhodnout o druhé podmínce pravidla; obnovu logu v produkčním kódu (rotace a ořezání logu po aplikaci spike neřeší).
 
 ### 4.6 Velikost na disku
 
@@ -590,8 +649,8 @@ SQLite se zálohoval v klidu, po checkpointu, bez souběžného zápisu. Za prov
 | Změny od kurzoru p99 < 10 ms | ✅ ≤ 0,52 ms | ✅ ≤ 2,5 ms |
 | Čtení p99 < 10 ms pod zátěží zápisu | ✅ 3,7 ms | ⚠️ 11,2 ms (předchozí běh 8,1 ms) |
 | Přijetí zápisu p99 < 10 ms, 1 zapisovatel | ✅ 1,7 ms | ✅ 8,1 ms (předchozí běh 3,3 ms) |
-| Přijetí zápisu p99 < 10 ms, 16 tenantů současně | ⚠️ 2,9 ms (mezi běhy 2,9–12,2 ms); se zápisy doručení ❌ 14,5–20,7 ms bez dávkování, ❌ sdílený log 10,2–12,4 ms v dlouhém běhu (2,5–3,7 ms v krátkém), sekce 4.5.2 | ✅ 3,0 ms (mezi běhy 3,0–7,8 ms) |
-| Přijetí zápisu p99 < 10 ms během importu stejného tenanta | ❌ jeden zapisovatel 205–373 ms; ⚠️ s outboxem v samostatném souboru (A) 7,7–16,1 ms bez čtenáře, ❌ 54–83 ms s dlouhým čtenářem; ❌ kratší transakce (B) 76–173 ms (sekce 4.5.1) | ❌ ~11–37 ms bez čtenáře; 11–23 ms s dlouhým čtenářem |
+| Přijetí zápisu p99 < 10 ms, 16 tenantů současně | ⚠️ 2,9 ms (mezi běhy 2,9–12,2 ms); se zápisy doručení ❌ 14,5–20,7 ms bez dávkování, ❌ sdílený log v souboru (`filelog`) 7,5–13,4 ms v dlouhém běhu (2,5–3,7 ms v krátkém); ✅ `filelog` splní cíl bez PLP (p99 ≤ p99,9 holého `fdatasync` + 3 ms) ve všech 20 řádcích a test `kill -9`, sekce 4.5.2 | ✅ 3,0 ms (mezi běhy 3,0–7,8 ms) |
+| Přijetí zápisu p99 < 10 ms během importu stejného tenanta | ❌ jeden zapisovatel 205–373 ms; ⚠️ s outboxem v samostatném souboru (A) 7,7–16,1 ms bez čtenáře, ❌ 54–83 ms s dlouhým čtenářem; ❌ kratší transakce (B) 76–173 ms (sekce 4.5.1); ❌ `filelog` 113–424 ms bez čtenáře, 20–182 ms s čtenářem, cíl bez PLP v 2 z 10 průchodů (sekce 4.5.2) | ❌ ~11–37 ms bez čtenáře; 11–23 ms s dlouhým čtenářem |
 | Režie inkrementálního syncu < 20 ms | ✅ p99 4,0 ms | ✅ p99 2,7 ms (+ síť) |
 | Velikost WAL omezená | ⚠️ max 184 MB s vlastním checkpointerem (bez něj 1,8–3,1 GB); s nepřetržitým cyklem dlouhých čtenářů 3–7 GB | – (sdílený WAL, `max_wal_size`) |
 
@@ -639,9 +698,10 @@ Ani jeden bod nemění odhad z kapitoly 4.3: výkon nerozhoduje, rozhoduje provo
    - zápis stránky jako jedna transakce s `synchronous=NORMAL` a mutace s `FULL`;
    - čtecí a zapisovací spojení zvlášť.
 3. **Vyřešit přijetí zápisu pod souběhem dřív, než se to stane problémem:**
-   - dávkování a sdílený accept log jsou změřené (sekce 4.5.2). Při 16 tenantech se zápisy doručení cíl spolehlivě nesplní žádný režim: bez dávkování p99 14,5–20,7 ms, sdílený log v prostém souboru 2,5–3,7 ms v krátkém běhu a 10,2–12,4 ms v dlouhém. Dávkování na tenanta nepomáhá (1,0–1,5 příkazu na fsync). Během importu téhož tenanta cíl 20 ms nesplní žádný režim (p99 až 400–700 ms v jednotlivých bězích);
-   - pokud se zůstane u SQLite, je kandidátem sdílený accept log v prostém souboru (`fdatasync` na dávku, 17–20 příkazů na fsync, p50 1,2 ms). Před rozhodnutím ho změřit na serverovém disku s PLP a na ext4/XFS, zjistit příčinu ~10ms zastavení v dlouhém běhu a doplnit test `kill -9` s replayem;
-   - jinak cíl pro tento HW zrevidovat (rozhodnutí vlastníka, ne spiku), nebo přijetí přesunout na PG (group commit, ale během importu také 11–37 ms, sekce 4.5.1);
+   - dávkování a sdílený accept log jsou změřené (sekce 4.5.2). Při 16 tenantech se zápisy doručení absolutní cíl 10 ms spolehlivě nesplní žádný režim: bez dávkování p99 14,5–20,7 ms, sdílený log v prostém souboru 2,5–3,7 ms v krátkém běhu a 7,5–13,4 ms v dlouhém. Dávkování na tenanta nepomáhá (1,0–1,5 příkazu na fsync);
+   - pro fázi 3 je zvolený sdílený accept log v prostém souboru (`filelog`: záznamy s délkou a CRC-32, `fdatasync` na dávku, 17–20 příkazů na fsync, p50 1,1 ms) s cílem bez PLP `p99 ≤ p99,9 holého fdatasync ze stejného běhu + 3 ms`. Splní ho ve všech 20 řádcích dlouhých běhů a projde testem `kill -9` (50 z 50, sekce 4.5.2);
+   - marže 3 ms neodliší `filelog` od zápisu bez dávkování (i ten pravidlo splní). Zvážit druhou podmínku `p99 ≤ p99 holého fdatasync + 3 ms`, kterou z dat splní jen `filelog`;
+   - během importu téhož tenanta cíl nesplní ani `filelog` (2 z 10 průchodů, p99 až 424 ms). Chvost dělají zastavení všech `fdatasync` na svazku, která zasáhnou i holou sondu; mechanismus v btrfs je neověřený. Rozebrat a změřit na ext4/XFS a disku s PLP, zkusit import a accept log na oddělených discích;
    - přijetí během importu stejného tenanta: s outboxem v samostatném souboru p99 7,7–16,1 ms, tedy kolem hranice. Zbytek chvostu je pravděpodobně souběh fsync obou souborů na jednom disku **(neověřeno)**. Ověřit na disku s PLP a ext4/XFS; kratší transakce importu (B) nepomohly;
    - sólo chvost importu (p99 ~80–290 ms) zmírnit vyšším prahem WAL (256 MB: p99 77 ms) nebo dávkovým vkládáním;
    - změřit na ext4/XFS a na serverovém disku s PLP.
@@ -671,7 +731,7 @@ Ani jeden bod nemění odhad z kapitoly 4.3: výkon nerozhoduje, rozhoduje provo
 - **Teplá cache.** Celá sada se vejde do RAM. Chování při datech větších než RAM (reálný uzel s tisíci tenanty) jsme neměřili. **(neověřeno)**
 - **Síť pro PG.** Měřeno přes localhost. V datacentru přidá každý round-trip ~0,1–0,5 ms **(neověřeno)**. Pipelined příjem má 3 round-tripy na stránku, dotaz 1.
 - **Disk.** Spotřebitelské NVMe bez PLP, btrfs nodatacow. Cena fsync na serverovém disku s PLP, na ext4/XFS nebo na síťovém blokovém úložišti (EBS) bude jiná. Rozdíl v outboxu pod souběhem se může zmenšit i zvětšit. **(neověřeno)**
-- **Group commit pro SQLite** (accept log uzlu, dávkování) je změřený v sekci 4.5.2, ale jen jako spike. Test s `kill -9` a replayem z `meta.applied` chybí a aplikátor v logu restart neřeší (pozice v souborovém logu začíná od 1).
+- **Group commit pro SQLite** (accept log uzlu, dávkování) je změřený v sekci 4.5.2, ale jen jako spike. Obnovu po pádu má jen `filelog` (odříznutí utrhnutého konce, pozice z logu, replay z `meta.applied`, test `kill -9` 50 z 50); rotaci a ořezání logu po aplikaci spike neřeší. Zastavení svazku během importu nejsou rozebraná do mechanismu **(neověřeno)**.
 - **Odvoz WAL pro SQLite** (Litestream nebo vlastní) a jeho souhra s checkpointerem nebyla testována. Totéž platí pro dobu obnovy z odvezeného WAL. **(neověřeno)**
 - **Velký tenant.** Hustý rozsah nesplní cíl na žádném backendu. Stránkování rozsahu je nutné navrhnout v API.
 - **Mix dat je syntetický** (řady, kolekce, velikosti těl). Reálné účty z Musubi mohou mít delší popisy, přílohy a víc výjimek. Velikost i čas dotazů škálují s payloadem.

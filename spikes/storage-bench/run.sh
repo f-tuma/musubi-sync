@@ -62,13 +62,14 @@ B=./target/release/storage-bench
 } | tee "results/env$([ "$GC" = 1 ] && echo -acceptgc).md"
 
 # Baseline (outbox on 16 small tenants), then acceptgc and acceptmix with the group commit modes.
-# GC_PHASES selects a subset (rerun of a noisy part); each part starts from an empty data dir.
+# GC_PHASES selects a subset (rerun of a noisy part), "crash" adds the filelog kill -9 test; each part starts from an empty data dir.
 if [ "$GC" = 1 ]; then
   for ph in ${GC_PHASES:-baseline acceptgc acceptmix}; do
     echo "<!-- $ph, uptime: $(uptime) -->"
     case $ph in
       baseline) TENANTS=16 $B sqlite load outbox ;;
       acceptgc) $B sqlite acceptgc ;;
+      crash) $B sqlite filelog-crash ;;
       acceptmix) ACCEPTMIX_MODES=${ACCEPTMIX_MODES:-split,gc-direct,gc-batch,gc-batch-1000,gc-log,gc-filelog} $B sqlite acceptmix ;;
       *) echo "GC_PHASES: unknown part $ph" >&2; exit 1 ;;
     esac

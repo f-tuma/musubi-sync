@@ -19,6 +19,8 @@ SKIP_PG=1 ./run.sh  # SQLite phases, A/B switches and acceptmix only; pg.md and 
 ACCEPTMIX_ONLY=1 ./run.sh  # only acceptmix, SQLite (3 modes) and PG; log in results/run-acceptmix.log by convention
 ACCEPTGC_ONLY=1 ./run.sh   # phase 3 gate: outbox baseline, acceptgc, acceptmix with group commit modes (results/acceptgc.md); GC_PHASES="acceptgc" for one part;
                            # GC_MODES (direct,batch,batch-<us>,log,filelog), GC_PER_TENANT (300), ACCEPTMIX_MODES (split,gc-<mode>,...)
+                           # GC_PHASES="crash": filelog kill -9 + restart test, GC_CRASH_ITERS (50); every acceptgc/gc-* row carries a concurrent
+                           # fdatasync probe and the rule p99 <= probe p99.9 + 3 ms; DIAG_MAIN_CKPT_NOSYNC=1 is a non-durable diagnostic
 ```
 
 Single phases (the PG container must be running; see `run.sh`):

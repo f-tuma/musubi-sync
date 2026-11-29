@@ -970,3 +970,449 @@ other running containers: 14
 | sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 48000 | 1.131 | 11.037 | 26.089 | enqueue->ack, closed loop; 9039 accepts/s; 48000 commands in 3618 fsync'd commits (13.27/commit, max 16), applied into outbox files in 47981 synchronous=NORMAL txns; load1 9.72; ckpt=bg: max WAL 68.4 MB, 928 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
 | sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 48000 | 1.390 | 10.222 | 44.870 | enqueue->ack, closed loop; 5017 accepts/s; 144000 commands in 7094 fsync'd commits (20.30/commit, max 32), applied into outbox files in 135150 synchronous=NORMAL txns; load1 9.59; ckpt=bg: max WAL 116.0 MB, 1072 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
 <!-- acceptgc done, uptime:  11:13:39 up  2:33,  1 user,  load average: 9,52, 9,94, 10,54 -->
+   Compiling storage-bench v0.0.0 (/home/flamendrin/workspace/musubi-sync-p3gate/spikes/storage-bench)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.99s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:32:48 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      79%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           8           0          12          19
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- crash, uptime:  11:32:48 up  2:52,  1 user,  load average: 5,17, 9,87, 10,87 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[filelog] kill -9 + restart, 16 tenants with deliveries | 50 | - | - | - | 80219 acked accepts all present exactly once; 160591 log records; replayed by the parent 1479, by the next child 0; torn tails injected 16, cut 16 (472 B); load1 6.10 |
+<!-- crash done, uptime:  11:33:02 up  2:52,  1 user,  load average: 6,10, 9,86, 10,85 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:33:02 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      81%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           7           0          12          19
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptgc, uptime:  11:33:03 up  2:52,  1 user,  load average: 6,10, 9,86, 10,85 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 1.074 | 10.186 | 33.449 | enqueue->ack, closed loop; 730 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1998 synchronous=NORMAL txns; load1 6.10; probe n 683 p99 10.93 p99.9 11.87; rule p99 10.19 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -1.68); ckpt=bg: max WAL 44.7 MB, 41 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 2.055 | 3.575 | 13.316 | enqueue->ack, closed loop; 298 accepts/s; 6000 commands in 5373 fsync'd commits (1.12/commit, max 2), applied into outbox files in 5657 synchronous=NORMAL txns; load1 5.77; probe n 1827 p99 3.64 p99.9 11.15; rule p99 3.57 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -7.57); ckpt=bg: max WAL 76.5 MB, 90 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 48000 | 1.743 | 7.016 | 30.884 | enqueue->ack, closed loop; 8646 accepts/s; 48000 commands in 3661 fsync'd commits (13.11/commit, max 16), applied into outbox files in 47992 synchronous=NORMAL txns; load1 5.63; probe n 1401 p99 10.10 p99.9 12.20; rule p99 7.02 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -5.18); ckpt=bg: max WAL 68.4 MB, 1034 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 48000 | 1.814 | 10.378 | 13.989 | enqueue->ack, closed loop; 4487 accepts/s; 144000 commands in 7185 fsync'd commits (20.04/commit, max 32), applied into outbox files in 135679 synchronous=NORMAL txns; load1 5.74; probe n 2756 p99 10.24 p99.9 11.49; rule p99 10.38 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -1.12); ckpt=bg: max WAL 116.1 MB, 967 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.166 | 3.507 | 11.707 | enqueue->ack, closed loop; 714 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 5.44; probe n 770 p99 9.29 p99.9 10.82; rule p99 3.51 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -7.31); ckpt=bg: max WAL 36.6 MB, 41 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.595 | 11.729 | 12.968 | enqueue->ack, closed loop; 243 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 5.44; probe n 2068 p99 10.86 p99.9 11.32; rule p99 11.73 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = +0.41); ckpt=bg: max WAL 53.2 MB, 139 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 48000 | 2.972 | 11.864 | 119.232 | enqueue->ack, closed loop; 4354 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 5.53; probe n 1963 p99 11.75 p99.9 16.61; rule p99 11.86 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -4.74); ckpt=bg: max WAL 56.1 MB, 1897 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 48000 | 6.006 | 18.996 | 118.089 | enqueue->ack, closed loop; 1475 accepts/s; 144000 commands in 144000 fsync'd commits (1.00/commit, max 1); load1 8.13; probe n 5945 p99 11.99 p99.9 16.73; rule p99 19.00 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = +2.26); ckpt=bg: max WAL 80.9 MB, 3967 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  11:34:26 up  2:54,  1 user,  load average: 14,99, 11,20, 11,20 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:34:27 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      81%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          43           2           0          16          18
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptgc, uptime:  11:34:27 up  2:54,  1 user,  load average: 14,99, 11,20, 11,20 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 1.030 | 2.472 | 11.355 | enqueue->ack, closed loop; 793 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 14.99; probe n 667 p99 6.10 p99.9 10.83; rule p99 2.47 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -8.36); ckpt=bg: max WAL 45.0 MB, 39 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 1.941 | 7.467 | 31.372 | enqueue->ack, closed loop; 295 accepts/s; 6000 commands in 5336 fsync'd commits (1.12/commit, max 2), applied into outbox files in 5492 synchronous=NORMAL txns; load1 14.51; probe n 1807 p99 8.46 p99.9 14.58; rule p99 7.47 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -7.11); ckpt=bg: max WAL 75.6 MB, 93 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 48000 | 1.785 | 9.984 | 24.716 | enqueue->ack, closed loop; 8218 accepts/s; 48000 commands in 3735 fsync'd commits (12.85/commit, max 16), applied into outbox files in 47974 synchronous=NORMAL txns; load1 13.75; probe n 1437 p99 11.16 p99.9 14.03; rule p99 9.98 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -4.04); ckpt=bg: max WAL 68.4 MB, 1060 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 48000 | 1.873 | 10.171 | 31.200 | enqueue->ack, closed loop; 4364 accepts/s; 144000 commands in 7484 fsync'd commits (19.24/commit, max 32), applied into outbox files in 134139 synchronous=NORMAL txns; load1 13.21; probe n 2753 p99 10.82 p99.9 15.94; rule p99 10.17 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -5.77); ckpt=bg: max WAL 115.6 MB, 1015 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.411 | 6.822 | 11.285 | enqueue->ack, closed loop; 630 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.73; probe n 906 p99 10.05 p99.9 10.83; rule p99 6.82 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -4.01); ckpt=bg: max WAL 36.3 MB, 47 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.649 | 11.964 | 118.492 | enqueue->ack, closed loop; 223 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 11.73; probe n 2259 p99 11.00 p99.9 20.72; rule p99 11.96 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -8.76); ckpt=bg: max WAL 53.2 MB, 148 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 48000 | 2.963 | 12.264 | 30.903 | enqueue->ack, closed loop; 4358 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 11.11; probe n 1987 p99 12.23 p99.9 18.95; rule p99 12.26 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -6.69); ckpt=bg: max WAL 56.1 MB, 1887 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 48000 | 5.935 | 23.790 | 124.683 | enqueue->ack, closed loop; 1503 accepts/s; 144000 commands in 144000 fsync'd commits (1.00/commit, max 1); load1 13.13; probe n 5623 p99 13.44 p99.9 31.92; rule p99 23.79 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -8.13); ckpt=bg: max WAL 80.9 MB, 3988 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  11:35:51 up  2:55,  1 user,  load average: 19,78, 13,02, 11,80 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.19s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:35:52 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      72%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          43           4           0          14          18
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptgc, uptime:  11:35:52 up  2:55,  1 user,  load average: 19,78, 13,02, 11,80 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 1.001 | 5.431 | 11.194 | enqueue->ack, closed loop; 761 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1996 synchronous=NORMAL txns; load1 19.78; probe n 699 p99 5.36 p99.9 10.69; rule p99 5.43 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -5.26); ckpt=bg: max WAL 44.8 MB, 39 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 2.047 | 4.014 | 28.273 | enqueue->ack, closed loop; 294 accepts/s; 6000 commands in 5516 fsync'd commits (1.09/commit, max 2), applied into outbox files in 5656 synchronous=NORMAL txns; load1 18.76; probe n 1768 p99 10.10 p99.9 13.49; rule p99 4.01 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -9.47); ckpt=bg: max WAL 76.4 MB, 90 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 48000 | 1.768 | 10.450 | 16.211 | enqueue->ack, closed loop; 8304 accepts/s; 48000 commands in 3728 fsync'd commits (12.88/commit, max 16), applied into outbox files in 48000 synchronous=NORMAL txns; load1 17.97; probe n 1420 p99 10.89 p99.9 11.47; rule p99 10.45 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -1.02); ckpt=bg: max WAL 68.4 MB, 1082 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 48000 | 1.938 | 13.439 | 35.969 | enqueue->ack, closed loop; 3868 accepts/s; 144000 commands in 7347 fsync'd commits (19.60/commit, max 32), applied into outbox files in 134524 synchronous=NORMAL txns; load1 17.58; probe n 2897 p99 11.26 p99.9 20.35; rule p99 13.44 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -6.91); ckpt=bg: max WAL 115.8 MB, 1265 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.268 | 2.480 | 11.253 | enqueue->ack, closed loop; 689 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 16.32; probe n 816 p99 9.11 p99.9 10.87; rule p99 2.48 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -8.39); ckpt=bg: max WAL 36.6 MB, 43 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.946 | 12.843 | 38.385 | enqueue->ack, closed loop; 212 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 16.32; probe n 2330 p99 11.13 p99.9 23.15; rule p99 12.84 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -10.31); ckpt=bg: max WAL 53.3 MB, 158 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 48000 | 2.941 | 11.436 | 23.613 | enqueue->ack, closed loop; 4354 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 15.32; probe n 1966 p99 11.61 p99.9 20.91; rule p99 11.44 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -9.47); ckpt=bg: max WAL 56.0 MB, 1818 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 48000 | 5.867 | 46.852 | 195.712 | enqueue->ack, closed loop; 1538 accepts/s; 144000 commands in 144000 fsync'd commits (1.00/commit, max 1); load1 15.77; probe n 5354 p99 26.19 p99.9 56.82; rule p99 46.85 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -9.97); ckpt=bg: max WAL 80.9 MB, 3946 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  11:37:18 up  2:56,  1 user,  load average: 17,44, 13,62, 12,10 -->
+   Compiling storage-bench v0.0.0 (/home/flamendrin/workspace/musubi-sync-p3gate/spikes/storage-bench)
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.85s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+   Compiling storage-bench v0.0.0 (/home/flamendrin/workspace/musubi-sync-p3gate/spikes/storage-bench)
+    Finished `release` profile [optimized + debuginfo] target(s) in 2.88s
+# Environment
+ne 29. listopadu 2026, 10:37:21 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      93%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           5           0          15          20
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptgc, uptime:  11:37:22 up  2:56,  1 user,  load average: 17,01, 13,60, 12,10 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 1.144 | 2.462 | 18.588 | enqueue->ack, closed loop; 710 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1998 synchronous=NORMAL txns; load1 17.01; probe n 1212 p99 7.37 p99.9 13.90 max 17.90 (open loop p99 9.96 p99.9 15.96); rule p99 2.46 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -11.44); ckpt=bg: max WAL 44.6 MB, 42 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 2.074 | 11.063 | 36.301 | enqueue->ack, closed loop; 256 accepts/s; 6000 commands in 5106 fsync'd commits (1.18/commit, max 2), applied into outbox files in 5484 synchronous=NORMAL txns; load1 16.21; probe n 3369 p99 10.24 p99.9 11.33 max 33.18 (open loop p99 10.89 p99.9 27.33); rule p99 11.06 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -0.27); ckpt=bg: max WAL 75.6 MB, 105 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 48000 | 1.879 | 10.874 | 13.756 | enqueue->ack, closed loop; 7518 accepts/s; 48000 commands in 3707 fsync'd commits (12.95/commit, max 16), applied into outbox files in 48000 synchronous=NORMAL txns; load1 15.15; probe n 2414 p99 10.51 p99.9 11.42 max 12.36 (open loop p99 10.16 p99.9 11.44); rule p99 10.87 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -0.54); ckpt=bg: max WAL 68.4 MB, 1192 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 48000 | 1.970 | 7.463 | 18.896 | enqueue->ack, closed loop; 3644 accepts/s; 144000 commands in 7197 fsync'd commits (20.01/commit, max 32), applied into outbox files in 135572 synchronous=NORMAL txns; load1 13.27; probe n 4862 p99 10.35 p99.9 14.83 max 205.58 (open loop p99 73.64 p99.9 191.64); rule p99 7.46 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -7.37); ckpt=bg: max WAL 116.1 MB, 1123 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.620 | 10.258 | 11.142 | enqueue->ack, closed loop; 605 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.98; probe n 1434 p99 10.32 p99.9 11.28 max 11.40 (open loop p99 10.24 p99.9 11.01); rule p99 10.26 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -1.03); ckpt=bg: max WAL 36.5 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.910 | 12.110 | 13.842 | enqueue->ack, closed loop; 211 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 11.42; probe n 4051 p99 10.62 p99.9 11.41 max 11.88 (open loop p99 10.40 p99.9 11.45); rule p99 12.11 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = +0.70); ckpt=bg: max WAL 53.2 MB, 161 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 48000 | 3.038 | 11.148 | 20.394 | enqueue->ack, closed loop; 4135 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 9.96; probe n 2398 p99 11.69 p99.9 14.60 max 15.29 (open loop p99 10.27 p99.9 13.35); rule p99 11.15 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -3.45); ckpt=bg: max WAL 56.0 MB, 1948 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 48000 | 5.840 | 18.564 | 73.889 | enqueue->ack, closed loop; 1479 accepts/s; 144000 commands in 144000 fsync'd commits (1.00/commit, max 1); load1 11.04; probe n 6814 p99 12.01 p99.9 16.27 max 66.67 (open loop p99 11.73 p99.9 34.73); rule p99 18.56 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = +2.29); ckpt=bg: max WAL 80.9 MB, 3946 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  11:38:52 up  2:58,  1 user,  load average: 15,25, 13,27, 12,08 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:38:52 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      75%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          41           5           0          16          20
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptgc, uptime:  11:38:52 up  2:58,  1 user,  load average: 15,25, 13,27, 12,08 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 1.205 | 2.452 | 10.960 | enqueue->ack, closed loop; 707 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 15.25; probe n 1213 p99 3.39 p99.9 10.54 max 11.53 (open loop p99 6.46 p99.9 10.60); rule p99 2.45 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -8.09); ckpt=bg: max WAL 44.9 MB, 44 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 2.072 | 11.893 | 35.537 | enqueue->ack, closed loop; 248 accepts/s; 6000 commands in 5071 fsync'd commits (1.18/commit, max 2), applied into outbox files in 5534 synchronous=NORMAL txns; load1 14.83; probe n 3111 p99 9.94 p99.9 11.55 max 19.62 (open loop p99 9.68 p99.9 13.68); rule p99 11.89 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = +0.34); ckpt=bg: max WAL 75.8 MB, 99 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 48000 | 1.912 | 10.462 | 14.768 | enqueue->ack, closed loop; 7286 accepts/s; 48000 commands in 3740 fsync'd commits (12.83/commit, max 16), applied into outbox files in 48000 synchronous=NORMAL txns; load1 14.04; probe n 2474 p99 10.49 p99.9 12.02 max 12.40 (open loop p99 10.23 p99.9 11.87); rule p99 10.46 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -1.56); ckpt=bg: max WAL 68.4 MB, 1239 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 48000 | 1.950 | 11.560 | 26.638 | enqueue->ack, closed loop; 3667 accepts/s; 144000 commands in 7199 fsync'd commits (20.00/commit, max 32), applied into outbox files in 135624 synchronous=NORMAL txns; load1 12.80; probe n 5120 p99 10.29 p99.9 11.95 max 65.75 (open loop p99 10.86 p99.9 51.81); rule p99 11.56 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -0.40); ckpt=bg: max WAL 116.2 MB, 1217 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.631 | 2.676 | 11.513 | enqueue->ack, closed loop; 618 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.12; probe n 1455 p99 2.63 p99.9 11.02 max 11.14 (open loop p99 8.36 p99.9 10.81); rule p99 2.68 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -8.34); ckpt=bg: max WAL 36.4 MB, 47 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.872 | 11.992 | 13.245 | enqueue->ack, closed loop; 214 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 11.12; probe n 3872 p99 10.39 p99.9 11.52 max 12.09 (open loop p99 10.16 p99.9 11.54); rule p99 11.99 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = +0.48); ckpt=bg: max WAL 53.3 MB, 159 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 48000 | 2.955 | 10.314 | 42.245 | enqueue->ack, closed loop; 4381 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 9.95; probe n 2303 p99 11.68 p99.9 16.97 max 41.37 (open loop p99 11.30 p99.9 31.43); rule p99 10.31 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -6.66); ckpt=bg: max WAL 56.1 MB, 1840 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 48000 | 5.861 | 19.681 | 66.401 | enqueue->ack, closed loop; 1505 accepts/s; 144000 commands in 144000 fsync'd commits (1.00/commit, max 1); load1 11.28; probe n 6746 p99 12.00 p99.9 17.12 max 62.34 (open loop p99 11.84 p99.9 31.04); rule p99 19.68 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = +2.56); ckpt=bg: max WAL 80.9 MB, 3866 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  11:40:22 up  2:59,  1 user,  load average: 15,62, 13,33, 12,18 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:40:22 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      92%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          41           5           0          16          20
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptmix, uptime:  11:40:22 up  2:59,  1 user,  load average: 15,62, 13,33, 12,18 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+<!-- acceptmix[gc-filelog] no reader: trace: 220 accepts >= 20 ms, 90 of them overlap a log fdatasync >= 20 ms; 31 of 4051 log fdatasyncs >= 20 ms (max 31 ms); overlap of those / duty cycle: page 31/31 vs 99%; truncate 30/31 vs 52%; passive-main 1/31 vs 12%; passive-outbox 3/31 vs 1%; apply 29/31 vs 1%; probe 31/31 vs 70%; Writeback median 1 MB over the run, 1 MB (max during) at slow fdatasyncs; Dirty max 102 MB. [31 ms at +8.3 s: page 1x max 400, truncate 1x max 389, passive-outbox 1x max 36, apply 1x max 12, probe 2x max 25] [31 ms at +13.5 s: page 1x max 257, truncate 1x max 246, apply 1x max 0, probe 2x max 27] [29 ms at +7.0 s: page 1x max 443, truncate 1x max 431, apply 1x max 0, probe 2x max 23] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 1379 | 2.162 | 135.687 | 168.677 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 4137 commands in 4051 fsync'd commits (1.02/commit, max 2), applied into outbox files in 4087 synchronous=NORMAL txns; load1 at end 11.01; probe n 8685 p99 17.37 p99.9 23.63 max 29.09 (open loop p99 17.83 p99.9 23.64); rule p99 135.69 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +112.06); ckpt=bg: max WAL 112.5 MB, 157 passive, 80 truncate (max 524 ms; 15 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 10.614 | 302.699 | 532.741 | 10473 items/s incl. accepts |
+<!-- acceptmix[gc-filelog] long reader (1.5 s snapshot): trace: 64 accepts >= 20 ms, 42 of them overlap a log fdatasync >= 20 ms; 19 of 3118 log fdatasyncs >= 20 ms (max 100 ms); overlap of those / duty cycle: page 19/19 vs 95%; truncate 3/19 vs 10%; passive-main 1/19 vs 0%; passive-outbox 0/19 vs 1%; apply 9/19 vs 1%; probe 19/19 vs 64%; Writeback median 0 MB over the run, 156 MB (max during) at slow fdatasyncs; Dirty max 556 MB. [100 ms at +19.2 s: page 10x max 21, truncate 1x max 10, passive-main 1x max 0, probe 1x max 108] [65 ms at +6.6 s: page 1x max 457, truncate 1x max 445, probe 2x max 63] [65 ms at +1.5 s: page 1x max 281, probe 2x max 65] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 1050 | 1.439 | 54.860 | 99.660 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3150 commands in 3118 fsync'd commits (1.01/commit, max 2), applied into outbox files in 3127 synchronous=NORMAL txns; load1 at end 8.94; probe n 8525 p99 10.47 p99.9 53.93 max 108.05 (open loop p99 45.17 p99.9 86.11); rule p99 54.86 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = +0.93); ckpt=bg: max WAL 6004.7 MB, 47 passive, 164 truncate (max 445 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.156 | 37.688 | 881.832 | 13104 items/s incl. accepts |
+<!-- acceptmix done, uptime:  11:41:15 up  3:00,  1 user,  load average: 8,38, 11,71, 11,69 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:41:15 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      77%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          41           8           0          13          20
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptmix, uptime:  11:41:15 up  3:00,  1 user,  load average: 8,38, 11,71, 11,69 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+<!-- acceptmix[gc-filelog] no reader: trace: 320 accepts >= 20 ms, 202 of them overlap a log fdatasync >= 20 ms; 73 of 4373 log fdatasyncs >= 20 ms (max 258 ms); overlap of those / duty cycle: page 73/73 vs 99%; truncate 72/73 vs 53%; passive-main 2/73 vs 12%; passive-outbox 7/73 vs 2%; apply 66/73 vs 2%; probe 73/73 vs 72%; Writeback median 0 MB over the run, 1 MB (max during) at slow fdatasyncs; Dirty max 159 MB. [258 ms at +25.0 s: page 1x max 452, truncate 1x max 441, apply 1x max 0, probe 1x max 260] [170 ms at +2.0 s: page 1x max 388, truncate 1x max 380, passive-outbox 1x max 112, apply 1x max 0, probe 2x max 113] [68 ms at +26.1 s: page 1x max 713, truncate 1x max 703, apply 1x max 0, probe 2x max 52] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 1512 | 2.358 | 252.645 | 303.465 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 4536 commands in 4373 fsync'd commits (1.04/commit, max 2), applied into outbox files in 4383 synchronous=NORMAL txns; load1 at end 8.29; probe n 8967 p99 18.72 p99.9 37.99 max 259.59 (open loop p99 53.14 p99.9 229.64); rule p99 252.64 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +214.65); ckpt=bg: max WAL 109.1 MB, 171 passive, 82 truncate (max 703 ms; 14 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 11.473 | 387.154 | 713.192 | 9542 items/s incl. accepts |
+<!-- acceptmix[gc-filelog] long reader (1.5 s snapshot): trace: 73 accepts >= 20 ms, 49 of them overlap a log fdatasync >= 20 ms; 18 of 6464 log fdatasyncs >= 20 ms (max 430 ms); overlap of those / duty cycle: page 18/18 vs 98%; truncate 9/18 vs 7%; passive-main 0/18 vs 0%; passive-outbox 1/18 vs 1%; apply 16/18 vs 4%; probe 18/18 vs 62%; Writeback median 0 MB over the run, 38 MB (max during) at slow fdatasyncs; Dirty max 379 MB. [430 ms at +23.8 s: page 5x max 471, truncate 1x max 10, passive-outbox 1x max 2, apply 1x max 0, probe 2x max 361] [56 ms at +1.5 s: page 1x max 269, truncate 1x max 259, apply 1x max 0, probe 2x max 50] [54 ms at +5.2 s: page 1x max 566, truncate 1x max 552, apply 1x max 0, probe 2x max 49] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 2172 | 1.477 | 69.405 | 413.036 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 6516 commands in 6464 fsync'd commits (1.01/commit, max 2), applied into outbox files in 6440 synchronous=NORMAL txns; load1 at end 6.86; probe n 17858 p99 10.13 p99.9 21.83 max 360.51 (open loop p99 36.66 p99.9 384.96); rule p99 69.40 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +47.57); ckpt=bg: max WAL 5462.4 MB, 104 passive, 163 truncate (max 552 ms; 163 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 24.592 | 393.413 | 580.022 | 6543 items/s incl. accepts |
+<!-- acceptmix done, uptime:  11:42:33 up  3:02,  1 user,  load average: 6,86, 10,63, 11,32 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.07s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:42:33 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      67%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          47           4           0          11          15
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptmix, uptime:  11:42:34 up  3:02,  1 user,  load average: 6,86, 10,63, 11,32 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+<!-- acceptmix[gc-filelog] no reader: trace: 260 accepts >= 20 ms, 102 of them overlap a log fdatasync >= 20 ms; 30 of 4023 log fdatasyncs >= 20 ms (max 383 ms); overlap of those / duty cycle: page 30/30 vs 99%; truncate 29/30 vs 51%; passive-main 1/30 vs 13%; passive-outbox 2/30 vs 1%; apply 28/30 vs 1%; probe 30/30 vs 70%; Writeback median 1 MB over the run, 1 MB (max during) at slow fdatasyncs; Dirty max 125 MB. [383 ms at +7.9 s: page 1x max 638, truncate 1x max 626, passive-outbox 1x max 59, apply 1x max 0, probe 2x max 369] [33 ms at +7.8 s: page 1x max 638, truncate 1x max 626, apply 1x max 0, probe 2x max 33] [32 ms at +7.8 s: page 1x max 638, truncate 1x max 626, probe 2x max 33] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 1373 | 2.021 | 424.255 | 480.947 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 4119 commands in 4023 fsync'd commits (1.02/commit, max 2), applied into outbox files in 4043 synchronous=NORMAL txns; load1 at end 5.84; probe n 8605 p99 17.36 p99.9 24.50 max 368.87 (open loop p99 92.95 p99.9 340.93); rule p99 424.25 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +399.75); ckpt=bg: max WAL 109.1 MB, 161 passive, 81 truncate (max 626 ms; 14 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 10.618 | 271.875 | 637.925 | 10518 items/s incl. accepts |
+<!-- acceptmix[gc-filelog] long reader (1.5 s snapshot): trace: 142 accepts >= 20 ms, 91 of them overlap a log fdatasync >= 20 ms; 35 of 3383 log fdatasyncs >= 20 ms (max 84 ms); overlap of those / duty cycle: page 35/35 vs 96%; truncate 13/35 vs 16%; passive-main 1/35 vs 0%; passive-outbox 3/35 vs 1%; apply 27/35 vs 1%; probe 35/35 vs 65%; Writeback median 0 MB over the run, 9 MB (max during) at slow fdatasyncs; Dirty max 498 MB. [84 ms at +10.5 s: page 1x max 812, probe 2x max 83] [66 ms at +20.3 s: page 1x max 1463, truncate 1x max 1450, passive-main 1x max 0, apply 1x max 0, probe 1x max 84] [55 ms at +3.2 s: page 1x max 332, probe 2x max 49] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 1143 | 1.614 | 182.434 | 239.667 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3429 commands in 3383 fsync'd commits (1.01/commit, max 2), applied into outbox files in 3388 synchronous=NORMAL txns; load1 at end 6.58; probe n 8580 p99 14.41 p99.9 37.51 max 84.29 (open loop p99 32.35 p99.9 72.36); rule p99 182.43 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +144.93); ckpt=bg: max WAL 6005.1 MB, 67 passive, 164 truncate (max 1450 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.251 | 316.221 | 1463.039 | 12163 items/s incl. accepts |
+<!-- acceptmix done, uptime:  11:43:28 up  3:03,  1 user,  load average: 6,58, 9,84, 11,00 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:43:29 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      79%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          44           8           0          10          18
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptmix, uptime:  11:43:29 up  3:03,  1 user,  load average: 6,58, 9,84, 11,00 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+<!-- acceptmix[gc-filelog] no reader: trace: 139 accepts >= 20 ms, 71 of them overlap a log fdatasync >= 20 ms; 28 of 3876 log fdatasyncs >= 20 ms (max 154 ms); overlap of those / duty cycle: page 28/28 vs 99%; truncate 23/28 vs 49%; passive-main 3/28 vs 13%; passive-outbox 2/28 vs 1%; apply 25/28 vs 1%; probe 28/28 vs 68%; Writeback median 1 MB over the run, 2 MB (max during) at slow fdatasyncs; Dirty max 130 MB. [154 ms at +13.7 s: page 1x max 224, truncate 1x max 212, apply 1x max 0, probe 2x max 151] [34 ms at +0.7 s: page 4x max 13, passive-main 1x max 30, apply 1x max 0, probe 2x max 30] [29 ms at +0.6 s: page 1x max 211, truncate 1x max 199, apply 1x max 0, probe 2x max 29] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 1321 | 1.923 | 112.611 | 147.842 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3963 commands in 3876 fsync'd commits (1.02/commit, max 2), applied into outbox files in 3895 synchronous=NORMAL txns; load1 at end 6.03; probe n 8859 p99 14.35 p99.9 23.83 max 151.34 (open loop p99 19.03 p99.9 125.40); rule p99 112.61 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +88.78); ckpt=bg: max WAL 109.7 MB, 167 passive, 81 truncate (max 510 ms; 10 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 10.849 | 227.882 | 521.044 | 10928 items/s incl. accepts |
+<!-- acceptmix[gc-filelog] long reader (1.5 s snapshot): trace: 117 accepts >= 20 ms, 77 of them overlap a log fdatasync >= 20 ms; 31 of 3334 log fdatasyncs >= 20 ms (max 167 ms); overlap of those / duty cycle: page 31/31 vs 95%; truncate 7/31 vs 13%; passive-main 1/31 vs 0%; passive-outbox 3/31 vs 1%; apply 23/31 vs 2%; probe 31/31 vs 67%; Writeback median 0 MB over the run, 51 MB (max during) at slow fdatasyncs; Dirty max 467 MB. [167 ms at +17.3 s: page 1x max 957, passive-main 1x max 0, apply 1x max 0, probe 2x max 167] [85 ms at +15.1 s: page 1x max 725, passive-outbox 1x max 99, apply 1x max 84, probe 1x max 98] [77 ms at +16.8 s: page 1x max 957, probe 2x max 63] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 1126 | 1.699 | 172.393 | 223.693 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3378 commands in 3334 fsync'd commits (1.01/commit, max 2), applied into outbox files in 3343 synchronous=NORMAL txns; load1 at end 5.69; probe n 8567 p99 13.70 p99.9 34.78 max 167.19 (open loop p99 47.87 p99.9 143.25); rule p99 172.39 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +137.61); ckpt=bg: max WAL 6004.7 MB, 48 passive, 164 truncate (max 591 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.245 | 318.072 | 1436.474 | 12167 items/s incl. accepts |
+<!-- acceptmix done, uptime:  11:44:22 up  3:03,  1 user,  load average: 5,69, 9,03, 10,65 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:44:23 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      72%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          44           8           0           9          17
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptmix, uptime:  11:44:23 up  3:04,  1 user,  load average: 5,69, 9,03, 10,65 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+<!-- acceptmix[gc-filelog] no reader: trace: 274 accepts >= 20 ms, 127 of them overlap a log fdatasync >= 20 ms; 45 of 4018 log fdatasyncs >= 20 ms (max 102 ms); overlap of those / duty cycle: page 45/45 vs 99%; truncate 34/45 vs 52%; passive-main 10/45 vs 13%; passive-outbox 1/45 vs 1%; apply 38/45 vs 1%; probe 45/45 vs 71%; Writeback median 1 MB over the run, 1 MB (max during) at slow fdatasyncs; Dirty max 150 MB. [102 ms at +20.9 s: page 10x max 18, passive-main 1x max 93, probe 1x max 104] [45 ms at +6.6 s: page 4x max 18, passive-main 1x max 91, probe 2x max 51] [36 ms at +0.7 s: page 2x max 34, passive-main 1x max 50, apply 1x max 0, probe 2x max 30] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 1379 | 2.090 | 235.190 | 271.299 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 4137 commands in 4018 fsync'd commits (1.03/commit, max 2), applied into outbox files in 4048 synchronous=NORMAL txns; load1 at end 5.64; probe n 8522 p99 17.50 p99.9 24.57 max 104.34 (open loop p99 21.07 p99.9 76.40); rule p99 235.19 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +210.62); ckpt=bg: max WAL 108.1 MB, 155 passive, 80 truncate (max 595 ms; 15 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 10.802 | 298.431 | 606.167 | 10474 items/s incl. accepts |
+<!-- acceptmix[gc-filelog] long reader (1.5 s snapshot): trace: 9 accepts >= 20 ms, 9 of them overlap a log fdatasync >= 20 ms; 10 of 2938 log fdatasyncs >= 20 ms (max 40 ms); overlap of those / duty cycle: page 10/10 vs 94%; truncate 0/10 vs 8%; passive-main 0/10 vs 0%; passive-outbox 0/10 vs 0%; apply 6/10 vs 1%; probe 10/10 vs 61%; Writeback median 0 MB over the run, 153 MB (max during) at slow fdatasyncs; Dirty max 469 MB. [40 ms at +4.9 s: page 1x max 483, apply 1x max 0, probe 2x max 37] [38 ms at +18.6 s: page 1x max 545, apply 1x max 0, probe 2x max 37] [37 ms at +16.8 s: page 1x max 659, apply 1x max 0, probe 2x max 36] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 984 | 1.429 | 19.591 | 36.811 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2952 commands in 2938 fsync'd commits (1.00/commit, max 2), applied into outbox files in 2941 synchronous=NORMAL txns; load1 at end 5.67; probe n 8618 p99 9.10 p99.9 21.06 max 37.35 (open loop p99 14.29 p99.9 30.61); rule p99 19.59 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -1.47); ckpt=bg: max WAL 6004.8 MB, 46 passive, 164 truncate (max 11 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.359 | 24.783 | 659.486 | 14195 items/s incl. accepts |
+<!-- acceptmix done, uptime:  11:45:14 up  3:04,  1 user,  load average: 5,67, 8,50, 10,39 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:45:15 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      80%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          44           8           0          10          17
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptmix, uptime:  11:45:15 up  3:04,  1 user,  load average: 5,67, 8,50, 10,39 -->
+<!-- DIAG_MAIN_CKPT_NOSYNC=1 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+<!-- acceptmix[gc-filelog] no reader: trace: 2 accepts >= 20 ms, 1 of them overlap a log fdatasync >= 20 ms; 1 of 2304 log fdatasyncs >= 20 ms (max 28 ms); overlap of those / duty cycle: page 1/1 vs 100%; truncate 0/1 vs 14%; passive-main 0/1 vs 14%; passive-outbox 0/1 vs 1%; apply 0/1 vs 2%; probe 1/1 vs 62%; Writeback median 0 MB over the run, 0 MB (max during) at slow fdatasyncs; Dirty max 458 MB. [28 ms at +2.6 s: page 3x max 20, probe 2x max 31] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 768 | 1.520 | 12.206 | 28.489 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2304 commands in 2304 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2302 synchronous=NORMAL txns; load1 at end 5.86; probe n 6184 p99 10.05 p99.9 13.87 max 30.91 (open loop p99 10.26 p99.9 17.51); rule p99 12.21 <= p99.9 + 3 ms: pass (p99 - probe p99.9 = -1.67); ckpt=bg: max WAL 109.1 MB, 163 passive, 75 truncate (max 137 ms; 10 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 10.937 | 52.079 | 219.428 | 18784 items/s incl. accepts |
+<!-- acceptmix[gc-filelog] long reader (1.5 s snapshot): trace: 271 accepts >= 20 ms, 212 of them overlap a log fdatasync >= 20 ms; 84 of 4011 log fdatasyncs >= 20 ms (max 554 ms); overlap of those / duty cycle: page 83/84 vs 94%; truncate 13/84 vs 5%; passive-main 4/84 vs 0%; passive-outbox 10/84 vs 4%; apply 76/84 vs 4%; probe 84/84 vs 72%; Writeback median 0 MB over the run, 5 MB (max during) at slow fdatasyncs; Dirty max 451 MB. [554 ms at +5.0 s: page 36x max 475, truncate 5x max 10, passive-outbox 1x max 556, apply 1x max 3, probe 2x max 532] [57 ms at +11.0 s: page 2x max 50, apply 1x max 0, probe 2x max 47] [40 ms at +18.6 s: page 1x max 858, passive-outbox 1x max 17, apply 1x max 0, probe 2x max 35] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 1401 | 2.482 | 714.412 | 790.165 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 4203 commands in 4011 fsync'd commits (1.05/commit, max 2), applied into outbox files in 4035 synchronous=NORMAL txns; load1 at end 7.85; probe n 8553 p99 19.19 p99.9 36.03 max 532.21 (open loop p99 252.48 p99.9 512.48); rule p99 714.41 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +678.38); ckpt=bg: max WAL 1240.4 MB, 114 passive, 106 truncate (max 215 ms; 102 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 14.199 | 178.232 | 1054.105 | 9987 items/s incl. accepts |
+<!-- acceptmix done, uptime:  11:46:02 up  3:05,  1 user,  load average: 7,85, 8,61, 10,32 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.06s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+# Environment
+ne 29. listopadu 2026, 10:46:02 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      94%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          49           3           0           9          12
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptmix, uptime:  11:46:02 up  3:05,  1 user,  load average: 7,85, 8,61, 10,32 -->
+<!-- DIAG_MAIN_CKPT_NOSYNC=1 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+<!-- acceptmix[gc-filelog] no reader: trace: 79 accepts >= 20 ms, 61 of them overlap a log fdatasync >= 20 ms; 20 of 2218 log fdatasyncs >= 20 ms (max 77 ms); overlap of those / duty cycle: page 20/20 vs 99%; truncate 4/20 vs 14%; passive-main 7/20 vs 16%; passive-outbox 1/20 vs 1%; apply 18/20 vs 1%; probe 20/20 vs 66%; Writeback median 0 MB over the run, 2 MB (max during) at slow fdatasyncs; Dirty max 393 MB. [77 ms at +3.8 s: page 6x max 44, truncate 1x max 34, probe 1x max 87] [51 ms at +9.2 s: page 5x max 20, passive-main 1x max 18, apply 1x max 0, probe 2x max 41] [47 ms at +10.2 s: page 3x max 25, passive-main 1x max 122, apply 1x max 0, probe 2x max 30] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 760 | 1.682 | 274.958 | 299.064 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2280 commands in 2218 fsync'd commits (1.03/commit, max 2), applied into outbox files in 2225 synchronous=NORMAL txns; load1 at end 9.20; probe n 5419 p99 13.07 p99.9 28.63 max 86.78 (open loop p99 23.50 p99.9 70.84); rule p99 274.96 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +246.32); ckpt=bg: max WAL 109.1 MB, 167 passive, 77 truncate (max 67 ms; 8 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 11.229 | 52.490 | 80.200 | 18973 items/s incl. accepts |
+<!-- acceptmix[gc-filelog] long reader (1.5 s snapshot): trace: 322 accepts >= 20 ms, 228 of them overlap a log fdatasync >= 20 ms; 62 of 4066 log fdatasyncs >= 20 ms (max 934 ms); overlap of those / duty cycle: page 61/62 vs 92%; truncate 12/62 vs 5%; passive-main 9/62 vs 1%; passive-outbox 5/62 vs 3%; apply 54/62 vs 4%; probe 62/62 vs 71%; Writeback median 0 MB over the run, 1 MB (max during) at slow fdatasyncs; Dirty max 451 MB. [934 ms at +18.9 s: page 66x max 38, truncate 3x max 12, passive-main 1x max 0, passive-outbox 1x max 595, apply 1x max 0, probe 3x max 910] [303 ms at +23.8 s: page 17x max 209, passive-main 3x max 0, apply 1x max 0, probe 2x max 300] [76 ms at +13.9 s: page 1x max 166, truncate 1x max 11, apply 1x max 0, probe 2x max 79] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 1381 | 2.687 | 1054.580 | 1093.418 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 4143 commands in 4066 fsync'd commits (1.02/commit, max 2), applied into outbox files in 4038 synchronous=NORMAL txns; load1 at end 12.29; probe n 8629 p99 17.72 p99.9 42.62 max 909.71 (open loop p99 619.75 p99.9 881.75); rule p99 1054.58 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +1011.95); ckpt=bg: max WAL 969.3 MB, 103 passive, 106 truncate (max 215 ms; 105 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 13.561 | 160.120 | 340.387 | 9995 items/s incl. accepts |
+<!-- acceptmix done, uptime:  11:46:49 up  3:06,  1 user,  load average: 12,29, 9,66, 10,60 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.06s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:46:50 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      78%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          49           4           0           9          12
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptmix, uptime:  11:46:50 up  3:06,  1 user,  load average: 12,29, 9,66, 10,60 -->
+<!-- DIAG_MAIN_CKPT_NOSYNC=1 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+<!-- acceptmix[gc-filelog] no reader: trace: 37 accepts >= 20 ms, 17 of them overlap a log fdatasync >= 20 ms; 7 of 2951 log fdatasyncs >= 20 ms (max 65 ms); overlap of those / duty cycle: page 6/7 vs 98%; truncate 1/7 vs 11%; passive-main 3/7 vs 13%; passive-outbox 0/7 vs 1%; apply 6/7 vs 3%; probe 7/7 vs 68%; Writeback median 0 MB over the run, 2 MB (max during) at slow fdatasyncs; Dirty max 338 MB. [65 ms at +19.6 s: page 6x max 23, passive-main 1x max 22, apply 1x max 0, probe 2x max 65] [31 ms at +20.0 s: apply 1x max 0, probe 2x max 22] [31 ms at +0.9 s: page 1x max 100, truncate 1x max 90, apply 1x max 0, probe 2x max 21] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 992 | 1.800 | 78.866 | 94.366 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2976 commands in 2951 fsync'd commits (1.01/commit, max 2), applied into outbox files in 2944 synchronous=NORMAL txns; load1 at end 9.99; probe n 7275 p99 10.47 p99.9 19.68 max 65.37 (open loop p99 13.68 p99.9 45.39); rule p99 78.87 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +59.19); ckpt=bg: max WAL 110.8 MB, 226 passive, 78 truncate (max 90 ms; 10 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 12.083 | 61.268 | 191.368 | 14352 items/s incl. accepts |
+<!-- acceptmix[gc-filelog] long reader (1.5 s snapshot): trace: 56 accepts >= 20 ms, 31 of them overlap a log fdatasync >= 20 ms; 22 of 2711 log fdatasyncs >= 20 ms (max 151 ms); overlap of those / duty cycle: page 22/22 vs 93%; truncate 5/22 vs 9%; passive-main 0/22 vs 0%; passive-outbox 1/22 vs 1%; apply 17/22 vs 2%; probe 22/22 vs 65%; Writeback median 0 MB over the run, 36 MB (max during) at slow fdatasyncs; Dirty max 418 MB. [151 ms at +2.9 s: page 13x max 21, truncate 2x max 10, probe 2x max 152] [51 ms at +13.5 s: page 1x max 183, apply 1x max 0, probe 2x max 47] [38 ms at +1.2 s: page 4x max 20, truncate 1x max 10, apply 1x max 0, probe 2x max 32] -->
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 920 | 1.606 | 77.724 | 151.300 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2760 commands in 2711 fsync'd commits (1.02/commit, max 2), applied into outbox files in 2713 synchronous=NORMAL txns; load1 at end 9.10; probe n 6736 p99 13.68 p99.9 28.29 max 151.57 (open loop p99 31.10 p99.9 133.63); rule p99 77.72 <= p99.9 + 3 ms: FAIL (p99 - probe p99.9 = +49.43); ckpt=bg: max WAL 1543.2 MB, 53 passive, 99 truncate (max 239 ms; 97 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 12.246 | 32.911 | 250.269 | 15430 items/s incl. accepts |
+<!-- acceptmix done, uptime:  11:47:32 up  3:07,  1 user,  load average: 9,10, 9,18, 10,39 -->
+ALLDONE

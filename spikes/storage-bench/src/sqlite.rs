@@ -164,6 +164,7 @@ impl Checkpointer {
                                 let p = paths.lock().unwrap()[i].clone();
                                 let c = open(&p).unwrap();
                                 c.busy_timeout(CKPT_WAIT).unwrap();
+                                diag_ckpt_nosync(&c, &p);
                                 (c, PathBuf::from(format!("{}-wal", p.display())), Instant::now())
                             });
                             let size = std::fs::metadata(&*wal).map(|m| m.len()).unwrap_or(0);
@@ -186,6 +187,8 @@ impl Checkpointer {
                             *last = Instant::now();
                             stats.passive.fetch_add(1, Ordering::Relaxed);
                             c.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+                            let kind = if wal.to_string_lossy().contains("outbox") { "passive-outbox" } else { "passive-main" };
+                            crate::acceptgc::trace(kind, *last);
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
@@ -230,6 +233,14 @@ impl Drop for Checkpointer {
     }
 }
 
+/// Diagnostic only (`DIAG_MAIN_CKPT_NOSYNC=1`, not durable): checkpoints of tenant main files skip their fsync, to
+/// tell whether accept stalls during an import come from that fsync or from writeback itself (storage.md 4.5.2).
+fn diag_ckpt_nosync(c: &Connection, p: &Path) {
+    if std::env::var("DIAG_MAIN_CKPT_NOSYNC").is_ok_and(|v| v == "1") && !p.to_string_lossy().contains("outbox") {
+        c.execute_batch("PRAGMA synchronous=OFF").unwrap();
+    }
+}
+
 pub fn create(p: &Path) -> rusqlite::Result<Connection> {
     let c = open(p)?;
     c.execute_batch(SCHEMA)?;
@@ -254,6 +265,7 @@ impl Writer {
     pub fn new(c: Connection) -> rusqlite::Result<Self> {
         let seq = c.query_row("SELECT v FROM meta WHERE k='seq'", [], |r| r.get(0))?;
         let wal = (ckpt_mode() == Ckpt::Bg).then(|| (PathBuf::from(format!("{}-wal", c.path().unwrap())), wal_hard()));
+        diag_ckpt_nosync(&c, Path::new(c.path().unwrap()));
         Ok(Writer { c, seq, wal, next_reset: (Instant::now(), 0) })
     }
 
@@ -271,6 +283,7 @@ impl Writer {
         let busy: i64 = self.c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         self.c.busy_timeout(Duration::from_secs(5))?;
         STATS.max_truncate_us.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::acceptgc::trace("truncate", t);
         STATS.truncate.fetch_add(1, Ordering::Relaxed);
         STATS.truncate_busy.fetch_add(busy as u64, Ordering::Relaxed);
         if busy != 0 {

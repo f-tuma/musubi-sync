@@ -11,8 +11,10 @@
 //!   all tenants that queued while its previous commit ran in one transaction, acks them, and hands them to the
 //!   tenant's applier, which writes them into `outbox.db` with synchronous=NORMAL and the applied log position in the
 //!   same transaction. After a power loss the outbox file may lag the log; it is replayed from the applied position;
-//! - `filelog`: like `log`, but the shared log is a plain append-only file (`accept-log.log`, one line per command,
-//!   `fdatasync` per batch) instead of SQLite: no WAL and no checkpoint on the ack path.
+//! - `filelog`: like `log`, but the shared log is a plain append-only file (`accept-log.log`, one record per command,
+//!   `fdatasync` per batch) instead of SQLite: no WAL and no checkpoint on the ack path. Every record carries its
+//!   length and CRC-32; on open a torn tail is cut off durably, the position continues after the last record, and
+//!   records above each tenant outbox's `meta.applied` are replayed into it (`crash` checks this under `kill -9`).
 //!
 //! In every mode a command is acked only after the transaction holding it committed with synchronous=FULL (or, in
 //! `filelog`, after `fdatasync` of the log returned Ok): the writers assert the level after each commit, and `verify` checks every acked command in the files afterwards,
@@ -21,9 +23,11 @@
 use crate::sqlite::{self, OutboxWriter};
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -90,6 +94,8 @@ pub struct Node {
     mode: Mode,
     txs: Vec<Sender<Req>>,
     hs: Vec<JoinHandle<Stats>>,
+    /// `filelog` recovery on start: records replayed into tenant outboxes, torn-tail bytes cut off.
+    pub recovered: (usize, u64),
 }
 
 pub fn log_path(dir: &Path) -> PathBuf {
@@ -103,8 +109,95 @@ fn file_log_path(log: &Path) -> PathBuf {
 /// Where the shared log writer makes a batch durable.
 enum LogSink {
     Sqlite(Connection),
-    /// File and the next log position. shortcut: starts at 1 on an empty file; a restart would read the last line.
+    /// File and the next log position.
     File(File, i64),
+}
+
+/// A file log record: payload length (u32 LE), CRC-32 of the payload (u32 LE), payload = seq i64, tenant u32,
+/// kind u8 (0 accept, 1 sent, 2 result), mutation i64, entity i64, idem (rest, UTF-8).
+fn encode(buf: &mut Vec<u8>, seq: i64, tenant: usize, cmd: &Cmd) {
+    let (kind, m, e, idem) = match cmd {
+        Cmd::Accept { entity, idem } => (0u8, 0i64, *entity, idem.as_str()),
+        Cmd::Sent(m) => (1, *m, 0, ""),
+        Cmd::Result(m) => (2, *m, 0, ""),
+    };
+    let mut p = Vec::with_capacity(29 + idem.len());
+    p.extend(seq.to_le_bytes());
+    p.extend((tenant as u32).to_le_bytes());
+    p.push(kind);
+    p.extend(m.to_le_bytes());
+    p.extend(e.to_le_bytes());
+    p.extend(idem.as_bytes());
+    buf.extend((p.len() as u32).to_le_bytes());
+    buf.extend(crc32(&p).to_le_bytes());
+    buf.extend(p);
+}
+
+/// CRC-32 (IEEE), bitwise.
+fn crc32(b: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &x in b {
+        c ^= x as u32;
+        for _ in 0..8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+        }
+    }
+    !c
+}
+
+/// The valid records of a file log (seq, tenant, command) and the length of the valid prefix. The first record that
+/// is short or fails its CRC ends the prefix: everything from there on is a torn tail of an append that never
+/// returned from fdatasync, so none of it was acked.
+fn scan_file_log(path: &Path) -> (Vec<(i64, usize, Cmd)>, u64) {
+    let b = std::fs::read(path).unwrap_or_default();
+    let (mut out, mut at) = (vec![], 0usize);
+    while b.len() - at >= 8 {
+        let len = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(b[at + 4..at + 8].try_into().unwrap());
+        let Some(p) = b.get(at + 8..at + 8 + len) else {
+            break;
+        };
+        if len < 29 || crc32(p) != crc {
+            break;
+        }
+        let i = |o: usize| i64::from_le_bytes(p[o..o + 8].try_into().unwrap());
+        let tenant = u32::from_le_bytes(p[8..12].try_into().unwrap()) as usize;
+        let cmd = match p[12] {
+            0 => Cmd::Accept {
+                entity: i(21),
+                idem: String::from_utf8(p[29..].to_vec()).unwrap(),
+            },
+            1 => Cmd::Sent(i(13)),
+            2 => Cmd::Result(i(13)),
+            k => panic!("file log record {} has kind {k} despite a valid CRC", i(0)),
+        };
+        out.push((i(0), tenant, cmd));
+        at += 8 + len;
+    }
+    (out, at as u64)
+}
+
+/// Opens the file log for appending: cuts a torn tail off durably and returns the file, the next position, the
+/// valid records (to replay) and the number of bytes cut off.
+fn open_file_log(path: &Path) -> (File, i64, Vec<(i64, usize, Cmd)>, u64) {
+    let (recs, valid) = scan_file_log(path);
+    let f = File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    let torn = f.metadata().unwrap().len() - valid;
+    if torn > 0 {
+        f.set_len(valid).unwrap();
+        f.sync_all().unwrap();
+    }
+    // A new file's directory entry must be durable before the first ack.
+    File::open(path.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    let next = recs.last().map_or(1, |r| r.0 + 1);
+    (f, next, recs, torn)
 }
 
 impl LogSink {
@@ -139,26 +232,21 @@ impl LogSink {
                 seqs
             }
             LogSink::File(f, next) => {
-                let mut buf = String::new();
+                let mut buf = Vec::new();
                 let seqs = batch
                     .iter()
                     .map(|r| {
-                        let (kind, m, e, idem) = row(r);
                         let seq = *next;
                         *next += 1;
-                        buf += &format!(
-                            "{seq}\t{}\t{kind}\t{}\t{}\t{}\n",
-                            r.tenant,
-                            m.unwrap_or(0),
-                            e.unwrap_or(0),
-                            idem.unwrap_or("")
-                        );
+                        encode(&mut buf, seq, r.tenant, &r.cmd);
                         seq
                     })
                     .collect();
-                f.write_all(buf.as_bytes()).unwrap();
+                let t = Instant::now();
+                f.write_all(&buf).unwrap();
                 // fail closed: an fdatasync error aborts the process (panic = "abort") before any ack goes out.
                 f.sync_data().expect("fdatasync of the accept log");
+                trace("logsync", t);
                 seqs
             }
         }
@@ -183,20 +271,16 @@ impl Node {
                         (tx, std::thread::spawn(move || writer(rx, ow, window)))
                     })
                     .unzip();
-                Node { mode, txs, hs }
+                Node {
+                    mode,
+                    txs,
+                    hs,
+                    recovered: (0, 0),
+                }
             }
             Mode::Log | Mode::FileLog => {
-                let (appliers, mut hs): (Vec<_>, Vec<_>) = files
-                    .iter()
-                    .map(|(o, m)| {
-                        let (tx, rx) = channel();
-                        let ow = OutboxWriter::new(o, m).unwrap();
-                        // Durability comes from the shared log; the outbox file is replayed from it after a power loss.
-                        ow.c.execute_batch("PRAGMA synchronous=NORMAL").unwrap();
-                        (tx, std::thread::spawn(move || applier(rx, ow)))
-                    })
-                    .unzip();
-                let sink = if matches!(mode, Mode::Log) {
+                // shortcut: only the file log is recovered on start; `log` assumes an empty or fully applied log.
+                let (sink, recs, torn) = if matches!(mode, Mode::Log) {
                     let c = sqlite::open(log).unwrap();
                     c.execute_batch(
                         "PRAGMA synchronous=FULL;
@@ -205,24 +289,47 @@ impl Node {
                            entity INTEGER, idem TEXT);",
                     )
                     .unwrap();
-                    LogSink::Sqlite(c)
+                    (LogSink::Sqlite(c), vec![], 0)
                 } else {
-                    let p = file_log_path(log);
-                    let f = File::options()
-                        .create_new(true)
-                        .append(true)
-                        .open(&p)
-                        .unwrap();
-                    // The new file's directory entry must be durable before the first ack.
-                    File::open(p.parent().unwrap()).unwrap().sync_all().unwrap();
-                    LogSink::File(f, 1)
+                    let (f, next, recs, torn) = open_file_log(&file_log_path(log));
+                    (LogSink::File(f, next), recs, torn)
                 };
+                let mut replayed = 0;
+                let (appliers, mut hs): (Vec<_>, Vec<_>) = files
+                    .iter()
+                    .enumerate()
+                    .map(|(t, (o, m))| {
+                        let (tx, rx) = channel();
+                        let mut ow = OutboxWriter::new(o, m).unwrap();
+                        // Durability comes from the shared log; the outbox file is replayed from it after a crash.
+                        ow.c.execute_batch("PRAGMA synchronous=NORMAL").unwrap();
+                        // shortcut: the tenant is its index in `files`; a real log keys records by tenant id.
+                        let applied: i64 =
+                            ow.c.query_row(
+                                "SELECT coalesce((SELECT v FROM meta WHERE k='applied'), 0)",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        let todo: Vec<(Option<i64>, &Cmd)> = recs
+                            .iter()
+                            .filter(|r| r.1 == t && r.0 > applied)
+                            .map(|r| (Some(r.0), &r.2))
+                            .collect();
+                        if let Some(last) = todo.last().and_then(|r| r.0) {
+                            ow.commit(&todo, Some(last)).unwrap();
+                            replayed += todo.len();
+                        }
+                        (tx, std::thread::spawn(move || applier(rx, ow)))
+                    })
+                    .unzip();
                 let (tx, rx) = channel();
                 hs.push(std::thread::spawn(move || log_writer(rx, sink, appliers)));
                 Node {
                     mode,
                     txs: vec![tx],
                     hs,
+                    recovered: (replayed, torn),
                 }
             }
         }
@@ -368,7 +475,9 @@ fn applier(rx: Receiver<(i64, Cmd)>, mut ow: OutboxWriter) -> Stats {
     let mut st = Stats::default();
     while let Some(batch) = next_batch(&rx, Duration::ZERO) {
         let cmds: Vec<(Option<i64>, &Cmd)> = batch.iter().map(|(seq, c)| (Some(*seq), c)).collect();
+        let t = Instant::now();
         ow.commit(&cmds, batch.last().map(|b| b.0)).unwrap();
+        trace("apply", t);
         record(&mut st, batch.len());
     }
     st
@@ -405,6 +514,7 @@ pub fn client(
                 idem: idem(k),
             });
             lat.push(crate::ms(enq));
+            trace("accept", enq);
             acked.push(mid);
             accepted(mid, entity(k));
             if deliveries {
@@ -464,15 +574,10 @@ pub fn verify(
                 )
                 .unwrap()
         } else {
-            let text = std::fs::read_to_string(file_log_path(log)).unwrap();
-            let lines = text.lines().map(|l| {
-                l.split('\t')
-                    .map(|f| f.parse::<i64>().unwrap_or(0))
-                    .collect::<Vec<_>>()
-            });
-            lines
-                .filter(|f| f[1] == tenant as i64)
-                .map(|f| f[0])
+            let recs = scan_file_log(&file_log_path(log)).0;
+            recs.iter()
+                .filter(|r| r.1 == tenant)
+                .map(|r| r.0)
                 .max()
                 .unwrap()
         };
@@ -511,10 +616,7 @@ pub fn load1() -> String {
 /// tenant, 300 per tenant with 16, `GC_PER_TENANT` for a longer run), without and with the delivery worker's "sent" + result writes, per mode
 /// (`GC_MODES`, default `direct,batch,batch-1000,log,filelog`). The tenants' main files are created first (EVENTS items, page 250).
 pub fn run(dir: &Path, events: u64) {
-    let tenants: Vec<u64> = (0..16).map(|i| 400_000 + i).collect();
-    let pages = crate::gen_many(&tenants, events, 250, 0);
-    crate::sqlite_ingest(dir, &tenants, &pages, 16);
-    let ne = (events * 9 / 10) as i64;
+    let (tenants, ne) = setup(dir, events);
     let log = log_path(dir);
     let modes =
         std::env::var("GC_MODES").unwrap_or_else(|_| "direct,batch,batch-1000,log,filelog".into());
@@ -538,6 +640,7 @@ pub fn run(dir: &Path, events: u64) {
                 }
                 let ck = sqlite::Checkpointer::start(ckfiles, 2);
                 let load = load1();
+                let probe = Probe::start(dir);
                 let t0 = Instant::now();
                 let res: Vec<(Vec<f64>, Vec<i64>)> = std::thread::scope(|s| {
                     let hs: Vec<_> = (0..nt)
@@ -565,12 +668,14 @@ pub fn run(dir: &Path, events: u64) {
                     hs.into_iter().map(|h| h.join().unwrap()).collect()
                 });
                 let wall = t0.elapsed().as_secs_f64();
+                let probe = probe.finish();
                 let summary = node.finish();
                 for (i, (_, acked)) in res.iter().enumerate() {
                     verify(mode, &files[i].0, &log, i, acked, deliveries);
                 }
                 let mut lat: Vec<f64> = res.into_iter().flat_map(|r| r.0).collect();
                 let rate = lat.len() as f64 / wall;
+                let rule = rule(&mut lat, &probe);
                 let what = if deliveries {
                     "accept + sent + result"
                 } else {
@@ -582,7 +687,7 @@ pub fn run(dir: &Path, events: u64) {
                     what,
                     &mut lat,
                     &format!(
-                        "{rate:.0} accepts/s; {summary}; load1 {load}; {}",
+                        "{rate:.0} accepts/s; {summary}; load1 {load}; {rule}; {}",
                         ck.summary()
                     ),
                 );
@@ -603,4 +708,407 @@ fn row(mode: &Mode, nt: usize, what: &str, lat: &mut [f64], notes: &str) {
         lat,
         &format!("enqueue->ack, closed loop; {notes}"),
     );
+}
+
+/// The 16 tenants of `run` and `crash` with their main files (EVENTS items, page 250) and the number of entities
+/// the accepts may mutate.
+fn setup(dir: &Path, events: u64) -> (Vec<u64>, i64) {
+    let tenants: Vec<u64> = (0..16).map(|i| 400_000 + i).collect();
+    let pages = crate::gen_many(&tenants, events, 250, 0);
+    crate::sqlite_ingest(dir, &tenants, &pages, 16);
+    (tenants, (events * 9 / 10) as i64)
+}
+
+fn pct(v: &[f64], p: f64) -> f64 {
+    if v.is_empty() {
+        f64::NAN
+    } else {
+        v[((v.len() - 1) as f64 * p).round() as usize]
+    }
+}
+
+/// Bare fdatasync probe on the measured volume, concurrent with the run: append 100 B and fdatasync on a 2 ms
+/// schedule. Its p99.9 (time in fdatasync) is the device's own fdatasync tail under the same load, which the accept
+/// rule is measured against. It also records the open-loop latency (completion minus scheduled start): a stall
+/// delays every tick scheduled during it, as it delays every accept that arrives open loop (`acceptmix`).
+pub struct Probe {
+    stop: Arc<AtomicBool>,
+    h: JoinHandle<(Vec<f64>, Vec<f64>)>,
+}
+
+impl Probe {
+    pub fn start(dir: &Path) -> Probe {
+        let stop = Arc::new(AtomicBool::new(false));
+        let p = dir.join("fdatasync-probe.bin");
+        let st = stop.clone();
+        let h = std::thread::spawn(move || {
+            let mut f = File::create(&p).unwrap();
+            let (mut lat, mut open) = (vec![], vec![]);
+            let mut tick = Instant::now();
+            while !st.load(Ordering::Relaxed) {
+                if let Some(d) = tick.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(d);
+                }
+                f.write_all(&[b'x'; 100]).unwrap();
+                let t = Instant::now();
+                f.sync_data().unwrap();
+                lat.push(crate::ms(t));
+                trace("probe", t);
+                // every tick scheduled before this completion is due now
+                while tick <= Instant::now() {
+                    open.push(crate::ms(tick));
+                    tick += Duration::from_millis(2);
+                }
+            }
+            let _ = std::fs::remove_file(&p);
+            (lat, open)
+        });
+        Probe { stop, h }
+    }
+
+    /// Sorted probe latencies (ms): time in fdatasync, open-loop.
+    pub fn finish(self) -> (Vec<f64>, Vec<f64>) {
+        self.stop.store(true, Ordering::Relaxed);
+        let (mut v, mut o) = self.h.join().unwrap();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        o.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (v, o)
+    }
+}
+
+/// Without PLP the accept bound is the device's fdatasync tail measured in the same run:
+/// p99(accept) <= p99.9(probe) + RULE_MARGIN_MS.
+pub const RULE_MARGIN_MS: f64 = 3.0;
+
+/// The rule verdict for the result notes (sorts `lat`).
+pub fn rule(lat: &mut [f64], probe: &(Vec<f64>, Vec<f64>)) -> String {
+    lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let (o, probe) = (&probe.1, &probe.0);
+    let (a, p99, p999) = (pct(lat, 0.99), pct(probe, 0.99), pct(probe, 0.999));
+    format!(
+        "probe n {} p99 {p99:.2} p99.9 {p999:.2} max {:.2} (open loop p99 {:.2} p99.9 {:.2}); rule p99 {a:.2} <= p99.9 + {RULE_MARGIN_MS} ms: {} (p99 - probe p99.9 = {:+.2})",
+        probe.len(),
+        pct(probe, 1.0),
+        pct(o, 0.99),
+        pct(o, 0.999),
+        if a <= p999 + RULE_MARGIN_MS {
+            "pass"
+        } else {
+            "FAIL"
+        },
+        a - p999
+    )
+}
+
+static TRACE_ON: AtomicBool = AtomicBool::new(false);
+static TRACE: Mutex<Vec<(&str, Instant, Instant)>> = Mutex::new(Vec::new());
+
+/// Records an interval (start .. now) of `kind` while tracing is on (`acceptmix` gc modes).
+pub fn trace(kind: &'static str, start: Instant) {
+    if TRACE_ON.load(Ordering::Relaxed) {
+        TRACE.lock().unwrap().push((kind, start, Instant::now()));
+    }
+}
+
+/// The /proc/meminfo sampler: stop flag and its (instant, Dirty kB, Writeback kB) samples.
+pub type Sampler = (Arc<AtomicBool>, JoinHandle<Vec<(Instant, u64, u64)>>);
+
+/// Starts tracing and a /proc/meminfo sampler (Dirty, Writeback every 20 ms); `trace_report` stops both.
+pub fn trace_start() -> Sampler {
+    TRACE.lock().unwrap().clear();
+    TRACE_ON.store(true, Ordering::Relaxed);
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = stop.clone();
+    let h = std::thread::spawn(move || {
+        let mut v = vec![];
+        while !st.load(Ordering::Relaxed) {
+            let m = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+            let kb = |k: &str| {
+                m.lines()
+                    .find(|l| l.starts_with(k))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|x| x.parse().ok())
+                    .unwrap_or(0)
+            };
+            v.push((Instant::now(), kb("Dirty:"), kb("Writeback:")));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        v
+    });
+    (stop, h)
+}
+
+/// What slow accepts (>= `slow` ms) and slow log fdatasyncs (>= `slow` ms) overlap with, against each kind's duty
+/// cycle (share of the run it is active), so that an overlap can be told from chance. One comment line.
+pub fn trace_report(sampler: Sampler, slow: f64) -> String {
+    TRACE_ON.store(false, Ordering::Relaxed);
+    sampler.0.store(true, Ordering::Relaxed);
+    let mem = sampler.1.join().unwrap();
+    let ev = std::mem::take(&mut *TRACE.lock().unwrap());
+    let Some(t0) = ev.iter().map(|e| e.1).min() else {
+        return "no trace".into();
+    };
+    let t1 = ev.iter().map(|e| e.2).max().unwrap();
+    let span = (t1 - t0).as_secs_f64();
+    let d = |e: &(&str, Instant, Instant)| (e.2 - e.1).as_secs_f64() * 1e3;
+    let over = |a: &(&str, Instant, Instant), b: &(&str, Instant, Instant)| a.1 < b.2 && b.1 < a.2;
+    let kinds = [
+        "page",
+        "truncate",
+        "passive-main",
+        "passive-outbox",
+        "apply",
+        "probe",
+    ];
+    let slow_acc: Vec<_> = ev
+        .iter()
+        .filter(|e| e.0 == "accept" && d(e) >= slow)
+        .collect();
+    let syncs: Vec<_> = ev.iter().filter(|e| e.0 == "logsync").collect();
+    let slow_sync: Vec<_> = syncs.iter().filter(|e| d(e) >= slow).copied().collect();
+    let acc_by_sync = slow_acc
+        .iter()
+        .filter(|a| slow_sync.iter().any(|s| over(a, s)))
+        .count();
+    let mut out = format!(
+        "trace: {} accepts >= {slow} ms, {} of them overlap a log fdatasync >= {slow} ms; {} of {} log fdatasyncs >= {slow} ms (max {:.0} ms); overlap of those / duty cycle:",
+        slow_acc.len(),
+        acc_by_sync,
+        slow_sync.len(),
+        syncs.len(),
+        syncs.iter().map(|e| d(e)).fold(0.0, f64::max)
+    );
+    for k in kinds {
+        let ks: Vec<_> = ev.iter().filter(|e| e.0 == k).collect();
+        let duty = ks.iter().map(|e| d(e)).sum::<f64>() / 1e3 / span;
+        let hit = slow_sync
+            .iter()
+            .filter(|s| ks.iter().any(|e| over(s, e)))
+            .count();
+        out += &format!(" {k} {hit}/{} vs {:.0}%;", slow_sync.len(), duty * 100.0);
+    }
+    let wb = |a: Instant, b: Instant| {
+        mem.iter()
+            .filter(|m| m.0 >= a && m.0 <= b + Duration::from_millis(20))
+            .map(|m| m.2)
+            .max()
+            .unwrap_or(0)
+    };
+    let mut all: Vec<u64> = mem.iter().map(|m| m.2).collect();
+    all.sort();
+    let mut at_slow: Vec<u64> = slow_sync.iter().map(|s| wb(s.1, s.2)).collect();
+    at_slow.sort();
+    let med = |v: &[u64]| v.get(v.len() / 2).copied().unwrap_or(0) / 1024;
+    out += &format!(
+        " Writeback median {} MB over the run, {} MB (max during) at slow fdatasyncs; Dirty max {} MB.",
+        med(&all),
+        med(&at_slow),
+        mem.iter().map(|m| m.1).max().unwrap_or(0) / 1024
+    );
+    let mut worst = slow_sync.clone();
+    worst.sort_by(|a, b| d(b).partial_cmp(&d(a)).unwrap());
+    for s in worst.iter().take(3) {
+        let with: Vec<String> = kinds
+            .iter()
+            .filter_map(|k| {
+                let ds: Vec<f64> = ev
+                    .iter()
+                    .filter(|e| e.0 == *k && over(s, e))
+                    .map(d)
+                    .collect();
+                (!ds.is_empty()).then(|| {
+                    format!(
+                        "{k} {}x max {:.0}",
+                        ds.len(),
+                        ds.iter().fold(0.0, |a: f64, b| a.max(*b))
+                    )
+                })
+            })
+            .collect();
+        out += &format!(
+            " [{:.0} ms at +{:.1} s: {}]",
+            d(s),
+            (s.1 - t0).as_secs_f64(),
+            with.join(", ")
+        );
+    }
+    out
+}
+
+fn crash_files(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    (0..16u64)
+        .map(|i| {
+            (
+                sqlite::outbox_path(dir, 400_000 + i),
+                sqlite::path(dir, 400_000 + i),
+            )
+        })
+        .collect()
+}
+
+/// `sqlite filelog-child` (run by `crash`): opens the file log node (recovery + replay), prints `ready <replayed>`,
+/// then 16 closed-loop clients with deliveries accept until killed; after every ack it prints `ack <tenant> <id>`.
+pub fn child(dir: &Path, events: u64) {
+    let (files, ne, it) = (
+        crash_files(dir),
+        (events * 9 / 10) as i64,
+        crate::env("GC_CRASH_ITER", 0u64),
+    );
+    let node = Node::start(Mode::FileLog, &files, &log_path(dir));
+    println!("ready {}", node.recovered.0);
+    std::thread::scope(|s| {
+        for i in 0..files.len() {
+            let h = node.handle(i);
+            s.spawn(move || {
+                let idem = |k: i64| format!("idem-crash-{it}-{i}-{k}");
+                client(
+                    &h,
+                    (0..20_000).map(|_| Instant::now()),
+                    |k| 1 + k * 7 % ne,
+                    idem,
+                    true,
+                    |mid, _| println!("ack {i} {mid}"),
+                );
+            });
+        }
+    });
+    node.finish();
+}
+
+/// `sqlite filelog-crash`: `GC_CRASH_ITERS` (50) times a child process accepts under load and is SIGKILLed after a
+/// random number (0..3000) of acks read from its stdout; every third time a torn record is appended to the log
+/// afterwards. Then the parent restarts the node (torn tail cut, replay) and checks: the log positions continue
+/// without a gap, every tenant outbox holds exactly the accepts of its log records once, every acked mutation is
+/// among them, and `meta.applied` is the tenant's last log position.
+pub fn crash(dir: &Path, events: u64) {
+    setup(dir, events);
+    let (files, log) = (crash_files(dir), log_path(dir));
+    let flog = file_log_path(&log);
+    reset(&files, &log);
+    let iters: u64 = crate::env("GC_CRASH_ITERS", 50);
+    let mut rng = crate::datagen::Rng::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64,
+    );
+    let mut acked: Vec<Vec<i64>> = vec![vec![]; files.len()];
+    let (mut replayed_child, mut replayed, mut injected, mut cut, mut cut_bytes) = (0, 0, 0, 0, 0);
+    for it in 0..iters {
+        let mut ch = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["sqlite", "filelog-child"])
+            .env("GC_CRASH_ITER", it.to_string())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let k = rng.below(3000);
+        let (mut n, mut ready, mut killed) = (0, false, false);
+        for line in std::io::BufReader::new(ch.stdout.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if let Some(r) = line.strip_prefix("ready ") {
+                replayed_child += r.parse::<usize>().unwrap();
+                ready = true;
+            } else if let Some(r) = line.strip_prefix("ack ") {
+                let (t, m) = r.split_once(' ').unwrap();
+                acked[t.parse::<usize>().unwrap()].push(m.parse().unwrap());
+                n += 1;
+            }
+            if ready && !killed && n >= k {
+                // SAFETY: plain kill(2) on our own child, which has not been waited for yet.
+                assert_eq!(unsafe { libc::kill(ch.id() as i32, libc::SIGKILL) }, 0);
+                killed = true;
+            }
+            // acks the child wrote before it died are still read until EOF
+        }
+        let st = ch.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&st),
+            Some(libc::SIGKILL),
+            "child died by SIGKILL: {st}"
+        );
+        if it % 3 == 2 {
+            // A torn append: a record whose payload is cut short, or one complete in length with a bad CRC.
+            let mut rec = vec![];
+            encode(
+                &mut rec,
+                i64::MAX,
+                0,
+                &Cmd::Accept {
+                    entity: 1,
+                    idem: "torn".into(),
+                },
+            );
+            if it % 2 == 0 {
+                rec.truncate(8 + 10);
+            } else {
+                rec[4] ^= 0xFF;
+            }
+            File::options()
+                .append(true)
+                .open(&flog)
+                .unwrap()
+                .write_all(&rec)
+                .unwrap();
+            injected += 1;
+        }
+        let node = Node::start(Mode::FileLog, &files, &log);
+        replayed += node.recovered.0;
+        cut += (node.recovered.1 > 0) as usize;
+        cut_bytes += node.recovered.1;
+        node.finish();
+        check_crash(&files, &flog, &acked);
+    }
+    let total: usize = acked.iter().map(|a| a.len()).sum();
+    let recs = scan_file_log(&flog).0.len();
+    println!(
+        "| sqlite | acceptgc[filelog] kill -9 + restart, 16 tenants with deliveries | {iters} | - | - | - | {total} acked accepts all present exactly once; {recs} log records; replayed by the parent {replayed}, by the next child {replayed_child}; torn tails injected {injected}, cut {cut} ({cut_bytes} B); load1 {} |",
+        load1()
+    );
+}
+
+fn check_crash(files: &[(PathBuf, PathBuf)], flog: &Path, acked: &[Vec<i64>]) {
+    let (recs, valid) = scan_file_log(flog);
+    assert_eq!(
+        valid,
+        std::fs::metadata(flog).unwrap().len(),
+        "the torn tail is cut off"
+    );
+    assert!(
+        recs.windows(2).all(|w| w[1].0 == w[0].0 + 1),
+        "log positions continue across restarts without a gap"
+    );
+    for (t, (o, _)) in files.iter().enumerate() {
+        let logged: Vec<i64> = recs
+            .iter()
+            .filter(|r| r.1 == t && matches!(r.2, Cmd::Accept { .. }))
+            .map(|r| r.0)
+            .collect();
+        let c = Connection::open(o).unwrap();
+        let ids: Vec<i64> = c
+            .prepare("SELECT id FROM mutations ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            ids, logged,
+            "outbox of tenant {t} holds exactly the logged accepts, each once"
+        );
+        let have: std::collections::HashSet<i64> = ids.into_iter().collect();
+        let mut a = acked[t].clone();
+        a.sort();
+        a.dedup();
+        assert_eq!(a.len(), acked[t].len(), "tenant {t}: an id was acked twice");
+        assert!(
+            a.iter().all(|m| have.contains(m)),
+            "tenant {t}: an acked mutation is missing"
+        );
+        if let Some(last) = recs.iter().filter(|r| r.1 == t).map(|r| r.0).max() {
+            let applied: i64 = c
+                .query_row("SELECT v FROM meta WHERE k='applied'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(applied, last, "tenant {t}: applied position");
+        }
+    }
 }
