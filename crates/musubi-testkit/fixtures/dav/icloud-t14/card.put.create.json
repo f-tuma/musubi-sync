@@ -1,0 +1,10 @@
+{
+  "status": 201,
+  "headers": {
+    "content-type": "text/plain; charset=UTF-8",
+    "content-length": "7",
+    "etag": "\"ETAG1\""
+  },
+  "body": "Created",
+  "request": "BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//musubi-sync//musubi-ical//EN\r\nUID:musubi-t14-903679de-edea-41ff-9a1c-8d53d26f3db0\r\nFN:musubi-t14 A\r\nN:;;;;\r\nEMAIL;TYPE=INTERNET:a@example.invalid\r\nEND:VCARD\r\n"
+}

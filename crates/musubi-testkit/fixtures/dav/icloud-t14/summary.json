@@ -1,0 +1,110 @@
+{
+  "when": "2026-11-29",
+  "note": "ETAGn are per-file placeholders; equal names inside one file mean equal etags.",
+  "carddav": {
+    "mkcol_extended_addressbook": 403,
+    "put_create_if_none_match_star": {
+      "status": 201,
+      "body": "Created (text/plain)",
+      "etag": true,
+      "stored_byte_equal": true,
+      "get_etag_equal": true
+    },
+    "put_create_no_precondition": 201,
+    "put_if_match_current": {
+      "status": 204,
+      "body": "",
+      "etag": true
+    },
+    "put_if_match_stale": {
+      "status": 412,
+      "body": "Persist Error",
+      "stored_unchanged": true
+    },
+    "put_if_none_match_star_existing": [
+      403,
+      403,
+      403
+    ],
+    "put_if_match_star_existing": 412,
+    "put_if_match_star_missing": 404,
+    "delete_if_match_stale": [
+      204,
+      204,
+      204
+    ],
+    "get_after_stale_delete": [
+      404,
+      404,
+      404
+    ],
+    "delete_missing": [
+      204,
+      204,
+      204
+    ]
+  },
+  "caldav": {
+    "mkcalendar_vevent": 201,
+    "put_create_no_precondition": {
+      "status": 201,
+      "body": "",
+      "get_etag_equal": true,
+      "stored_byte_equal": false,
+      "rewrite": "own VTIMEZONE replaced by iCloud's (1850-, X-LIC-LOCATION) and moved after VEVENTs; all VEVENT lines unchanged"
+    },
+    "put_if_match_current": {
+      "status": 204,
+      "stored_byte_equal": true
+    },
+    "put_if_match_stale": 412,
+    "exception_added_by_patch": {
+      "status": 204,
+      "stored_byte_equal": true
+    },
+    "exdate_added_by_patch": {
+      "status": 204,
+      "stored_byte_equal": true
+    },
+    "exception_edited_by_patch": {
+      "status": 204,
+      "stored_byte_equal": true
+    },
+    "decoded_after_patches": {
+      "title": "musubi-t14 series v2",
+      "rules": [
+        "FREQ=WEEKLY;COUNT=4"
+      ],
+      "overrides": {
+        "2026-12-14T09:00:00": {
+          "start": "2026-12-14T11:00:00",
+          "title": "musubi-t14 moved v2"
+        },
+        "2026-12-21T09:00:00": {
+          "excluded": true
+        }
+      },
+      "timeZone": "Europe/Prague",
+      "start": "2026-12-07T09:00:00"
+    },
+    "create_with_exception_and_exdate": {
+      "status": 201,
+      "decoded_equal": true,
+      "removed_lines": 17,
+      "added_lines": 132,
+      "get_etag_equal": true
+    },
+    "update_with_own_vtimezone": {
+      "status": 204,
+      "stored_byte_equal": false,
+      "stored_equals_patch_of_icloud_body": true
+    },
+    "delete_if_match_stale": 412,
+    "delete_if_match_current": 204,
+    "delete_missing": 404
+  },
+  "rate_limit": {
+    "429_or_503_seen": false,
+    "requests": 87
+  }
+}
