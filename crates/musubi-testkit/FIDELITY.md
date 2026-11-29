@@ -19,8 +19,9 @@ efficiently" and "Push notifications" guides, and the OAuth 2.0
 
 - **One account per server.** The primary calendar is always
   `fake.user@example.com`. Tests with several accounts start several servers.
-- **Read and watch endpoints only.** No `events.insert/patch/delete`,
-  `calendars.*`, `acl.*`, `colors`, `settings` or `freebusy`. Data changes go
+- **Read, watch and event write endpoints.** `events.insert/patch/delete`
+  are modelled (see "Writes (K5)"); no `events.update/move/import`,
+  `calendars.*`, `acl.*`, `colors`, `settings` or `freebusy`. Seeding goes
   through the Rust API (`put_event`, `delete_event`, `apply`, `run_script`).
 - **Plain HTTP/1.1 on 127.0.0.1**, no TLS, no gzip, no HTTP/2.
 - **Dropping `FakeGoogle` does not close open keep-alive connections.** It
@@ -265,7 +266,8 @@ recordings in `musubi-google/tests/fixtures/live/t10/`;
 error reasons). What T10 did not record follows the API reference and the
 People "sync" guide and is marked below.
 
-- **Read endpoints only.** Data changes go through the Rust API:
+- **Read endpoints, plus the writes of "Writes (K5)".** Seeding goes
+  through the Rust API:
   `put_task_list`, `put_task`, `delete_task`, `put_contact`,
   `seed_contacts`, `delete_contact`, `expire_people_sync_tokens`, and
   `advance`, which moves the logical clock so that `updatedMin` filters.
@@ -334,6 +336,56 @@ People "sync" guide and is marked below.
   to an AIP-193 fault. The adapter treats both like a missing scope. Without a
   scripted fault every scope is granted: the token endpoint reports
   `calendar.readonly`, `tasks.readonly` and `contacts.readonly`.
+
+## Writes (K5)
+
+`src/google/write.rs` adds Calendar `events.insert`, `events.patch` and
+`events.delete`, Tasks `tasks.insert`, `tasks.patch` and `tasks.delete`, and
+People `people:createContact`, `people/{id}:updateContact` and
+`people/{id}:deleteContact`. Error bodies are T13's live ones
+(`musubi-google/tests/fixtures/live/t13/`, report
+`docs/research/phase3/live-t13.md`); `tests/google_server.rs`
+(`write_errors_match_recorded_t13_bodies`) compares them.
+
+- **Preconditions** *verified (T13)*: a stale `If-Match` on `patch` answers
+  `412` with `reason failedPrecondition` and `status FAILED_PRECONDITION`, on
+  `delete` `412` with `reason conditionNotMet`, `location If-Match`,
+  `locationType header` and no `status`, for Calendar and Tasks alike.
+  `If-Match: *` and a missing `If-Match` always pass (*undocumented*).
+- **Calendar insert** *verified (T13)*: a client `id` must be base32hex
+  (`a-v0-9`), 5–1024 characters, else `400 invalid`. An `id` held by any
+  event, a `cancelled` tombstone included, answers `409 duplicate` "The
+  requested identifier already exists.". `sendUpdates` accepts `all`,
+  `externalOnly` and `none` and is logged in `requests()`; the fake sends no
+  invitations.
+- **Calendar patch** is a JSON Merge Patch (RFC 7386): objects merge, `null`
+  removes, arrays replace. The response is the stored event with its new
+  `etag`. A missing event is `404`.
+- **Calendar delete** keeps a `cancelled` tombstone with the same id
+  (*verified (T13)*); deleting it again is `410 deleted`. The fake does not
+  model `calendars.delete`'s ~26 s of eventual consistency.
+- **Tasks insert** ignores a client `id` (T10); `patch` merges like Calendar;
+  `delete` answers `204`, and a later `get` still returns the task with
+  `deleted: true`.
+- **People createContact** stores the body (`clientData` included) and
+  answers the full person, masked by `personFields` when given. The contact
+  is listed at once; live Google listed it after 0.1 s (T13), the documented
+  delay is up to minutes.
+- **People updateContact** *verified (T13)*: the body's `etag` decides:
+  missing `400 INVALID_ARGUMENT`, stale `400 FAILED_PRECONDITION`, both
+  without `errors[]`. Each field named in `updatePersonFields` is replaced
+  whole; an absent or empty one is removed. The fake does not check that
+  only updatable fields are named.
+- **People deleteContact** answers `200 {}`; a missing contact `404
+  NOT_FOUND` without T13's `details`. It takes no etag.
+- **Lost answers**: `lose_answers(endpoint, n)` commits the next `n` writes
+  to `endpoint` and then drops the connection without an answer, as a
+  timeout after the server stored the write. `fail` faults still answer
+  before anything is stored.
+- **Write scopes are not modelled**: any valid access token may write;
+  `calendar.app.created`'s limit to app-created calendars (T13) is not
+  checked. A missing scope comes from `fail` with
+  `Fault::insufficient_permissions` or `Fault::scope_insufficient`.
 
 # Fake DAV server: fidelity
 

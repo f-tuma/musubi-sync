@@ -63,6 +63,7 @@ use tokio::task::JoinHandle;
 
 mod people;
 mod tasks;
+mod write;
 
 pub use people::MAX_CONNECTIONS_PAGE;
 pub use tasks::{MAX_TASK_LISTS_PAGE, MAX_TASKS_PAGE};
@@ -160,6 +161,24 @@ pub enum Endpoint {
     PeopleConnections,
     /// `people.get`.
     PeopleGet,
+    /// `events.insert`.
+    EventsInsert,
+    /// `events.patch`.
+    EventsPatch,
+    /// `events.delete`.
+    EventsDelete,
+    /// `tasks.insert`.
+    TasksInsert,
+    /// `tasks.patch`.
+    TasksPatch,
+    /// `tasks.delete`.
+    TasksDelete,
+    /// `people.createContact`.
+    PeopleCreate,
+    /// `people.updateContact`.
+    PeopleUpdate,
+    /// `people.deleteContact`.
+    PeopleDelete,
     /// OAuth token endpoint.
     Token,
 }
@@ -412,6 +431,8 @@ struct State {
     codes: BTreeMap<String, AuthCode>,
     issued: u64,
     faults: Vec<(Endpoint, Fault, u32)>,
+    /// Writes whose answer is dropped after the commit.
+    lost: Vec<(Endpoint, u32)>,
     latency: Duration,
     requests: Vec<String>,
     deliveries: Vec<Delivery>,
@@ -479,15 +500,40 @@ impl FakeGoogle {
         });
         let app = Router::new()
             .route("/calendar/v3/users/me/calendarList", get(calendar_list))
-            .route("/calendar/v3/calendars/{cal}/events", get(events_list))
-            .route("/calendar/v3/calendars/{cal}/events/{id}", get(events_get))
+            .route(
+                "/calendar/v3/calendars/{cal}/events",
+                get(events_list).post(write::events_insert),
+            )
+            .route(
+                "/calendar/v3/calendars/{cal}/events/{id}",
+                get(events_get)
+                    .patch(write::events_patch)
+                    .delete(write::events_delete),
+            )
             .route("/calendar/v3/calendars/{cal}/events/watch", post(watch))
             .route("/calendar/v3/channels/stop", post(stop))
             .route("/tasks/v1/users/@me/lists", get(tasks::task_lists))
-            .route("/tasks/v1/lists/{list}/tasks", get(tasks::tasks_list))
-            .route("/tasks/v1/lists/{list}/tasks/{task}", get(tasks::tasks_get))
+            .route(
+                "/tasks/v1/lists/{list}/tasks",
+                get(tasks::tasks_list).post(write::tasks_insert),
+            )
+            .route(
+                "/tasks/v1/lists/{list}/tasks/{task}",
+                get(tasks::tasks_get)
+                    .patch(write::tasks_patch)
+                    .delete(write::tasks_delete),
+            )
             .route("/people/v1/people/me/connections", get(people::connections))
-            .route("/people/v1/people/{id}", get(people::person))
+            .route(
+                "/people/v1/people:createContact",
+                post(write::create_contact),
+            )
+            .route(
+                "/people/v1/people/{id}",
+                get(people::person)
+                    .patch(write::person_write)
+                    .delete(write::person_write),
+            )
             .route("/o/oauth2/v2/auth", get(authorize))
             .route("/token", post(token))
             .fallback(fallback)

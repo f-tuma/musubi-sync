@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::extract::{Path, Query, State as AxState};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Endpoint, FakeGoogle, Fault, Inner, Params, St, b64, bad_request, decode, encode,
+    Endpoint, FakeGoogle, Fault, Inner, Params, St, State, b64, bad_request, decode, encode,
     invalid_page_token, logical, not_found, ok, params, req_line, rpc_error,
 };
 
@@ -67,36 +68,9 @@ impl FakeGoogle {
     ///
     /// # Panics
     /// If `person` is not an object.
-    pub fn put_contact(&self, mut person: Value) -> String {
-        assert!(person.is_object(), "person must be a JSON object");
+    pub fn put_contact(&self, person: Value) -> String {
         let epoch = self.inner.config.epoch;
-        let mut s = self.inner.lock();
-        s.version += 1;
-        let v = s.version;
-        let name = match person["resourceName"].as_str() {
-            Some(n) => n.to_owned(),
-            None => format!("people/c{}", 1_000_000_000_000_000_000u64 + v),
-        };
-        person["resourceName"] = json!(name);
-        person["etag"] = json!(person_etag(v));
-        person["metadata"] = json!({
-            "sources": [{
-                "type": "CONTACT",
-                "id": format!("{:x}", v),
-                "etag": format!("#{}", b64(&v.to_le_bytes())),
-                "updateTime": logical(epoch, v).to_string(),
-            }],
-            "objectType": "PERSON",
-        });
-        s.people.contacts.insert(
-            name.clone(),
-            Contact {
-                body: person,
-                version: v,
-                deleted: false,
-            },
-        );
-        name
+        put_contact(&mut self.inner.lock(), epoch, person)
     }
 
     /// `n` contacts with a name, an e-mail and a phone each; returns their
@@ -120,30 +94,7 @@ impl FakeGoogle {
     /// # Panics
     /// If the contact does not exist.
     pub fn delete_contact(&self, resource_name: &str) {
-        let mut s = self.inner.lock();
-        s.version += 1;
-        let v = s.version;
-        let c = s
-            .people
-            .contacts
-            .get_mut(resource_name)
-            .expect("unknown contact");
-        c.body = json!({
-            "resourceName": resource_name,
-            "etag": person_etag(v),
-            "metadata": {
-                "sources": [{
-                    "type": "CONTACT",
-                    "id": format!("{:x}", v),
-                    "etag": format!("#{}", b64(&v.to_le_bytes())),
-                    "updateTime": "1970-01-01T00:00:00Z",
-                }],
-                "deleted": true,
-                "objectType": "PERSON",
-            },
-        });
-        c.version = v;
-        c.deleted = true;
+        delete_contact(&mut self.inner.lock(), resource_name)
     }
 
     /// Expires every People sync token issued so far (Google: 7 days after
@@ -175,7 +126,7 @@ fn invalid_sync_token() -> Response {
 }
 
 /// The person with only the requested fields (Google's `personFields` mask).
-fn masked(body: &Value, fields: &BTreeSet<&str>) -> Value {
+pub(super) fn masked(body: &Value, fields: &BTreeSet<&str>) -> Value {
     let mut out = serde_json::Map::new();
     for (k, v) in body.as_object().into_iter().flatten() {
         if matches!(k.as_str(), "resourceName" | "etag") || fields.contains(k.as_str()) {
@@ -189,7 +140,7 @@ fn masked(body: &Value, fields: &BTreeSet<&str>) -> Value {
     Value::Object(out)
 }
 
-fn person_fields(p: &BTreeMap<String, String>) -> Result<BTreeSet<&str>, Response> {
+pub(super) fn person_fields(p: &BTreeMap<String, String>) -> Result<BTreeSet<&str>, Response> {
     match p.get("personFields").filter(|f| !f.is_empty()) {
         Some(f) => Ok(f.split(',').collect()),
         None => Err(bad_request("personFields mask is required")),
@@ -324,4 +275,71 @@ pub(super) async fn person(
         Some(c) if !c.deleted => ok(masked(&c.body, &fields)),
         _ => not_found(),
     }
+}
+
+/// [`FakeGoogle::put_contact`] under a held lock.
+pub(super) fn put_contact(s: &mut State, epoch: Timestamp, mut person: Value) -> String {
+    assert!(person.is_object(), "person must be a JSON object");
+    s.version += 1;
+    let v = s.version;
+    let name = match person["resourceName"].as_str() {
+        Some(n) => n.to_owned(),
+        None => format!("people/c{}", 1_000_000_000_000_000_000u64 + v),
+    };
+    person["resourceName"] = json!(name);
+    person["etag"] = json!(person_etag(v));
+    person["metadata"] = json!({
+        "sources": [{
+            "type": "CONTACT",
+            "id": format!("{:x}", v),
+            "etag": format!("#{}", b64(&v.to_le_bytes())),
+            "updateTime": logical(epoch, v).to_string(),
+        }],
+        "objectType": "PERSON",
+    });
+    s.people.contacts.insert(
+        name.clone(),
+        Contact {
+            body: person,
+            version: v,
+            deleted: false,
+        },
+    );
+    name
+}
+
+/// [`FakeGoogle::delete_contact`] under a held lock.
+pub(super) fn delete_contact(s: &mut State, resource_name: &str) {
+    s.version += 1;
+    let v = s.version;
+    let c = s
+        .people
+        .contacts
+        .get_mut(resource_name)
+        .expect("unknown contact");
+    c.body = json!({
+        "resourceName": resource_name,
+        "etag": person_etag(v),
+        "metadata": {
+            "sources": [{
+                "type": "CONTACT",
+                "id": format!("{:x}", v),
+                "etag": format!("#{}", b64(&v.to_le_bytes())),
+                "updateTime": "1970-01-01T00:00:00Z",
+            }],
+            "deleted": true,
+            "objectType": "PERSON",
+        },
+    });
+    c.version = v;
+    c.deleted = true;
+}
+
+/// The live contact `name`, as stored.
+pub(super) fn contact<'a>(s: &'a State, name: &str) -> Option<&'a Value> {
+    s.people
+        .contacts
+        .get(name)
+        .filter(|c| !c.deleted)
+        .map(|c| &c.body)
 }
