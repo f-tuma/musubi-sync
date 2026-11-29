@@ -17,6 +17,8 @@ Needs Docker (pulls `postgres:17`) and Rust 1.85 or newer.
 KEEP=1 ./run.sh     # keep the container and data/ for poking around
 SKIP_PG=1 ./run.sh  # SQLite phases, A/B switches and acceptmix only; pg.md and backup.md stay as they are
 ACCEPTMIX_ONLY=1 ./run.sh  # only acceptmix, SQLite (3 modes) and PG; log in results/run-acceptmix.log by convention
+ACCEPTGC_ONLY=1 ./run.sh   # phase 3 gate: outbox baseline, acceptgc, acceptmix with group commit modes (results/acceptgc.md); GC_PHASES="acceptgc" for one part;
+                           # GC_MODES (direct,batch,batch-<us>,log,filelog), GC_PER_TENANT (300), ACCEPTMIX_MODES (split,gc-<mode>,...)
 ```
 
 Single phases (the PG container must be running; see `run.sh`):

@@ -1,0 +1,972 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.18s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:29:06 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      93%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          47           8           0           7          15
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:29:06 up  1:48,  1 user,  load average: 43,45, 35,00, 23,81 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.120 | 14.382 | 31.447 | enqueue->ack, closed loop; 332 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 43.45; ckpt=bg: max WAL 36.1 MB, 55 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 1.978 | 11.410 | 165.414 | enqueue->ack, closed loop; 289 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 40.37; ckpt=bg: max WAL 53.2 MB, 113 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.286 | 9.288 | 13.291 | enqueue->ack, closed loop; 5933 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 35.00; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.904 | 18.920 | 25.610 | enqueue->ack, closed loop; 1429 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 35.00; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.033 | 3.055 | 17.233 | enqueue->ack, closed loop; 857 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 33.56; ckpt=bg: max WAL 36.8 MB, 36 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.107 | 11.557 | 12.998 | enqueue->ack, closed loop; 283 accepts/s; 6000 commands in 5905 fsync'd commits (1.02/commit, max 2); load1 33.56; ckpt=bg: max WAL 53.4 MB, 121 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.737 | 8.850 | 11.769 | enqueue->ack, closed loop; 5294 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 28.63; ckpt=bg: max WAL 5.3 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.689 | 14.900 | 18.986 | enqueue->ack, closed loop; 1475 accepts/s; 14400 commands in 14273 fsync'd commits (1.01/commit, max 2); load1 28.63; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.209 | 3.378 | 21.888 | enqueue->ack, closed loop; 429 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 28.63; ckpt=bg: max WAL 36.7 MB, 71 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.109 | 2.935 | 120.284 | enqueue->ack, closed loop; 216 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 26.50; ckpt=bg: max WAL 24.6 MB, 131 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.573 | 11.684 | 15.529 | enqueue->ack, closed loop; 4201 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 23.20; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.524 | 8.939 | 16.518 | enqueue->ack, closed loop; 2124 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 21.58; ckpt=bg: max WAL 7.2 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.047 | 4.934 | 10.709 | enqueue->ack, closed loop; 825 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 21.58; ckpt=bg: max WAL 44.3 MB, 41 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.948 | 11.188 | 12.016 | enqueue->ack, closed loop; 335 accepts/s; 6000 commands in 5117 fsync'd commits (1.17/commit, max 2), applied into outbox files in 5603 synchronous=NORMAL txns; load1 20.10; ckpt=bg: max WAL 75.7 MB, 154 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.098 | 2.770 | 12.056 | enqueue->ack, closed loop; 11329 accepts/s; 4800 commands in 370 fsync'd commits (12.97/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 19.45; ckpt=bg: max WAL 6.4 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.251 | 6.454 | 11.547 | enqueue->ack, closed loop; 4384 accepts/s; 14400 commands in 793 fsync'd commits (18.16/commit, max 32), applied into outbox files in 13517 synchronous=NORMAL txns; load1 19.45; ckpt=bg: max WAL 11.1 MB, 120 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:30:07 up  1:49,  1 user,  load average: 19,45, 29,63, 22,66 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+# Environment
+ne 29. listopadu 2026, 09:31:19 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      88%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           6           0          14          20
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:31:19 up  1:50,  1 user,  load average: 13,13, 25,30, 21,68 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.048 | 7.883 | 16.935 | enqueue->ack, closed loop; 796 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 13.13; ckpt=bg: max WAL 36.5 MB, 39 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 1.996 | 11.327 | 12.244 | enqueue->ack, closed loop; 268 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 13.13; ckpt=bg: max WAL 53.3 MB, 126 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 12.416 | 47.102 | 86.009 | enqueue->ack, closed loop; 1117 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.88; ckpt=bg: max WAL 5.2 MB, 64 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.370 | 19.810 | 30.924 | enqueue->ack, closed loop; 1515 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 17.49; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.069 | 6.658 | 11.339 | enqueue->ack, closed loop; 809 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 17.49; ckpt=bg: max WAL 36.2 MB, 35 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.168 | 11.495 | 17.566 | enqueue->ack, closed loop; 264 accepts/s; 6000 commands in 5962 fsync'd commits (1.01/commit, max 2); load1 17.45; ckpt=bg: max WAL 53.3 MB, 128 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.491 | 12.052 | 126.203 | enqueue->ack, closed loop; 4637 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 16.38; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.619 | 21.212 | 55.451 | enqueue->ack, closed loop; 1611 accepts/s; 14400 commands in 14341 fsync'd commits (1.00/commit, max 2); load1 17.31; ckpt=bg: max WAL 7.8 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.211 | 17.209 | 334.595 | enqueue->ack, closed loop; 291 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 17.31; ckpt=bg: max WAL 36.6 MB, 96 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.096 | 2.769 | 11.924 | enqueue->ack, closed loop; 226 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 16.52; ckpt=bg: max WAL 39.9 MB, 107 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.551 | 12.874 | 17.759 | enqueue->ack, closed loop; 3982 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 16.32; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.549 | 9.662 | 16.549 | enqueue->ack, closed loop; 1994 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 17.02; ckpt=bg: max WAL 7.2 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.026 | 6.437 | 10.626 | enqueue->ack, closed loop; 850 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1997 synchronous=NORMAL txns; load1 17.02; ckpt=bg: max WAL 44.6 MB, 38 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.963 | 11.198 | 18.185 | enqueue->ack, closed loop; 297 accepts/s; 6000 commands in 5175 fsync'd commits (1.16/commit, max 2), applied into outbox files in 5488 synchronous=NORMAL txns; load1 15.97; ckpt=bg: max WAL 75.3 MB, 166 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.559 | 24.547 | 60.589 | enqueue->ack, closed loop; 5069 accepts/s; 4800 commands in 454 fsync'd commits (10.57/commit, max 16), applied into outbox files in 4794 synchronous=NORMAL txns; load1 15.33; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 4.083 | 53.633 | 75.812 | enqueue->ack, closed loop; 998 accepts/s; 14400 commands in 979 fsync'd commits (14.71/commit, max 32), applied into outbox files in 12720 synchronous=NORMAL txns; load1 15.33; ckpt=bg: max WAL 10.7 MB, 185 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:32:29 up  1:52,  1 user,  load average: 17,95, 24,32, 21,59 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:32:40 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      92%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           5           0          15          19
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:32:40 up  1:52,  1 user,  load average: 18,64, 24,17, 21,58 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.028 | 1.849 | 11.087 | enqueue->ack, closed loop; 880 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 18.64; ckpt=bg: max WAL 35.9 MB, 33 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.357 | 18.323 | 91.407 | enqueue->ack, closed loop; 139 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 18.64; ckpt=bg: max WAL 53.3 MB, 237 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 4.751 | 24.273 | 40.203 | enqueue->ack, closed loop; 2453 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 25.37; ckpt=bg: max WAL 5.2 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 7.492 | 39.369 | 100.898 | enqueue->ack, closed loop; 1150 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 26.47; ckpt=bg: max WAL 7.7 MB, 64 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.948 | 14.414 | 90.865 | enqueue->ack, closed loop; 320 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 27.15; ckpt=bg: max WAL 36.4 MB, 91 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 3.304 | 15.824 | 26.752 | enqueue->ack, closed loop; 135 accepts/s; 6000 commands in 5988 fsync'd commits (1.00/commit, max 2); load1 26.90; ckpt=bg: max WAL 53.4 MB, 237 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 6.562 | 26.110 | 59.028 | enqueue->ack, closed loop; 1945 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 29.30; ckpt=bg: max WAL 5.3 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 11.331 | 50.574 | 68.211 | enqueue->ack, closed loop; 848 accepts/s; 14400 commands in 14319 fsync'd commits (1.01/commit, max 2); load1 30.16; ckpt=bg: max WAL 7.7 MB, 80 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.463 | 11.497 | 34.952 | enqueue->ack, closed loop; 317 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 32.15; ckpt=bg: max WAL 25.5 MB, 67 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 3.966 | 29.858 | 253.195 | enqueue->ack, closed loop; 94 accepts/s; 6000 commands in 4028 fsync'd commits (1.49/commit, max 2); load1 32.62; ckpt=bg: max WAL 22.6 MB, 159 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 5.397 | 56.939 | 1228.242 | enqueue->ack, closed loop; 1313 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 35.61; ckpt=bg: max WAL 5.3 MB, 36 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 6.484 | 29.581 | 55.945 | enqueue->ack, closed loop; 1261 accepts/s; 14400 commands in 9623 fsync'd commits (1.50/commit, max 2); load1 35.16; ckpt=bg: max WAL 7.1 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.324 | 10.817 | 46.076 | enqueue->ack, closed loop; 527 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 38.35; ckpt=bg: max WAL 28.3 MB, 49 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 2.898 | 12.455 | 355.754 | enqueue->ack, closed loop; 165 accepts/s; 6000 commands in 5777 fsync'd commits (1.04/commit, max 2), applied into outbox files in 5760 synchronous=NORMAL txns; load1 39.85; ckpt=bg: max WAL 62.7 MB, 317 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 4.157 | 15.767 | 21.081 | enqueue->ack, closed loop; 3112 accepts/s; 4800 commands in 580 fsync'd commits (8.28/commit, max 16), applied into outbox files in 4799 synchronous=NORMAL txns; load1 44.30; ckpt=bg: max WAL 6.5 MB, 17 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 5.206 | 20.300 | 28.914 | enqueue->ack, closed loop; 1184 accepts/s; 14400 commands in 1170 fsync'd commits (12.31/commit, max 29), applied into outbox files in 12055 synchronous=NORMAL txns; load1 44.67; ckpt=bg: max WAL 10.5 MB, 249 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:34:35 up  1:54,  1 user,  load average: 45,90, 31,51, 24,49 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.17s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.05s
+# Environment
+ne 29. listopadu 2026, 09:34:43 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      94%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          46          10           0           6          15
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:34:44 up  1:54,  1 user,  load average: 44,87, 31,53, 24,54 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 2.083 | 10.426 | 18.644 | enqueue->ack, closed loop; 374 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 44.88; ckpt=bg: max WAL 36.1 MB, 73 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 3.257 | 16.326 | 28.349 | enqueue->ack, closed loop; 148 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 43.29; ckpt=bg: max WAL 53.3 MB, 217 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 6.790 | 38.387 | 54.763 | enqueue->ack, closed loop; 1608 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 42.15; ckpt=bg: max WAL 5.2 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 11.137 | 38.823 | 191.192 | enqueue->ack, closed loop; 908 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 44.54; ckpt=bg: max WAL 7.7 MB, 80 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 2.018 | 9.363 | 16.774 | enqueue->ack, closed loop; 404 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 49.14; ckpt=bg: max WAL 29.6 MB, 46 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.916 | 11.918 | 51.441 | enqueue->ack, closed loop; 181 accepts/s; 6000 commands in 5976 fsync'd commits (1.00/commit, max 2); load1 48.73; ckpt=bg: max WAL 53.4 MB, 183 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.956 | 11.401 | 16.086 | enqueue->ack, closed loop; 4452 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 46.72; ckpt=bg: max WAL 5.1 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 6.422 | 23.408 | 32.711 | enqueue->ack, closed loop; 1195 accepts/s; 14400 commands in 14376 fsync'd commits (1.00/commit, max 2); load1 48.35; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.965 | 13.023 | 259.760 | enqueue->ack, closed loop; 258 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 50.00; ckpt=bg: max WAL 20.8 MB, 76 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.990 | 14.672 | 44.399 | enqueue->ack, closed loop; 140 accepts/s; 6000 commands in 4003 fsync'd commits (1.50/commit, max 2); load1 47.60; ckpt=bg: max WAL 36.5 MB, 192 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 7.675 | 29.514 | 45.023 | enqueue->ack, closed loop; 1683 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 44.38; ckpt=bg: max WAL 5.3 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 6.834 | 46.009 | 97.968 | enqueue->ack, closed loop; 1083 accepts/s; 14400 commands in 9645 fsync'd commits (1.49/commit, max 2); load1 45.31; ckpt=bg: max WAL 7.2 MB, 64 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 0.996 | 10.126 | 15.970 | enqueue->ack, closed loop; 849 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1998 synchronous=NORMAL txns; load1 45.85; ckpt=bg: max WAL 44.8 MB, 39 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.895 | 10.466 | 53.211 | enqueue->ack, closed loop; 329 accepts/s; 6000 commands in 5082 fsync'd commits (1.18/commit, max 2), applied into outbox files in 5476 synchronous=NORMAL txns; load1 45.85; ckpt=bg: max WAL 75.4 MB, 156 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.157 | 6.556 | 11.878 | enqueue->ack, closed loop; 10514 accepts/s; 4800 commands in 365 fsync'd commits (13.15/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 42.42; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.238 | 3.571 | 12.942 | enqueue->ack, closed loop; 4818 accepts/s; 14400 commands in 744 fsync'd commits (19.35/commit, max 32), applied into outbox files in 13474 synchronous=NORMAL txns; load1 39.26; ckpt=bg: max WAL 11.2 MB, 107 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:36:16 up  1:55,  1 user,  load average: 39,26, 34,22, 26,23 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:36:16 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      89%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          38          16           0           8          23
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:36:16 up  1:55,  1 user,  load average: 39,26, 34,22, 26,23 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.090 | 2.031 | 10.777 | enqueue->ack, closed loop; 844 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 39.26; ckpt=bg: max WAL 36.6 MB, 36 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.134 | 11.574 | 14.095 | enqueue->ack, closed loop; 267 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 36.28; ckpt=bg: max WAL 53.2 MB, 128 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.752 | 12.025 | 17.023 | enqueue->ack, closed loop; 5137 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 33.69; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.739 | 15.264 | 21.382 | enqueue->ack, closed loop; 1421 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 33.69; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.054 | 1.722 | 10.506 | enqueue->ack, closed loop; 890 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 32.92; ckpt=bg: max WAL 36.1 MB, 33 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.176 | 11.507 | 13.099 | enqueue->ack, closed loop; 272 accepts/s; 6000 commands in 5937 fsync'd commits (1.01/commit, max 2); load1 32.92; ckpt=bg: max WAL 53.2 MB, 124 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.764 | 10.290 | 16.731 | enqueue->ack, closed loop; 5090 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 28.25; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.676 | 14.142 | 16.900 | enqueue->ack, closed loop; 1392 accepts/s; 14400 commands in 14319 fsync'd commits (1.01/commit, max 2); load1 28.25; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.127 | 2.876 | 11.623 | enqueue->ack, closed loop; 455 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 27.83; ckpt=bg: max WAL 19.8 MB, 49 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.175 | 3.337 | 11.890 | enqueue->ack, closed loop; 225 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 25.60; ckpt=bg: max WAL 46.0 MB, 87 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.655 | 12.919 | 20.399 | enqueue->ack, closed loop; 3974 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 22.37; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.643 | 12.959 | 26.201 | enqueue->ack, closed loop; 1965 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 22.37; ckpt=bg: max WAL 7.2 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.073 | 7.845 | 10.949 | enqueue->ack, closed loop; 808 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 22.37; ckpt=bg: max WAL 44.5 MB, 41 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 2.020 | 11.264 | 11.961 | enqueue->ack, closed loop; 301 accepts/s; 6000 commands in 5360 fsync'd commits (1.12/commit, max 2), applied into outbox files in 5639 synchronous=NORMAL txns; load1 21.14; ckpt=bg: max WAL 75.9 MB, 174 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.210 | 7.687 | 11.652 | enqueue->ack, closed loop; 9534 accepts/s; 4800 commands in 397 fsync'd commits (12.09/commit, max 16), applied into outbox files in 4798 synchronous=NORMAL txns; load1 20.01; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.328 | 10.391 | 12.106 | enqueue->ack, closed loop; 4533 accepts/s; 14400 commands in 790 fsync'd commits (18.23/commit, max 32), applied into outbox files in 13233 synchronous=NORMAL txns; load1 20.01; ckpt=bg: max WAL 11.1 MB, 118 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:37:15 up  1:56,  1 user,  load average: 19,13, 29,35, 25,06 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:37:15 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      86%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          41          10           0          11          21
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:37:15 up  1:56,  1 user,  load average: 19,13, 29,35, 25,06 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.125 | 3.062 | 12.850 | enqueue->ack, closed loop; 792 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 19.13; ckpt=bg: max WAL 36.6 MB, 38 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.083 | 11.542 | 19.154 | enqueue->ack, closed loop; 261 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 19.13; ckpt=bg: max WAL 53.2 MB, 122 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.675 | 10.563 | 13.217 | enqueue->ack, closed loop; 5494 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 17.11; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.710 | 19.439 | 32.912 | enqueue->ack, closed loop; 1415 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 17.11; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.012 | 1.699 | 10.998 | enqueue->ack, closed loop; 914 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 17.91; ckpt=bg: max WAL 36.4 MB, 33 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.162 | 11.605 | 14.427 | enqueue->ack, closed loop; 247 accepts/s; 6000 commands in 5925 fsync'd commits (1.01/commit, max 2); load1 17.91; ckpt=bg: max WAL 53.3 MB, 137 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.845 | 11.600 | 41.714 | enqueue->ack, closed loop; 4835 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 16.69; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.688 | 15.844 | 23.014 | enqueue->ack, closed loop; 1435 accepts/s; 14400 commands in 14306 fsync'd commits (1.01/commit, max 2); load1 16.69; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.238 | 2.921 | 11.602 | enqueue->ack, closed loop; 431 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 17.68; ckpt=bg: max WAL 36.9 MB, 70 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.095 | 2.778 | 11.626 | enqueue->ack, closed loop; 230 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 16.58; ckpt=bg: max WAL 44.9 MB, 72 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.547 | 11.377 | 17.001 | enqueue->ack, closed loop; 4090 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 14.88; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.549 | 12.415 | 13.559 | enqueue->ack, closed loop; 2111 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 14.88; ckpt=bg: max WAL 7.1 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.019 | 6.070 | 16.500 | enqueue->ack, closed loop; 852 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 14.88; ckpt=bg: max WAL 44.8 MB, 38 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.980 | 11.325 | 22.187 | enqueue->ack, closed loop; 273 accepts/s; 6000 commands in 5632 fsync'd commits (1.07/commit, max 2), applied into outbox files in 5730 synchronous=NORMAL txns; load1 14.09; ckpt=bg: max WAL 76.3 MB, 188 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.097 | 2.462 | 11.502 | enqueue->ack, closed loop; 11324 accepts/s; 4800 commands in 383 fsync'd commits (12.53/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 13.36; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.229 | 7.670 | 12.097 | enqueue->ack, closed loop; 4600 accepts/s; 14400 commands in 755 fsync'd commits (19.07/commit, max 32), applied into outbox files in 13499 synchronous=NORMAL txns; load1 13.36; ckpt=bg: max WAL 11.2 MB, 120 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:38:15 up  1:57,  1 user,  load average: 12,69, 25,77, 24,10 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:38:15 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      86%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           7           0          13          20
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:38:15 up  1:57,  1 user,  load average: 12,69, 25,77, 24,10 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.036 | 1.884 | 11.037 | enqueue->ack, closed loop; 900 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 12.69; ckpt=bg: max WAL 36.0 MB, 33 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.122 | 11.531 | 12.290 | enqueue->ack, closed loop; 243 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 12.69; ckpt=bg: max WAL 53.3 MB, 141 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.768 | 11.470 | 12.942 | enqueue->ack, closed loop; 5220 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.20; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.595 | 15.262 | 18.047 | enqueue->ack, closed loop; 1628 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 11.20; ckpt=bg: max WAL 7.7 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.028 | 1.986 | 10.889 | enqueue->ack, closed loop; 875 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.82; ckpt=bg: max WAL 36.4 MB, 33 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.120 | 11.601 | 12.522 | enqueue->ack, closed loop; 275 accepts/s; 6000 commands in 5938 fsync'd commits (1.01/commit, max 2); load1 11.82; ckpt=bg: max WAL 53.3 MB, 123 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.738 | 11.873 | 19.996 | enqueue->ack, closed loop; 4967 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.21; ckpt=bg: max WAL 5.3 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.406 | 16.617 | 122.852 | enqueue->ack, closed loop; 1401 accepts/s; 14400 commands in 14358 fsync'd commits (1.00/commit, max 2); load1 11.21; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.145 | 4.129 | 11.874 | enqueue->ack, closed loop; 441 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 12.16; ckpt=bg: max WAL 37.0 MB, 69 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.157 | 3.388 | 12.143 | enqueue->ack, closed loop; 225 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 11.66; ckpt=bg: max WAL 47.3 MB, 98 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.594 | 12.920 | 18.797 | enqueue->ack, closed loop; 3858 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.37; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.619 | 12.903 | 16.483 | enqueue->ack, closed loop; 1941 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 11.42; ckpt=bg: max WAL 7.2 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.017 | 2.843 | 10.626 | enqueue->ack, closed loop; 865 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 11.42; ckpt=bg: max WAL 44.3 MB, 38 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 2.016 | 11.228 | 12.077 | enqueue->ack, closed loop; 313 accepts/s; 6000 commands in 5167 fsync'd commits (1.16/commit, max 2), applied into outbox files in 5495 synchronous=NORMAL txns; load1 11.07; ckpt=bg: max WAL 75.5 MB, 165 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.187 | 7.144 | 11.524 | enqueue->ack, closed loop; 10262 accepts/s; 4800 commands in 379 fsync'd commits (12.66/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 10.90; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.246 | 10.386 | 191.584 | enqueue->ack, closed loop; 3878 accepts/s; 14400 commands in 755 fsync'd commits (19.07/commit, max 32), applied into outbox files in 13575 synchronous=NORMAL txns; load1 10.90; ckpt=bg: max WAL 11.0 MB, 125 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:39:14 up  1:58,  1 user,  load average: 11,79, 23,04, 23,26 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:39:15 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      94%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           6           0          14          19
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:39:15 up  1:58,  1 user,  load average: 11,79, 23,04, 23,26 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.007 | 4.111 | 39.625 | enqueue->ack, closed loop; 841 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.79; ckpt=bg: max WAL 36.7 MB, 35 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.033 | 11.357 | 16.709 | enqueue->ack, closed loop; 287 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 11.79; ckpt=bg: max WAL 53.2 MB, 118 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.763 | 9.465 | 14.945 | enqueue->ack, closed loop; 5061 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 10.98; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.789 | 18.496 | 27.385 | enqueue->ack, closed loop; 1370 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 10.98; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.047 | 6.117 | 13.895 | enqueue->ack, closed loop; 687 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.78; ckpt=bg: max WAL 36.7 MB, 46 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.069 | 11.314 | 13.290 | enqueue->ack, closed loop; 288 accepts/s; 6000 commands in 5946 fsync'd commits (1.01/commit, max 2); load1 11.78; ckpt=bg: max WAL 53.3 MB, 118 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.866 | 11.418 | 18.249 | enqueue->ack, closed loop; 4939 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.05; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.699 | 17.440 | 28.095 | enqueue->ack, closed loop; 1422 accepts/s; 14400 commands in 14327 fsync'd commits (1.01/commit, max 2); load1 11.05; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.116 | 3.236 | 12.267 | enqueue->ack, closed loop; 449 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.85; ckpt=bg: max WAL 23.4 MB, 46 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.163 | 3.116 | 11.796 | enqueue->ack, closed loop; 221 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 11.85; ckpt=bg: max WAL 45.7 MB, 84 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.658 | 16.808 | 32.463 | enqueue->ack, closed loop; 2767 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 10.78; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.523 | 12.429 | 21.266 | enqueue->ack, closed loop; 2039 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 12.08; ckpt=bg: max WAL 7.2 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.012 | 10.344 | 333.510 | enqueue->ack, closed loop; 560 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1993 synchronous=NORMAL txns; load1 12.08; ckpt=bg: max WAL 44.5 MB, 51 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.986 | 11.831 | 17.606 | enqueue->ack, closed loop; 285 accepts/s; 6000 commands in 5371 fsync'd commits (1.12/commit, max 2), applied into outbox files in 5630 synchronous=NORMAL txns; load1 11.59; ckpt=bg: max WAL 75.9 MB, 170 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.578 | 11.534 | 26.282 | enqueue->ack, closed loop; 6628 accepts/s; 4800 commands in 435 fsync'd commits (11.03/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 11.95; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.492 | 10.706 | 127.405 | enqueue->ack, closed loop; 3505 accepts/s; 14400 commands in 764 fsync'd commits (18.85/commit, max 32), applied into outbox files in 13495 synchronous=NORMAL txns; load1 12.59; ckpt=bg: max WAL 11.2 MB, 141 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:40:16 up  1:59,  1 user,  load average: 12,59, 21,11, 22,58 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:40:16 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      93%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          41           6           0          14          20
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:40:17 up  1:59,  1 user,  load average: 12,59, 21,11, 22,58 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.030 | 7.336 | 12.109 | enqueue->ack, closed loop; 687 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 12.59; ckpt=bg: max WAL 36.1 MB, 34 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.081 | 11.524 | 12.600 | enqueue->ack, closed loop; 277 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 11.66; ckpt=bg: max WAL 53.3 MB, 123 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.722 | 8.538 | 36.709 | enqueue->ack, closed loop; 5251 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.05; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.641 | 15.169 | 20.379 | enqueue->ack, closed loop; 1477 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 11.05; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.056 | 1.848 | 11.229 | enqueue->ack, closed loop; 863 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.77; ckpt=bg: max WAL 36.8 MB, 36 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.075 | 11.441 | 15.850 | enqueue->ack, closed loop; 282 accepts/s; 6000 commands in 5936 fsync'd commits (1.01/commit, max 2); load1 10.98; ckpt=bg: max WAL 53.4 MB, 121 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 3.329 | 20.487 | 31.767 | enqueue->ack, closed loop; 2866 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 10.66; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.559 | 15.454 | 69.228 | enqueue->ack, closed loop; 1497 accepts/s; 14400 commands in 14290 fsync'd commits (1.01/commit, max 2); load1 10.66; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.079 | 2.820 | 11.832 | enqueue->ack, closed loop; 462 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.33; ckpt=bg: max WAL 26.5 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.118 | 2.745 | 11.532 | enqueue->ack, closed loop; 217 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 10.50; ckpt=bg: max WAL 52.6 MB, 157 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 4.434 | 43.690 | 53.067 | enqueue->ack, closed loop; 1749 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 9.12; ckpt=bg: max WAL 5.3 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.273 | 13.371 | 21.496 | enqueue->ack, closed loop; 2070 accepts/s; 14400 commands in 9618 fsync'd commits (1.50/commit, max 2); load1 9.12; ckpt=bg: max WAL 7.1 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.048 | 5.014 | 11.719 | enqueue->ack, closed loop; 832 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 11.35; ckpt=bg: max WAL 44.5 MB, 40 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.903 | 11.163 | 12.585 | enqueue->ack, closed loop; 302 accepts/s; 6000 commands in 4912 fsync'd commits (1.22/commit, max 2), applied into outbox files in 5539 synchronous=NORMAL txns; load1 11.35; ckpt=bg: max WAL 75.7 MB, 174 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.089 | 10.301 | 11.925 | enqueue->ack, closed loop; 10771 accepts/s; 4800 commands in 378 fsync'd commits (12.70/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 10.89; ckpt=bg: max WAL 6.3 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.193 | 9.761 | 109.156 | enqueue->ack, closed loop; 4413 accepts/s; 14400 commands in 714 fsync'd commits (20.17/commit, max 32), applied into outbox files in 13492 synchronous=NORMAL txns; load1 10.89; ckpt=bg: max WAL 11.1 MB, 112 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:41:17 up  2:00,  1 user,  load average: 10,89, 18,98, 21,74 -->
+   Compiling storage-bench v0.0.0 (/home/flamendrin/workspace/musubi-sync-p3gate/spikes/storage-bench)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.05s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:43:02 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      93%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          45           6           0          11          17
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:43:02 up  2:02,  1 user,  load average: 6,37, 14,83, 19,94 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 0.978 | 2.425 | 11.321 | enqueue->ack, closed loop; 930 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 6.37; ckpt=bg: max WAL 36.1 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.034 | 11.416 | 12.155 | enqueue->ack, closed loop; 281 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 6.26; ckpt=bg: max WAL 53.3 MB, 120 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.825 | 9.053 | 17.614 | enqueue->ack, closed loop; 4950 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 6.48; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.498 | 18.675 | 129.286 | enqueue->ack, closed loop; 1572 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 6.48; ckpt=bg: max WAL 7.7 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.009 | 2.120 | 10.829 | enqueue->ack, closed loop; 903 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 8.20; ckpt=bg: max WAL 36.8 MB, 34 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.148 | 11.492 | 12.631 | enqueue->ack, closed loop; 274 accepts/s; 6000 commands in 5908 fsync'd commits (1.02/commit, max 2); load1 8.20; ckpt=bg: max WAL 53.3 MB, 126 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.913 | 12.465 | 17.348 | enqueue->ack, closed loop; 4661 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 8.64; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.570 | 13.214 | 20.061 | enqueue->ack, closed loop; 1403 accepts/s; 14400 commands in 14332 fsync'd commits (1.00/commit, max 2); load1 8.64; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.198 | 3.108 | 11.743 | enqueue->ack, closed loop; 434 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 9.95; ckpt=bg: max WAL 37.0 MB, 70 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.177 | 4.059 | 12.724 | enqueue->ack, closed loop; 216 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 9.39; ckpt=bg: max WAL 34.8 MB, 141 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.523 | 13.436 | 200.715 | enqueue->ack, closed loop; 3432 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 8.97; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.578 | 12.929 | 21.519 | enqueue->ack, closed loop; 1906 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 8.97; ckpt=bg: max WAL 7.2 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.001 | 10.130 | 13.812 | enqueue->ack, closed loop; 871 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1999 synchronous=NORMAL txns; load1 8.97; ckpt=bg: max WAL 44.2 MB, 37 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 2.022 | 10.513 | 12.641 | enqueue->ack, closed loop; 322 accepts/s; 6000 commands in 5365 fsync'd commits (1.12/commit, max 2), applied into outbox files in 5614 synchronous=NORMAL txns; load1 8.97; ckpt=bg: max WAL 75.9 MB, 161 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.093 | 9.666 | 11.300 | enqueue->ack, closed loop; 11246 accepts/s; 4800 commands in 362 fsync'd commits (13.26/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 8.65; ckpt=bg: max WAL 6.4 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.240 | 4.324 | 11.662 | enqueue->ack, closed loop; 4854 accepts/s; 14400 commands in 742 fsync'd commits (19.41/commit, max 32), applied into outbox files in 13593 synchronous=NORMAL txns; load1 8.65; ckpt=bg: max WAL 11.2 MB, 117 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 0.895 | 1.723 | 10.456 | enqueue->ack, closed loop; 1048 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 9.32; ckpt=bg: max WAL 43.9 MB, 29 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 1.608 | 2.879 | 12.116 | enqueue->ack, closed loop; 412 accepts/s; 6000 commands in 4979 fsync'd commits (1.21/commit, max 2), applied into outbox files in 5353 synchronous=NORMAL txns; load1 9.32; ckpt=bg: max WAL 74.9 MB, 67 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 4800 | 1.011 | 2.226 | 3.159 | enqueue->ack, closed loop; 12724 accepts/s; 4800 commands in 378 fsync'd commits (12.70/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 8.81; ckpt=bg: max WAL 6.4 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 4800 | 1.197 | 3.072 | 8.833 | enqueue->ack, closed loop; 5434 accepts/s; 14400 commands in 772 fsync'd commits (18.65/commit, max 32), applied into outbox files in 13438 synchronous=NORMAL txns; load1 8.81; ckpt=bg: max WAL 11.1 MB, 105 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:44:09 up  2:03,  1 user,  load average: 8,81, 14,00, 19,31 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:44:09 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      84%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          40          11           0          11          21
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:44:09 up  2:03,  1 user,  load average: 8,81, 14,00, 19,31 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 0.996 | 1.935 | 10.245 | enqueue->ack, closed loop; 900 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 9.39; ckpt=bg: max WAL 36.4 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.015 | 11.423 | 115.448 | enqueue->ack, closed loop; 285 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 9.39; ckpt=bg: max WAL 53.2 MB, 117 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.750 | 12.429 | 17.210 | enqueue->ack, closed loop; 5040 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 9.52; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.775 | 15.383 | 23.553 | enqueue->ack, closed loop; 1368 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 10.36; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.032 | 1.906 | 11.082 | enqueue->ack, closed loop; 884 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 10.36; ckpt=bg: max WAL 36.2 MB, 33 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.064 | 11.503 | 12.299 | enqueue->ack, closed loop; 284 accepts/s; 6000 commands in 5967 fsync'd commits (1.01/commit, max 2); load1 10.17; ckpt=bg: max WAL 53.2 MB, 118 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.742 | 11.472 | 19.280 | enqueue->ack, closed loop; 5061 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 10.48; ckpt=bg: max WAL 5.3 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.553 | 14.625 | 19.876 | enqueue->ack, closed loop; 1727 accepts/s; 14400 commands in 14297 fsync'd commits (1.01/commit, max 2); load1 10.04; ckpt=bg: max WAL 7.7 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.136 | 3.815 | 13.771 | enqueue->ack, closed loop; 444 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 10.04; ckpt=bg: max WAL 36.7 MB, 67 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.130 | 5.000 | 11.557 | enqueue->ack, closed loop; 219 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 10.27; ckpt=bg: max WAL 46.8 MB, 96 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.541 | 9.121 | 16.554 | enqueue->ack, closed loop; 4292 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.50; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.504 | 9.465 | 14.455 | enqueue->ack, closed loop; 2091 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 11.50; ckpt=bg: max WAL 7.2 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 0.996 | 7.190 | 11.180 | enqueue->ack, closed loop; 885 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 11.86; ckpt=bg: max WAL 44.5 MB, 38 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.967 | 11.340 | 20.838 | enqueue->ack, closed loop; 321 accepts/s; 6000 commands in 5231 fsync'd commits (1.15/commit, max 2), applied into outbox files in 5507 synchronous=NORMAL txns; load1 11.86; ckpt=bg: max WAL 75.5 MB, 161 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.207 | 10.380 | 11.698 | enqueue->ack, closed loop; 9501 accepts/s; 4800 commands in 398 fsync'd commits (12.06/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 11.23; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.289 | 11.172 | 22.645 | enqueue->ack, closed loop; 4359 accepts/s; 14400 commands in 780 fsync'd commits (18.46/commit, max 32), applied into outbox files in 13467 synchronous=NORMAL txns; load1 11.29; ckpt=bg: max WAL 11.1 MB, 121 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 0.921 | 1.963 | 10.151 | enqueue->ack, closed loop; 993 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 11.29; ckpt=bg: max WAL 44.1 MB, 31 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 1.799 | 6.802 | 44.975 | enqueue->ack, closed loop; 378 accepts/s; 6000 commands in 5181 fsync'd commits (1.16/commit, max 2), applied into outbox files in 5721 synchronous=NORMAL txns; load1 11.29; ckpt=bg: max WAL 76.4 MB, 70 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 4800 | 1.077 | 2.377 | 6.432 | enqueue->ack, closed loop; 11530 accepts/s; 4800 commands in 409 fsync'd commits (11.74/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 10.95; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 4800 | 1.146 | 2.493 | 3.653 | enqueue->ack, closed loop; 5454 accepts/s; 14400 commands in 762 fsync'd commits (18.90/commit, max 32), applied into outbox files in 13484 synchronous=NORMAL txns; load1 10.95; ckpt=bg: max WAL 11.2 MB, 107 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:45:15 up  2:04,  1 user,  load average: 12,39, 13,95, 18,90 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:45:15 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      88%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           8           0          11          19
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:45:15 up  2:04,  1 user,  load average: 12,39, 13,95, 18,90 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.060 | 1.948 | 155.680 | enqueue->ack, closed loop; 827 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 12.39; ckpt=bg: max WAL 36.5 MB, 35 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.114 | 11.455 | 16.127 | enqueue->ack, closed loop; 272 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 12.39; ckpt=bg: max WAL 53.3 MB, 125 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.775 | 8.464 | 18.498 | enqueue->ack, closed loop; 5197 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.53; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.586 | 16.202 | 46.950 | enqueue->ack, closed loop; 1428 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 11.53; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.083 | 1.824 | 10.394 | enqueue->ack, closed loop; 862 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 12.21; ckpt=bg: max WAL 36.6 MB, 35 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.059 | 11.488 | 12.390 | enqueue->ack, closed loop; 289 accepts/s; 6000 commands in 5952 fsync'd commits (1.01/commit, max 2); load1 12.21; ckpt=bg: max WAL 53.2 MB, 118 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.850 | 15.809 | 26.737 | enqueue->ack, closed loop; 4448 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.03; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.683 | 19.315 | 31.656 | enqueue->ack, closed loop; 1457 accepts/s; 14400 commands in 14286 fsync'd commits (1.01/commit, max 2); load1 11.03; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.076 | 3.003 | 25.248 | enqueue->ack, closed loop; 460 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.91; ckpt=bg: max WAL 36.7 MB, 65 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.160 | 3.120 | 11.840 | enqueue->ack, closed loop; 225 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 11.91; ckpt=bg: max WAL 39.4 MB, 86 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.550 | 9.273 | 13.897 | enqueue->ack, closed loop; 4246 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.23; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.528 | 12.811 | 18.840 | enqueue->ack, closed loop; 2099 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 10.57; ckpt=bg: max WAL 7.1 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.004 | 2.035 | 10.458 | enqueue->ack, closed loop; 887 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1995 synchronous=NORMAL txns; load1 10.57; ckpt=bg: max WAL 43.8 MB, 37 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 2.004 | 11.297 | 11.850 | enqueue->ack, closed loop; 265 accepts/s; 6000 commands in 5845 fsync'd commits (1.03/commit, max 2), applied into outbox files in 5880 synchronous=NORMAL txns; load1 10.57; ckpt=bg: max WAL 77.1 MB, 194 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.182 | 10.342 | 11.912 | enqueue->ack, closed loop; 10165 accepts/s; 4800 commands in 374 fsync'd commits (12.83/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 9.70; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.235 | 10.507 | 12.136 | enqueue->ack, closed loop; 4583 accepts/s; 14400 commands in 722 fsync'd commits (19.94/commit, max 32), applied into outbox files in 13596 synchronous=NORMAL txns; load1 9.70; ckpt=bg: max WAL 11.0 MB, 113 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 0.965 | 2.554 | 10.252 | enqueue->ack, closed loop; 951 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1994 synchronous=NORMAL txns; load1 9.70; ckpt=bg: max WAL 44.8 MB, 33 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 1.780 | 2.971 | 51.664 | enqueue->ack, closed loop; 359 accepts/s; 6000 commands in 5594 fsync'd commits (1.07/commit, max 2), applied into outbox files in 5692 synchronous=NORMAL txns; load1 9.33; ckpt=bg: max WAL 76.4 MB, 75 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 4800 | 1.080 | 2.337 | 2.870 | enqueue->ack, closed loop; 11790 accepts/s; 4800 commands in 399 fsync'd commits (12.03/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 8.82; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 4800 | 1.055 | 3.719 | 11.743 | enqueue->ack, closed loop; 5772 accepts/s; 14400 commands in 737 fsync'd commits (19.54/commit, max 32), applied into outbox files in 13365 synchronous=NORMAL txns; load1 8.82; ckpt=bg: max WAL 11.4 MB, 106 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:46:23 up  2:06,  1 user,  load average: 8,82, 12,70, 18,14 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:46:24 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      86%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          38          11           0          12          23
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:46:24 up  2:06,  1 user,  load average: 8,82, 12,70, 18,14 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.051 | 1.973 | 11.284 | enqueue->ack, closed loop; 870 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 9.15; ckpt=bg: max WAL 36.1 MB, 35 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.137 | 11.595 | 22.338 | enqueue->ack, closed loop; 250 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 9.15; ckpt=bg: max WAL 53.3 MB, 135 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.828 | 10.760 | 20.391 | enqueue->ack, closed loop; 4834 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 8.68; ckpt=bg: max WAL 5.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.721 | 16.253 | 24.236 | enqueue->ack, closed loop; 1306 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 8.68; ckpt=bg: max WAL 7.7 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.063 | 1.792 | 10.347 | enqueue->ack, closed loop; 870 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 9.67; ckpt=bg: max WAL 36.4 MB, 34 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.074 | 11.379 | 17.851 | enqueue->ack, closed loop; 283 accepts/s; 6000 commands in 5967 fsync'd commits (1.01/commit, max 2); load1 9.67; ckpt=bg: max WAL 53.2 MB, 117 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.672 | 11.939 | 52.564 | enqueue->ack, closed loop; 4936 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 9.18; ckpt=bg: max WAL 5.3 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.898 | 28.147 | 34.976 | enqueue->ack, closed loop; 1184 accepts/s; 14400 commands in 14325 fsync'd commits (1.01/commit, max 2); load1 9.18; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.233 | 3.245 | 12.140 | enqueue->ack, closed loop; 427 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 10.21; ckpt=bg: max WAL 37.0 MB, 71 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.159 | 3.696 | 13.502 | enqueue->ack, closed loop; 224 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 10.03; ckpt=bg: max WAL 45.6 MB, 83 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.526 | 12.824 | 15.511 | enqueue->ack, closed loop; 4113 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 9.79; ckpt=bg: max WAL 5.2 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.594 | 7.099 | 13.333 | enqueue->ack, closed loop; 2104 accepts/s; 14400 commands in 9616 fsync'd commits (1.50/commit, max 2); load1 10.93; ckpt=bg: max WAL 7.1 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.021 | 3.853 | 11.252 | enqueue->ack, closed loop; 862 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 10.93; ckpt=bg: max WAL 43.8 MB, 39 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.984 | 11.266 | 13.289 | enqueue->ack, closed loop; 310 accepts/s; 6000 commands in 5438 fsync'd commits (1.10/commit, max 2), applied into outbox files in 5694 synchronous=NORMAL txns; load1 11.01; ckpt=bg: max WAL 76.3 MB, 167 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.118 | 2.611 | 11.572 | enqueue->ack, closed loop; 11581 accepts/s; 4800 commands in 372 fsync'd commits (12.90/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 10.61; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.548 | 10.485 | 21.164 | enqueue->ack, closed loop; 2546 accepts/s; 14400 commands in 823 fsync'd commits (17.50/commit, max 32), applied into outbox files in 13200 synchronous=NORMAL txns; load1 10.61; ckpt=bg: max WAL 11.1 MB, 189 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 0.900 | 3.557 | 30.803 | enqueue->ack, closed loop; 919 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 10.61; ckpt=bg: max WAL 45.0 MB, 30 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 1.734 | 2.950 | 11.953 | enqueue->ack, closed loop; 416 accepts/s; 6000 commands in 5079 fsync'd commits (1.18/commit, max 2), applied into outbox files in 5299 synchronous=NORMAL txns; load1 11.12; ckpt=bg: max WAL 74.9 MB, 66 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 4800 | 1.009 | 2.231 | 2.716 | enqueue->ack, closed loop; 13183 accepts/s; 4800 commands in 362 fsync'd commits (13.26/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 10.47; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 4800 | 1.116 | 3.182 | 7.082 | enqueue->ack, closed loop; 5800 accepts/s; 14400 commands in 730 fsync'd commits (19.73/commit, max 32), applied into outbox files in 13530 synchronous=NORMAL txns; load1 10.47; ckpt=bg: max WAL 11.2 MB, 101 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:47:33 up  2:07,  1 user,  load average: 10,47, 12,41, 17,64 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:47:33 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      87%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           8           0          12          19
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  10:47:33 up  2:07,  1 user,  load average: 10,47, 12,41, 17,64 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.087 | 1.823 | 10.502 | enqueue->ack, closed loop; 865 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 10.47; ckpt=bg: max WAL 36.7 MB, 36 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.059 | 11.397 | 15.335 | enqueue->ack, closed loop; 281 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 9.79; ckpt=bg: max WAL 53.3 MB, 119 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 4800 | 2.839 | 11.967 | 19.412 | enqueue->ack, closed loop; 4501 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 9.73; ckpt=bg: max WAL 5.1 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 4800 | 5.571 | 14.728 | 23.368 | enqueue->ack, closed loop; 1608 accepts/s; 14400 commands in 14400 fsync'd commits (1.00/commit, max 1); load1 10.87; ckpt=bg: max WAL 7.7 MB, 32 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept only | 2000 | 1.038 | 3.386 | 10.412 | enqueue->ack, closed loop; 851 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 10.87; ckpt=bg: max WAL 36.1 MB, 36 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 1 tenant, accept + sent + result | 2000 | 2.078 | 11.478 | 21.500 | enqueue->ack, closed loop; 286 accepts/s; 6000 commands in 5933 fsync'd commits (1.01/commit, max 2); load1 10.72; ckpt=bg: max WAL 53.3 MB, 119 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept only | 4800 | 2.751 | 8.681 | 10.673 | enqueue->ack, closed loop; 5304 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 10.26; ckpt=bg: max WAL 5.3 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-0] 16 tenants concurrently, accept + sent + result | 4800 | 5.815 | 17.227 | 39.811 | enqueue->ack, closed loop; 1327 accepts/s; 14400 commands in 14343 fsync'd commits (1.00/commit, max 2); load1 10.26; ckpt=bg: max WAL 7.8 MB, 48 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.111 | 2.985 | 11.577 | enqueue->ack, closed loop; 460 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 11.60; ckpt=bg: max WAL 36.9 MB, 66 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.181 | 4.068 | 11.727 | enqueue->ack, closed loop; 221 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 11.56; ckpt=bg: max WAL 35.5 MB, 81 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 4800 | 3.560 | 9.381 | 13.292 | enqueue->ack, closed loop; 4265 accepts/s; 4800 commands in 4800 fsync'd commits (1.00/commit, max 1); load1 11.72; ckpt=bg: max WAL 5.3 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 4800 | 3.634 | 48.205 | 83.506 | enqueue->ack, closed loop; 1107 accepts/s; 14400 commands in 9651 fsync'd commits (1.49/commit, max 2); load1 11.72; ckpt=bg: max WAL 7.2 MB, 64 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.030 | 7.721 | 19.426 | enqueue->ack, closed loop; 831 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1996 synchronous=NORMAL txns; load1 16.39; ckpt=bg: max WAL 44.1 MB, 39 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.941 | 11.229 | 12.130 | enqueue->ack, closed loop; 332 accepts/s; 6000 commands in 5148 fsync'd commits (1.17/commit, max 2), applied into outbox files in 5570 synchronous=NORMAL txns; load1 15.80; ckpt=bg: max WAL 75.6 MB, 156 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 4800 | 1.177 | 8.571 | 12.045 | enqueue->ack, closed loop; 9996 accepts/s; 4800 commands in 393 fsync'd commits (12.21/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 14.69; ckpt=bg: max WAL 6.5 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 4800 | 1.246 | 3.444 | 25.579 | enqueue->ack, closed loop; 3180 accepts/s; 14400 commands in 729 fsync'd commits (19.75/commit, max 32), applied into outbox files in 13663 synchronous=NORMAL txns; load1 14.69; ckpt=bg: max WAL 11.2 MB, 185 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 0.896 | 1.722 | 5.599 | enqueue->ack, closed loop; 1048 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1994 synchronous=NORMAL txns; load1 14.69; ckpt=bg: max WAL 44.2 MB, 29 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 1.825 | 2.991 | 11.821 | enqueue->ack, closed loop; 361 accepts/s; 6000 commands in 5465 fsync'd commits (1.10/commit, max 2), applied into outbox files in 5652 synchronous=NORMAL txns; load1 13.68; ckpt=bg: max WAL 76.6 MB, 74 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 4800 | 1.210 | 2.754 | 11.320 | enqueue->ack, closed loop; 10946 accepts/s; 4800 commands in 380 fsync'd commits (12.63/commit, max 16), applied into outbox files in 4800 synchronous=NORMAL txns; load1 13.14; ckpt=bg: max WAL 6.2 MB, 0 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 4800 | 1.153 | 3.432 | 7.353 | enqueue->ack, closed loop; 5700 accepts/s; 14400 commands in 716 fsync'd commits (20.11/commit, max 32), applied into outbox files in 13644 synchronous=NORMAL txns; load1 13.14; ckpt=bg: max WAL 11.3 MB, 97 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  10:48:43 up  2:08,  1 user,  load average: 13,14, 12,84, 17,41 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:48:48 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      75%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          40          10           0          12          22
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptmix, uptime:  10:48:48 up  2:08,  1 user,  load average: 12,33, 12,67, 17,33 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptmix[split] accept during ingest, no reader | 1040 | 2.746 | 349.812 | 509.202 | enqueue->commit, synchronous=FULL, separate outbox file and writer, projected by the ingest writer; ckpt=bg: max WAL 276.6 MB, 154 passive, 80 truncate (max 281 ms; 17 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[split] ingest page=250, no reader | 1189 | 11.422 | 132.399 | 308.595 | 13876 items/s incl. accepts |
+| sqlite | acceptmix[split] accept during ingest, long reader (1.5 s snapshot) | 972 | 1.174 | 24.892 | 69.295 | enqueue->commit, synchronous=FULL, separate outbox file and writer, projected by the ingest writer; ckpt=bg: max WAL 5362.3 MB, 44 passive, 156 truncate (max 414 ms; 155 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[split] ingest page=250, long reader (1.5 s snapshot) | 1189 | 12.315 | 26.883 | 427.423 | 14195 items/s incl. accepts |
+| sqlite | acceptmix[gc-direct] accept during ingest, no reader | 997 | 1.239 | 9.517 | 18.552 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2991 commands in 2991 fsync'd commits (1.00/commit, max 1); load1 at end 9.70; ckpt=bg: max WAL 109.1 MB, 163 passive, 79 truncate (max 146 ms; 11 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-direct] ingest page=250, no reader | 1189 | 11.466 | 137.295 | 159.368 | 14480 items/s incl. accepts |
+| sqlite | acceptmix[gc-direct] accept during ingest, long reader (1.5 s snapshot) | 1070 | 1.282 | 18.451 | 49.150 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3210 commands in 3210 fsync'd commits (1.00/commit, max 1); load1 at end 9.45; ckpt=bg: max WAL 6005.8 MB, 44 passive, 164 truncate (max 633 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-direct] ingest page=250, long reader (1.5 s snapshot) | 1189 | 12.251 | 27.509 | 647.268 | 13103 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch] accept during ingest, no reader | 1218 | 1.370 | 24.336 | 57.613 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3654 commands in 3652 fsync'd commits (1.00/commit, max 2); load1 at end 9.13; ckpt=bg: max WAL 109.8 MB, 202 passive, 81 truncate (max 271 ms; 13 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch] ingest page=250, no reader | 1189 | 12.557 | 140.982 | 279.506 | 11851 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch] accept during ingest, long reader (1.5 s snapshot) | 1067 | 1.320 | 208.289 | 299.276 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3201 commands in 3191 fsync'd commits (1.00/commit, max 2); load1 at end 8.71; ckpt=bg: max WAL 5377.9 MB, 46 passive, 155 truncate (max 13 ms; 155 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch] ingest page=250, long reader (1.5 s snapshot) | 1189 | 12.678 | 57.597 | 913.492 | 13048 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch-1000] accept during ingest, no reader | 1230 | 2.534 | 54.768 | 84.179 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3690 commands in 3498 fsync'd commits (1.05/commit, max 2); load1 at end 8.27; ckpt=bg: max WAL 109.5 MB, 172 passive, 81 truncate (max 227 ms; 12 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch-1000] ingest page=250, no reader | 1189 | 11.844 | 198.631 | 240.427 | 11743 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch-1000] accept during ingest, long reader (1.5 s snapshot) | 1122 | 2.385 | 54.331 | 99.039 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3366 commands in 3257 fsync'd commits (1.03/commit, max 2); load1 at end 8.43; ckpt=bg: max WAL 6005.9 MB, 48 passive, 164 truncate (max 11 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch-1000] ingest page=250, long reader (1.5 s snapshot) | 1189 | 12.531 | 247.517 | 1275.896 | 12168 items/s incl. accepts |
+| sqlite | acceptmix[gc-log] accept during ingest, no reader | 1233 | 1.313 | 100.502 | 139.474 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3699 commands in 3688 fsync'd commits (1.00/commit, max 2), applied into outbox files in 3664 synchronous=NORMAL txns; load1 at end 12.36; ckpt=bg: max WAL 110.2 MB, 193 passive, 82 truncate (max 425 ms; 13 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-log] ingest page=250, no reader | 1189 | 11.666 | 202.290 | 437.166 | 11618 items/s incl. accepts |
+| sqlite | acceptmix[gc-log] accept during ingest, long reader (1.5 s snapshot) | 1131 | 1.212 | 52.551 | 84.093 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3393 commands in 3336 fsync'd commits (1.02/commit, max 2), applied into outbox files in 3354 synchronous=NORMAL txns; load1 at end 10.08; ckpt=bg: max WAL 6006.1 MB, 74 passive, 164 truncate (max 11 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-log] ingest page=250, long reader (1.5 s snapshot) | 1189 | 12.473 | 256.811 | 915.408 | 12167 items/s incl. accepts |
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 1073 | 1.077 | 17.816 | 76.849 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3219 commands in 3209 fsync'd commits (1.00/commit, max 2), applied into outbox files in 3209 synchronous=NORMAL txns; load1 at end 9.59; ckpt=bg: max WAL 109.3 MB, 154 passive, 79 truncate (max 325 ms; 13 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 11.159 | 149.175 | 338.657 | 13454 items/s incl. accepts |
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 1049 | 1.215 | 40.700 | 115.856 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3147 commands in 3114 fsync'd commits (1.01/commit, max 2), applied into outbox files in 3117 synchronous=NORMAL txns; load1 at end 8.49; ckpt=bg: max WAL 6005.3 MB, 49 passive, 164 truncate (max 11 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.707 | 27.729 | 886.336 | 13103 items/s incl. accepts |
+<!-- acceptmix done, uptime:  10:53:32 up  2:13,  1 user,  load average: 8,49, 10,33, 15,08 -->
+   Compiling storage-bench v0.0.0 (/home/flamendrin/workspace/musubi-sync-p3gate/spikes/storage-bench)
+    Finished `release` profile [optimized + debuginfo] target(s) in 1.00s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+   Compiling storage-bench v0.0.0 (/home/flamendrin/workspace/musubi-sync-p3gate/spikes/storage-bench)
+    Finished `release` profile [optimized + debuginfo] target(s) in 3.06s
+# Environment
+ne 29. listopadu 2026, 09:53:36 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      94%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42          13           0           7          19
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptmix, uptime:  10:53:36 up  2:13,  1 user,  load average: 8,93, 10,39, 15,08 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptmix[split] accept during ingest, no reader | 1082 | 1.270 | 12.090 | 71.657 | enqueue->commit, synchronous=FULL, separate outbox file and writer, projected by the ingest writer; ckpt=bg: max WAL 110.2 MB, 159 passive, 80 truncate (max 184 ms; 11 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[split] ingest page=250, no reader | 1189 | 11.174 | 164.406 | 194.697 | 13345 items/s incl. accepts |
+| sqlite | acceptmix[split] accept during ingest, long reader (1.5 s snapshot) | 961 | 1.222 | 74.750 | 112.255 | enqueue->commit, synchronous=FULL, separate outbox file and writer, projected by the ingest writer; ckpt=bg: max WAL 6005.4 MB, 42 passive, 164 truncate (max 418 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[split] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.766 | 25.969 | 431.197 | 14196 items/s incl. accepts |
+| sqlite | acceptmix[gc-direct] accept during ingest, no reader | 952 | 1.270 | 11.171 | 40.933 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2856 commands in 2856 fsync'd commits (1.00/commit, max 1); load1 at end 6.16; ckpt=bg: max WAL 109.5 MB, 152 passive, 79 truncate (max 181 ms; 9 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-direct] ingest page=250, no reader | 1189 | 10.584 | 117.086 | 190.499 | 15163 items/s incl. accepts |
+| sqlite | acceptmix[gc-direct] accept during ingest, long reader (1.5 s snapshot) | 996 | 1.486 | 648.808 | 715.850 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2988 commands in 2988 fsync'd commits (1.00/commit, max 1); load1 at end 5.96; ckpt=bg: max WAL 6004.5 MB, 46 passive, 164 truncate (max 541 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-direct] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.060 | 25.323 | 1083.869 | 14195 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch] accept during ingest, no reader | 998 | 1.377 | 13.853 | 21.273 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2994 commands in 2993 fsync'd commits (1.00/commit, max 2); load1 at end 5.42; ckpt=bg: max WAL 110.0 MB, 145 passive, 79 truncate (max 173 ms; 13 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch] ingest page=250, no reader | 1189 | 10.536 | 140.241 | 184.669 | 14465 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch] accept during ingest, long reader (1.5 s snapshot) | 1061 | 1.432 | 50.946 | 98.250 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3183 commands in 3170 fsync'd commits (1.00/commit, max 2); load1 at end 4.99; ckpt=bg: max WAL 5838.7 MB, 47 passive, 161 truncate (max 509 ms; 161 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.234 | 28.407 | 1658.468 | 13103 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch-1000] accept during ingest, no reader | 1000 | 2.378 | 18.241 | 87.514 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3000 commands in 2971 fsync'd commits (1.01/commit, max 2); load1 at end 4.87; ckpt=bg: max WAL 109.7 MB, 149 passive, 79 truncate (max 301 ms; 12 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch-1000] ingest page=250, no reader | 1189 | 10.477 | 151.010 | 311.710 | 14435 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch-1000] accept during ingest, long reader (1.5 s snapshot) | 975 | 2.517 | 61.573 | 129.546 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2925 commands in 2845 fsync'd commits (1.03/commit, max 2); load1 at end 5.04; ckpt=bg: max WAL 6004.4 MB, 42 passive, 164 truncate (max 481 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch-1000] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.100 | 24.853 | 866.680 | 14195 items/s incl. accepts |
+| sqlite | acceptmix[gc-log] accept during ingest, no reader | 984 | 1.296 | 11.793 | 31.125 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2952 commands in 2948 fsync'd commits (1.00/commit, max 2), applied into outbox files in 2949 synchronous=NORMAL txns; load1 at end 5.40; ckpt=bg: max WAL 109.4 MB, 177 passive, 81 truncate (max 192 ms; 8 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-log] ingest page=250, no reader | 1189 | 10.681 | 141.587 | 203.297 | 14674 items/s incl. accepts |
+| sqlite | acceptmix[gc-log] accept during ingest, long reader (1.5 s snapshot) | 1052 | 1.329 | 74.366 | 167.514 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3156 commands in 3114 fsync'd commits (1.01/commit, max 2), applied into outbox files in 3129 synchronous=NORMAL txns; load1 at end 5.62; ckpt=bg: max WAL 6005.5 MB, 65 passive, 164 truncate (max 512 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-log] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.811 | 27.901 | 758.902 | 13103 items/s incl. accepts |
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 1307 | 1.907 | 521.744 | 572.858 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3921 commands in 3810 fsync'd commits (1.03/commit, max 2), applied into outbox files in 3824 synchronous=NORMAL txns; load1 at end 6.33; ckpt=bg: max WAL 110.5 MB, 167 passive, 81 truncate (max 663 ms; 12 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 10.969 | 247.598 | 676.360 | 11044 items/s incl. accepts |
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 1064 | 1.235 | 445.033 | 606.723 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3192 commands in 3149 fsync'd commits (1.01/commit, max 2), applied into outbox files in 3158 synchronous=NORMAL txns; load1 at end 5.52; ckpt=bg: max WAL 6005.0 MB, 46 passive, 164 truncate (max 600 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.676 | 26.484 | 873.465 | 13103 items/s incl. accepts |
+<!-- acceptmix done, uptime:  10:58:03 up  2:17,  1 user,  load average: 5,52, 7,42, 12,64 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 09:58:03 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      70%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          44           7           0          10          17
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptmix, uptime:  10:58:03 up  2:17,  1 user,  load average: 5,52, 7,42, 12,64 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptmix[split] accept during ingest, no reader | 1082 | 6.394 | 55.365 | 139.357 | enqueue->commit, synchronous=FULL, separate outbox file and writer, projected by the ingest writer; ckpt=bg: max WAL 108.5 MB, 154 passive, 79 truncate (max 335 ms; 14 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[split] ingest page=250, no reader | 1189 | 10.703 | 157.052 | 352.682 | 13211 items/s incl. accepts |
+| sqlite | acceptmix[split] accept during ingest, long reader (1.5 s snapshot) | 1051 | 8.941 | 70.871 | 82.744 | enqueue->commit, synchronous=FULL, separate outbox file and writer, projected by the ingest writer; ckpt=bg: max WAL 6005.3 MB, 44 passive, 164 truncate (max 367 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[split] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.476 | 46.186 | 636.717 | 13098 items/s incl. accepts |
+| sqlite | acceptmix[gc-direct] accept during ingest, no reader | 1048 | 1.555 | 715.838 | 757.185 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3144 commands in 3144 fsync'd commits (1.00/commit, max 1); load1 at end 7.40; ckpt=bg: max WAL 110.0 MB, 156 passive, 80 truncate (max 823 ms; 9 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-direct] ingest page=250, no reader | 1189 | 10.535 | 128.041 | 831.111 | 13775 items/s incl. accepts |
+| sqlite | acceptmix[gc-direct] accept during ingest, long reader (1.5 s snapshot) | 945 | 1.369 | 28.299 | 59.551 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2835 commands in 2835 fsync'd commits (1.00/commit, max 1); load1 at end 5.99; ckpt=bg: max WAL 6004.6 MB, 42 passive, 164 truncate (max 387 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-direct] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.148 | 24.731 | 503.652 | 14196 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch] accept during ingest, no reader | 953 | 1.261 | 15.848 | 121.286 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2859 commands in 2857 fsync'd commits (1.00/commit, max 2); load1 at end 6.77; ckpt=bg: max WAL 110.0 MB, 146 passive, 76 truncate (max 144 ms; 13 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch] ingest page=250, no reader | 1189 | 10.912 | 129.689 | 154.105 | 15154 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch] accept during ingest, long reader (1.5 s snapshot) | 981 | 1.427 | 36.940 | 70.725 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2943 commands in 2931 fsync'd commits (1.00/commit, max 2); load1 at end 6.51; ckpt=bg: max WAL 6004.9 MB, 42 passive, 164 truncate (max 11 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.617 | 26.370 | 526.234 | 14195 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch-1000] accept during ingest, no reader | 1136 | 2.449 | 8.940 | 16.292 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3408 commands in 3405 fsync'd commits (1.00/commit, max 2); load1 at end 7.25; ckpt=bg: max WAL 108.8 MB, 161 passive, 81 truncate (max 316 ms; 12 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch-1000] ingest page=250, no reader | 1189 | 11.073 | 175.425 | 329.546 | 12715 items/s incl. accepts |
+| sqlite | acceptmix[gc-batch-1000] accept during ingest, long reader (1.5 s snapshot) | 1037 | 2.439 | 49.541 | 122.542 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3111 commands in 3053 fsync'd commits (1.02/commit, max 2); load1 at end 6.53; ckpt=bg: max WAL 6005.0 MB, 45 passive, 164 truncate (max 585 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-batch-1000] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.752 | 25.989 | 758.797 | 13104 items/s incl. accepts |
+| sqlite | acceptmix[gc-log] accept during ingest, no reader | 1075 | 1.288 | 16.222 | 124.887 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3225 commands in 3212 fsync'd commits (1.00/commit, max 2), applied into outbox files in 3215 synchronous=NORMAL txns; load1 at end 6.98; ckpt=bg: max WAL 109.6 MB, 177 passive, 79 truncate (max 308 ms; 11 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-log] ingest page=250, no reader | 1189 | 10.928 | 157.554 | 322.502 | 13433 items/s incl. accepts |
+| sqlite | acceptmix[gc-log] accept during ingest, long reader (1.5 s snapshot) | 1277 | 1.365 | 675.701 | 728.344 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3831 commands in 3786 fsync'd commits (1.01/commit, max 2), applied into outbox files in 3768 synchronous=NORMAL txns; load1 at end 8.32; ckpt=bg: max WAL 5725.8 MB, 97 passive, 162 truncate (max 1521 ms; 162 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-log] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.627 | 297.468 | 1535.677 | 10630 items/s incl. accepts |
+| sqlite | acceptmix[gc-filelog] accept during ingest, no reader | 1294 | 1.724 | 405.671 | 461.551 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 3882 commands in 3770 fsync'd commits (1.03/commit, max 2), applied into outbox files in 3798 synchronous=NORMAL txns; load1 at end 6.98; ckpt=bg: max WAL 147.5 MB, 146 passive, 82 truncate (max 1019 ms; 17 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, no reader | 1189 | 10.594 | 253.957 | 1027.419 | 11158 items/s incl. accepts |
+| sqlite | acceptmix[gc-filelog] accept during ingest, long reader (1.5 s snapshot) | 992 | 1.288 | 45.617 | 95.645 | enqueue->commit, synchronous=FULL, like split, through the acceptgc outbox writer with sent + result writes; 2976 commands in 2942 fsync'd commits (1.01/commit, max 2), applied into outbox files in 2952 synchronous=NORMAL txns; load1 at end 6.50; ckpt=bg: max WAL 6004.7 MB, 42 passive, 164 truncate (max 699 ms; 164 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptmix[gc-filelog] ingest page=250, long reader (1.5 s snapshot) | 1189 | 11.167 | 25.231 | 713.624 | 14193 items/s incl. accepts |
+<!-- acceptmix done, uptime:  11:02:41 up  2:22,  1 user,  load average: 6,50, 7,24, 11,23 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.05s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:02:41 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      84%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          40          12           0          10          21
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- baseline, uptime:  11:02:41 up  2:22,  1 user,  load average: 6,50, 7,24, 11,23 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | ingest solo large tenant page=250 | 411 | 8.771 | 155.089 | 217.785 | 16703 items/s; ckpt=bg: max WAL 109.0 MB, 34 passive, 23 truncate (max 209 ms; 4 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest solo large tenant page=2500 | 49 | 92.298 | 308.931 | 308.931 | 20251 items/s; ckpt=bg: max WAL 124.4 MB, 26 passive, 15 truncate (max 262 ms; 2 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) (n < 100: p99 is the max, not a stable percentile) |
+| sqlite | ingest concurrent page=250 | 240 | 6.214 | 27.114 | 34.349 | 8 tenants x 16 writers: 177413 items/s aggregate; ckpt=bg: max WAL 55.1 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest concurrent page=2500 | 160 | 6.813 | 26.432 | 28.128 | 8 tenants x 16 writers: 181895 items/s aggregate; ckpt=bg: max WAL 32.2 MB, 8 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest solo regular tenants page=250 | 240 | 3.582 | 11.223 | 13.838 | 35759 items/s; ckpt=bg: max WAL 60.4 MB, 78 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest solo regular tenants page=2500 | 160 | 3.605 | 17.745 | 18.103 | 45091 items/s; ckpt=bg: max WAL 50.9 MB, 68 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- sqlite ANALYZE all tenants: 0.4 s -->
+| sqlite | incremental sync page=25 (txn only) | 3000 | 1.032 | 4.311 | 11.727 | writer connection already open; ckpt=bg: max WAL 32.8 MB, 234 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | outbox accept, synchronous=FULL, 1 writer | 2000 | 1.184 | 2.241 | 62.376 | mutation+entity rev+journal+outbox in one fsync'd txn |
+| sqlite | outbox accept, synchronous=FULL, 16 tenants concurrently | 4800 | 2.795 | 8.267 | 13.610 | ckpt=bg: max WAL 79.2 MB, 86 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- baseline done, uptime:  11:03:45 up  2:23,  1 user,  load average: 5,85, 6,83, 10,81 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:03:46 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      80%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          39          12           0          11          22
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- baseline, uptime:  11:03:46 up  2:23,  1 user,  load average: 5,85, 6,83, 10,81 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | ingest solo large tenant page=250 | 411 | 9.379 | 173.209 | 409.772 | 14504 items/s; ckpt=bg: max WAL 106.5 MB, 41 passive, 24 truncate (max 401 ms; 4 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest solo large tenant page=2500 | 49 | 93.710 | 232.551 | 232.551 | 20365 items/s; ckpt=bg: max WAL 124.4 MB, 25 passive, 15 truncate (max 180 ms; 2 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) (n < 100: p99 is the max, not a stable percentile) |
+| sqlite | ingest concurrent page=250 | 240 | 6.356 | 20.673 | 31.043 | 8 tenants x 16 writers: 171956 items/s aggregate; ckpt=bg: max WAL 59.6 MB, 20 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest concurrent page=2500 | 160 | 7.433 | 30.132 | 31.179 | 8 tenants x 16 writers: 188055 items/s aggregate; ckpt=bg: max WAL 37.3 MB, 10 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest solo regular tenants page=250 | 240 | 3.553 | 9.297 | 13.684 | 40780 items/s; ckpt=bg: max WAL 60.4 MB, 75 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest solo regular tenants page=2500 | 160 | 3.825 | 17.640 | 18.108 | 44986 items/s; ckpt=bg: max WAL 50.9 MB, 68 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- sqlite ANALYZE all tenants: 0.4 s -->
+| sqlite | incremental sync page=25 (txn only) | 3000 | 1.085 | 4.366 | 76.913 | writer connection already open; ckpt=bg: max WAL 56.1 MB, 216 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | outbox accept, synchronous=FULL, 1 writer | 2000 | 1.126 | 2.094 | 14.291 | mutation+entity rev+journal+outbox in one fsync'd txn |
+| sqlite | outbox accept, synchronous=FULL, 16 tenants concurrently | 4800 | 2.879 | 8.764 | 14.886 | ckpt=bg: max WAL 79.1 MB, 87 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- baseline done, uptime:  11:04:50 up  2:24,  1 user,  load average: 6,12, 6,65, 10,48 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:04:50 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      70%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          43           8           0          12          19
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- baseline, uptime:  11:04:50 up  2:24,  1 user,  load average: 6,12, 6,65, 10,48 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | ingest solo large tenant page=250 | 411 | 9.277 | 212.009 | 456.637 | 13606 items/s; ckpt=bg: max WAL 107.0 MB, 38 passive, 25 truncate (max 448 ms; 3 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest solo large tenant page=2500 | 49 | 84.286 | 456.904 | 456.904 | 18184 items/s; ckpt=bg: max WAL 153.4 MB, 19 passive, 14 truncate (max 353 ms; 2 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) (n < 100: p99 is the max, not a stable percentile) |
+| sqlite | ingest concurrent page=250 | 240 | 6.106 | 26.966 | 35.629 | 8 tenants x 16 writers: 171804 items/s aggregate; ckpt=bg: max WAL 55.9 MB, 16 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest concurrent page=2500 | 160 | 7.890 | 27.797 | 27.896 | 8 tenants x 16 writers: 194841 items/s aggregate; ckpt=bg: max WAL 47.9 MB, 14 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest solo regular tenants page=250 | 240 | 3.430 | 11.401 | 13.770 | 40477 items/s; ckpt=bg: max WAL 60.4 MB, 76 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | ingest solo regular tenants page=2500 | 160 | 3.694 | 17.218 | 18.389 | 44923 items/s; ckpt=bg: max WAL 50.9 MB, 65 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- sqlite ANALYZE all tenants: 0.4 s -->
+| sqlite | incremental sync page=25 (txn only) | 3000 | 1.044 | 3.591 | 11.035 | writer connection already open; ckpt=bg: max WAL 30.1 MB, 235 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | outbox accept, synchronous=FULL, 1 writer | 2000 | 1.101 | 1.855 | 11.053 | mutation+entity rev+journal+outbox in one fsync'd txn |
+| sqlite | outbox accept, synchronous=FULL, 16 tenants concurrently | 4800 | 2.799 | 8.755 | 13.425 | ckpt=bg: max WAL 79.7 MB, 87 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- baseline done, uptime:  11:05:55 up  2:25,  1 user,  load average: 6,45, 6,51, 10,16 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:05:56 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      73%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          43           7           0          12          19
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  11:05:56 up  2:25,  1 user,  load average: 6,45, 6,51, 10,16 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.086 | 1.891 | 11.206 | enqueue->ack, closed loop; 871 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 6.45; ckpt=bg: max WAL 36.2 MB, 34 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.173 | 11.645 | 31.409 | enqueue->ack, closed loop; 273 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 6.45; ckpt=bg: max WAL 53.2 MB, 121 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 48000 | 2.518 | 8.845 | 14.538 | enqueue->ack, closed loop; 5765 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 5.91; ckpt=bg: max WAL 56.1 MB, 1589 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 48000 | 4.733 | 14.463 | 43.244 | enqueue->ack, closed loop; 2065 accepts/s; 144000 commands in 144000 fsync'd commits (1.00/commit, max 1); load1 6.82; ckpt=bg: max WAL 80.9 MB, 3154 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.224 | 3.228 | 136.428 | enqueue->ack, closed loop; 418 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 10.40; ckpt=bg: max WAL 36.9 MB, 71 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.164 | 2.886 | 12.018 | enqueue->ack, closed loop; 222 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 9.73; ckpt=bg: max WAL 28.9 MB, 106 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 48000 | 3.666 | 13.134 | 392.318 | enqueue->ack, closed loop; 3734 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 8.69; ckpt=bg: max WAL 56.5 MB, 2288 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 48000 | 3.741 | 12.898 | 20.816 | enqueue->ack, closed loop; 1947 accepts/s; 144000 commands in 96019 fsync'd commits (1.50/commit, max 2); load1 10.69; ckpt=bg: max WAL 80.4 MB, 2708 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.050 | 7.185 | 10.612 | enqueue->ack, closed loop; 829 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 12.76; ckpt=bg: max WAL 44.6 MB, 41 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.982 | 11.258 | 12.352 | enqueue->ack, closed loop; 309 accepts/s; 6000 commands in 5633 fsync'd commits (1.07/commit, max 2), applied into outbox files in 5718 synchronous=NORMAL txns; load1 12.76; ckpt=bg: max WAL 76.3 MB, 169 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 48000 | 1.262 | 10.337 | 14.067 | enqueue->ack, closed loop; 8975 accepts/s; 48000 commands in 3601 fsync'd commits (13.33/commit, max 16), applied into outbox files in 47986 synchronous=NORMAL txns; load1 11.32; ckpt=bg: max WAL 68.0 MB, 1025 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 48000 | 1.401 | 10.397 | 36.054 | enqueue->ack, closed loop; 4273 accepts/s; 144000 commands in 7117 fsync'd commits (20.23/commit, max 32), applied into outbox files in 136009 synchronous=NORMAL txns; load1 11.29; ckpt=bg: max WAL 115.7 MB, 1127 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 0.918 | 4.078 | 88.472 | enqueue->ack, closed loop; 901 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1994 synchronous=NORMAL txns; load1 10.71; ckpt=bg: max WAL 44.1 MB, 33 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 1.780 | 10.479 | 11.641 | enqueue->ack, closed loop; 383 accepts/s; 6000 commands in 4981 fsync'd commits (1.20/commit, max 2), applied into outbox files in 5590 synchronous=NORMAL txns; load1 10.26; ckpt=bg: max WAL 76.2 MB, 73 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 48000 | 1.128 | 5.607 | 13.981 | enqueue->ack, closed loop; 10033 accepts/s; 48000 commands in 3686 fsync'd commits (13.02/commit, max 16), applied into outbox files in 47984 synchronous=NORMAL txns; load1 9.91; ckpt=bg: max WAL 68.4 MB, 906 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 48000 | 1.318 | 12.406 | 46.422 | enqueue->ack, closed loop; 4963 accepts/s; 144000 commands in 7140 fsync'd commits (20.17/commit, max 32), applied into outbox files in 135265 synchronous=NORMAL txns; load1 10.48; ckpt=bg: max WAL 116.0 MB, 947 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  11:08:20 up  2:27,  1 user,  load average: 9,71, 8,24, 10,30 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.03s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:08:21 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      67%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          42           7           0          13          20
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 13
+<!-- acceptgc, uptime:  11:08:21 up  2:27,  1 user,  load average: 9,71, 8,24, 10,30 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 1.082 | 2.040 | 11.174 | enqueue->ack, closed loop; 852 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 9.71; ckpt=bg: max WAL 36.2 MB, 35 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.101 | 11.296 | 12.311 | enqueue->ack, closed loop; 278 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 9.71; ckpt=bg: max WAL 53.2 MB, 119 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 48000 | 2.898 | 11.910 | 23.263 | enqueue->ack, closed loop; 4449 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 8.60; ckpt=bg: max WAL 56.1 MB, 1817 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 48000 | 5.786 | 20.682 | 56.924 | enqueue->ack, closed loop; 1458 accepts/s; 144000 commands in 144000 fsync'd commits (1.00/commit, max 1); load1 10.35; ckpt=bg: max WAL 80.9 MB, 4036 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.238 | 7.352 | 197.318 | enqueue->ack, closed loop; 398 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 14.19; ckpt=bg: max WAL 36.9 MB, 73 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.200 | 2.947 | 11.951 | enqueue->ack, closed loop; 220 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 13.86; ckpt=bg: max WAL 29.3 MB, 77 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 48000 | 3.736 | 12.895 | 27.135 | enqueue->ack, closed loop; 3676 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 11.95; ckpt=bg: max WAL 56.4 MB, 2352 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 48000 | 3.735 | 13.040 | 27.473 | enqueue->ack, closed loop; 1807 accepts/s; 144000 commands in 96016 fsync'd commits (1.50/commit, max 2); load1 12.98; ckpt=bg: max WAL 80.4 MB, 2576 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.007 | 6.468 | 10.646 | enqueue->ack, closed loop; 860 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 13.67; ckpt=bg: max WAL 44.5 MB, 38 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 2.026 | 11.275 | 13.412 | enqueue->ack, closed loop; 315 accepts/s; 6000 commands in 5140 fsync'd commits (1.17/commit, max 2), applied into outbox files in 5699 synchronous=NORMAL txns; load1 13.67; ckpt=bg: max WAL 76.2 MB, 162 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 48000 | 1.346 | 11.100 | 20.752 | enqueue->ack, closed loop; 7942 accepts/s; 48000 commands in 3616 fsync'd commits (13.27/commit, max 16), applied into outbox files in 47994 synchronous=NORMAL txns; load1 11.80; ckpt=bg: max WAL 68.0 MB, 1111 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 48000 | 1.372 | 10.300 | 15.228 | enqueue->ack, closed loop; 4825 accepts/s; 144000 commands in 7049 fsync'd commits (20.43/commit, max 32), applied into outbox files in 136123 synchronous=NORMAL txns; load1 11.34; ckpt=bg: max WAL 115.9 MB, 1186 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 1.035 | 10.192 | 152.086 | enqueue->ack, closed loop; 583 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 2000 synchronous=NORMAL txns; load1 10.21; ckpt=bg: max WAL 44.8 MB, 52 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 1.778 | 7.740 | 11.587 | enqueue->ack, closed loop; 384 accepts/s; 6000 commands in 5153 fsync'd commits (1.16/commit, max 2), applied into outbox files in 5595 synchronous=NORMAL txns; load1 9.71; ckpt=bg: max WAL 76.0 MB, 70 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 48000 | 1.215 | 7.746 | 43.785 | enqueue->ack, closed loop; 9210 accepts/s; 48000 commands in 3615 fsync'd commits (13.28/commit, max 16), applied into outbox files in 47990 synchronous=NORMAL txns; load1 9.17; ckpt=bg: max WAL 68.4 MB, 947 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 48000 | 1.381 | 10.205 | 152.801 | enqueue->ack, closed loop; 4583 accepts/s; 144000 commands in 7209 fsync'd commits (19.98/commit, max 32), applied into outbox files in 134755 synchronous=NORMAL txns; load1 8.92; ckpt=bg: max WAL 115.8 MB, 1071 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  11:11:02 up  2:30,  1 user,  load average: 8,09, 9,17, 10,40 -->
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running unittests src/main.rs (target/release/deps/storage_bench-c6744e9c2bc74131)
+
+running 1 test
+test datagen::tests::deterministic_and_sized ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+# Environment
+ne 29. listopadu 2026, 10:11:02 UTC
+CPU(s):                                  20
+Model name:                              Intel(R) Core(TM) Ultra 7 265K
+CPU(s) scaling MHz:                      94%
+CPU max MHz:                             6500,0000
+               total        used        free      shared  buff/cache   available
+Mem:              62          41           6           0          14          20
+7.3.6-3-cachyos
+/dev/nvme0n1p2[/@home] btrfs  rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=257,subvol=/@home
+cargo 1.99.0 (5f94df478 2026-08-27)
+other running containers: 14
+<!-- acceptgc, uptime:  11:11:02 up  2:30,  1 user,  load average: 8,09, 9,17, 10,40 -->
+| backend | test | n | p50 ms | p99 ms | max ms | notes |
+|---|---|---|---|---|---|---|
+| sqlite | acceptgc[direct] 1 tenant, accept only | 2000 | 0.952 | 5.847 | 12.335 | enqueue->ack, closed loop; 748 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 8.09; ckpt=bg: max WAL 36.2 MB, 31 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 1 tenant, accept + sent + result | 2000 | 2.020 | 11.244 | 52.072 | enqueue->ack, closed loop; 277 accepts/s; 6000 commands in 6000 fsync'd commits (1.00/commit, max 1); load1 7.68; ckpt=bg: max WAL 53.3 MB, 123 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept only | 48000 | 2.919 | 11.922 | 47.425 | enqueue->ack, closed loop; 4264 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 7.63; ckpt=bg: max WAL 56.1 MB, 1904 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[direct] 16 tenants concurrently, accept + sent + result | 48000 | 5.701 | 16.290 | 237.254 | enqueue->ack, closed loop; 1566 accepts/s; 144000 commands in 144000 fsync'd commits (1.00/commit, max 1); load1 9.59; ckpt=bg: max WAL 80.9 MB, 3725 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept only | 2000 | 2.238 | 3.586 | 11.738 | enqueue->ack, closed loop; 427 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1); load1 13.20; ckpt=bg: max WAL 18.8 MB, 52 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 1 tenant, accept + sent + result | 2000 | 2.189 | 2.977 | 11.935 | enqueue->ack, closed loop; 220 accepts/s; 6000 commands in 4001 fsync'd commits (1.50/commit, max 2); load1 12.46; ckpt=bg: max WAL 49.2 MB, 121 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept only | 48000 | 3.732 | 13.085 | 27.911 | enqueue->ack, closed loop; 3652 accepts/s; 48000 commands in 48000 fsync'd commits (1.00/commit, max 1); load1 10.85; ckpt=bg: max WAL 56.5 MB, 2333 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[batch-1000] 16 tenants concurrently, accept + sent + result | 48000 | 3.733 | 13.043 | 25.116 | enqueue->ack, closed loop; 1943 accepts/s; 144000 commands in 96019 fsync'd commits (1.50/commit, max 2); load1 11.35; ckpt=bg: max WAL 80.4 MB, 2531 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept only | 2000 | 1.023 | 9.288 | 229.225 | enqueue->ack, closed loop; 599 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1998 synchronous=NORMAL txns; load1 12.85; ckpt=bg: max WAL 44.7 MB, 40 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 1 tenant, accept + sent + result | 2000 | 1.965 | 11.197 | 12.971 | enqueue->ack, closed loop; 316 accepts/s; 6000 commands in 5355 fsync'd commits (1.12/commit, max 2), applied into outbox files in 5674 synchronous=NORMAL txns; load1 12.22; ckpt=bg: max WAL 76.1 MB, 166 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept only | 48000 | 1.366 | 11.363 | 111.238 | enqueue->ack, closed loop; 7661 accepts/s; 48000 commands in 3663 fsync'd commits (13.10/commit, max 16), applied into outbox files in 47998 synchronous=NORMAL txns; load1 11.57; ckpt=bg: max WAL 68.0 MB, 1152 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[log] 16 tenants concurrently, accept + sent + result | 48000 | 1.374 | 10.483 | 17.929 | enqueue->ack, closed loop; 4871 accepts/s; 144000 commands in 7048 fsync'd commits (20.43/commit, max 32), applied into outbox files in 136240 synchronous=NORMAL txns; load1 10.48; ckpt=bg: max WAL 115.7 MB, 1063 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept only | 2000 | 0.905 | 1.826 | 11.241 | enqueue->ack, closed loop; 1007 accepts/s; 2000 commands in 2000 fsync'd commits (1.00/commit, max 1), applied into outbox files in 1999 synchronous=NORMAL txns; load1 10.22; ckpt=bg: max WAL 43.9 MB, 30 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 1 tenant, accept + sent + result | 2000 | 1.782 | 6.235 | 69.902 | enqueue->ack, closed loop; 359 accepts/s; 6000 commands in 5294 fsync'd commits (1.13/commit, max 2), applied into outbox files in 5585 synchronous=NORMAL txns; load1 10.22; ckpt=bg: max WAL 76.0 MB, 76 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept only | 48000 | 1.131 | 11.037 | 26.089 | enqueue->ack, closed loop; 9039 accepts/s; 48000 commands in 3618 fsync'd commits (13.27/commit, max 16), applied into outbox files in 47981 synchronous=NORMAL txns; load1 9.72; ckpt=bg: max WAL 68.4 MB, 928 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+| sqlite | acceptgc[filelog] 16 tenants concurrently, accept + sent + result | 48000 | 1.390 | 10.222 | 44.870 | enqueue->ack, closed loop; 5017 accepts/s; 144000 commands in 7094 fsync'd commits (20.30/commit, max 32), applied into outbox files in 135150 synchronous=NORMAL txns; load1 9.59; ckpt=bg: max WAL 116.0 MB, 1072 passive, 0 truncate (max 0 ms; 0 busy: readers past 10 ms or another checkpoint running; then back-off 1 s or +32 MB WAL) |
+<!-- acceptgc done, uptime:  11:13:39 up  2:33,  1 user,  load average: 9,52, 9,94, 10,54 -->

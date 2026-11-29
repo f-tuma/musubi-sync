@@ -3,6 +3,7 @@
 # KEEP=1 keeps the container and data afterwards (also on failure).
 # SKIP_PG=1 skips the PostgreSQL phases and the backup table (SQLite-only rerun; results/pg.md and backup.md stay).
 # ACCEPTMIX_ONLY=1 runs only the accept-during-ingest scenario on both backends (results/acceptmix.md).
+# ACCEPTGC_ONLY=1 runs only the phase 3 accept group commit scenarios, SQLite, no container (results/acceptgc.md).
 set -euo pipefail
 cd "$(dirname "$0")"
 # One run at a time: two runs share the container and data, and one's cleanup would wipe the other.
@@ -28,6 +29,8 @@ trap cleanup EXIT
 chattr +C "$BENCH_DATA" 2>/dev/null || echo "chattr +C failed (not btrfs?), continuing"
 
 # A stopped container with the same name (e.g. after a crash) would make `docker run` fail.
+GC=${ACCEPTGC_ONLY:-0}
+if [ "$GC" != 1 ]; then
 if docker ps -a --filter status=exited --filter status=created --format '{{.Names}}' | grep -qx $PG; then
   docker rm $PG >/dev/null
 fi
@@ -43,6 +46,7 @@ if ! docker ps --format '{{.Names}}' | grep -qx $PG; then
     -c random_page_cost=1.1 -c effective_io_concurrency=200 -c wal_compression=lz4
   until docker exec $PG pg_isready -h 127.0.0.1 -p 55432 -U bench -q; do sleep 1; done
 fi
+fi
 
 cargo test --release
 cargo build --release
@@ -53,9 +57,25 @@ B=./target/release/storage-bench
   lscpu | grep -E 'Model name|^CPU\(s\)|max MHz'; free -g | head -2; uname -r
   findmnt -T "$BENCH_DATA" -o SOURCE,FSTYPE,OPTIONS | tail -1
   lsblk -dno MODEL "$(findmnt -T "$BENCH_DATA" -no SOURCE | sed 's/p\?[0-9]*$//')" 2>/dev/null || true
-  docker exec $PG postgres --version; cargo --version
+  [ "$GC" = 1 ] || docker exec $PG postgres --version; cargo --version
   echo "other running containers: $(docker ps -q | wc -l)"
-} | tee results/env.md
+} | tee "results/env$([ "$GC" = 1 ] && echo -acceptgc).md"
+
+# Baseline (outbox on 16 small tenants), then acceptgc and acceptmix with the group commit modes.
+# GC_PHASES selects a subset (rerun of a noisy part); each part starts from an empty data dir.
+if [ "$GC" = 1 ]; then
+  for ph in ${GC_PHASES:-baseline acceptgc acceptmix}; do
+    echo "<!-- $ph, uptime: $(uptime) -->"
+    case $ph in
+      baseline) TENANTS=16 $B sqlite load outbox ;;
+      acceptgc) $B sqlite acceptgc ;;
+      acceptmix) ACCEPTMIX_MODES=${ACCEPTMIX_MODES:-split,gc-direct,gc-batch,gc-batch-1000,gc-log,gc-filelog} $B sqlite acceptmix ;;
+      *) echo "GC_PHASES: unknown part $ph" >&2; exit 1 ;;
+    esac
+    echo "<!-- $ph done, uptime: $(uptime) -->"
+  done | tee -a results/acceptgc.md
+  exit
+fi
 
 # Everything up to acceptmix; ACCEPTMIX_ONLY=1 skips it (and SKIP_* then have no effect).
 if [ "${ACCEPTMIX_ONLY:-0}" != 1 ]; then
