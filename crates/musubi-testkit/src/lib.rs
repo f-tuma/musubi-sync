@@ -163,6 +163,8 @@ struct State {
     lost_apply: u32,
     /// Scripted `locate` answers (see [`FakeProvider::script_locate`]).
     scripted_locate: VecDeque<Located>,
+    /// Scripted `apply` answers (see [`FakeProvider::script_apply`]).
+    scripted_apply: VecDeque<ApplyOutcome>,
     /// `changes` streams not yet dropped, per collection.
     open_reads: BTreeMap<CollectionRef, u32>,
     /// Kinds `discover` reports as unauthorised.
@@ -265,6 +267,12 @@ impl FakeProvider {
         c.objects.insert(obj.object.key.clone(), obj);
     }
 
+    /// The object at `key`, as the provider has it now.
+    pub fn object(&self, col: &CollectionRef, key: &RemoteKey) -> Option<RemoteObject> {
+        let s = self.lock();
+        Some(s.collections.get(col)?.objects.get(key)?.object.clone())
+    }
+
     /// Deletes an object; a later delta reports it in `removals`.
     pub fn delete(&self, col: &CollectionRef, key: &RemoteKey) {
         let mut s = self.lock();
@@ -301,6 +309,12 @@ impl FakeProvider {
         self.lock().scripted_locate.push_back(l);
     }
 
+    /// The next `apply` answers `o` without writing (queued): a conflict the
+    /// provider keeps reporting, or a refusal.
+    pub fn script_apply(&self, o: ApplyOutcome) {
+        self.lock().scripted_apply.push_back(o);
+    }
+
     /// Call counters so far.
     pub fn calls(&self) -> Calls {
         self.lock().calls
@@ -318,7 +332,7 @@ impl FakeProvider {
         }
     }
 
-    /// Calls of `op` (`Discover`, `Refresh`, `Subscribe` or `Unsubscribe`) from now on are counted, then
+    /// Calls of `op` (`Discover`, `Refresh`, `Subscribe`, `Unsubscribe` or `Apply`) from now on are counted, then
     /// wait until [`FakeProvider::release`].
     pub fn hold(&self, op: Op) {
         self.lock()
@@ -893,7 +907,11 @@ impl Provider for FakeProvider {
 impl ProviderWrite for FakeProvider {
     async fn apply(&self, _cx: &AccountCx, req: &WriteRequest) -> Result<ApplyOutcome, SyncError> {
         self.enter(Op::Apply)?;
+        self.gate(Op::Apply).await;
         let mut s = self.lock();
+        if let Some(o) = s.scripted_apply.pop_front() {
+            return Ok(o);
+        }
         let collection = match &req.op {
             WriteOp::Create { collection, .. } => collection,
             WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => &target.collection,
@@ -1142,6 +1160,46 @@ impl Codec<Event> for CanonicalCodec {
                 reason: e.to_string(),
             },
         }
+    }
+}
+
+/// Writes the canonical event as JSON: the patch applied to the base body
+/// (or to an empty document for a create). Projects everything.
+impl musubi_model::write::CodecWrite<Event> for CanonicalCodec {
+    fn encode(
+        base: Option<&Raw>,
+        patch: &musubi_model::write::EventPatch,
+    ) -> Result<Raw, musubi_model::write::Unsupported> {
+        let bad = |e: serde_json::Error| musubi_model::write::Unsupported::new(e.to_string());
+        let mut doc = match base {
+            Some(b) => serde_json::from_slice(&b.body).map_err(bad)?,
+            None => serde_json::Value::Object(Default::default()),
+        };
+        musubi_model::patch::apply(&mut doc, &patch.0)?;
+        let ev: CalendarEvent = serde_json::from_value(doc).map_err(bad)?;
+        Ok(Raw {
+            media_type: MediaType::Json,
+            body: serde_json::to_vec(&ev).map_err(bad)?,
+        })
+    }
+
+    fn project(canonical: &CalendarEvent) -> CalendarEvent {
+        canonical.clone()
+    }
+
+    fn lift(
+        base: &CalendarEvent,
+        current: &Raw,
+    ) -> Result<musubi_model::write::EventPatch, musubi_model::write::Unsupported> {
+        let map = |v: serde_json::Result<serde_json::Value>| match v {
+            Ok(serde_json::Value::Object(m)) => Ok(m),
+            _ => Err(musubi_model::write::Unsupported::new("not an event")),
+        };
+        let base = map(serde_json::to_value(base))?;
+        let current = map(serde_json::from_slice(&current.body))?;
+        Ok(musubi_model::write::EventPatch(musubi_model::patch::diff(
+            &base, &current,
+        )))
     }
 }
 
