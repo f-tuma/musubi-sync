@@ -17,9 +17,9 @@ use crate::patch::{Doc, Map, Res, escape, head, head_parts, raw_value, refuse_fi
 ///
 /// shortcut: a series without COUNT or UNTIL (or one reaching past the
 /// horizon) gets a VTIMEZONE checked against tzdb up to 30 years past its
-/// last modification, and needs a zone with the same yearly rules from its
-/// start on (an old series in a zone whose rules changed is refused);
-/// upgrade if longer series, or old ones, need more.
+/// last modification; its zone needs `n`th-weekday yearly rules from that
+/// modification's year to the horizon (Cairo, Santiago and Nuuk are
+/// refused), extrapolated past it; upgrade if such zones need open series.
 const HORIZON_YEARS: i16 = 30;
 
 /// The wall times an item's VTIMEZONE must cover.
@@ -199,8 +199,8 @@ pub(super) fn zone_lines(
 /// [`zone_lines`] gives for the base item (a create, or the last edit, wrote
 /// it so). It is rebuilt for the patched item. Any other (from a server or
 /// another client, or ours after a tzdb or format change) stays as it is if
-/// its offsets match tzdb over the patched item, and refuses the edit
-/// otherwise. Edits that leave the span alone touch no VTIMEZONE: its zone
+/// its offsets match tzdb over the part of the patched item's span the base
+/// did not cover, and refuses the edit otherwise. Edits that leave the span alone touch no VTIMEZONE: its zone
 /// is resolved by name.
 pub(super) fn regenerated(
     doc: &Doc<ICalendar>,
@@ -284,12 +284,27 @@ pub(super) fn regenerated(
                 .map_err(|e| Unsupported::new(format!("time zone: {e}")))
         };
         let (t0, t1) = (at(r.from)?, at(r.to)?);
+        // Only what the edit newly covers: the edit makes no part wrong
+        // that was not already.
+        let mut ranges = vec![(t0, t1)];
+        if let Some(b) = reach(old, times, &tz, stamp).ok().flatten() {
+            let (b0, b1) = (at(b.from)?, at(b.to)?);
+            ranges = [(t0, t1.min(b0)), (t0.max(b1), t1)]
+                .into_iter()
+                .filter(|(a, b)| a < b)
+                .collect();
+        }
+        if ranges.is_empty() {
+            return Ok(None);
+        }
         let onsets = parsed(&body, t1).ok_or_else(|| {
             refused(Unsupported::new(
                 "the VTIMEZONE is not read for a check against tzdb",
             ))
         })?;
-        check(&tz, onsets, t0, t1).map_err(refused)?;
+        for (a, b) in ranges {
+            check(&tz, onsets.clone(), a, b).map_err(refused)?;
+        }
         return Ok(None);
     }
     match zone_lines(zone, new, times, stamp).map_err(refused)? {
@@ -398,7 +413,8 @@ fn offset(v: &str) -> Option<Offset> {
 /// from the bundled tzdb: one STANDARD and one DAYLIGHT with yearly rules
 /// when the zone's transitions follow them from the year before the item on
 /// (fixed offsets: one STANDARD), otherwise one observance per transition
-/// over the item's span. Its offsets are checked against tzdb over the
+/// over the item's span; an open series gets explicit transitions up to the
+/// year its zone's rules hold from, then those rules. Its offsets are checked against tzdb over the
 /// span: the body's VTIMEZONE is these lines.
 fn vtimezone(name: &str, tz: &TimeZone, reach: Reach) -> Res<Vec<String>> {
     let instant = |at: DateTime| {
@@ -411,10 +427,26 @@ fn vtimezone(name: &str, tz: &TimeZone, reach: Reach) -> Res<Vec<String>> {
     let observances = match yearly(tz, first, last, reach.from) {
         Some(o) => o,
         None if reach.open => {
-            return refuse_fields(
-                vec!["timeZone".into(), "recurrenceRules".into()],
-                "the zone's transitions follow no yearly rule",
-            );
+            // The first year whose rules hold to the horizon, at most the
+            // base year of the horizon: explicit transitions before it.
+            let newest = reach.to.year() - HORIZON_YEARS;
+            let Some((cut, rules)) = (first + 1..=newest)
+                .find_map(|y| Some((year_start(y), yearly(tz, y, last, reach.from)?)))
+            else {
+                return refuse_fields(
+                    vec!["timeZone".into(), "recurrenceRules".into()],
+                    "the zone's transitions follow no yearly rule",
+                );
+            };
+            let before = cut.checked_sub(1.second()).unwrap_or(cut);
+            let mut out = explicit(tz, t0, before, reach.from);
+            for mut o in rules {
+                if o.rule.is_none() {
+                    o.start = o.from.to_datetime(cut);
+                }
+                out.push(o);
+            }
+            out
         }
         None => explicit(tz, t0, t1, reach.from),
     };

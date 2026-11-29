@@ -419,25 +419,32 @@ fn ts(s: &str) -> jiff::Timestamp {
     s.parse().expect("timestamp")
 }
 
-/// The offset the VTIMEZONE of `zone` in `text` gives at a time. Yearly
-/// rules go through the decoder under a renamed TZID (as a POSIX string),
-/// so it reads the rules, not the IANA name; explicit observances are read
-/// here: the last onset before the time.
+/// The offset the VTIMEZONE of `zone` in `text` gives at a time. Every
+/// observance's onset is read here; from the last one on, yearly rules go
+/// through the decoder under a renamed TZID (as a POSIX string, from the
+/// observances with an RRULE), so it reads the rules, not the IANA name.
 fn zone_offsets(text: &str, zone: &str) -> Box<dyn Fn(jiff::Timestamp) -> jiff::tz::Offset> {
-    if text.contains("RRULE:FREQ=YEARLY") {
-        let item = event_of(&body_raw(&text.replace(zone, "Musubi Renamed")));
-        assert_eq!(item.time_zone.as_deref(), Some("/Musubi Renamed"), "{text}");
-        let ours = jiff::tz::TimeZone::posix(&item.time_zones["/Musubi Renamed"]).expect("posix");
-        return Box::new(move |t| ours.to_offset(t));
-    }
     let offset = |v: &str| {
-        let n: i32 = v[1..].parse().expect("offset");
-        let secs = (n / 100 * 3600 + n % 100 * 60) * if v.starts_with('-') { -1 } else { 1 };
+        let d =
+            |r: std::ops::Range<usize>| v.get(r).map_or(0, |n| n.parse::<i32>().expect("offset"));
+        let secs =
+            (d(1..3) * 3600 + d(3..5) * 60 + d(5..7)) * if v.starts_with('-') { -1 } else { 1 };
         jiff::tz::Offset::from_seconds(secs).expect("offset")
     };
     let mut onsets = Vec::new();
     let (mut start, mut from) = (None, None);
+    let (mut yearly, mut block, mut rule) = (Vec::new(), Vec::new(), false);
     for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+        if line == "BEGIN:STANDARD" || line == "BEGIN:DAYLIGHT" || !block.is_empty() {
+            block.push(line);
+            rule |= line.starts_with("RRULE:");
+            if line == "END:STANDARD" || line == "END:DAYLIGHT" {
+                if rule {
+                    yearly.append(&mut block);
+                }
+                (block, rule) = (Vec::new(), false);
+            }
+        }
         if let Some(v) = line
             .strip_prefix("DTSTART:")
             .filter(|_| from.is_none() && start.is_none())
@@ -452,13 +459,29 @@ fn zone_offsets(text: &str, zone: &str) -> Box<dyn Fn(jiff::Timestamp) -> jiff::
         }
     }
     onsets.sort_by_key(|o| o.0);
-    Box::new(move |t| {
-        onsets
+    let rules = (!yearly.is_empty()).then(|| {
+        let a = ["BEGIN:STANDARD", "BEGIN:DAYLIGHT"]
             .iter()
-            .rev()
-            .find(|o| o.0 <= t)
-            .expect("an onset before")
-            .1
+            .filter_map(|k| text.find(k))
+            .min()
+            .expect("an observance");
+        let b = text.find("END:VTIMEZONE").expect("end");
+        let only = format!("{}{}\r\n{}", &text[..a], yearly.join("\r\n"), &text[b..]);
+        let item = event_of(&body_raw(&only.replace(zone, "Musubi Renamed")));
+        assert_eq!(item.time_zone.as_deref(), Some("/Musubi Renamed"), "{only}");
+        jiff::tz::TimeZone::posix(&item.time_zones["/Musubi Renamed"]).expect("posix")
+    });
+    let last = onsets.last().expect("an onset").0;
+    Box::new(move |t| match &rules {
+        Some(r) if t >= last => r.to_offset(t),
+        _ => {
+            onsets
+                .iter()
+                .rev()
+                .find(|o| o.0 <= t)
+                .expect("an onset before")
+                .1
+        }
     })
 }
 
@@ -646,6 +669,93 @@ fn an_old_open_series_is_checked_up_to_now() {
             Err(e) => assert_eq!(e.fields, ["timeZone", "recurrenceRules"], "{zone}"),
         }
     }
+}
+
+/// An open series that started before its zone's current rules gets
+/// explicit transitions up to them, then the yearly rules: its offsets
+/// match tzdb from its start to the horizon.
+#[test]
+fn an_old_open_series_gets_explicit_then_yearly_observances() {
+    for (zone, start) in [
+        ("America/New_York", "2005-03-01T10:00:00"),
+        ("America/Mexico_City", "2021-03-01T10:00:00"),
+        ("Australia/Sydney", "2000-03-01T10:00:00"),
+        ("Europe/Moscow", "2010-03-01T10:00:00"),
+    ] {
+        let mut patch = zoned(zone, start);
+        patch["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
+        let text = text_of(create(patch).unwrap_or_else(|e| panic!("{zone}: {e:?}")));
+        assert_offsets(
+            &text,
+            zone,
+            &format!("{}Z", &start[..19]),
+            "2056-11-19T00:00:00Z",
+        );
+    }
+    let mut cairo = zoned("Africa/Cairo", "2026-12-01T10:00:00");
+    cairo["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
+    assert_eq!(
+        create(cairo).expect_err("no yearly rule").fields,
+        ["timeZone", "recurrenceRules"]
+    );
+}
+
+/// A body with a VTIMEZONE that carries only current rules from 1970, as
+/// Thunderbird, Outlook and Google exports do.
+fn current_rules_body(zone: &str, start: &str, rule: Option<&str>) -> Raw {
+    let (std, dst) = match zone {
+        "America/New_York" => (
+            ("-0400", "-0500", "1101T020000", "11;BYDAY=1SU"),
+            ("-0500", "-0400", "0308T020000", "3;BYDAY=2SU"),
+        ),
+        _ => (
+            ("+0200", "+0100", "1025T030000", "10;BYDAY=-1SU"),
+            ("+0100", "+0200", "0329T020000", "3;BYDAY=-1SU"),
+        ),
+    };
+    let obs = |kind: &str, (from, to, at, by): (&str, &str, &str, &str)| {
+        format!(
+            "BEGIN:{kind}\r\nTZOFFSETFROM:{from}\r\nTZOFFSETTO:{to}\r\nDTSTART:1970{at}\r\nRRULE:FREQ=YEARLY;BYMONTH={by}\r\nEND:{kind}\r\n"
+        )
+    };
+    let rule = rule.map(|r| format!("RRULE:{r}\r\n")).unwrap_or_default();
+    body_raw(&format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//current rules//EN\r\nBEGIN:VTIMEZONE\r\nTZID:{zone}\r\n{}{}END:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:cr@example.com\r\nDTSTAMP:20261108T101500Z\r\nDTSTART;TZID={zone}:{}\r\nDURATION:PT1H\r\n{rule}SUMMARY:Weekly\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        obs("DAYLIGHT", dst),
+        obs("STANDARD", std),
+        start.replace(['-', ':'], ""),
+    ))
+}
+
+/// A client VTIMEZONE is checked only over what an edit newly covers: it
+/// was already wrong for the series' past years, which an edit within them
+/// does not change; a move into a range it gets wrong is refused.
+#[test]
+fn a_client_vtimezone_is_checked_over_the_new_span_only() {
+    let encode = |base: &Raw, patch: Value| {
+        <IcalCodec as CodecWrite<Event>>::encode(Some(base), &EventPatch(object(patch)))
+    };
+    let ny = current_rules_body(
+        "America/New_York",
+        "2005-03-01T10:00:00",
+        Some("FREQ=WEEKLY"),
+    );
+    let block = vtimezone_of(&text_of(ny.clone()));
+    let out =
+        encode(&ny, json!({"start": "2005-03-08T10:00:00"})).expect("a move within the series");
+    assert_eq!(vtimezone_of(&text_of(out)), block);
+    let out = encode(
+        &ny,
+        json!({"recurrenceRules": ["FREQ=WEEKLY;UNTIL=20261201T000000Z"]}),
+    )
+    .expect("split");
+    assert_eq!(vtimezone_of(&text_of(out)), block);
+    let prague = current_rules_body("Europe/Prague", "1990-03-01T10:00:00", Some("FREQ=WEEKLY"));
+    encode(&prague, json!({"duration": "PT2H"})).expect("a longer occurrence");
+    // 2005 kept the April start of DST: on 20 March New York was at -05.
+    let single = current_rules_body("America/New_York", "2026-06-01T10:00:00", None);
+    let e = moved(&single, "2005-03-20T10:00:00").expect_err("wrong in 2005");
+    assert_eq!(e.fields, ["start", "timeZone"]);
 }
 
 /// A rule is client text: one that is no recurrence rule is refused, never
