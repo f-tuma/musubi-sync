@@ -1,5 +1,6 @@
 //! SQLite, one WAL file per tenant, one writer connection per tenant.
 
+use crate::acceptgc::Cmd;
 use crate::datagen::{MAX_DUR, Page};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
@@ -163,6 +164,7 @@ impl Checkpointer {
                                 let p = paths.lock().unwrap()[i].clone();
                                 let c = open(&p).unwrap();
                                 c.busy_timeout(CKPT_WAIT).unwrap();
+                                diag_ckpt_nosync(&c, &p);
                                 (c, PathBuf::from(format!("{}-wal", p.display())), Instant::now())
                             });
                             let size = std::fs::metadata(&*wal).map(|m| m.len()).unwrap_or(0);
@@ -185,6 +187,8 @@ impl Checkpointer {
                             *last = Instant::now();
                             stats.passive.fetch_add(1, Ordering::Relaxed);
                             c.execute_batch("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+                            let kind = if wal.to_string_lossy().contains("outbox") { "passive-outbox" } else { "passive-main" };
+                            crate::acceptgc::trace(kind, *last);
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
@@ -229,6 +233,14 @@ impl Drop for Checkpointer {
     }
 }
 
+/// Diagnostic only (`DIAG_MAIN_CKPT_NOSYNC=1`, not durable): checkpoints of tenant main files skip their fsync, to
+/// tell whether accept stalls during an import come from that fsync or from writeback itself (storage.md 4.5.2).
+fn diag_ckpt_nosync(c: &Connection, p: &Path) {
+    if std::env::var("DIAG_MAIN_CKPT_NOSYNC").is_ok_and(|v| v == "1") && !p.to_string_lossy().contains("outbox") {
+        c.execute_batch("PRAGMA synchronous=OFF").unwrap();
+    }
+}
+
 pub fn create(p: &Path) -> rusqlite::Result<Connection> {
     let c = open(p)?;
     c.execute_batch(SCHEMA)?;
@@ -253,6 +265,7 @@ impl Writer {
     pub fn new(c: Connection) -> rusqlite::Result<Self> {
         let seq = c.query_row("SELECT v FROM meta WHERE k='seq'", [], |r| r.get(0))?;
         let wal = (ckpt_mode() == Ckpt::Bg).then(|| (PathBuf::from(format!("{}-wal", c.path().unwrap())), wal_hard()));
+        diag_ckpt_nosync(&c, Path::new(c.path().unwrap()));
         Ok(Writer { c, seq, wal, next_reset: (Instant::now(), 0) })
     }
 
@@ -270,6 +283,7 @@ impl Writer {
         let busy: i64 = self.c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         self.c.busy_timeout(Duration::from_secs(5))?;
         STATS.max_truncate_us.fetch_max(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::acceptgc::trace("truncate", t);
         STATS.truncate.fetch_add(1, Ordering::Relaxed);
         STATS.truncate_busy.fetch_add(busy as u64, Ordering::Relaxed);
         if busy != 0 {
@@ -410,9 +424,11 @@ impl Writer {
 /// mutation does not wait for the tenant's ingest transaction or its WAL reset. Placements and base rev are read from
 /// the tenant file through a read connection; entity rev + journal follow later via `Writer::project`.
 pub struct OutboxWriter {
-    c: Connection,
+    pub c: Connection,
     main: Connection,
 }
+
+const OUTBOX_PATCH: &str = r#"{"title":"renamed"}"#;
 
 pub fn outbox_path(dir: &Path, tenant: u64) -> PathBuf {
     dir.join(format!("t{tenant:05}-outbox.db"))
@@ -428,9 +444,51 @@ impl OutboxWriter {
                idem_key TEXT NOT NULL UNIQUE);
              CREATE TABLE IF NOT EXISTS outbox(
                id INTEGER PRIMARY KEY, placement_id INTEGER NOT NULL, mutation_id INTEGER NOT NULL,
-               state INTEGER NOT NULL, payload TEXT NOT NULL);",
+               state INTEGER NOT NULL, payload TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS outbox_mutation ON outbox(mutation_id);
+             CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID;",
         )?;
         Ok(OutboxWriter { c, main: open(main)? })
+    }
+
+    /// One transaction for a batch of outbox writer commands (`acceptgc`): accept (rows as in `accept`), "sent"
+    /// (state 1) and result (state 2) of a mutation's deliveries. `id` is the mutation id for an accept (the shared
+    /// accept log's position) or None to let SQLite assign it; `applied` stores the log position the batch reaches in
+    /// `meta`, in the same transaction. Returns the mutation id each command refers to.
+    pub fn commit(&mut self, cmds: &[(Option<i64>, &Cmd)], applied: Option<i64>) -> rusqlite::Result<Vec<i64>> {
+        let tx = self.c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut ids = Vec::with_capacity(cmds.len());
+        for (id, cmd) in cmds {
+            ids.push(match cmd {
+                Cmd::Accept { entity, idem } => {
+                    // shortcut: as in `accept`, base rev from the tenant file may lag unprojected mutations.
+                    let base: i64 = self.main.prepare_cached("SELECT rev FROM entities WHERE id=?")?.query_row([entity], |r| r.get(0))?;
+                    let pls: Vec<i64> =
+                        self.main.prepare_cached("SELECT id FROM placements WHERE entity_id=?")?.query_map([entity], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                    tx.prepare_cached("INSERT INTO mutations(id, entity_id, base_rev, patch, idem_key) VALUES (?,?,?,?,?)")?
+                        .execute(params![id, entity, base, OUTBOX_PATCH, idem])?;
+                    let mid = tx.last_insert_rowid();
+                    for pid in pls {
+                        tx.prepare_cached("INSERT INTO outbox(placement_id, mutation_id, state, payload) VALUES (?,?,0,?)")?.execute(params![pid, mid, OUTBOX_PATCH])?;
+                    }
+                    mid
+                }
+                Cmd::Sent(m) => {
+                    tx.prepare_cached("UPDATE outbox SET state=1 WHERE mutation_id=?")?.execute([m])?;
+                    *m
+                }
+                Cmd::Result(m) => {
+                    tx.prepare_cached("UPDATE outbox SET state=2 WHERE mutation_id=?")?.execute([m])?;
+                    *m
+                }
+            });
+        }
+        if let Some(a) = applied {
+            tx.prepare_cached("INSERT OR REPLACE INTO meta VALUES ('applied', ?)")?.execute([a])?;
+        }
+        crate::acceptgc::crash_point("apply"); // `filelog-crash`: abort inside the apply transaction
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// Same rows as `Writer::accept_mutation` minus entity rev + journal. Returns the mutation id.
@@ -474,7 +532,7 @@ pub fn range(c: &Connection, colls: &[i64], from: i64, to: i64, payload: bool) -
     while let Some(r) = rows.next()? {
         if payload {
             let s: &str = r.get_ref(4)?.as_str()?;
-            n += (s.len() > 0) as usize;
+            n += (!s.is_empty()) as usize;
         } else {
             let _: i64 = r.get(0)?;
             n += 1;
@@ -494,7 +552,7 @@ pub fn changes(c: &Connection, since: i64, limit: i64) -> rusqlite::Result<usize
     let mut n = 0;
     while let Some(r) = rows.next()? {
         let s: &str = r.get_ref(3)?.as_str()?;
-        n += (s.len() > 0) as usize;
+        n += (!s.is_empty()) as usize;
     }
     Ok(n)
 }

@@ -1,5 +1,6 @@
 //! musubi-sync phase 0: SQLite-per-tenant vs shared PostgreSQL. See README.md.
 
+mod acceptgc;
 mod datagen;
 mod pg;
 mod sqlite;
@@ -44,7 +45,7 @@ fn main() {
         assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
         println!("<!-- SQLITE_MEMSTATUS={on} -->");
     }
-    for k in ["SQLITE_CKPT", "SQLITE_WAL_HARD_MB"] {
+    for k in ["SQLITE_CKPT", "SQLITE_WAL_HARD_MB", "DIAG_MAIN_CKPT_NOSYNC"] {
         if let Ok(v) = std::env::var(k) {
             println!("<!-- {k}={v} -->");
         }
@@ -183,7 +184,7 @@ fn sqlite_phase(cfg: &Cfg, ph: &str) {
     let dir = cfg.data.join("sqlite");
     std::fs::create_dir_all(&dir).unwrap();
     let b = "sqlite";
-    match ph.as_ref() {
+    match ph {
         "ingest-large" => sqlite_ingest_large(cfg, &dir),
         "load" => {
             sqlite_ingest_large(cfg, &dir);
@@ -343,6 +344,9 @@ fn sqlite_phase(cfg: &Cfg, ph: &str) {
         }
         "coldopen" => sqlite_coldopen(cfg),
         "acceptmix" => sqlite_acceptmix(cfg, &dir),
+        "acceptgc" => acceptgc::run(&dir, cfg.events),
+        "filelog-crash" => acceptgc::crash(&dir, cfg.events),
+        "filelog-child" => acceptgc::child(&dir, cfg.events),
         _ => panic!("unknown sqlite phase {ph}"),
     }
 }
@@ -464,7 +468,11 @@ fn sqlite_mixed(cfg: &Cfg, dir: &Path) {
 /// - `split` (mitigation A): outbox + mutations in a separate file with its own writer thread; the tenant writer
 ///   projects entity rev + journal before its next page;
 /// - `chunked` (mitigation B): like `same`, but every page is applied as 10 transactions of 25 items and queued
-///   accepts run between them.
+///   accepts run between them;
+/// - `gc-<acceptgc mode>` (`gc-direct`, `gc-batch`, `gc-batch-<us>`, `gc-log`): like `split`, but through the outbox
+///   writer of `acceptgc` in that mode, with the delivery worker's "sent" + result writes through the same writer.
+///
+/// `ACCEPTMIX_MODES` (comma-separated, default `same,split,chunked`) selects the modes.
 fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
     const T: u64 = 300_000;
     const CHUNK: usize = 25;
@@ -472,7 +480,9 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
     let pages: Vec<Page> = (0..3).flat_map(|v| gen_many(&[T], cfg.large, 250, v).pop().unwrap()).collect();
     let pre = pages.len() / 30; // untimed: entities that the accepts mutate
     let n: usize = pages[pre..].iter().map(|p| p.items.len()).sum();
-    for mode in ["same", "split", "chunked"] {
+    let modes = std::env::var("ACCEPTMIX_MODES").unwrap_or_else(|_| "same,split,chunked".into());
+    for mode in modes.split(',') {
+        let gc = mode.strip_prefix("gc-").map(acceptgc::Mode::parse);
         // One unit = one ingest page = the transactions it is applied in.
         let units: Vec<Vec<Page>> = pages[pre..]
             .iter()
@@ -485,11 +495,13 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
         for long_reader in [false, true] {
             let p = sqlite::path(dir, T);
             let op = sqlite::outbox_path(dir, T);
-            for f in [&p, &op] {
+            let log = acceptgc::log_path(dir);
+            for f in [&p, &op, &log] {
                 for suffix in ["", "-wal", "-shm"] {
                     let _ = std::fs::remove_file(format!("{}{suffix}", f.display()));
                 }
             }
+            acceptgc::reset(&[], &log); // also the filelog file
             let mut w = sqlite::Writer::new(sqlite::create(&p).unwrap()).unwrap();
             let mut ne = 0;
             for pg in &pages[..pre] {
@@ -502,11 +514,24 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                 drop(sqlite::OutboxWriter::new(&op, &p).unwrap()); // create before the checkpointer samples it
                 files.push(op.clone());
             }
+            // gc: the accept rule's reference, alone on the idle volume before the run
+            let solo = gc.map(|_| acceptgc::Probe::solo(dir));
+            // gc: the writers create their files before the checkpointer samples them
+            let node = gc.map(|m| acceptgc::Node::start(m, &[(op.clone(), p.clone())], &log));
+            if let Some(m) = gc {
+                files.push(op.clone());
+                if matches!(m, acceptgc::Mode::Log) {
+                    files.push(log.clone());
+                }
+            }
             let ck = sqlite::Checkpointer::start(files, 1);
+            // gc modes: concurrent fdatasync probe for the accept rule, and a trace of what slow accepts overlap
+            let probe = gc.and_then(|_| acceptgc::Probe::concurrent(dir));
+            let tracer = gc.map(|_| acceptgc::trace_start());
             let done = AtomicBool::new(false);
             let (tx, rx) = std::sync::mpsc::channel::<Instant>();
             let (ptx, prx) = std::sync::mpsc::channel::<(i64, i64)>(); // split: accepted (mutation id, entity) to project
-            let (mut alat, mut ilat) = (vec![], vec![]);
+            let (mut alat, mut ilat, mut gcnote) = (vec![], vec![], String::new());
             let t0 = Instant::now();
             std::thread::scope(|s| {
                 let done = &done;
@@ -530,9 +555,17 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                         }
                     });
                 }
-                if mode == "split" {
-                    let (p, op) = (&p, &op);
+                if mode == "split" || gc.is_some() {
+                    let (p, op, log) = (&p, &op, &log);
                     let acc = s.spawn(move || {
+                        if let (Some(m), Some(node)) = (gc, node) {
+                            let h = node.handle(0);
+                            let (l, acked) = acceptgc::client(&h, rx.iter(), ent, idem, true, |mid, e| ptx.send((mid, e)).unwrap());
+                            drop(h);
+                            let note = node.finish();
+                            acceptgc::verify(m, op, log, 0, &acked, true);
+                            return (l, note);
+                        }
                         let mut ow = sqlite::OutboxWriter::new(op, p).unwrap();
                         let mut l = vec![];
                         for (k, enq) in rx.iter().enumerate() {
@@ -541,7 +574,7 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                             l.push(ms(enq));
                             ptx.send((mid, ent(k))).unwrap();
                         }
-                        l
+                        (l, String::new())
                     });
                     let project = |w: &mut sqlite::Writer, m: Vec<(i64, i64)>| if !m.is_empty() { w.project(&m).unwrap() };
                     for unit in &units {
@@ -549,9 +582,10 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                         let st = Instant::now();
                         w.apply_page(&unit[0]).unwrap();
                         ilat.push(ms(st));
+                        acceptgc::trace("page", st);
                     }
                     done.store(true, Ordering::Relaxed);
-                    alat = acc.join().unwrap();
+                    (alat, gcnote) = acc.join().unwrap();
                     project(&mut w, prx.try_iter().collect());
                 } else {
                     let mut k = 0i64;
@@ -576,20 +610,28 @@ fn sqlite_acceptmix(cfg: &Cfg, dir: &Path) {
                     }
                 }
             });
-            if mode == "split" {
+            if mode == "split" || gc.is_some() {
                 let (acc, proj): (i64, i64) = (
-                    rusqlite::Connection::open(&op).unwrap().query_row("SELECT count(*) FROM mutations", [], |r| r.get(0)).unwrap(),
+                    rusqlite::Connection::open(&op).unwrap().query_row("SELECT max(id) FROM mutations", [], |r| r.get(0)).unwrap(),
                     w.c.query_row("SELECT v FROM meta WHERE k='projected'", [], |r| r.get(0)).unwrap(),
                 );
-                assert_eq!(acc, proj, "every accepted mutation is projected (ids are 1..n)");
+                assert_eq!(acc, proj, "every accepted mutation is projected (the last one last)");
             }
             let wall = t0.elapsed().as_secs_f64();
             let tag = if long_reader { "long reader (1.5 s snapshot)" } else { "no reader" };
             let how = match mode {
-                "same" => "same writer as ingest",
-                "split" => "separate outbox file and writer, projected by the ingest writer",
-                _ => "same writer, ingest page split into 25-item txns",
+                "same" => "same writer as ingest".to_string(),
+                "split" => "separate outbox file and writer, projected by the ingest writer".to_string(),
+                "chunked" => "same writer, ingest page split into 25-item txns".to_string(),
+                _ => format!(
+                    "like split, through the acceptgc outbox writer with sent + result writes; {gcnote}; load1 at end {}; {}",
+                    acceptgc::load1(),
+                    acceptgc::rule(&mut alat, solo.as_deref().unwrap(), probe.map(acceptgc::Probe::finish).as_ref())
+                ),
             };
+            if let Some(t) = tracer {
+                println!("<!-- acceptmix[{mode}] {tag}: {} -->", acceptgc::trace_report(t, 20.0));
+            }
             row("sqlite", &format!("acceptmix[{mode}] accept during ingest, {tag}"), &mut alat, &format!("enqueue->commit, synchronous=FULL, {how}; {}", ck.summary()));
             row("sqlite", &format!("acceptmix[{mode}] ingest page=250, {tag}"), &mut ilat, &format!("{:.0} items/s incl. accepts", n as f64 / wall));
         }
