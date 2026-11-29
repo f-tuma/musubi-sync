@@ -1,0 +1,38 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=UTF-8"
+  },
+  "body": {
+    "kind": "calendar#event",
+    "etag": "\"3591968274808606\"",
+    "id": "musubit13n5daai6in5b0jnc9",
+    "status": "confirmed",
+    "htmlLink": "https://www.google.com/calendar/event?eid=bXVzdWJpdDEzbjVkYWFpNmluNWIwam5jOSBkYTkwZDFmYzQ5MDdhNWFiNDFiYzE2MTFhN2RhYjQxOTE2Mjg1MDJlNTZkYWRhZWZmYjZmYmQ2MGJlODgzNTgyQGc",
+    "created": "2026-11-29T20:28:55.000Z",
+    "updated": "2026-11-29T20:28:57.404Z",
+    "summary": "musubi-t13 v2",
+    "creator": {
+      "email": "owner@example.com"
+    },
+    "organizer": {
+      "email": "da90d1fc4907a5ab41bc1611a7dab4191628502e56dadaeffb6fbd60be883582@group.calendar.google.com",
+      "displayName": "musubi-t13-9b84b5f4",
+      "self": true
+    },
+    "start": {
+      "dateTime": "2026-12-07T08:00:00Z",
+      "timeZone": "Europe/Prague"
+    },
+    "end": {
+      "dateTime": "2026-12-07T08:30:00Z",
+      "timeZone": "Europe/Prague"
+    },
+    "iCalUID": "musubit13n5daai6in5b0jnc9@google.com",
+    "sequence": 0,
+    "reminders": {
+      "useDefault": true
+    },
+    "eventType": "default"
+  }
+}

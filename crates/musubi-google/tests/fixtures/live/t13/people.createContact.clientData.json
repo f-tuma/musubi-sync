@@ -1,0 +1,63 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=UTF-8"
+  },
+  "body": {
+    "resourceName": "people/c703976229152026217",
+    "etag": "%EgYBAicuNz0aBAECBQciDFVHMFdMYjRHblRvPQ==",
+    "metadata": {
+      "sources": [
+        {
+          "type": "CONTACT",
+          "id": "9c506a68cecee69",
+          "etag": "#UG0WLb4GnTo=",
+          "updateTime": "2026-11-29T20:29:11.229232Z"
+        }
+      ],
+      "objectType": "PERSON"
+    },
+    "names": [
+      {
+        "metadata": {
+          "primary": true,
+          "source": {
+            "type": "CONTACT",
+            "id": "9c506a68cecee69"
+          },
+          "sourcePrimary": true
+        },
+        "displayName": "musubi-t13-A",
+        "givenName": "musubi-t13-A",
+        "displayNameLastFirst": "musubi-t13-A",
+        "unstructuredName": "musubi-t13-A"
+      }
+    ],
+    "clientData": [
+      {
+        "metadata": {
+          "primary": true,
+          "source": {
+            "type": "CONTACT",
+            "id": "9c506a68cecee69"
+          }
+        },
+        "key": "musubi",
+        "value": "t13-c34e4391-8a22-4cc3-a702-2166b478365d"
+      }
+    ]
+  },
+  "request": {
+    "names": [
+      {
+        "givenName": "musubi-t13-A"
+      }
+    ],
+    "clientData": [
+      {
+        "key": "musubi",
+        "value": "t13-c34e4391-8a22-4cc3-a702-2166b478365d"
+      }
+    ]
+  }
+}

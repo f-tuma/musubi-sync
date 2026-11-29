@@ -1,45 +1,92 @@
 # Fáze 3: živá kontrola zápisů Googlu (T13)
 
-Stav: **neproběhla, čeká na souhlas vlastníka** · datum: 2026-11-29 · plán: [T13](../../plan/phase3.md#t13-živá-kontrola-zápisů-googlu-spouští-koordinátor)
+Stav: hotovo · datum: 2026-11-29 · plán: [T13](../../plan/phase3.md#t13-živá-kontrola-zápisů-googlu-spouští-koordinátor) · fixtures: [`crates/musubi-google/tests/fixtures/live/t13/`](../../../crates/musubi-google/tests/fixtures/live/t13/)
 
 ## 1. Otázka
 
 Platí předpoklady K5? Calendar: `insert` s klientským id z base32hex a `409` při opakování, `patch` a `delete` s aktuálním a zastaralým `If-Match`. Tasks: vynucuje `patch`/`delete` etag v `If-Match`, jaký je tvar odpovědi na `patch`? People: `createContact` s `clientData`, `updateContact` se zastaralým etagem (`400 failedPrecondition` podle O8), zpoždění nového kontaktu ve výpisu s `clientData`, `deleteContact`. Tvar `403` při zápisu bez zápisového scope.
 
-## 2. Proč neproběhla
+## 2. Metoda a omezení
 
-- **Žádný uložený token Googlu nefunguje.** Obnovovací token z T10 (`t10.json`, scope `contacts`, `tasks`, `userinfo.email`, `openid`) vrací při obnově `400 invalid_grant` („Token has been expired or revoked“), i se zúženým `scope`. Token vznikl 16. 11.; projekt GCP je zřejmě v režimu „Testing“, kde obnovovací token platí 7 dní. Klient (`k10.json`) je ten správný: chyba by jinak byla `unauthorized_client`.
-- **Token se scope pro kalendář neexistuje.** `t10.json` kalendář nemá, `k8.json`, `k8.env` a `k10.json` nesou jen údaje klienta OAuth, žádný token. Tokeny účtů v datových adresářích instancí K8 a K10 (šifrované) se neotevíraly: vznikly 12. a 22. 11., platnost v režimu „Testing“ by jim také vypršela, a scope `calendar.events` neumožňuje založit vlastní kalendář, do kterého jediného smí T13 zapisovat.
-- **Souhlas přes loopback nejde.** Klient OAuth má registrovanou jen adresu `…/v1/oauth/google/callback` z `public_url` instance `musubi-syncd`. `http://127.0.0.1:<port>/` i `http://localhost…` Google odmítne s `redirect_uri_mismatch` (ověřeno požadavkem na autorizační adresu bez přihlášení). Adresa `public_url` teď nikam nevede (Tailscale ji neobsluhuje), takže skript souhlasu přijímá kód vložením adresy, na které prohlížeč skončí.
+- 2026-11-29, stávající testovací účet Google. Nový obnovovací token ze souhlasu vlastníka (`consent.py`, PKCE, adresa vložená ručně; starý token z T10 propadl, `invalid_grant`). Udělené scope: `openid`, `userinfo.email`, `calendar.app.created`, `calendar.readonly`, `tasks`, `tasks.readonly`, `contacts`, `contacts.readonly`. `calendar.app.created` dovoluje zápis jen do kalendářů, které aplikace sama založí.
+- Skript v Pythonu (jen stdlib) mimo repozitář (`/tmp/t1314/t13.py`). Zapisoval jen do kalendáře, seznamu úkolů a kontaktů s předponou `musubi-t13-`, jejichž id si uložil do stavového souboru před dalším požadavkem. Události bez účastníků, `sendUpdates=none`.
+- 68 požadavků (21:28:39–21:30:03 SEČ), nejvýš 1 za sekundu na API. Žádný `429` ani `503`, žádný `Retry-After`; chování Googlu při omezení zápisu zůstává neověřené.
+- Fixtures: adresa účtu → `owner@example.com`, tokeny se do nich nedostaly. Id kalendáře, události, úkolu a kontaktu patří smazaným testovacím objektům. Každý soubor nese `status`, `headers`, `body`, u zápisů i `request`. `summary.json` shrnuje všechny výsledky.
 
-## 3. Připravený postup
+## 3. Calendar
 
-Skripty jsou mimo repozitář v `/tmp/t1314/` (`lib.py`, `consent.py`, `t13.py`); tajemství čtou ze souborů v `~/.config/musubi-sync/`, nikdy z argumentů.
+Vlastní kalendář `musubi-t13-<hex>` (`calendars.insert` `200`), v něm událost s id `musubit13…` (base32hex).
 
-1. Vlastník spustí v terminálu `python3 -I /tmp/t1314/consent.py`, otevře vypsanou adresu v prohlížeči přihlášeném k testovacímu účtu, odsouhlasí a vloží adresu, na které prohlížeč skončí (chybová stránka nevadí). Skript ověří `state` a PKCE a uloží obnovovací token do `~/.config/musubi-sync/t13.json` (0600). Scope: `openid`, `userinfo.email`, **`calendar.app.created`** (vlastní kalendáře a události jen v nich, jiné kalendáře token změnit nemůže), `calendar.readonly`, `tasks`, `tasks.readonly`, `contacts`, `contacts.readonly`. Čtecí scope slouží jen k zúžení tokenu pro kontrolu `403`.
-2. Koordinátor spustí `python3 -I /tmp/t1314/t13.py` (běží do ~20 min kvůli vzorkování zpoždění People). Skript zapisuje jen do kalendáře, seznamu úkolů a kontaktů s předponou `musubi-t13-`, jejichž id si ukládá do stavového souboru, a na konci je smaže a ověří `404`. Samostatně: `python3 -I /tmp/t1314/t13.py cleanup`.
-3. Kroky skriptu:
-   - Calendar: `calendars.insert`; `events.insert` s id z base32hex (`sendUpdates=none`, bez účastníků); stejný `insert` znovu; `patch` s aktuálním a zastaralým `If-Match`; `delete` se zastaralým `If-Match` a `get` po něm; `delete` s aktuálním; `get` smazané; `insert` se stejným id po smazání.
-   - Tasks: `tasklists.insert`; `tasks.insert`; `patch` s aktuálním a zastaralým `If-Match` (a zda se zastaralá změna uložila); `delete` se zastaralým `If-Match` a `get` po něm; tvar odpovědi `patch`.
-   - People: `createContact` s `clientData`; `updateContact` s aktuálním, zastaralým a bez etagu; 5 vzorků zpoždění nového kontaktu s `clientData` ve výpisu `connections` (dotaz každou ~1 s, nejvýš 5 min na vzorek a 15 min celkem); `deleteContact` a opakovaný `deleteContact`.
-   - `403`: token zúžený na `tasks.readonly`, `contacts.readonly` a `calendar.readonly` zkusí zápis do každého API.
-   - Nejvýš 1 požadavek za sekundu na API, ústup při `429`/`503` podle `Retry-After`. Fixtures bez osobních dat (adresa účtu → `owner@example.com`, tokeny `REDACTED`).
+| požadavek | odpověď |
+| --- | --- |
+| `events.insert` s klientským `id` | `200`, celá událost, `status: confirmed`, id beze změny |
+| `events.insert` se stejným `id` znovu | **`409`**, `reason: duplicate`, „The requested identifier already exists.“ |
+| `events.patch` s `If-Match: <aktuální>` | `200`, celá událost, nový etag |
+| `events.patch` s `If-Match: <zastaralý>` | **`412`**, `reason: failedPrecondition`, `status: FAILED_PRECONDITION` |
+| `events.delete` s `If-Match: <zastaralý>` | **`412`**, `reason: conditionNotMet`, `location: If-Match`, bez `status`; `get` → `200`, `status: confirmed` |
+| `events.delete` s `If-Match: <aktuální>` | `204` |
+| `events.get` po smazání | **`200`, `status: cancelled`**, nový etag, ostatní pole zůstala (`summary` atd.) |
+| `events.insert` se stejným `id` po smazání | **`409`** `duplicate` |
 
-## 4. Otevřené otázky
+- **`If-Match` u `patch` i `delete` funguje.** Obě `412` mají jiné tělo (`failedPrecondition` × `conditionNotMet`, jen jedno má `status`); rozhoduje jen kód `412`.
+- **Smazaná událost zůstává jako náhrobek.** `get` vrací `200` se `status: cancelled`, ne `404`, a id zůstává obsazené: nový `insert` se stejným id dostane `409`.
 
-Všechny zůstávají **(neověřeno)**: vynucení etagu v Tasks (`patch`, `delete`), `clientData` a zpoždění ve výpisu People, tvar chyby People se zastaralým etagem, `409` na opakovaný `insert` v Calendar, `delete` se zastaralým `If-Match` v Calendar, tvar `403` při zápisu bez zápisového scope.
+## 4. Tasks
 
-## 5. Hodnoty do K5 (předběžné)
+| požadavek | odpověď |
+| --- | --- |
+| `tasks.insert` | `200`, celý úkol |
+| `tasks.patch` s `If-Match: <aktuální>` | `200`, **celý úkol** (`etag`, `id`, `kind`, `links`, `position`, `selfLink`, `status`, `title`, `updated`, `webViewLink`), nový etag |
+| `tasks.patch` s `If-Match: <zastaralý>` | **`412`** `failedPrecondition`, `status: FAILED_PRECONDITION`; název zůstal `v2` |
+| `tasks.delete` s `If-Match: <zastaralý>` | **`412`** `conditionNotMet`; `get` → `200`, úkol existuje |
+| `tasks.delete` s `If-Match: <aktuální>` | `204` |
 
-Dokud T13 neproběhne, platí jen hodnoty z dokumentace a z T10. K5 se podle plánu bez T13 nepřijme.
+**Tasks etag vynucuje** u `patch` i `delete`, se stejnými těly `412` jako Calendar. `patch` bez `If-Match` se nezkoušel.
+
+## 5. People
+
+| požadavek | odpověď |
+| --- | --- |
+| `createContact` s `clientData` (`key: musubi`) | `200`, celá osoba, `clientData` vrácené s `metadata.source` |
+| `updateContact` s aktuálním `etag` | `200`, nový etag, změna uložena |
+| `updateContact` se zastaralým `etag` | **`400`**, `status: FAILED_PRECONDITION`, „Request person.etag is different than the current person.etag…“, **bez `errors[]`** |
+| `updateContact` bez `etag` | **`400`**, `status: INVALID_ARGUMENT`, „Request must set person.etag…“ |
+| `deleteContact` | `200`, tělo `{}` |
+| `deleteContact` znovu (neexistuje) | **`404`**, `status: NOT_FOUND` |
+
+- **Konflikt v People je `400`, ne `412`** (potvrzuje O8). Od chybějícího etagu ho odliší jen `error.status`: `FAILED_PRECONDITION` × `INVALID_ARGUMENT`. Text zprávy ani `reason` k tomu potřeba nejsou (`reason` People nevrací).
+- **Zpoždění ve výpisu:** 5 vzorků, každý nový kontakt s vlastní hodnotou `clientData`; `people/me/connections?personFields=clientData&sortOrder=LAST_MODIFIED_DESCENDING` ho našel **hned při prvním dotazu** (0,1 s po `createContact`) i s `clientData`, 5 z 5. „Několik minut“ z O8 se nepotvrdilo. Výpis přes `syncToken` se v T13 neměřil (T10: 0,1–0,2 s v deltě).
+
+## 6. `403` bez zápisového scope
+
+Token zúžený obnovou na `calendar.readonly`, `tasks.readonly` a `contacts.readonly`:
+
+| API | odpověď |
+| --- | --- |
+| Calendar `calendars.insert` | `403 PERMISSION_DENIED`, `errors[].reason: insufficientPermissions` a `ErrorInfo.reason: ACCESS_TOKEN_SCOPE_INSUFFICIENT` |
+| Tasks `tasklists.insert` | totéž |
+| People `createContact` | `403 PERMISSION_DENIED`, jen `ErrorInfo.reason: ACCESS_TOKEN_SCOPE_INSUFFICIENT` |
+
+Stejné tvary jako při čtení v T10; dnešní `is_missing_scope` v `musubi-google` je pozná.
+
+## 7. Úklid
+
+Kontakty (5 ze vzorků zpoždění, testovací kontakt už byl smazaný) a seznam úkolů se smazaly a ověřily `404`. **Kalendář:** `calendars.delete` vrátil `204`, ale `GET` hned potom ještě `200`; skript proto hlásil kalendář jako zbylý. Opakovaný úklid o 26 s později dostal na `GET` `404` (a ověření znovu `404`). Smazání kalendáře se tedy propisuje se zpožděním (eventual consistency), ve stavu nezůstalo nic.
+
+## 8. Hodnoty do K5
 
 | druh | `conditional_update` | `conditional_delete` | `client_id` | zdroj |
 | --- | --- | --- | --- | --- |
-| Calendar (událost) | `Unproven` | `Unproven` | base32hex, 5–1024 znaků | dokumentace API, plán fáze 1 |
-| Tasks | `Unproven` | `Unproven` | `None` (server klientské `id` ignoruje) | T10 |
-| People | `Unproven` (O8 dokumentuje `400 failedPrecondition`) | `None` (`deleteContact` etag nepřijímá) | `None` (dohledání přes značku v `clientData`) | dokumentace API, O8 |
+| Calendar (událost) | `StrongValidator` (`If-Match`, `412`) | `StrongValidator` (`If-Match`, `412`) | base32hex, 5–1024 znaků; id je jednorázové (3) | 3 |
+| Tasks | `StrongValidator` (`If-Match`, `412`) | `StrongValidator` (`If-Match`, `412`) | `None` (server klientské `id` ignoruje, T10) | 4 |
+| People | `StrongValidator` (etag v těle, `400 FAILED_PRECONDITION`) | `None` (`deleteContact` etag nepřijímá) | `None` (dohledání přes značku v `clientData`) | 5 |
 
-## 6. Dopad
+## 9. Dopad na K5
 
-- T13 a s ní přijetí K5 čekají na krok 1 vlastníka. Obnovovací token z něj bude v režimu „Testing“ platit 7 dní; T13 je potřeba spustit do té doby.
-- Pro provoz: v režimu „Testing“ propadne obnovovací token každého připojeného účtu Google za 7 dní (`invalid_grant`). Účet pak musí přejít do stavu `missing`, ne opakovat obnovu.
+- **Mapování chyb.** `412` z Calendar i Tasks → `Conflict` podle kódu, bez ohledu na tělo. People: `400` s `error.status == "FAILED_PRECONDITION"` → `Conflict`; jiné `400` (`INVALID_ARGUMENT`, chybějící etag) → `Rejected`. Rozhoduje strojové pole `error.status`, ne text zprávy. Falešný Google má mít chybu `PreconditionFailed400` přesně v tvaru z `people.updateContact.stale.json` (bez `errors[]`). `403` zápisu → `MissingScope` stávajícím `is_missing_scope` (6).
+- **Id události je jednorázové.** Po smazání drží náhrobek id dál a `insert` se stejným id dostane `409`. Opětovné vytvoření téhož umístění po smazání nesmí odvodit stejné id (potřebuje nové, např. s generací v odvození), jinak skončí `KeyTaken`. Obnova náhrobku přes `update` se `status: confirmed` se neověřovala.
+- **Náhrobek jako `cancelled`.** `events.get` po smazání vrací `200` se `status: cancelled`. `locate` po nejistém smazání musí `cancelled` brát jako `Absent` (smazání prošlo), ne jako `Found`. `locate` po `409` (`KeyTaken`) při vytvoření: `cancelled` znamená, že id patří smazané události, ne „shoda obsahu“ ani `remote_id_collision`; s jednorázovým id to nastane jen při chybě v odvození.
+- **People `NotVisibleYet` bude vzácné.** Nový kontakt i s `clientData` byl ve výpisu hned (0,1 s, 5/5). Opakování `locate` do 10 min z kapitoly 5.3 zůstává jako pojistka pro O8, ale v běžném provozu ho `locate` nepotřebuje.
+- **Smazání kalendáře je eventually consistent.** Po `204` může `GET` ještě desítky sekund vracet `200`. Kontrola „smazáno“ hned po vlastním `204` nesmí `200` brát jako neúspěch smazání. Operace s kolekcemi jsou ve fázi 3 mimo rozsah; týká se to testů a úklidu. U událostí se to neprojevilo (`get` hned po `delete` dal `cancelled`).
+- **Odpověď na `patch`** (Calendar i Tasks) je celý prostředek s novým etagem: `Applied` ho vezme jako nový základ bez dalšího `get`.
+- **Neověřeno:** `429`/`503`/`Retry-After` při zápisu (nenastaly), `patch` Tasks bez `If-Match`, obnova smazané události, zpoždění zápisu People v deltě přes `syncToken`.

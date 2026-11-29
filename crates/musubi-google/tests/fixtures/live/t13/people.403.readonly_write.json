@@ -1,0 +1,24 @@
+{
+  "status": 403,
+  "headers": {
+    "content-type": "application/json; charset=UTF-8"
+  },
+  "body": {
+    "error": {
+      "code": 403,
+      "message": "Request had insufficient authentication scopes.",
+      "status": "PERMISSION_DENIED",
+      "details": [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          "reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+          "domain": "googleapis.com",
+          "metadata": {
+            "method": "google.people.v1.PeopleService.CreateContact",
+            "service": "people.googleapis.com"
+          }
+        }
+      ]
+    }
+  }
+}

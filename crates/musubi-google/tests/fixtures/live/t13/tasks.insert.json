@@ -1,0 +1,18 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=UTF-8"
+  },
+  "body": {
+    "kind": "tasks#task",
+    "id": "WGc1TXl6YmpoUkluaXJXVg",
+    "etag": "\"U1lvwv5zCzY\"",
+    "title": "musubi-t13 task",
+    "updated": "2026-11-29T20:29:04.649Z",
+    "selfLink": "https://www.googleapis.com/tasks/v1/lists/OTU5LVNmWEh4OERXMlR1WQ/tasks/WGc1TXl6YmpoUkluaXJXVg",
+    "position": "00000000000000000000",
+    "status": "needsAction",
+    "links": [],
+    "webViewLink": "https://tasks.google.com/task/Xg5MyzbjhRInirWV?sa=6"
+  }
+}

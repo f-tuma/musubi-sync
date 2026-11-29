@@ -1,0 +1,305 @@
+{
+ "calendar": {
+  "insert": [
+   200,
+   null,
+   "\"3591968270347614\"",
+   true
+  ],
+  "insert_same_id": [
+   409,
+   {
+    "error": {
+     "errors": [
+      {
+       "domain": "global",
+       "reason": "duplicate",
+       "message": "The requested identifier already exists."
+      }
+     ],
+     "code": 409,
+     "message": "The requested identifier already exists."
+    }
+   }
+  ],
+  "patch_current": [
+   200,
+   true
+  ],
+  "patch_stale": [
+   412,
+   {
+    "error": {
+     "code": 412,
+     "message": "Precondition check failed.",
+     "errors": [
+      {
+       "message": "Precondition check failed.",
+       "domain": "global",
+       "reason": "failedPrecondition"
+      }
+     ],
+     "status": "FAILED_PRECONDITION"
+    }
+   }
+  ],
+  "delete_stale": [
+   412,
+   {
+    "error": {
+     "errors": [
+      {
+       "domain": "global",
+       "reason": "conditionNotMet",
+       "message": "Precondition Failed",
+       "locationType": "header",
+       "location": "If-Match"
+      }
+     ],
+     "code": 412,
+     "message": "Precondition Failed"
+    }
+   },
+   200,
+   "confirmed"
+  ],
+  "delete_current": 204,
+  "get_after_delete": [
+   200,
+   "cancelled"
+  ],
+  "insert_after_delete": [
+   409,
+   null
+  ]
+ },
+ "tasks": {
+  "insert": [
+   200,
+   null,
+   "\"U1lvwv5zCzY\""
+  ],
+  "patch_current": [
+   200,
+   [
+    "etag",
+    "id",
+    "kind",
+    "links",
+    "position",
+    "selfLink",
+    "status",
+    "title",
+    "updated",
+    "webViewLink"
+   ],
+   null
+  ],
+  "patch_stale": [
+   412,
+   {
+    "error": {
+     "code": 412,
+     "message": "Precondition check failed.",
+     "errors": [
+      {
+       "message": "Precondition check failed.",
+       "domain": "global",
+       "reason": "failedPrecondition"
+      }
+     ],
+     "status": "FAILED_PRECONDITION"
+    }
+   }
+  ],
+  "after_stale_patch_title": "musubi-t13 v2",
+  "delete_stale": [
+   412,
+   {
+    "error": {
+     "code": 412,
+     "message": "Precondition Failed",
+     "errors": [
+      {
+       "message": "Precondition Failed",
+       "domain": "global",
+       "reason": "conditionNotMet",
+       "location": "If-Match",
+       "locationType": "header"
+      }
+     ]
+    }
+   },
+   200,
+   null
+  ],
+  "delete_current": 204
+ },
+ "people": {
+  "create": [
+   200,
+   true,
+   [
+    {
+     "metadata": {
+      "primary": true,
+      "source": {
+       "type": "CONTACT",
+       "id": "9c506a68cecee69"
+      }
+     },
+     "key": "musubi",
+     "value": "t13-c34e4391-8a22-4cc3-a702-2166b478365d"
+    }
+   ]
+  ],
+  "update_current": [
+   200,
+   true,
+   true
+  ],
+  "update_stale": [
+   400,
+   {
+    "error": {
+     "code": 400,
+     "message": "Request person.etag is different than the current person.etag. Clear local cache and get the latest person.",
+     "status": "FAILED_PRECONDITION"
+    }
+   }
+  ],
+  "update_no_etag": [
+   400,
+   {
+    "error": {
+     "code": 400,
+     "message": "Request must set person.etag or person.metadata.sources.etag for the source that is being updated.",
+     "status": "INVALID_ARGUMENT"
+    }
+   }
+  ],
+  "visibility_delay_s": [
+   [
+    0.1,
+    true
+   ],
+   [
+    0.1,
+    true
+   ],
+   [
+    0.1,
+    true
+   ],
+   [
+    0.1,
+    true
+   ],
+   [
+    0.1,
+    true
+   ]
+  ],
+  "delete": 200,
+  "delete_missing": [
+   404,
+   {
+    "error": {
+     "code": 404,
+     "message": "<eye3 title='NOT_FOUND'/> generic::NOT_FOUND: Contact person resources are not found.",
+     "status": "NOT_FOUND",
+     "details": [
+      {
+       "@type": "type.googleapis.com/google.rpc.BadRequest",
+       "fieldViolations": [
+        {
+         "field": "resourceNames[0]",
+         "description": "Resource not found."
+        }
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "403": {
+  "tasks": [
+   403,
+   {
+    "error": {
+     "code": 403,
+     "message": "Request had insufficient authentication scopes.",
+     "errors": [
+      {
+       "message": "Insufficient Permission",
+       "domain": "global",
+       "reason": "insufficientPermissions"
+      }
+     ],
+     "status": "PERMISSION_DENIED",
+     "details": [
+      {
+       "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+       "reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+       "domain": "googleapis.com",
+       "metadata": {
+        "method": "google.apps.tasks.data.v1.TaskListService.Insert",
+        "service": "tasks.googleapis.com"
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "people": [
+   403,
+   {
+    "error": {
+     "code": 403,
+     "message": "Request had insufficient authentication scopes.",
+     "status": "PERMISSION_DENIED",
+     "details": [
+      {
+       "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+       "reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+       "domain": "googleapis.com",
+       "metadata": {
+        "method": "google.people.v1.PeopleService.CreateContact",
+        "service": "people.googleapis.com"
+       }
+      }
+     ]
+    }
+   }
+  ],
+  "calendar": [
+   403,
+   {
+    "error": {
+     "code": 403,
+     "message": "Request had insufficient authentication scopes.",
+     "errors": [
+      {
+       "message": "Insufficient Permission",
+       "domain": "global",
+       "reason": "insufficientPermissions"
+      }
+     ],
+     "status": "PERMISSION_DENIED",
+     "details": [
+      {
+       "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+       "reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+       "domain": "googleapis.com",
+       "metadata": {
+        "service": "calendar-json.googleapis.com",
+        "method": "calendar.v3.Calendars.Insert"
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

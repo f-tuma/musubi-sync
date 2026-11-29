@@ -1,0 +1,39 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=UTF-8"
+  },
+  "body": {
+    "resourceName": "people/c703976229152026217",
+    "etag": "%EgYBAicuNz0aBAECBQciDGNOUU8yNm1Kb2pBPQ==",
+    "names": [
+      {
+        "metadata": {
+          "primary": true,
+          "source": {
+            "type": "CONTACT",
+            "id": "9c506a68cecee69"
+          },
+          "sourcePrimary": true
+        },
+        "displayName": "musubi-t13-A2",
+        "givenName": "musubi-t13-A2",
+        "displayNameLastFirst": "musubi-t13-A2",
+        "unstructuredName": "musubi-t13-A2"
+      }
+    ],
+    "clientData": [
+      {
+        "metadata": {
+          "primary": true,
+          "source": {
+            "type": "CONTACT",
+            "id": "9c506a68cecee69"
+          }
+        },
+        "key": "musubi",
+        "value": "t13-c34e4391-8a22-4cc3-a702-2166b478365d"
+      }
+    ]
+  }
+}

@@ -1,0 +1,119 @@
+{
+  "status": 200,
+  "headers": {
+    "content-type": "application/json; charset=UTF-8"
+  },
+  "body": {
+    "kind": "calendar#calendar",
+    "etag": "\"ge9Q0Q75X9AEioA18PjW2zols3o\"",
+    "id": "da90d1fc4907a5ab41bc1611a7dab4191628502e56dadaeffb6fbd60be883582@group.calendar.google.com",
+    "summary": "musubi-t13-9b84b5f4",
+    "timeZone": "UTC",
+    "dataOwner": "owner@example.com",
+    "conferenceProperties": {
+      "allowedConferenceSolutionTypes": [
+        "hangoutsMeet"
+      ]
+    },
+    "labelProperties": {
+      "eventLabels": [
+        {
+          "id": "10a643d7-b943-4233-9cc9-cbd21d963cad",
+          "backgroundColor": "#b39ddb"
+        },
+        {
+          "id": "12e9085e-8130-4409-a53d-afcdd77bd998",
+          "backgroundColor": "#8e24aa"
+        },
+        {
+          "id": "3a3a6424-5209-4939-b06b-d7ef8fa53996",
+          "backgroundColor": "#c0ca33"
+        },
+        {
+          "id": "3ffdb7fc-762e-494e-8e73-da4f9cb08adb",
+          "backgroundColor": "#3f51b5"
+        },
+        {
+          "id": "4e69b20b-cafd-47fd-82cc-36798639041a",
+          "backgroundColor": "#d50000"
+        },
+        {
+          "id": "56ceb3fa-5e8e-4158-9ca5-ec0bee2e4235",
+          "backgroundColor": "#f4511e"
+        },
+        {
+          "id": "62de2050-308b-4391-b27b-81751fb11bcb",
+          "backgroundColor": "#d81b60"
+        },
+        {
+          "id": "7445b576-eb51-4cd7-baab-bbeb575f60da",
+          "backgroundColor": "#e67c73"
+        },
+        {
+          "id": "7ba7a328-8c46-4eae-9498-d0b3e1c35ede",
+          "backgroundColor": "#039be5"
+        },
+        {
+          "id": "7fb8d8e0-5944-420e-bda7-e6a59ff3ba0a",
+          "backgroundColor": "#616161"
+        },
+        {
+          "id": "853e114e-171d-4bb8-92ee-43c2948d28b3",
+          "backgroundColor": "#f6bf26"
+        },
+        {
+          "id": "8a6b5b49-98c0-4ff1-848e-31a5388c0d0f",
+          "backgroundColor": "#795548"
+        },
+        {
+          "id": "9ca64bb7-228a-4062-b2cb-16f5588400e4",
+          "backgroundColor": "#4285f4"
+        },
+        {
+          "id": "a2c044f9-0035-4e56-b2e4-58d846bdc345",
+          "backgroundColor": "#a79b8e"
+        },
+        {
+          "id": "abe4b935-2bfb-4441-9b92-7800ab4d9559",
+          "backgroundColor": "#9e69af"
+        },
+        {
+          "id": "b8d780c5-4fa8-4d29-810e-f004c1c3042e",
+          "backgroundColor": "#7cb342"
+        },
+        {
+          "id": "bbadc01d-59c3-4172-b1b9-296084e830ea",
+          "backgroundColor": "#7986cb"
+        },
+        {
+          "id": "ca4c0714-6b82-4cd9-9b97-d33e4b150dd5",
+          "backgroundColor": "#009688"
+        },
+        {
+          "id": "d207c399-cc83-4d8a-820c-e9684c38b4b5",
+          "backgroundColor": "#0b8043"
+        },
+        {
+          "id": "d6122a71-789d-49e4-a087-8e2fa7ea906a",
+          "backgroundColor": "#ef6c00"
+        },
+        {
+          "id": "d7d63f4c-07cd-4cd4-85de-9f10a4614b12",
+          "backgroundColor": "#f09300"
+        },
+        {
+          "id": "e3e83457-f62d-4f4c-97ca-bcda445e74fa",
+          "backgroundColor": "#e4c441"
+        },
+        {
+          "id": "e55b95f0-bfdb-4606-8ef5-0e42ed85de93",
+          "backgroundColor": "#33b679"
+        },
+        {
+          "id": "ebfeaf49-45c9-4033-85a6-020bb13b6eff",
+          "backgroundColor": "#ad1457"
+        }
+      ]
+    }
+  }
+}
