@@ -284,15 +284,20 @@ pub(super) fn regenerated(
                 .map_err(|e| Unsupported::new(format!("time zone: {e}")))
         };
         let (t0, t1) = (at(r.from)?, at(r.to)?);
-        // Only what the edit newly covers: the edit makes no part wrong
-        // that was not already.
+        // Before the base's last modification, only what the edit newly
+        // covers: those occurrences are past, and a VTIMEZONE wrong for
+        // them already stays so. From it on, the whole new span: the edit
+        // may move occurrences to dates the VTIMEZONE gets wrong.
         let mut ranges = vec![(t0, t1)];
         if let Some(b) = reach(old, times, &tz, stamp).ok().flatten() {
             let (b0, b1) = (at(b.from)?, at(b.to)?);
-            ranges = [(t0, t1.min(b0)), (t0.max(b1), t1)]
-                .into_iter()
-                .filter(|(a, b)| a < b)
-                .collect();
+            let modified: Option<Timestamp> = match member(old, "updated")? {
+                Some(t) => Some(t),
+                None => stamp.map_or_else(|| member(old, "created"), |t| Ok(Some(t)))?,
+            };
+            ranges = [(t0, t1.min(b0)), (t0.max(b1), t1)].into();
+            ranges.extend(modified.map(|m| (t0.max(m), t1)));
+            ranges.retain(|(a, b)| a < b);
         }
         if ranges.is_empty() {
             return Ok(None);
@@ -427,12 +432,18 @@ fn vtimezone(name: &str, tz: &TimeZone, reach: Reach) -> Res<Vec<String>> {
     let observances = match yearly(tz, first, last, reach.from) {
         Some(o) => o,
         None if reach.open => {
-            // The first year whose rules hold to the horizon, at most the
-            // base year of the horizon: explicit transitions before it.
+            // The first year whose rules hold to the horizon: at most the
+            // base year of the horizon, or the year after it for a fixed
+            // offset (a zone that just ended DST; exact, no rule is
+            // guessed). A fixed tail later than that is where the bundled
+            // data ends (Casablanca after 2037), not a rule. Explicit
+            // transitions before it.
             let newest = reach.to.year() - HORIZON_YEARS;
-            let Some((cut, rules)) = (first + 1..=newest)
-                .find_map(|y| Some((year_start(y), yearly(tz, y, last, reach.from)?)))
-            else {
+            let Some((cut, rules)) = (first + 1..=newest + 1).find_map(|y| {
+                let rules = yearly(tz, y, last, reach.from)?;
+                let fixed = rules.iter().all(|o| o.rule.is_none());
+                (y <= newest || fixed).then(|| (year_start(y), rules))
+            }) else {
                 return refuse_fields(
                     vec!["timeZone".into(), "recurrenceRules".into()],
                     "the zone's transitions follow no yearly rule",

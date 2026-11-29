@@ -536,10 +536,16 @@ fn a_create_in_a_zone_carries_its_vtimezone() {
         "2026-09-10T09:00:00Z",
         "2026-09-10T11:00:00Z",
     );
+    // An open series: the 2026 transitions, then the fixed +00.
     let mut recurring = single;
     recurring["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
-    let e = create(recurring).expect_err("open span");
-    assert_eq!(e.fields, ["timeZone", "recurrenceRules"]);
+    let text = text_of(create(recurring).expect("explicit, then fixed"));
+    assert_offsets(
+        &text,
+        "Africa/Casablanca",
+        "2026-09-10T09:00:00Z",
+        "2056-11-19T00:00:00Z",
+    );
 }
 
 /// A fixed observance starts before an item before 1970 (and 1601).
@@ -692,6 +698,15 @@ fn an_old_open_series_gets_explicit_then_yearly_observances() {
             "2056-11-19T00:00:00Z",
         );
     }
+    // DST ends there for good in November 2026: a fixed offset after it.
+    for zone in ["America/Vancouver", "America/Edmonton", "America/Winnipeg"] {
+        for start in ["2005-03-01T10:00:00", "2026-12-01T10:00:00"] {
+            let mut patch = zoned(zone, start);
+            patch["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
+            let text = text_of(create(patch).unwrap_or_else(|e| panic!("{zone} {start}: {e:?}")));
+            assert_offsets(&text, zone, &format!("{start}Z"), "2056-11-19T00:00:00Z");
+        }
+    }
     let mut cairo = zoned("Africa/Cairo", "2026-12-01T10:00:00");
     cairo["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
     assert_eq!(
@@ -707,6 +722,11 @@ fn current_rules_body(zone: &str, start: &str, rule: Option<&str>) -> Raw {
         "America/New_York" => (
             ("-0400", "-0500", "1101T020000", "11;BYDAY=1SU"),
             ("-0500", "-0400", "0308T020000", "3;BYDAY=2SU"),
+        ),
+        // Mexico before 2022: DST from the first Sunday of April.
+        "America/Mexico_City" => (
+            ("-0500", "-0600", "1025T020000", "10;BYDAY=-1SU"),
+            ("-0600", "-0500", "0405T020000", "4;BYDAY=1SU"),
         ),
         _ => (
             ("+0200", "+0100", "1025T030000", "10;BYDAY=-1SU"),
@@ -752,6 +772,17 @@ fn a_client_vtimezone_is_checked_over_the_new_span_only() {
     assert_eq!(vtimezone_of(&text_of(out)), block);
     let prague = current_rules_body("Europe/Prague", "1990-03-01T10:00:00", Some("FREQ=WEEKLY"));
     encode(&prague, json!({"duration": "PT2H"})).expect("a longer occurrence");
+    // Mexico has had no DST since 2022: occurrences moved to June get a
+    // wrong offset in every coming year.
+    let mexico = current_rules_body(
+        "America/Mexico_City",
+        "2020-01-10T10:00:00",
+        Some("FREQ=YEARLY"),
+    );
+    let e = encode(&mexico, json!({"start": "2020-06-10T10:00:00"})).expect_err("June ahead");
+    assert_eq!(e.fields, ["start", "timeZone"]);
+    let e = encode(&mexico, json!({"recurrenceRules": ["FREQ=WEEKLY"]})).expect_err("weekly ahead");
+    assert_eq!(e.fields, ["recurrenceRules", "timeZone"]);
     // 2005 kept the April start of DST: on 20 March New York was at -05.
     let single = current_rules_body("America/New_York", "2026-06-01T10:00:00", None);
     let e = moved(&single, "2005-03-20T10:00:00").expect_err("wrong in 2005");
