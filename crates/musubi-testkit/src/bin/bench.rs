@@ -1010,11 +1010,12 @@ async fn d4(o: &Opts) -> Vec<Row> {
 }
 
 fn opts() -> Opts {
+    let default_syncd = std::env::current_exe()
+        .expect("exe")
+        .with_file_name("musubi-syncd");
     let mut o = Opts {
         smoke: false,
-        syncd: std::env::current_exe()
-            .expect("exe")
-            .with_file_name("musubi-syncd"),
+        syncd: default_syncd.clone(),
         only: None,
     };
     let mut args = std::env::args().skip(1);
@@ -1034,26 +1035,22 @@ fn opts() -> Opts {
             _ => panic!("usage: bench [--smoke] [--syncd PATH] [--only B1,B3,...]"),
         }
     }
+    // The daemon next to this binary is built by cargo, which knows whether it is current;
+    // an explicit --syncd PATH is the caller's to keep current.
+    if o.syncd == default_syncd {
+        let release = cfg!(not(debug_assertions));
+        let status = std::process::Command::new(env!("CARGO"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["build", "--locked", "-p", "musubi-syncd"])
+            .args(release.then_some("--release"))
+            .status()
+            .expect("run cargo");
+        assert!(status.success(), "cargo build -p musubi-syncd failed");
+    }
     assert!(
         o.syncd.exists(),
         "{} not found; build it or pass --syncd",
         o.syncd.display()
-    );
-    // A daemon older than this binary may predate the code being measured.
-    // shortcut: compares build times, so a bench rebuilt alone after a
-    // bench-only change is refused too; a build id in both binaries would not.
-    let built = |p: &Path| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .expect("mtime")
-    };
-    let exe = std::env::current_exe().expect("exe");
-    assert!(
-        built(&o.syncd) >= built(&exe),
-        "{} is older than {}; rebuild both with `cargo build --release -p musubi-syncd \
-         -p musubi-testkit --bins` (touch a musubi-syncd source if cargo keeps it)",
-        o.syncd.display(),
-        exe.display()
     );
     o
 }
