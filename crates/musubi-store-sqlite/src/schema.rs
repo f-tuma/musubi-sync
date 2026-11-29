@@ -120,9 +120,18 @@ pub(crate) const LONG_SPAN: i64 = 7 * 24 * 3600 * 1_000_000;
 /// binary left behind. Without a `-wal` the main file is complete and is read
 /// `immutable`, because even a read-only open would create `-wal` and `-shm`.
 pub(crate) fn probe_version(path: &std::path::Path) -> Result<u32> {
+    match open_probe(path)? {
+        Some(c) => main_version(&c),
+        None => Ok(0),
+    }
+}
+
+/// A read-only connection to the file at `path` that never changes it (see
+/// [`probe_version`]); `None` if the file is missing.
+pub(crate) fn open_probe(path: &std::path::Path) -> Result<Option<Connection>> {
     use rusqlite::OpenFlags;
     if !path.exists() {
-        return Ok(0);
+        return Ok(None);
     }
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
@@ -143,7 +152,7 @@ pub(crate) fn probe_version(path: &std::path::Path) -> Result<u32> {
         _ => Connection::open_with_flags(path, flags)?,
     };
     c.busy_timeout(crate::BUSY_TIMEOUT)?;
-    main_version(&c)
+    Ok(Some(c))
 }
 
 pub(crate) fn main_version(c: &Connection) -> Result<u32> {
@@ -191,13 +200,46 @@ pub(crate) fn migrate(c: &mut Connection, steps: &[&str]) -> Result<()> {
 
 /// `CONTROL_MIGRATIONS[i]` takes a `control.db` from version `i` to `i + 1`
 /// (docs/plan/phase2.md 4.3). Version 1 is the phase-1 schema.
-pub(crate) const CONTROL_MIGRATIONS: &[&str] = &[CONTROL, CONTROL_V2];
+pub(crate) const CONTROL_MIGRATIONS: &[&str] = &[CONTROL, CONTROL_V2, CONTROL_V3];
 
 /// Version 2: the account's discovered endpoint (JSON [`musubi_model::provider::Endpoint`])
 /// and the kinds it has no permission for (JSON array of entity kinds).
 const CONTROL_V2: &str = r#"
 ALTER TABLE accounts ADD COLUMN endpoint TEXT;
 ALTER TABLE accounts ADD COLUMN missing TEXT;
+"#;
+
+/// Version 3 (docs/plan/phase3.md 3.4): the tenant tombstone. `delete_tenant`
+/// sets `deleted_at`; the row goes once no accept-log segment holds the
+/// tenant's records.
+const CONTROL_V3: &str = r#"
+ALTER TABLE tenants ADD COLUMN deleted_at INTEGER;
+"#;
+
+/// `OUTBOX_MIGRATIONS[i]` takes a tenant's `outbox.db` from version `i` to `i + 1`.
+pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1];
+
+/// `outbox.db` (docs/plan/phase3.md 4.2). `meta` keys: `schema`, `applied`,
+/// `durable`, `restored_from`, `restored_at_pos`. A key in `mutations_idem`
+/// stays taken until its mutation is settled and pruned (plan 3.3).
+const OUTBOX_V1: &str = r#"
+CREATE TABLE meta(k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+CREATE TABLE mutations(
+  pos INTEGER PRIMARY KEY,
+  entity BLOB NOT NULL, kind TEXT NOT NULL, op TEXT NOT NULL, base_rev INTEGER,
+  patch BLOB NOT NULL,
+  idem_key TEXT NOT NULL, request_hash BLOB NOT NULL, accepted_at INTEGER NOT NULL);
+CREATE UNIQUE INDEX mutations_idem ON mutations(idem_key);
+CREATE TABLE deliveries(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  mutation INTEGER NOT NULL, placement BLOB NOT NULL, remote_key TEXT,
+  state TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0, sent_at INTEGER, outcome BLOB,
+  UNIQUE(mutation, placement));
+CREATE INDEX deliveries_due ON deliveries(state, placement)
+  WHERE state IN ('pending','sent','uncertain');
+CREATE TABLE lost_in_restore(
+  idem_key TEXT PRIMARY KEY, pos INTEGER NOT NULL, restored_at INTEGER NOT NULL);
 "#;
 
 /// Brings a `control.db` to the last of [`CONTROL_MIGRATIONS`]. A phase-1 file

@@ -166,7 +166,7 @@ Po obnově nastane jeden ze tří případů:
 
 - **Log chybí.** To je výchozí stav: log je v `<data>/accept-log/` a obnova jde do prázdného adresáře.
 - **Log existuje a je napřed.** Log leží na jiném disku (`accept_log_dir`, R13) nebo ho provozovatel ponechal. Obsahuje záznamy nad `meta.applied` obnovených outboxů i záznamy tenantů, kteří v záloze nejsou, a pod hlavou může mít segmenty už smazané.
-- **Log existuje a je pozadu:** jeho hlava je pod `meta.backup_log_head` zálohy nebo pod `meta.applied` některého obnoveného outboxu (starší log ponechaný v `accept_log_dir`, nebo log z jiného uzlu). `restore` skončí chybou `LogBehindBackup` a nic nezapíše. S přepínačem `--discard-log` se log přejmenuje stranou (`accept-log.discarded-<čas>`, nesmaže se) a platí případ „log chybí".
+- **Log existuje a je pozadu:** jeho hlava je pod `meta.backup_log_head` zálohy nebo pod `meta.applied` některého obnoveného outboxu (starší log ponechaný v `accept_log_dir`, nebo log z jiného uzlu). `restore` skončí chybou `LogBehindBackup` a nic nezapíše: log jen přečte (hlavu a kontroly bodu 6 kapitoly 3.2 spočítá bez zápisu) a řez, zapečetění ani nový segment neudělá. Totéž platí pro log poškozený mimo model pádu (chyba je ta poškození). S přepínačem `--discard-log` se log v obou případech přejmenuje stranou (`accept-log.discarded-<čas>`, nesmaže se) a platí případ „log chybí". Stejně postupuje start uzlu: kontroly bodu 6 proběhnou nad přečteným logem a teprve potom recovery řeže a pečetí.
 
 **Značka obnovy:**
 

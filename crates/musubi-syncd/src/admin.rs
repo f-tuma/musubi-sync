@@ -4,7 +4,9 @@
 //! A backup directory holds `control.db` (`VACUUM INTO`, a consistent online
 //! copy) and `tenants/<id>/main.db` (each through [`Storage::backup`]).
 //! `control.db` is copied first, so a tenant created during the backup is at
-//! worst an orphan directory without keys, never a key without data.
+//! worst an orphan directory without keys, never a key without data. After
+//! the tenants the copy gets `meta.backup_log_head`, and `restore` writes the
+//! restore marker from it (docs/plan/phase3.md 3.5).
 //!
 //! Backups, restored data and the data directory hold secrets: directories
 //! are created `0700`, copied database files set to `0600`.
@@ -20,6 +22,10 @@ use axum::http::StatusCode;
 use jiff::Timestamp;
 use musubi_model::control::{ApiKeyHash, ApiKeyRecord, Scope};
 use musubi_model::{ControlStore, Storage, StoreError, TenantId, TenantStore};
+use musubi_store_sqlite::SqliteControl;
+use musubi_store_sqlite::acceptlog::{Restore, RestoreMarker, restore_log};
+use musubi_store_sqlite::outbox::Outbox;
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -235,6 +241,17 @@ fn backup_into(app: &App, to: &Path) -> Result<usize, ApiError> {
             Err(e) => return Err(e.into()),
         }
     }
+    // Read after the tenants, so every outbox copied has `meta.applied` at or below it.
+    // shortcut: the node runs no accept log before K9, so no position is acknowledged and the head is 0; ops.rs fails once the node runs one.
+    let backup_log_head: i64 = 0;
+    rusqlite::Connection::open(dest)
+        .and_then(|c| {
+            c.execute(
+                "INSERT INTO meta VALUES ('backup_log_head', ?1) ON CONFLICT(k) DO UPDATE SET v = ?1",
+                [backup_log_head],
+            )
+        })
+        .map_err(|e| ApiError::internal(&e))?;
     Ok(n)
 }
 
@@ -282,43 +299,89 @@ pub async fn backup(c: &Config, to: &Path) -> Result<(), String> {
 }
 
 /// `musubi-syncd restore`: fills an empty data directory from a backup. Takes
-/// the data directory lock, so it fails while a node runs there. Each tenant
-/// and `control.db` (last) are copied aside, synced and renamed into place;
-/// after a failure the directory holds a partial restore, which has to be
-/// emptied by hand before running `restore` again.
-pub fn restore(c: &Config, from: &Path) -> Result<(), String> {
+/// the data directory lock, so it fails while a node runs there. First the
+/// accept log gives the restore marker `R` (docs/plan/phase3.md 3.5; a log
+/// behind the backup or damaged beyond the crash model fails here with
+/// nothing written, or with `discard_log` is set aside). Each tenant (its outbox marked) and `control.db` (last,
+/// with `meta.restored_at_pos`) are copied aside, synced and renamed into
+/// place; after a failure the directory holds a partial restore, which has to
+/// be emptied by hand before running `restore` again.
+pub fn restore(c: &Config, from: &Path, discard_log: bool) -> Result<(), String> {
     let data = &c.data_dir;
     private_dir_all(data)
         .and_then(|()| set_mode(data, 0o700))
         .map_err(|e| format!("{}: {e}", data.display()))?;
     let _lock = lock_data_dir(data)?;
+    let log_dir = c.accept_log_dir();
     for e in fs::read_dir(data).map_err(|e| at(data, e))? {
         let e = e.map_err(|e| at(data, e))?;
-        if e.file_name() != "musubi.lock" {
+        // The accept log may be kept (plan 3.5); its own checks decide.
+        if e.file_name() != "musubi.lock" && e.path() != log_dir {
             return Err(format!(
                 "{} is not empty; restore only into an empty data directory",
                 data.display()
             ));
         }
     }
-    let n = fill(data, from).map_err(|e| {
+    let marker = mark(from, &log_dir, discard_log)?;
+    if let Some(d) = &marker.discarded {
+        println!(
+            "the accept log was behind the backup or damaged; set aside as {}",
+            d.display()
+        );
+    }
+    let n = fill(data, from, &marker).map_err(|e| {
         format!(
             "{e}; {} now holds a partial restore: empty it (keep nothing) before retrying",
             data.display()
         )
     })?;
     println!(
-        "restored control.db and {n} tenants into {}",
-        data.display()
+        "restored control.db and {n} tenants into {} (restore marker {})",
+        data.display(),
+        marker.r.0
     );
     Ok(())
+}
+
+/// The restore marker for the backup in `from` against the log in `log_dir`.
+fn mark(from: &Path, log_dir: &Path, discard_log: bool) -> Result<RestoreMarker, String> {
+    let control = from.join("control.db");
+    // A phase-2 backup has no `backup_log_head`.
+    let backup_log_head: i64 =
+        rusqlite::Connection::open_with_flags(&control, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|c| {
+                c.query_row("SELECT v FROM meta WHERE k = 'backup_log_head'", [], |r| {
+                    r.get(0)
+                })
+                .optional()
+            })
+            .map_err(|e| format!("{}: {e}", control.display()))?
+            .unwrap_or(0);
+    let from_tenants = from.join("tenants");
+    let mut applied = Vec::new();
+    for t in tenant_dirs(&from_tenants).map_err(|e| at(&from_tenants, e))? {
+        let p = from_tenants.join(t.to_string()).join("outbox.db");
+        let m = Outbox::read_meta(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        applied.push((t, m.applied));
+    }
+    restore_log(&Restore {
+        dir: log_dir.to_owned(),
+        backup_log_head: u64::try_from(backup_log_head)
+            .map_err(|_| format!("{}: backup_log_head {backup_log_head}", control.display()))?,
+        applied,
+        discard_log,
+        now: Timestamp::now(),
+    })
+    .map_err(|e| format!("{}: {e}", log_dir.display()))
 }
 
 fn at(p: &Path, e: io::Error) -> String {
     format!("{}: {e}", p.display())
 }
 
-fn fill(data: &Path, from: &Path) -> Result<usize, String> {
+fn fill(data: &Path, from: &Path, marker: &RestoreMarker) -> Result<usize, String> {
+    let now = Timestamp::now();
     let tenants = data.join("tenants");
     private_dir(&tenants).map_err(|e| at(&tenants, e))?;
     let from_tenants = from.join("tenants");
@@ -332,6 +395,12 @@ fn fill(data: &Path, from: &Path) -> Result<usize, String> {
             let f = f.map_err(|e| at(&src, e))?;
             copy_synced(&f.path(), &tmp.join(f.file_name()))?;
         }
+        // Creates the outbox of a phase-2 backup; synced inside.
+        let outbox = tmp.join("outbox.db");
+        let lost = marker.lost.get(t).map_or(&[][..], Vec::as_slice);
+        Outbox::mark_restored(&outbox, marker.r, lost, now)
+            .map_err(|e| format!("{}: {e}", outbox.display()))?;
+        set_mode(&outbox, 0o600).map_err(|e| at(&outbox, e))?;
         sync_dir(&tmp)?;
         let dst = tenants.join(t.to_string());
         fs::rename(&tmp, &dst).map_err(|e| at(&dst, e))?;
@@ -340,6 +409,12 @@ fn fill(data: &Path, from: &Path) -> Result<usize, String> {
     // Last, so a node never starts on keys whose tenant data is missing.
     let tmp = data.join(".control.db.restore.new");
     copy_synced(&from.join("control.db"), &tmp)?;
+    SqliteControl::open(&tmp)
+        .and_then(|c| c.set_restore_marker(marker.r.0, marker.log_id))
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fs::File::open(&tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| at(&tmp, e))?;
     let dst = data.join("control.db");
     fs::rename(&tmp, &dst).map_err(|e| at(&dst, e))?;
     sync_dir(data)?;

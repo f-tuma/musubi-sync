@@ -46,6 +46,9 @@ pub(super) struct Found {
     /// Last position in the log (`first_pos - 1` of an empty log).
     pub head: u64,
     pub records: Vec<Record>,
+    /// First position and path of every kept segment, oldest first; the new
+    /// segment of [`Found::finish`] is not in it.
+    pub segments: Vec<(u64, PathBuf)>,
     tail: Tail,
 }
 
@@ -69,6 +72,7 @@ pub(super) struct Recovered {
     /// Last position in the log (`first_pos - 1` of an empty log).
     pub head: u64,
     pub records: Vec<Record>,
+    pub segments: Vec<(u64, PathBuf)>,
     /// The new segment, durable, empty.
     pub active: Segment,
 }
@@ -120,8 +124,34 @@ pub(super) fn create_segment(
     })
 }
 
+/// The `log_id` in the header of the oldest segment of `dir`; `None` without
+/// segments. A bad header is an error (restore reads it, plan 3.5), except a
+/// torn header with nothing behind it on the only segment: recovery replaces
+/// that segment and checks no id there (see [`read`]), so a new id is
+/// returned for it.
+pub(super) fn log_id_of(dir: &Path) -> Result<Option<u64>, AcceptLogError> {
+    let segs = list_segments(dir)?;
+    let Some((_, path)) = segs.first().cloned() else {
+        return Ok(None);
+    };
+    let b = std::fs::read(&path)?;
+    match format::decode_header(&b) {
+        HeaderRead::Valid(h) => Ok(Some(h.log_id)),
+        HeaderRead::Torn if segs.len() == 1 && b.len() <= HEADER_LEN => Ok(Some(random_id()?)),
+        HeaderRead::Version(version) => Err(AcceptLogError::Version {
+            segment: path,
+            version,
+        }),
+        HeaderRead::Torn => Err(AcceptLogError::DamagedSegment {
+            segment: path,
+            offset: 0,
+            what: "bad segment header".into(),
+        }),
+    }
+}
+
 /// Segments of `dir` by first position; a missing directory has none.
-fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, AcceptLogError> {
+pub(super) fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, AcceptLogError> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -289,6 +319,7 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
     let mut head = first_pos - 1;
     let mut expect: Option<u64> = None;
     let mut tail = Tail::Keep;
+    let mut kept = vec![];
     for (i, (name_pos, path)) in segs.iter().enumerate() {
         let last = i + 1 == segs.len();
         let damaged = |offset: usize, what: &str| AcceptLogError::DamagedSegment {
@@ -351,6 +382,7 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
             head = s.last_pos;
             records.extend(s.records);
             expect = Some(head + 1);
+            kept.push((h.first_pos, path.clone()));
             continue;
         }
         let acked = |offset: usize, what: String| AcceptLogError::DamagedAckedBatch {
@@ -403,10 +435,12 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
             len: b.len() as u64,
             commit,
         };
+        kept.push((h.first_pos, path.clone()));
     }
     Ok(Found {
         head,
         records,
+        segments: kept,
         tail,
     })
 }
@@ -439,9 +473,12 @@ impl Found {
         }
         let replace = matches!(self.tail, Tail::Replace);
         let active = create_segment(dir, log_id, self.head + 1, replace, probe)?;
+        let mut segments = self.segments;
+        segments.push((self.head + 1, segment_path(dir, self.head + 1)));
         Ok(Recovered {
             head: self.head,
             records: self.records,
+            segments,
             active,
         })
     }

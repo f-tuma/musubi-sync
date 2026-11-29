@@ -63,8 +63,9 @@ jobs:
       # off-by-default feature that only this test target requires.
       - run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash -- --nocapture
       # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
-      # (`accept_crash`), with named crash points.
-      - run: cargo test -p musubi-store-sqlite --features crash-points --release --locked --lib --test accept_crash -- --nocapture
+      # (`accept_crash`), with named crash points; the accept path with a
+      # held applier (`acceptlog`).
+      - run: cargo test -p musubi-store-sqlite --features crash-points --release --locked --lib --test accept_crash --test acceptlog -- --nocapture
 
   # Phase 2 (plan 8.1, 8.3, 11.1): the conformance suite, with a local Radicale.
   conformance:
@@ -110,6 +111,10 @@ jobs:
       - run: target/release/bench --smoke
       # B8, B9 and D3 are crate benches: musubi-testkit may not depend on google, recurrence or ical.
       - run: cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches
+        env:
+          MUSUBI_BENCH_SMOKE: "1"
+      # K0: Z1 and Z4 over the accept path, small scale; report only.
+      - run: cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog
         env:
           MUSUBI_BENCH_SMOKE: "1"
 

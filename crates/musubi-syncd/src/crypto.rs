@@ -654,7 +654,7 @@ CREATE INDEX IF NOT EXISTS channels_expiration ON channels(expiration);
         let schema: u32 = c
             .query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(schema, 2);
+        assert_eq!(schema, 3);
         let row: ([u8; 16], [u8; 16], String, String, String) = c
             .query_row(
                 "SELECT id, tenant, provider, subject, state FROM accounts WHERE id = ?1",

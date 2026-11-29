@@ -3,12 +3,14 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::Duration;
 
 use super::format::{self, F_BATCH_END, F_WRITE_END, MAX_BATCH, MAX_BATCH_BYTES};
 use super::recover::{self, Segment};
-use super::{AcceptLogError, Event, Options, Req, Shared, SyncKind, sync, write_once};
+use musubi_model::store::Pos;
+
+use super::{AcceptLogError, Event, Fed, Options, Record, Req, Shared, SyncKind, sync, write_once};
 
 /// The last complete batch of the active segment.
 #[derive(Debug, Clone, Copy)]
@@ -23,6 +25,7 @@ pub(super) struct Writer {
     seg: Segment,
     /// Position the next request must carry.
     next: u64,
+    feed: Option<Sender<Fed>>,
     last_batch: Option<Batch>,
     /// `C(last_batch)` is not in the file yet.
     pending_c: bool,
@@ -34,11 +37,18 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    pub(super) fn new(shared: Arc<Shared>, seg: Segment, next: u64, o: &Options) -> Self {
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        seg: Segment,
+        next: u64,
+        feed: Option<Sender<Fed>>,
+        o: &Options,
+    ) -> Self {
         Writer {
             shared,
             seg,
             next,
+            feed,
             last_batch: None,
             pending_c: false,
             dir: o.dir.clone(),
@@ -88,10 +98,32 @@ impl Writer {
             if let Err(e) = self.write_batch(&batch) {
                 return Err(self.fail(e, &mut batch));
             }
-            self.shared.probe.event(Event::Acked(batch.len()));
+            let n = batch.len();
+            let mut replies = Vec::with_capacity(n);
+            let mut records = Vec::with_capacity(n);
             for r in batch {
+                replies.push(r.reply);
+                records.push(Record {
+                    pos: Pos(r.pos),
+                    cmd: r.cmd,
+                });
+            }
+            if let Err(e) = self.feed(Fed::Batch(records)) {
+                for r in &replies {
+                    // As below: the caller may have dropped its ticket.
+                    let _ = r.send(Err(e.to_string()));
+                }
+                return Err(self.fail(e, &mut []));
+            }
+            {
+                let mut f = self.shared.front();
+                f.acked = self.next - 1;
+                self.shared.acked_cv.notify_all();
+            }
+            self.shared.probe.event(Event::Acked(n));
+            for r in replies {
                 // A dropped ticket is a caller that stopped waiting, not an error of the log.
-                let _ = r.reply.send(Ok(()));
+                let _ = r.send(Ok(()));
             }
         }
         if self.pending_c
@@ -100,6 +132,16 @@ impl Writer {
             return Err(self.fail(e, &mut []));
         }
         Ok(())
+    }
+
+    /// Hands `f` to the applier; an applier that stopped stops the log too.
+    fn feed(&self, f: Fed) -> Result<(), AcceptLogError> {
+        match &self.feed {
+            Some(tx) => tx
+                .send(f)
+                .map_err(|_| AcceptLogError::Failed("the applier stopped".into())),
+            None => Ok(()),
+        }
     }
 
     /// Stops the log on a fatal error: no more submits, the batch in hand and
@@ -111,6 +153,7 @@ impl Writer {
             let mut f = self.shared.front();
             f.failed = Some(msg.clone());
             f.tx = None;
+            self.shared.acked_cv.notify_all();
         }
         for r in batch {
             // As above: the caller may have dropped its ticket.
@@ -204,6 +247,6 @@ impl Writer {
         self.seg =
             recover::create_segment(&self.dir, self.log_id, self.next, false, &self.shared.probe)?;
         self.last_batch = None;
-        Ok(())
+        self.feed(Fed::Rotated(self.next))
     }
 }

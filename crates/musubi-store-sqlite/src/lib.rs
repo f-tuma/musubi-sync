@@ -23,6 +23,7 @@ pub mod acceptlog;
 mod control;
 #[cfg(feature = "crash-points")]
 pub mod crash;
+pub mod outbox;
 mod schema;
 mod storage;
 mod tenant;

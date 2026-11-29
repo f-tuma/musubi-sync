@@ -137,6 +137,12 @@ async fn backup_of_a_running_node_restores_into_a_stopped_one() {
         "backup: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // `backup_into` writes `backup_log_head` = 0 because the node runs no
+    // accept log. Once it does (K9), that head must be the log's real one.
+    assert!(
+        !data.join("accept-log").exists(),
+        "the node runs an accept log: backup_into must read its head (plan 3.5)"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -307,4 +313,105 @@ async fn a_permanent_provider_error_is_logged_once() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let log = w.node().tail(usize::MAX);
     assert_eq!(log.matches(mark).count(), 1, "{log}");
+}
+
+/// `restore` writes the restore marker (docs/plan/phase3.md 3.5): into
+/// control.db's `meta.restored_at_pos` and every outbox (a phase-2 backup
+/// gets one). A kept log behind the backup refuses the restore with nothing
+/// written; `--discard-log` sets it aside and restores as without a log.
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_writes_the_marker_and_guards_the_log() {
+    use musubi_model::ControlStore;
+    use musubi_model::store::{Cmd, CmdKind};
+    use musubi_store_sqlite::SqliteControl;
+    use musubi_store_sqlite::acceptlog::{AcceptLog, Options, RESTORE_GAP};
+    use musubi_store_sqlite::outbox::Outbox;
+
+    let google = FakeGoogle::start(Default::default())
+        .await
+        .expect("fake google");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let t = TenantId::from_u128(0xA);
+    // A backup taken at log head 5, its tenant without an outbox.
+    let backup = dir.path().join("backup");
+    std::fs::create_dir_all(backup.join("tenants").join(t.to_string())).expect("backup");
+    {
+        let c = SqliteControl::open(&backup.join("control.db")).expect("control");
+        c.insert_tenant(t).expect("tenant");
+    }
+    rusqlite::Connection::open(backup.join("control.db"))
+        .expect("open")
+        .execute("INSERT INTO meta VALUES ('backup_log_head', 5)", [])
+        .expect("head");
+    let restore = |data: &Path, discard: bool| {
+        let cfg = data.with_extension("json");
+        std::fs::write(&cfg, config_json("127.0.0.1:1", data, &google).to_string())
+            .expect("config");
+        let mut args = vec![
+            "restore",
+            "--config",
+            cfg.to_str().expect("utf8"),
+            "--from",
+            backup.to_str().expect("utf8"),
+        ];
+        if discard {
+            args.push("--discard-log");
+        }
+        run(&args)
+    };
+    let marker = |data: &Path| {
+        let (id, r) = SqliteControl::open(&data.join("control.db"))
+            .expect("control")
+            .accept_log()
+            .expect("meta");
+        assert!(id.is_some(), "the restored control.db names the log");
+        let m = Outbox::read_meta(&data.join("tenants").join(t.to_string()).join("outbox.db"))
+            .expect("outbox");
+        assert_eq!((m.applied, m.restored_at_pos), (r, r));
+        r
+    };
+
+    // No log: R = backup_log_head + the gap.
+    let fresh = dir.path().join("fresh");
+    let out = restore(&fresh, false);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(marker(&fresh), 5 + RESTORE_GAP);
+
+    // A kept log at head 1, behind the backup.
+    let behind = dir.path().join("behind");
+    let (log, _) = AcceptLog::open(Options::new(behind.join("accept-log"), 7)).expect("log");
+    log.submit(Cmd {
+        tenant: t,
+        kind: CmdKind::Accept {
+            idem_key: "k".into(),
+            request_hash: [0; 32],
+        },
+        body: vec![],
+    })
+    .expect("submit")
+    .wait()
+    .expect("ack");
+    log.close().expect("close");
+    let out = restore(&behind, false);
+    assert!(!out.status.success(), "a log behind the backup refuses");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--discard-log"),
+        "{out:?}"
+    );
+    assert!(!behind.join("control.db").exists() && !behind.join("tenants").exists());
+
+    let out = restore(&behind, true);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(marker(&behind), 5 + RESTORE_GAP);
+    let aside = std::fs::read_dir(&behind)
+        .expect("ls")
+        .filter(|e| {
+            e.as_ref()
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with("accept-log.discarded-")
+        })
+        .count();
+    assert_eq!(aside, 1, "the old log is kept aside");
 }

@@ -36,6 +36,10 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Data directory: `control.db`, `tenants/`, `musubi.lock`.
     pub data_dir: PathBuf,
+    /// Accept-log directory (docs/plan/phase3.md 3.1); optional, default
+    /// `<data_dir>/accept-log`. It may lie on another disk (R13).
+    #[serde(default)]
+    pub accept_log_dir: Option<PathBuf>,
     /// External base URL of this node; the OAuth redirect is
     /// `<public_url>/v1/oauth/google/callback`.
     pub public_url: String,
@@ -224,6 +228,13 @@ impl fmt::Debug for GoogleSettings {
 }
 
 impl Config {
+    /// The accept-log directory: `accept_log_dir` or `<data_dir>/accept-log`.
+    pub fn accept_log_dir(&self) -> PathBuf {
+        self.accept_log_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("accept-log"))
+    }
+
     /// Reads and parses `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -277,6 +288,7 @@ mod tests {
         let c = |admin: &str| Config {
             listen: "127.0.0.1:1".parse().unwrap(),
             data_dir: "/d".into(),
+            accept_log_dir: None,
             public_url: "http://x/".into(),
             admin_key: admin.into(),
             signing_key: "signing-secret".into(),
