@@ -15,6 +15,8 @@ use std::time::Instant;
 
 use musubi_model::store::{Cmd, Pos};
 
+#[cfg(feature = "crash-points")]
+use super::TailState;
 use super::format::{
     self, Body, Crc, F_WRITE_END, HEADER_LEN, Header, HeaderRead, MAX_BATCH, TAIL_MAX,
 };
@@ -50,6 +52,8 @@ pub(super) struct Found {
     /// segment of [`Found::finish`] is not in it.
     pub segments: Vec<(u64, PathBuf)>,
     tail: Tail,
+    #[cfg(feature = "crash-points")]
+    state: TailState,
 }
 
 /// What [`Found::finish`] does to the last segment.
@@ -191,6 +195,9 @@ struct ScanBatch {
     w: u32,
     /// A valid `C` of it follows.
     committed: bool,
+    /// That `C` ends its write: an idle flush or a seal.
+    #[cfg(feature = "crash-points")]
+    commit_alone: bool,
 }
 
 /// A segment read from its header up to the first place `o` where a record
@@ -259,6 +266,8 @@ fn scan(b: &[u8], seed: Crc, first_pos: u64) -> Result<Scan, (usize, String)> {
                         end: at + r.len,
                         w: r.w,
                         committed: false,
+                        #[cfg(feature = "crash-points")]
+                        commit_alone: false,
                     });
                     (s.kept, s.k, open) = (s.records.len(), at + r.len, None);
                 } else {
@@ -286,6 +295,10 @@ fn scan(b: &[u8], seed: Crc, first_pos: u64) -> Result<Scan, (usize, String)> {
                     ));
                 }
                 bt.committed = true;
+                #[cfg(feature = "crash-points")]
+                {
+                    bt.commit_alone = r.write_end;
+                }
                 s.sealed = r.write_end;
             }
         }
@@ -319,6 +332,8 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
     let mut head = first_pos - 1;
     let mut expect: Option<u64> = None;
     let mut tail = Tail::Keep;
+    #[cfg(feature = "crash-points")]
+    let mut state = TailState::Sealed;
     let mut kept = vec![];
     for (i, (name_pos, path)) in segs.iter().enumerate() {
         let last = i + 1 == segs.len();
@@ -348,6 +363,10 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
                 }
                 head = name_pos - 1;
                 tail = Tail::Replace;
+                #[cfg(feature = "crash-points")]
+                {
+                    state = TailState::TornHeader;
+                }
                 break;
             }
             HeaderRead::Torn => return Err(damaged(0, "bad segment header")),
@@ -413,8 +432,24 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
         let Some(batch) = s.batch else {
             // No complete batch: nothing in it was ever acknowledged.
             tail = Tail::Replace;
+            #[cfg(feature = "crash-points")]
+            {
+                state = TailState::NoBatch;
+            }
             break;
         };
+        #[cfg(feature = "crash-points")]
+        let clean = s.o == b.len() && s.kept == s.records.len();
+        #[cfg(feature = "crash-points")]
+        {
+            state = match (batch.committed, batch.commit_alone) {
+                (false, _) if s.k == b.len() => TailState::NoCommit,
+                (false, _) => TailState::TornAfterBatch,
+                (true, true) if clean => TailState::Sealed,
+                (true, true) => TailState::CommitThenTornWrite,
+                (true, false) => TailState::CommitThenPartialBatch,
+            };
+        }
         let mut s = s;
         records.extend(s.records.drain(..s.kept));
         head = batch.last;
@@ -442,6 +477,8 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
         records,
         segments: kept,
         tail,
+        #[cfg(feature = "crash-points")]
+        state,
     })
 }
 
@@ -454,6 +491,8 @@ impl Found {
         log_id: u64,
         probe: &Probe,
     ) -> Result<Recovered, AcceptLogError> {
+        #[cfg(feature = "crash-points")]
+        probe.event(Event::Tail(self.state));
         if let Tail::Seal {
             path,
             k,

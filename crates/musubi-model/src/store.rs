@@ -293,13 +293,13 @@ pub trait TenantStore: Send {
     fn outstanding(&self, entity: EntityId) -> Result<Vec<Mutation>, StoreError>;
 
     /// Projection step 1 (docs/plan/phase3.md 4.1), through the outbox: the
-    /// deliveries of the mutations `recomputed` are `d`. Inserts those whose
-    /// (mutation, placement) does not exist, so an existing delivery keeps its
-    /// state and outcome, and cancels the `pending` deliveries of `recomputed`
-    /// that `d` no longer lists; one transaction. The deliveries in `d` of
-    /// the mutations in `stale` (accepted, but no longer applicable to the
-    /// entity) are inserted as `conflict`: the key stays taken and the loss
-    /// is visible. Their existing deliveries that cannot have reached the
+    /// deliveries of the mutations `recomputed` are `d`. Every delivery in `d`
+    /// was created by the apply of its `Accept` (`Corrupt` otherwise: phase 3
+    /// derives no deliveries, risk R10) and keeps its state and outcome; the
+    /// `pending` deliveries of `recomputed` that `d` no longer lists are
+    /// cancelled; one transaction. The mutations in `stale` (accepted, but no
+    /// longer applicable to the entity) keep their key taken and the loss
+    /// visible. Their existing deliveries that cannot have reached the
     /// provider (`pending`, `failed` for a reason in [`REVIVABLE`]) become
     /// `conflict`; a `sent` or `uncertain` one may have reached it and is
     /// only flagged [`DueDelivery::stale`]: the delivery worker settles it as

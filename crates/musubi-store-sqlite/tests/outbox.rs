@@ -185,25 +185,43 @@ fn sent_and_settled_deliveries_survive_recomputation() {
     ];
     tenant.insert_deliveries(&[m1], &again, &[]).unwrap();
     assert_eq!(states(&tenant, m1), [(P1, DeliveryState::Sent)]);
-    // A stale mutation's deliveries are inserted as conflicts and stay so.
-    let p3 = PlacementId::from_u128(3);
+    // A stale mutation's pending deliveries become conflicts and stay so.
     let stale = [DeliveryWrite {
-        mutation: m2,
-        placement: p3,
+        mutation: m1,
+        placement: P2,
+        remote_key: None,
+    }];
+    let m3 = Pos(6);
+    let a3 = accept("c", vec![P2]);
+    assert_eq!(o.apply(&[(m3, &a3)]).unwrap(), 1);
+    let stale3 = [DeliveryWrite {
+        mutation: m3,
+        placement: P2,
         remote_key: None,
     }];
     for _ in 0..2 {
-        tenant.insert_deliveries(&[m2], &stale, &[m2]).unwrap();
-        assert_eq!(o.state(m2, p3), DeliveryState::Conflict);
+        tenant.insert_deliveries(&[m3], &stale3, &[m3]).unwrap();
+        assert_eq!(o.state(m3, P2), DeliveryState::Conflict);
     }
+    // A delivery apply did not create (phase 5's derived ones, risk R10) is
+    // refused: the cancelled one counts as created, a new placement does not.
+    tenant.insert_deliveries(&[m1], &stale, &[]).unwrap();
+    let derived = [DeliveryWrite {
+        mutation: m2,
+        placement: PlacementId::from_u128(3),
+        remote_key: None,
+    }];
+    let e = tenant.insert_deliveries(&[m2], &derived, &[]).unwrap_err();
+    assert!(matches!(e, musubi_model::StoreError::Corrupt(_)), "{e}");
+    assert!(states(&tenant, m2).is_empty());
 
     // An outcome of a settled delivery is overtaken: it applies and changes nothing.
     let late = outcome(m2, P1, DeliveryState::Failed);
-    assert_eq!(o.apply(&[(Pos(6), &late)]).unwrap(), 1);
+    assert_eq!(o.apply(&[(Pos(7), &late)]).unwrap(), 1);
     assert_eq!(o.state(m2, P1), DeliveryState::Synced);
     // A record of a delivery the outbox does not have cannot be of this log.
     let stray = sent(m2, PlacementId::from_u128(9));
-    assert!(o.apply(&[(Pos(7), &stray)]).is_err());
+    assert!(o.apply(&[(Pos(8), &stray)]).is_err());
     // A delivery of a mutation the outbox does not have is not inserted.
     let ghost = DeliveryWrite {
         mutation: Pos(9),

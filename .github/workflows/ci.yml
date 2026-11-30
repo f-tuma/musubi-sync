@@ -152,6 +152,35 @@ jobs:
         run: cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches
       # The recurrence fuzz harness (K2) is the `fuzz-recurrence` job.
 
+  # K2 (plan 9): power loss on LazyFS (FUSE; the hosted runner mounts it without
+  # root, docs/research/phase3/powerloss.md). 200 rounds nightly, 30 otherwise.
+  powerloss:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get update && sudo apt-get install -y libfuse3-dev fuse3
+      - run: ls -l /dev/fuse && id && uname -r
+      - run: scripts/powerloss/build-lazyfs.sh "$RUNNER_TEMP/lazyfs"
+      - run: scripts/powerloss/run.sh "$LAZYFS" "$ROUNDS"
+        env:
+          LAZYFS: ${{ runner.temp }}/lazyfs/src/lazyfs/build/lazyfs
+          ROUNDS: >-
+            ${{ (github.event_name == 'schedule'
+            || github.event_name == 'workflow_dispatch') && '200' || '30' }}
+      # run.sh keeps the work dir (the node under root/, lazyfs.log) and the test log on failure.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: powerloss-node
+          path: |
+            /tmp/musubi-powerloss.*/lazyfs.log
+            /tmp/musubi-powerloss.*/lazyfs.out
+            /tmp/musubi-powerloss.*/root/node
+            /tmp/musubi-powerloss.*.log
+
   fuzz-recurrence:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04

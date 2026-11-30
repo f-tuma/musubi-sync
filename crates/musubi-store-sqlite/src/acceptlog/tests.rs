@@ -687,6 +687,69 @@ mod probed {
         ev.iter().filter(|x| **x == e).count()
     }
 
+    /// Recovery reports which row of the table in plan 3.2 it found (the
+    /// power-loss test counts them).
+    #[test]
+    fn acceptlog_tail_state_names_the_row() {
+        let state = |f: &dyn Fn(&mut Seg)| {
+            let d = tempfile::tempdir().unwrap();
+            let mut s = fixture();
+            f(&mut s);
+            s.save(d.path());
+            let (log, _) = AcceptLog::open(opts(d.path())).unwrap();
+            let ev = log.events();
+            log.close().unwrap();
+            let tails: Vec<TailState> = ev
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Tail(t) => Some(*t),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tails.len(), 1, "{ev:?}");
+            tails[0]
+        };
+        use TailState::*;
+        assert_eq!(state(&|_| {}), NoCommit);
+        assert_eq!(state(&|s| s.b.extend([0x5A; 333])), TornAfterBatch);
+        assert_eq!(state(&|s| s.b.extend([0; 4096])), TornAfterBatch);
+        let torn_c = |s: &mut Seg| {
+            let w = s.next_write(2);
+            s.b.extend(&w[..20]);
+        };
+        assert_eq!(state(&torn_c), TornAfterBatch);
+        assert_eq!(
+            state(&|s| {
+                s.commit();
+            }),
+            Sealed
+        );
+        let idle_torn = |s: &mut Seg| {
+            s.commit();
+            let w = s.next_write(4);
+            s.b.extend(&w[..w.len() - 10]);
+        };
+        assert_eq!(state(&idle_torn), CommitThenTornWrite);
+        let partial = |s: &mut Seg| {
+            let w = s.next_write(4);
+            let rec = format::data_len(&cmd(101)) + format::data_len(&cmd(102));
+            s.b.extend(&w[..format::C_LEN + rec]);
+        };
+        assert_eq!(state(&partial), CommitThenPartialBatch);
+        assert_eq!(
+            state(&|s| {
+                s.b.truncate(HEADER_LEN + 7);
+            }),
+            NoBatch
+        );
+        assert_eq!(
+            state(&|s| {
+                s.b.truncate(HEADER_LEN - 3);
+            }),
+            TornHeader
+        );
+    }
+
     /// Under continuous load from 16 tenants, `fdatasync` calls are batches +
     /// idle flushes + seals (+ segment headers), and no acknowledgement waits
     /// for a commit record: the sync right before every `Acked` is the batch's.
@@ -773,6 +836,7 @@ mod probed {
         assert_eq!(
             log.events(),
             [
+                Event::Tail(TailState::NoCommit),
                 Event::Sync(SyncKind::Seal),
                 Event::Sync(SyncKind::Header),
                 Event::DirSync
@@ -780,7 +844,7 @@ mod probed {
         );
         assert_eq!(log.submit(cmd(2)).unwrap().wait().unwrap(), Pos(2));
         assert_eq!(
-            log.events()[3..5],
+            log.events()[4..6],
             [Event::Sync(SyncKind::Batch), Event::Acked(1)]
         );
         log.close().unwrap();

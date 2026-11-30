@@ -563,7 +563,11 @@ impl Outbox {
 
     /// Projection step 1 ([`TenantStore::insert_deliveries`]), run by the
     /// outbox's writer. A delivery of a mutation the outbox does not have
-    /// (pruned) is not inserted.
+    /// (pruned) is skipped. A delivery apply did not create is `Corrupt`: it
+    /// would be written with `synchronous=NORMAL` and lost in a power loss
+    /// while a `Sent` for it survives in the log, which stops the next start
+    /// (risk R10). Phase 5 must make derived deliveries durable before
+    /// lifting this.
     ///
     /// [`TenantStore::insert_deliveries`]: musubi_model::store::TenantStore::insert_deliveries
     pub fn insert_deliveries(
@@ -577,16 +581,18 @@ impl Outbox {
                 .c
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             {
-                let mut ins = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO deliveries(mutation, placement, remote_key, state)
-                     SELECT ?1, ?2, ?3, 'pending' WHERE EXISTS (SELECT 1 FROM mutations WHERE pos = ?1)",
+                let mut derived = tx.prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM mutations WHERE pos = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM deliveries WHERE mutation = ?1 AND placement = ?2)",
                 )?;
                 for w in d {
-                    ins.execute(params![
-                        pos_sql(w.mutation.0)?,
-                        w.placement.to_bytes(),
-                        w.remote_key.as_ref().map(|k| &k.0)
-                    ])?;
+                    let m = pos_sql(w.mutation.0)?;
+                    if derived.query_row(params![m, w.placement.to_bytes()], |r| r.get(0))? {
+                        return Err(corrupt(format!(
+                            "projection derives a delivery of mutation {} to {} that apply did not create",
+                            w.mutation.0, w.placement
+                        )));
+                    }
                 }
                 // Nothing of these reached the provider: lost now.
                 let mut conflict = tx.prepare_cached(&format!(
