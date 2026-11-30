@@ -1646,7 +1646,8 @@ fn conflict_row(
 /// made another item and entity of it: that entity goes, and its item takes
 /// the reserved key `item` frees, so `key` moves to `item` and the provider
 /// keeps one object behind one placement (docs/plan/phase3.md 5.2, K10). The
-/// engine failed that entity's deliveries before (`absorbed`).
+/// engine failed that entity's deliveries before (`absorbed`). Only a create
+/// (`item` provisional) absorbs: an ingested item never takes another's key.
 fn absorb_echo(
     c: &Connection,
     j: &mut Journal,
@@ -1658,7 +1659,7 @@ fn absorb_echo(
         .prepare_cached(
             "SELECT e.id, e.entity, e.tombstone = 0, o.key FROM items o
              JOIN items e ON e.collection = o.collection AND e.key = ?2 AND e.id <> o.id
-             WHERE o.id = ?1",
+             WHERE o.id = ?1 AND o.provisional = 1",
         )?
         .query_row(params![item, key.0], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -1678,7 +1679,9 @@ fn absorb_echo(
     Ok(())
 }
 
-/// One [`PlacementWrite`] of the delivery worker.
+/// One [`PlacementWrite`] of the delivery worker. A late one for a placement
+/// or item that is gone (absorbed, deleted at the provider) changes nothing:
+/// its snapshot may name a key another item holds by now.
 fn placement_write(
     c: &Connection,
     j: &mut Journal,
@@ -1686,14 +1689,18 @@ fn placement_write(
     now: Timestamp,
 ) -> Result<()> {
     let id = p.placement.to_bytes();
-    let (item, entity, live): ([u8; 16], [u8; 16], bool) = c
+    let (item, entity, live, gone): ([u8; 16], [u8; 16], bool, bool) = c
         .prepare_cached(
-            "SELECT p.item, p.entity, e.tombstone = 0 FROM placements p
-             JOIN entities e ON e.id = p.entity WHERE p.id = ?1",
+            "SELECT p.item, p.entity, e.tombstone = 0, p.tombstone = 1 OR i.tombstone = 1
+             FROM placements p JOIN entities e ON e.id = p.entity
+             JOIN items i ON i.id = p.item WHERE p.id = ?1",
         )?
-        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?
         .ok_or(StoreError::NotFound)?;
+    if gone {
+        return Ok(());
+    }
     if let Some(o) = &p.stored {
         let hash = o.raw.hash();
         c.prepare_cached("INSERT OR IGNORE INTO raw(hash, media_type, body) VALUES (?1, ?2, ?3)")?

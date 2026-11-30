@@ -1197,27 +1197,44 @@ impl<S: Storage + 'static> Engine<S> {
             self.absorbed(tenant, item, o.key.clone()).await?;
         }
         let ours: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
-        self.write(tenant, move |s| {
-            // Synced unless newer mutations wait for the placement.
-            let more = s
-                .due_deliveries(BATCH)?
-                .iter()
-                .any(|r| r.placement == p && !ours.contains(&r.mutation));
-            let w = ProjectionWrite {
-                through: None,
-                entities: Vec::new(),
-                conflicts: Vec::new(),
-                placements: vec![PlacementWrite {
-                    placement: p,
-                    stored,
-                    gone,
-                    delivered_hash: hash,
-                    delivery: (!more).then_some(Delivery::Synced),
-                }],
-            };
-            s.project(&w)
-        })
-        .await?;
+        let e = t.entity.id;
+        let live = self
+            .write(tenant, move |s| {
+                // The placement went while we sent (absorbed, deleted at the
+                // provider): the answer is late and records nothing.
+                let inc = Include {
+                    placements: true,
+                    raw: false,
+                };
+                let on = s
+                    .entity(e, inc)?
+                    .is_some_and(|v| v.placements.iter().any(|x| x.id == p));
+                if !gone && !on {
+                    return Ok(false);
+                }
+                // Synced unless newer mutations wait for the placement.
+                let more = s
+                    .due_deliveries(BATCH)?
+                    .iter()
+                    .any(|r| r.placement == p && !ours.contains(&r.mutation));
+                let w = ProjectionWrite {
+                    through: None,
+                    entities: Vec::new(),
+                    conflicts: Vec::new(),
+                    placements: vec![PlacementWrite {
+                        placement: p,
+                        stored,
+                        gone,
+                        delivered_hash: hash,
+                        delivery: (!more).then_some(Delivery::Synced),
+                    }],
+                };
+                s.project(&w).map(|_| true)
+            })
+            .await?;
+        if !live {
+            return self.fail(tenant, p, t, "placement_gone", None).await;
+        }
         self.settle(tenant, p, &t.rows, DeliveryState::Synced, None)
             .await?;
         Ok(Step::Done)
@@ -1229,7 +1246,7 @@ impl<S: Storage + 'static> Engine<S> {
     /// moves `key` to `item`). Mutations of that entity never reach the
     /// provider as its own: their deliveries fail first, `absorbed`, and none
     /// is reported `synced`.
-    // shortcut: failed, not rebased onto our entity; rebase them if clients edit such echoes in that window.
+    // shortcut: failed, not rebased onto our entity, and an uncertain or mid-send edit that did land is reported failed too; rebase them if clients edit such echoes in that window.
     async fn absorbed(
         &self,
         tenant: TenantId,

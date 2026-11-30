@@ -90,9 +90,11 @@ async fn a_resend_is_sent_before_the_applier_applies_it() {
     let start = tokio::time::Instant::now();
     // The worker's first pass may hold the placement a moment: asked again,
     // as `Busy` says, once it let go.
+    let mut asks = 0..1000;
     let r = loop {
         match h.engine.resolve(TENANT, m, Resolve::Resend).await.unwrap() {
-            Resolved::Busy => tokio::task::yield_now().await,
+            Resolved::Busy if asks.next().is_some() => tokio::task::yield_now().await,
+            Resolved::Busy => panic!("the worker held the placement for 1000 asks"),
             r => break r,
         }
     };
@@ -150,6 +152,49 @@ async fn adopting_a_candidate_an_ingest_saw_first_fails_the_edits_of_its_echo() 
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(states(&h, edit), vec![DeliveryState::Failed]);
     assert_ne!(remote(&h, "srv")["title"], "echo edit", "never sent");
+}
+
+/// As above, but the echo's edit is mid-send (in `apply`) while adopting
+/// absorbs its entity: its late answer, for a placement that is gone, takes
+/// nothing from our entity, which stays live on `srv`.
+#[tokio::test]
+async fn a_late_answer_for_an_absorbed_echo_leaves_our_entity() {
+    let (h, _, _, log) = delivering().await;
+    let id = EntityId::from_u128(0x7a03);
+    let created = single("new", h.clock_now());
+    let create = Proposal {
+        entity: id,
+        kind: EntityKind::Event,
+        op: MutationOp::Create { collection: h.col("cal1") },
+        base_rev: None,
+        patch: patch(serde_json::to_value(&created).unwrap()),
+    };
+    let m = projected(&h, &log, create).await;
+    h.fake.script_apply(ApplyOutcome::Uncertain);
+    let at = |k: &str| RemoteRef {
+        collection: cal("cal1"),
+        key: RemoteKey(k.into()),
+    };
+    h.fake.script_locate(Located::ambiguous(vec![at("srv"), at("other")]));
+    h.engine.deliver(TENANT).await.unwrap();
+    h.put("cal1", "srv", "v1", &created, None);
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let echo = h.item("cal1", "srv").entity;
+    assert_ne!(echo, id, "the ingest made its own entity");
+    let edit = projected(&h, &log, retitle(echo, stored(&h, echo).rev, "echo edit")).await;
+    h.fake.hold(Op::Apply);
+    let engine = h.engine.clone();
+    let sending = tokio::spawn(async move { engine.deliver(TENANT).await });
+    h.fake.reached(Op::Apply, 1).await;
+    let r = h.engine.resolve(TENANT, m, Resolve::Adopt(RemoteKey("srv".into()))).await;
+    assert_eq!(r.unwrap(), Resolved::Done);
+    assert!(stored(&h, echo).tombstone);
+    h.fake.release(Op::Apply);
+    sending.await.unwrap().unwrap();
+    assert!(!stored(&h, id).tombstone, "our entity was taken");
+    assert_eq!(h.item("cal1", "srv").entity, id, "the key is ours");
+    assert_ne!(states(&h, edit), vec![DeliveryState::Synced]);
 }
 
 /// A create the provider names itself (`srv`) and that someone changes
