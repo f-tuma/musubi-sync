@@ -242,8 +242,8 @@ fn backup_into(app: &App, to: &Path) -> Result<usize, ApiError> {
         }
     }
     // Read after the tenants, so every outbox copied has `meta.applied` at or below it.
-    // shortcut: the node runs no accept log before K9, so no position is acknowledged and the head is 0; ops.rs fails once the node runs one.
-    let backup_log_head: i64 = 0;
+    let backup_log_head =
+        i64::try_from(crate::write::acked_head(app)?).map_err(|e| ApiError::internal(&e))?;
     rusqlite::Connection::open(dest)
         .and_then(|c| {
             c.execute(

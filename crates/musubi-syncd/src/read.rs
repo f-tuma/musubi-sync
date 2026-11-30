@@ -12,9 +12,10 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use musubi_dav::Profile;
 use musubi_model::control::{AccountRecord, AccountState, ApiKeyHash, Scope};
+use musubi_model::placement::Delivery;
 use musubi_model::remote::MediaType;
 use musubi_model::store::{
-    CollectionState, Coverage, EntityView, Include, ItemView, OCCURRENCE_KINDS, RangeCursor,
+    CollectionState, Coverage, EntityView, Include, ItemView, OCCURRENCE_KINDS, Pos, RangeCursor,
     RangeQuery,
 };
 use musubi_model::{
@@ -166,6 +167,8 @@ pub(crate) struct RangeParams {
     limit: Option<u32>,
     /// `next` of the previous page.
     after: Option<String>,
+    /// A mutation's `position` the answer must include ([`projected`]).
+    position: Option<String>,
     #[serde(default)]
     ids_only: bool,
     /// Only `occurrences` (the default and only expansion in phase 1).
@@ -209,6 +212,7 @@ pub(crate) async fn entities(
     Query(p): Query<RangeParams>,
 ) -> Out {
     let tenant = caller.tenant(Scope::Read)?;
+    projected(&app, tenant, p.position.as_deref()).await?;
     let collections = p
         .collection
         .as_deref()
@@ -318,6 +322,12 @@ pub(crate) async fn entities(
     ))
 }
 
+/// Entities are listed with their placements, for their `delivery` summary.
+const PLACEMENTS: Include = Include {
+    placements: true,
+    raw: false,
+};
+
 /// `GET /v1/entities?kind`: live entities of `kind` in `collections` (default
 /// all), in id order; `next` is the last id of a full page.
 async fn list(
@@ -342,7 +352,7 @@ async fn list(
                 Some(c) => c,
                 None => t.collections()?.into_iter().map(|c| c.id).collect(),
             };
-            Ok(t.list_entities(kind, &cols, after, limit, Include::default())?)
+            Ok(t.list_entities(kind, &cols, after, limit, PLACEMENTS)?)
         })
         .await?;
     let next = (page.len() == limit as usize)
@@ -373,21 +383,35 @@ pub(crate) async fn entity(
     Query(inc): Query<IncludeParam>,
 ) -> Out {
     let tenant = caller.tenant(Scope::Read)?;
-    let inc = Include {
-        placements: inc.has("placements"),
-        raw: false,
-    };
+    crate::write::replayed(&app, tenant).await?;
+    // With the accepted mutations not yet projected (plan 4.4).
     let e = app
-        .run(move |a| Ok(a.storage.open(tenant)?.entity(id, inc)?))
+        .engine
+        .entity(tenant, id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(entity_json(&e, inc.placements)))
+    Ok(Json(entity_json(&e, inc.has("placements"))))
 }
 
+/// An entity with `delivery`, the summary of its placements' delivery
+/// states: the first of failed, conflict, uncertain, diverged, suspended,
+/// pending that one has, else synced; `null` without placements.
 fn entity_json(e: &EntityView, placements: bool) -> Value {
+    let order = [
+        Delivery::Failed,
+        Delivery::Conflict,
+        Delivery::Uncertain,
+        Delivery::Diverged,
+        Delivery::Suspended,
+        Delivery::Pending,
+        Delivery::Synced,
+    ];
+    let delivery = order
+        .into_iter()
+        .find(|d| e.placements.iter().any(|p| p.delivery == *d));
     let mut v = json!({
         "id": e.id, "kind": e.kind, "rev": e.rev, "seq": e.seq,
-        "tombstone": e.tombstone, "canonical": e.canonical,
+        "tombstone": e.tombstone, "canonical": e.canonical, "delivery": delivery,
     });
     if placements {
         v["placements"] = e
@@ -455,6 +479,24 @@ pub(crate) fn hex(b: &[u8]) -> String {
 pub(crate) struct ChangesParams {
     since: Seq,
     limit: Option<u32>,
+    /// As in [`RangeParams`].
+    position: Option<String>,
+}
+
+/// Waits until the projection includes the mutation at `position` (plan
+/// 4.4: ranges, changes and listings do not read the overlay), at most 2 s;
+/// then `503 projection_lagging` with `Retry-After`. The plan's `?after=`
+/// is `?position=` here: `after` is the page cursor of `GET /v1/entities`.
+async fn projected(app: &App, tenant: TenantId, position: Option<&str>) -> Result<(), ApiError> {
+    let Some(p) = position else {
+        return Ok(());
+    };
+    let pos = p
+        .parse()
+        .map(Pos)
+        .map_err(|_| ApiError::bad_request("bad position"))?;
+    crate::write::replayed(app, tenant).await?;
+    Ok(app.engine.wait_projected(tenant, pos).await?)
 }
 
 /// `GET /v1/changes?since`: the journal after `since`; `410` if pruned past it.
@@ -464,6 +506,7 @@ pub(crate) async fn changes(
     Query(p): Query<ChangesParams>,
 ) -> Out {
     let tenant = caller.tenant(Scope::Read)?;
+    projected(&app, tenant, p.position.as_deref()).await?;
     let limit = p.limit.unwrap_or(CHANGES_LIMIT);
     if !(1..=CHANGES_LIMIT_MAX).contains(&limit) {
         return Err(ApiError::bad_request(format!(
@@ -492,7 +535,7 @@ pub(crate) struct StreamParams {
 fn ahead(since: Seq, head: Seq) -> Result<(), ApiError> {
     if since > head {
         return Err(ApiError {
-            oldest: Some(head),
+            extra: Some(Box::new(("oldest", json!(head)))),
             ..ApiError::new(
                 axum::http::StatusCode::GONE,
                 "cursor_ahead",

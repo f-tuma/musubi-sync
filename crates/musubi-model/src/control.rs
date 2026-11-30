@@ -305,7 +305,7 @@ pub struct ApiKeyRecord {
 pub enum Scope {
     /// Read the tenant's data.
     Read,
-    /// Read and manage accounts (phase 1 has no data writes).
+    /// Read, write the tenant's data (mutations, conflicts) and manage accounts.
     Admin,
 }
 

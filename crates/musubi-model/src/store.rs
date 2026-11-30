@@ -325,6 +325,10 @@ pub trait TenantStore: Send {
     /// `outbox.db`). Called by the delivery worker.
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError>;
 
+    /// The accepted mutation at `pos`, `None` if the outbox does not have it
+    /// (not applied yet, pruned, or another tenant's position; reads `outbox.db`).
+    fn mutation(&self, pos: Pos) -> Result<Option<Mutation>, StoreError>;
+
     /// Every delivery of `mutation`, whatever its state (reads `outbox.db`).
     fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError>;
 
@@ -333,8 +337,16 @@ pub trait TenantStore: Send {
     /// login or consent revives (docs/plan/phase3.md 5.2).
     fn revivable(&self) -> Result<Vec<DueDelivery>, StoreError>;
 
-    /// The open (unresolved) `conflicts` rows of `entity`, oldest first.
-    fn conflicts(&self, entity: EntityId) -> Result<Vec<ConflictRow>, StoreError>;
+    /// The open (unresolved) `conflicts` rows of `entity` with their ids,
+    /// oldest first.
+    fn conflicts(&self, entity: EntityId) -> Result<Vec<(u64, ConflictRow)>, StoreError>;
+
+    /// The `conflicts` row `id` and whether it is resolved; `None` without one.
+    fn conflict(&self, id: u64) -> Result<Option<(ConflictRow, bool)>, StoreError>;
+
+    /// Marks the open `conflicts` row `id` resolved (the application decided,
+    /// docs/plan/phase3.md K9); `false` if it is not open.
+    fn resolve_conflict(&mut self, id: u64) -> Result<bool, StoreError>;
 }
 
 /// Failure reasons of a delivery that a new sign-in or consent revives
@@ -353,6 +365,10 @@ pub struct ProjectionState {
     /// `outbox.db` `meta.restored_at_pos`: positions at or below it are
     /// settled by a restore (docs/plan/phase3.md 3.5).
     pub restored_at_pos: Pos,
+    /// `outbox.db` `meta.restored_from`: `applied` of the restored backup. A
+    /// position above it and at or below `restored_at_pos` that the outbox
+    /// does not have was lost in the restore.
+    pub restored_from: Pos,
 }
 
 /// Position in the accept log, and the id of the mutation accepted there:
@@ -570,6 +586,8 @@ pub struct DueDelivery {
     pub state: DeliveryState,
     /// [`SentBody::write`] of the last `Sent`.
     pub sent: Option<String>,
+    /// [`OutcomeBody::outcome`] of the last outcome, as JSON text.
+    pub outcome: Option<String>,
     /// The mutation no longer applies to its entity; a `sent` or `uncertain`
     /// delivery is settled as `conflict` once resolved
     /// ([`TenantStore::insert_deliveries`]).

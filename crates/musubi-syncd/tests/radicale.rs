@@ -1,7 +1,8 @@
 //! The whole musubi-syncd binary with a DAV account on the pinned Radicale
 //! (plan K8): connect, first data in the API, and a change at Radicale in the
 //! change feed within two active-level intervals, and a recurring task in
-//! the range (K12d). Needs `MUSUBI_RADICALE`;
+//! the range (K12d), and an event written through the API (K9). Needs
+//! `MUSUBI_RADICALE`;
 //! run by the CI job `conformance`.
 
 mod common;
@@ -50,6 +51,7 @@ struct Node {
     daemon: Daemon,
     api: Api,
     read: String,
+    admin: String,
     _google: FakeGoogle,
     _dir: tempfile::TempDir,
 }
@@ -88,6 +90,7 @@ async fn connected(r: &Radicale) -> Node {
         daemon,
         api,
         read,
+        admin,
         _google: g,
         _dir: dir,
     }
@@ -202,4 +205,54 @@ async fn a_recurring_radicale_task_is_in_the_range_with_its_overrides() {
     )
     .await;
     tasks::check_ranges(&all, &open);
+}
+
+/// K9: an event created through the API reaches Radicale, `wait=primary`
+/// answers `synced`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_written_through_the_api_reaches_radicale() {
+    let r = Radicale::start().await;
+    r.put(&r.calendar(), "todo-1.ics", TODO).await;
+    let n = connected(&r).await;
+    let (api, read) = (&n.api, n.read.as_str());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let col = loop {
+        let v = ok(api, "GET", "/v1/collections", read, None).await;
+        let found = v["collections"].as_array().and_then(|c| {
+            c.iter()
+                .find(|c| c["remote"]["kind"] == "event")
+                .map(|c| c["id"].clone())
+        });
+        if let Some(c) = found {
+            break c;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no calendar:\n{}",
+            n.daemon.tail(40)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let resp = api
+        .http
+        .post(format!(
+            "{}/v1/mutations?wait=primary&timeout_ms=20000",
+            api.base
+        ))
+        .bearer_auth(&n.admin)
+        .header("Idempotency-Key", "radicale-1")
+        .json(&json!({
+            "op": "create", "kind": "event", "collection": col,
+            "patch": { "uid": "k9-1@musubi.test", "title": "water plants",
+                       "start": "2026-12-01T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H" },
+        }))
+        .send()
+        .await
+        .expect("mutation");
+    let s = resp.status().as_u16();
+    let v: Value = resp.json().await.expect("json");
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let (s, body) = r.request("GET", &r.calendar(), None, "").await;
+    assert_eq!(s, 200, "{body}");
+    assert!(body.contains("SUMMARY:water plants"), "{body}");
 }

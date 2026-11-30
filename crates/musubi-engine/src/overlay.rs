@@ -117,6 +117,15 @@ impl State {
             .and_then(|v| v.iter().find(|x| matches!(x.op, MutationOp::Create { .. })))
     }
 
+    /// The durable mutation at `pos`, with its entity.
+    pub(crate) fn find(&self, pos: Pos) -> Option<(EntityId, &Entry)> {
+        self.entities.iter().find_map(|(e, v)| {
+            v.iter()
+                .find(|x| x.pos == pos && x.durable)
+                .map(|x| (*e, x))
+        })
+    }
+
     /// Adds a mutation the log reserved.
     pub(crate) fn reserve(&mut self, e: EntityId, entry: Entry) {
         self.entities.entry(e).or_default().push(entry);

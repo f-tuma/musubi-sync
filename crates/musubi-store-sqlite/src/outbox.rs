@@ -420,6 +420,14 @@ impl Outbox {
         )?)
     }
 
+    /// The mutation at `pos` ([`TenantStore::mutation`]).
+    ///
+    /// [`TenantStore::mutation`]: musubi_model::store::TenantStore::mutation
+    pub fn mutation(&self, pos: Pos) -> Result<Option<Mutation>, StoreError> {
+        let mut m = self.mutations("WHERE pos = ?1", params![pos_sql(pos.0)?])?;
+        Ok(m.pop())
+    }
+
     fn mutations(&self, filter: &str, p: impl rusqlite::Params) -> Result<Vec<Mutation>> {
         let mut st = self.c.prepare_cached(&format!(
             "SELECT pos, entity, kind, op, collection, base_rev, patch, accepted_at
@@ -511,7 +519,7 @@ impl Outbox {
                 "SELECT d.id, d.mutation, d.placement, d.remote_key, d.state, d.attempts, d.sent_at,
                    m.entity, m.kind,
                    COALESCE(json_extract(CAST(d.outcome AS TEXT), '$.stale'), 0),
-                   CAST(d.sent AS TEXT)
+                   CAST(d.sent AS TEXT), CAST(d.outcome AS TEXT)
                  FROM deliveries d JOIN mutations m ON m.pos = d.mutation WHERE {filter}"
             ))?;
             let rows = st
@@ -531,6 +539,7 @@ impl Outbox {
                             r.get::<_, String>(8)?,
                             r.get::<_, bool>(9)?,
                             r.get::<_, Option<String>>(10)?,
+                            r.get::<_, Option<String>>(11)?,
                         ),
                     ))
                 })?
@@ -539,7 +548,7 @@ impl Outbox {
                 .map(
                     |(
                         (id, mutation, placement, key),
-                        (state, attempts, sent_at, entity, kind, stale, sent),
+                        (state, attempts, sent_at, entity, kind, stale, sent, outcome),
                     )| {
                         Ok(DueDelivery {
                             id: id as u64,
@@ -553,6 +562,7 @@ impl Outbox {
                             kind: parse_enum(kind)?,
                             stale,
                             sent,
+                            outcome,
                         })
                     },
                 )

@@ -259,3 +259,159 @@ async fn backups_across_page_commits_hold_whole_pages() {
     w.converge(Duration::from_secs(60), |_| true).await;
     check_store(&w);
 }
+
+/// `POST /v1/mutations?wait=all` of a new event titled `title` under `key`.
+async fn create(w: &World, key: &str, title: &str) -> (u16, Value) {
+    let (_, v) = w
+        .api
+        .call("GET", "/v1/collections", Some(&w.read), None)
+        .await
+        .expect("collections");
+    let col = v["collections"]
+        .as_array()
+        .expect("collections")
+        .iter()
+        .find(|c| c["remote"]["kind"] == "event")
+        .expect("an event collection")["id"]
+        .clone();
+    let body = json!({
+        "op": "create", "kind": "event", "collection": col,
+        "patch": { "uid": format!("{key}@musubi.test"), "title": title,
+                   "start": "2026-12-01T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H" },
+    });
+    let resp = w
+        .api
+        .http
+        .post(format!(
+            "{}/v1/mutations?wait=all&timeout_ms=20000",
+            w.api.base
+        ))
+        .bearer_auth(&w.admin)
+        .header("Idempotency-Key", key)
+        .json(&body)
+        .send()
+        .await
+        .expect("mutation");
+    let s = resp.status().as_u16();
+    (s, resp.json().await.unwrap_or(Value::Null))
+}
+
+fn position(v: &Value) -> u64 {
+    v["position"]
+        .as_str()
+        .expect("position")
+        .parse()
+        .expect("number")
+}
+
+/// Events at the fake titled `title`.
+fn copies(w: &World, title: &str) -> usize {
+    let cal = w.fake.primary();
+    w.fake
+        .snapshot(&cal)
+        .values()
+        .filter(|e| e["summary"] == title)
+        .count()
+}
+
+/// Plan 3.5: a backup, then mutations delivered to the fake, then the
+/// backup restored into an empty data directory. The lost mutations answer
+/// `410`, no position is used twice, and what was delivered comes back by
+/// delta as a new entity. With the log lost too (`log_kept` false) a retry
+/// with an old key is a new mutation and a second copy at the fake, as
+/// documented; with the log kept outside the data directory it is `410`.
+async fn restore_older_backup(log_kept: bool) {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    if log_kept {
+        // Nothing accepted yet: the node moves to a log outside its data.
+        w.kill();
+        let mut c: Value =
+            serde_json::from_slice(&std::fs::read(&w.config).expect("config")).expect("json");
+        c["accept_log_dir"] = json!(w.dir.path().join("accept-log"));
+        std::fs::write(&w.config, c.to_string()).expect("config");
+        w.serve(&[]);
+    }
+    w.converge(Duration::from_secs(60), |w| !w.collections().is_empty())
+        .await;
+    let (s, v) = create(&w, "before", "before the backup").await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let backup = w.dir.path().join("backup");
+    let cfg = w.config.to_str().expect("utf8").to_owned();
+    run(&[
+        "backup",
+        "--config",
+        &cfg,
+        "--to",
+        backup.to_str().expect("utf8"),
+    ]);
+
+    let (s, lost) = create(&w, "after", "after the backup").await;
+    assert_eq!((s, &lost["state"]), (200, &json!("synced")), "{lost}");
+    assert!(position(&lost) > position(&v), "{lost}");
+    assert_eq!(copies(&w, "after the backup"), 1);
+
+    w.kill();
+    std::fs::remove_dir_all(w.data()).expect("lose the data");
+    run(&[
+        "restore",
+        "--config",
+        &cfg,
+        "--from",
+        backup.to_str().expect("utf8"),
+    ]);
+    w.serve(&[]);
+    let path = format!("/v1/mutations/{}", position(&lost));
+    let (s, m) = w
+        .api
+        .call("GET", &path, Some(&w.read), None)
+        .await
+        .expect("mutation");
+    assert_eq!((s, &m["error"]), (410, &json!("lost_in_restore")), "{m}");
+    // The delivered create comes back from the fake under a new entity id.
+    w.api
+        .call("POST", "/v1/interest", Some(&w.read), None)
+        .await
+        .expect("interest");
+    w.converge(Duration::from_secs(60), |_| true).await;
+    let entity = format!("/v1/entities/{}", lost["entity"].as_str().expect("entity"));
+    let (s, e) = w
+        .api
+        .call("GET", &entity, Some(&w.read), None)
+        .await
+        .expect("entity");
+    assert_eq!(s, 404, "the lost entity id does not come back: {e}");
+
+    let (s, retry) = create(&w, "after", "after the backup").await;
+    if log_kept {
+        assert_eq!(
+            (s, &retry["error"]),
+            (410, &json!("lost_in_restore")),
+            "{retry}"
+        );
+        assert_eq!(copies(&w, "after the backup"), 1);
+    } else {
+        // Admitted: without the log the old key is unknown, the write goes again.
+        assert_eq!((s, &retry["state"]), (200, &json!("synced")), "{retry}");
+        assert!(
+            position(&retry) > position(&lost),
+            "a position reused: {retry}"
+        );
+        assert_eq!(copies(&w, "after the backup"), 2);
+    }
+    let (s, next) = create(&w, "next", "after the restore").await;
+    assert_eq!((s, &next["state"]), (200, &json!("synced")), "{next}");
+    assert!(
+        position(&next) > position(&lost),
+        "a position reused: {next}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_older_backup_without_the_log() {
+    restore_older_backup(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_older_backup_with_the_log_kept() {
+    restore_older_backup(true).await;
+}

@@ -137,12 +137,17 @@ async fn backup_of_a_running_node_restores_into_a_stopped_one() {
         "backup: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // `backup_into` writes `backup_log_head` = 0 because the node runs no
-    // accept log. Once it does (K9), that head must be the log's real one.
-    assert!(
-        !data.join("accept-log").exists(),
-        "the node runs an accept log: backup_into must read its head (plan 3.5)"
-    );
+    // The node runs its accept log; the backup records its acknowledged head
+    // (nothing accepted here: 0; `restore_older_backup` covers a real one).
+    assert!(data.join("accept-log").is_dir());
+    let log_head: i64 = rusqlite::Connection::open(backup.join("control.db"))
+        .and_then(|c| {
+            c.query_row("SELECT v FROM meta WHERE k = 'backup_log_head'", [], |r| {
+                r.get(0)
+            })
+        })
+        .expect("backup_log_head");
+    assert_eq!(log_head, 0);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

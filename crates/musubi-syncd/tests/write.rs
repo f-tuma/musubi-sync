@@ -1,0 +1,488 @@
+//! The write API (K9): mutations through the node to the fake Google server,
+//! what became of their deliveries, and the refusals.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::Node;
+use common::whole::World;
+use musubi_model::store::{ConflictRow, ProjectionWrite};
+use musubi_model::{EntityId, Storage, TenantId, TenantStore};
+use musubi_testkit::dav::{Config as DavConfig, FakeDav, Host, Kind, Profile};
+use musubi_testkit::google::{self, Endpoint, Fault};
+use musubi_testkit::harness::Api;
+use serde_json::{Value, json};
+
+/// Polls `f` until it gives a value.
+async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `POST /v1/mutations{query}` with `key` as `Idempotency-Key`.
+async fn post(
+    api: &Api,
+    admin: &str,
+    key: Option<&str>,
+    query: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let mut r = api
+        .http
+        .post(format!("{}/v1/mutations{query}", api.base))
+        .bearer_auth(admin)
+        .json(body);
+    if let Some(k) = key {
+        r = r.header("Idempotency-Key", k);
+    }
+    let resp = r.send().await.expect("send");
+    let s = resp.status().as_u16();
+    (s, resp.json().await.unwrap_or(Value::Null))
+}
+
+async fn get(api: &Api, key: &str, path: &str) -> (u16, Value) {
+    api.call("GET", path, Some(key), None).await.expect("call")
+}
+
+/// The id of the tenant's first collection of `kind`, once discovered.
+async fn collection(api: &Api, read: &str, kind: &str) -> String {
+    until("the collection", async || {
+        let (_, v) = get(api, read, "/v1/collections").await;
+        v["collections"]
+            .as_array()?
+            .iter()
+            .find(|c| c["remote"]["kind"] == kind)
+            .map(|c| c["id"].as_str().expect("id").to_owned())
+    })
+    .await
+}
+
+fn event(collection: &str, title: &str) -> Value {
+    json!({
+        "op": "create", "kind": "event", "collection": collection,
+        "patch": {
+            "uid": format!("{title}@musubi.test"), "title": title,
+            "start": "2026-12-01T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H",
+        },
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_reaches_google_and_its_delivery_shows_pending_then_synced() {
+    let mut w = World::start(google::Config::default(), &[("MUSUBI_LOG", "trace".into())]).await;
+    let (api, admin, read) = (w.api.clone(), w.admin.clone(), w.read.clone());
+    let col = collection(&api, &read, "event").await;
+    let (s, v) = get(&api, &read, "/v1/changes?since=0").await;
+    assert_eq!(s, 200, "{v}");
+    let head = v["next"].as_u64().expect("next");
+
+    // Google holds every request: the delivery stays pending.
+    w.fake.hold();
+    let body = event(&col, "lunch");
+    let (s, v) = post(&api, &admin, Some("lunch-1"), "", &body).await;
+    assert_eq!(s, 202, "{v}");
+    let (pos, entity) = (
+        v["position"].as_str().expect("position").to_owned(),
+        v["entity"].as_str().expect("entity").to_owned(),
+    );
+    assert_eq!(v["mutation"], v["position"], "{v}");
+    let path = format!("/v1/entities/{entity}?include=placements");
+    let (s, v) = get(&api, &read, &path).await;
+    assert_eq!((s, &v["delivery"]), (200, &json!("pending")), "{v}");
+    // The stream's listing waits for the projection of the position.
+    let (s, v) = get(
+        &api,
+        &read,
+        &format!("/v1/changes?since={head}&position={pos}"),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert!(
+        v["changes"]
+            .as_array()
+            .expect("changes")
+            .iter()
+            .any(|c| c["target"]["id"] == entity),
+        "{v}"
+    );
+
+    // The retry with the same key waits for the delivery.
+    w.fake.release();
+    let (s, v) = post(
+        &api,
+        &admin,
+        Some("lunch-1"),
+        "?wait=primary&timeout_ms=20000",
+        &body,
+    )
+    .await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    assert_eq!(
+        (&v["position"], &v["entity"]),
+        (&json!(pos), &json!(entity)),
+        "{v}"
+    );
+    let titles: Vec<Value> = w
+        .fake
+        .snapshot(&w.fake.primary())
+        .values()
+        .map(|e| e["summary"].clone())
+        .collect();
+    assert!(titles.contains(&json!("lunch")), "{titles:?}");
+    let (s, v) = get(&api, &read, &path).await;
+    assert_eq!((s, &v["delivery"]), (200, &json!("synced")), "{v}");
+    let (s, v) = get(&api, &read, &format!("/v1/mutations/{pos}")).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    assert_eq!(v["deliveries"][0]["state"], "synced", "{v}");
+    let (s, v) = get(&api, &read, &format!("/v1/changes?since={head}")).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(
+        v["changes"]
+            .as_array()
+            .expect("changes")
+            .iter()
+            .any(|c| c["target"]["type"] == "placement" && c["op"] == "updated"),
+        "the delivery's state reaches the stream: {v}"
+    );
+
+    // Refusals: no key, the key reused for another body, a stale revision.
+    let (s, v) = post(&api, &admin, None, "", &body).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (400, &json!("missing_idempotency_key")),
+        "{v}"
+    );
+    let (s, v) = post(&api, &admin, Some("lunch-1"), "", &event(&col, "dinner")).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (422, &json!("idempotency_key_reused")),
+        "{v}"
+    );
+    let (_, e) = get(&api, &read, &path).await;
+    let rev = e["rev"].as_u64().expect("rev");
+    let update = |base: u64, title: &str| {
+        json!({ "op": "update", "kind": "event", "entity": entity, "base_rev": base,
+                "patch": { "title": title } })
+    };
+    let (s, v) = post(&api, &admin, Some("stale"), "", &update(rev + 5, "x")).await;
+    assert_eq!(
+        (s, &v["error"], &v["current"]),
+        (409, &json!("stale_revision"), &json!(rev)),
+        "{v}"
+    );
+    // The read key writes nothing.
+    let (s, v) = post(&api, &read, Some("read"), "", &update(rev, "x")).await;
+    assert_eq!(s, 403, "{v}");
+
+    // No secret of the account reaches the trace log.
+    let log = w.node().tail(usize::MAX);
+    assert!(log.contains("TRACE"), "the log is at trace level");
+    w.kill();
+    for secret in [
+        w.fake.refresh_token(),
+        w.fake.access_token(),
+        admin.clone(),
+        read.clone(),
+    ] {
+        assert!(!log.contains(&secret), "a secret in the log");
+    }
+}
+
+/// A node in process with the engine and its deliveries running.
+async fn node() -> (Node, Api, impl Drop, impl Drop) {
+    let n = Node::start().await;
+    let api = Api {
+        base: n.base.clone(),
+        http: n.http.clone(),
+    };
+    let a = n.app.engine().start();
+    let b = n.app.engine().start_delivery();
+    (n, api, a, b)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_write_without_its_scope_fails_and_tenants_stay_apart() {
+    let (n, api, _engine, _delivery) = node().await;
+    n.google.put_task_list("todo");
+    let t = n.tenant().await;
+    let (admin, _) = n.key(t, "admin").await;
+    let (read, _) = n.key(t, "read").await;
+    let account = api.connect(&admin).await;
+    let col = collection(&api, &read, "task").await;
+
+    // The user withdraws the Tasks scope.
+    for e in [
+        Endpoint::TasksInsert,
+        Endpoint::TaskLists,
+        Endpoint::TasksList,
+    ] {
+        n.google.fail(e, Fault::scope_insufficient(), u32::MAX);
+    }
+    let body = json!({
+        "op": "create", "kind": "task", "collection": col,
+        "patch": { "uid": "t1@musubi.test", "title": "buy milk" },
+    });
+    let (s, v) = post(
+        &api,
+        &admin,
+        Some("t1"),
+        "?wait=all&timeout_ms=20000",
+        &body,
+    )
+    .await;
+    assert_eq!((s, &v["state"]), (200, &json!("failed")), "{v}");
+    assert_eq!(v["deliveries"][0]["reason"], "missing_scope", "{v}");
+    let missing = until("the account's missing kinds", async || {
+        let (_, v) = get(&api, &read, &format!("/v1/accounts/{account}")).await;
+        (v["missing"] != json!([])).then_some(v["missing"].clone())
+    })
+    .await;
+    assert_eq!(missing, json!(["task"]));
+
+    // Tenant B neither sees nor writes tenant A's data.
+    let b = n.tenant().await;
+    let (b_admin, _) = n.key(b, "admin").await;
+    let (_, m) = post(&api, &admin, Some("t1"), "", &body).await;
+    let (s, v) = get(
+        &api,
+        &b_admin,
+        &format!("/v1/mutations/{}", m["position"].as_str().expect("pos")),
+    )
+    .await;
+    assert_eq!(s, 404, "{v}");
+    let (s, v) = post(&api, &b_admin, Some("t2"), "", &body).await;
+    assert!(
+        s == 404 || s == 422,
+        "a collection of another tenant: {s} {v}"
+    );
+    let update = json!({ "op": "update", "kind": "task", "entity": m["entity"], "base_rev": 1,
+                         "patch": { "title": "x" } });
+    let (s, v) = post(&api, &b_admin, Some("t3"), "", &update).await;
+    assert!(
+        (400..500).contains(&s),
+        "an entity of another tenant: {s} {v}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn participation_status_is_refused_until_the_own_attendee_is_known() {
+    let (n, api, _engine, _delivery) = node().await;
+    let t = n.tenant().await;
+    let (admin, _) = n.key(t, "admin").await;
+    let body = json!({
+        "op": "update", "kind": "event", "entity": EntityId::from_u128(1),
+        "base_rev": 1, "patch": { "participants/p1/participationStatus": "accepted" },
+    });
+    let (s, v) = post(&api, &admin, Some("p"), "", &body).await;
+    assert_eq!((s, &v["error"]), (422, &json!("not_own_attendee")), "{v}");
+    assert_eq!(
+        v["fields"],
+        json!(["participants/p1/participationStatus"]),
+        "{v}"
+    );
+}
+
+/// A task created through the API reaches a DAV server (`generic`, and the
+/// fake iCloud), and its update and delete follow.
+async fn dav_write(profile: Profile) {
+    let d = FakeDav::start(DavConfig {
+        profile,
+        ..DavConfig::default()
+    })
+    .await
+    .expect("fake dav");
+    let cal = d.add_collection(Kind::Calendar(&["VTODO"]), "tasks", "Tasks");
+    let (dav, connect) = match profile {
+        Profile::Generic => (
+            json!({ "allow_private": true }),
+            json!({ "profile": "generic", "server_url": d.server_url(),
+                    "username": "alice", "password": "secret" }),
+        ),
+        Profile::Icloud => (
+            json!({
+                "allow_private": true,
+                "icloud_test_entries": {
+                    "caldav": d.server_url(), "carddav": d.carddav_url(),
+                    "allow_origins": [d.url(Host::CaldavPartition), d.url(Host::CarddavPartition)],
+                },
+            }),
+            json!({ "profile": "icloud", "username": "alice", "password": "secret" }),
+        ),
+    };
+    let n = Node::start_with(|c| c["dav"] = dav).await;
+    let _engine = n.app.engine().start();
+    let _delivery = n.app.engine().start_delivery();
+    let api = Api {
+        base: n.base.clone(),
+        http: n.http.clone(),
+    };
+    let t = n.tenant().await;
+    let (admin, _) = n.key(t, "admin").await;
+    let (read, _) = n.key(t, "read").await;
+    let (s, v) = n
+        .call("POST", "/v1/accounts/dav", Some(&admin), Some(connect))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let col = collection(&api, &read, "task").await;
+
+    let body = json!({
+        "op": "create", "kind": "task", "collection": col,
+        "patch": { "uid": "dav-1@musubi.test", "title": "water plants" },
+    });
+    let (s, v) = post(
+        &api,
+        &admin,
+        Some("c"),
+        "?wait=primary&timeout_ms=20000",
+        &body,
+    )
+    .await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let puts = |d: &FakeDav| {
+        d.requests()
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.starts_with(&cal))
+            .count()
+    };
+    assert_eq!(puts(&d), 1);
+    let entity = v["entity"].clone();
+    let (_, e) = get(
+        &api,
+        &read,
+        &format!("/v1/entities/{}", entity.as_str().expect("id")),
+    )
+    .await;
+    assert_eq!(e["delivery"], "synced", "{e}");
+    let update = json!({ "op": "update", "kind": "task", "entity": entity,
+                         "base_rev": e["rev"], "patch": { "title": "water the plants" } });
+    let (s, v) = post(
+        &api,
+        &admin,
+        Some("u"),
+        "?wait=all&timeout_ms=20000",
+        &update,
+    )
+    .await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    assert_eq!(puts(&d), 2);
+    let id: EntityId = entity.as_str().expect("id").parse().expect("entity id");
+    conflict_round(&n, t, id, &api, &admin, &read).await;
+    assert_eq!(puts(&d), 3, "the restore is a write");
+    let (_, e) = get(&api, &read, &format!("/v1/entities/{id}")).await;
+    let delete = json!({ "op": "delete", "kind": "task", "entity": entity, "base_rev": e["rev"] });
+    let (s, v) = post(
+        &api,
+        &admin,
+        Some("d"),
+        "?wait=all&timeout_ms=20000",
+        &delete,
+    )
+    .await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    assert!(
+        d.requests()
+            .iter()
+            .any(|r| r.method == "DELETE" && r.path.starts_with(&cal)),
+        "the delete reached the server"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_write_reaches_a_dav_server() {
+    dav_write(Profile::Generic).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_write_reaches_the_fake_icloud() {
+    dav_write(Profile::Icloud).await;
+}
+
+/// A conflict on `title` (as a merge records it) is listed, restored as a
+/// new mutation that brings `water plants` back, and closed after.
+async fn conflict_round(
+    n: &Node,
+    t: TenantId,
+    entity: EntityId,
+    api: &Api,
+    admin: &str,
+    read: &str,
+) {
+    let row = ConflictRow {
+        entity,
+        placement: None,
+        field: "title".into(),
+        ours: Some(serde_json::value::to_raw_value("water plants").expect("json")),
+        theirs: Some(serde_json::value::to_raw_value("water the plants").expect("json")),
+        base: None,
+        at: jiff::Timestamp::from_second(1).expect("ts"),
+    };
+    let w = ProjectionWrite {
+        through: None,
+        entities: Vec::new(),
+        conflicts: vec![row],
+        placements: Vec::new(),
+    };
+    n.app
+        .storage()
+        .open(t)
+        .expect("tenant")
+        .project(&w)
+        .expect("conflict");
+    let (s, v) = get(api, read, &format!("/v1/conflicts?entity={entity}")).await;
+    assert_eq!(s, 200, "{v}");
+    let c = &v["conflicts"][0];
+    assert_eq!(
+        (&c["field"], &c["ours"]),
+        (&json!("title"), &json!("water plants")),
+        "{v}"
+    );
+    let path = format!("/v1/conflicts/{}/resolve", c["id"].as_str().expect("id"));
+    let restore = json!({ "action": "restore" });
+    let (s, v) = api
+        .call("POST", &path, Some(admin), Some(restore.clone()))
+        .await
+        .expect("call");
+    assert_eq!(
+        (s, &v["error"]),
+        (400, &json!("missing_idempotency_key")),
+        "{v}"
+    );
+    let resp = api
+        .http
+        .post(format!("{}{path}", api.base))
+        .bearer_auth(admin)
+        .header("Idempotency-Key", "restore")
+        .json(&restore)
+        .send()
+        .await
+        .expect("restore");
+    let s = resp.status().as_u16();
+    let v: Value = resp.json().await.expect("json");
+    assert_eq!(s, 202, "{v}");
+    let m = format!(
+        "/v1/mutations/{}",
+        v["mutation"].as_str().expect("mutation")
+    );
+    until("the restore synced", async || {
+        let (_, v) = get(api, read, &m).await;
+        (v["state"] == "synced").then_some(())
+    })
+    .await;
+    let (_, e) = get(api, read, &format!("/v1/entities/{entity}")).await;
+    assert_eq!(e["canonical"]["title"], "water plants", "{e}");
+    let (_, v) = get(api, read, &format!("/v1/conflicts?entity={entity}")).await;
+    assert_eq!(v["conflicts"], json!([]), "{v}");
+    let dismiss = Some(json!({ "action": "dismiss" }));
+    let (s, v) = api
+        .call("POST", &path, Some(admin), dismiss)
+        .await
+        .expect("call");
+    assert_eq!((s, &v["error"]), (409, &json!("resolved")), "{v}");
+}

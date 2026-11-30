@@ -13,6 +13,7 @@ use musubi_model::control::{
     Lane, Scope,
 };
 use musubi_model::provider::{ChannelId, Subscription};
+use musubi_model::store::{ConflictRow, ProjectionWrite};
 use musubi_model::{
     AccountId, CollectionRef, ControlStore, EntityKind, Storage, StoreError, TenantId, TenantStore,
     TokenVault,
@@ -117,7 +118,7 @@ async fn every_route_checks_credential_scope_and_tenant() {
     assert_eq!(s.0, 204);
 
     let acc = account(&n, a, 77);
-    n.write(a, acc, "cal", vec![event("e1", "1", 1)]);
+    let (col, _) = n.write(a, acc, "cal", vec![event("e1", "1", 1)]);
     let window = "from=2026-01-05T00:00:00Z&to=2026-01-06T00:00:00Z";
     let (_, v) = n.get(&format!("/v1/entities?{window}"), &a_read).await;
     let entity = v["occurrences"][0]["entity"]
@@ -133,6 +134,52 @@ async fn every_route_checks_credential_scope_and_tenant() {
     let item = v["placements"][0]["item"]
         .as_str()
         .expect("item")
+        .to_owned();
+
+    let create = json!({
+        "op": "create", "kind": "event", "collection": col,
+        "patch": { "uid": "matrix@musubi.test", "title": "matrix", "start": "2026-01-05T10:00:00",
+                   "timeZone": "Etc/UTC", "duration": "PT1H" },
+    });
+    let (s, v) = n
+        .call_with(
+            "POST",
+            "/v1/mutations",
+            Some(&a_admin),
+            Some(create.clone()),
+            Some("first"),
+        )
+        .await;
+    assert_eq!(s, 202, "{v}");
+    let mutation = v["mutation"].as_str().expect("mutation").to_owned();
+    let id: musubi_model::EntityId = entity.parse().expect("entity id");
+    let row = ConflictRow {
+        entity: id,
+        placement: None,
+        field: "title".into(),
+        ours: None,
+        theirs: None,
+        base: None,
+        at: Timestamp::from_second(1).expect("ts"),
+    };
+    let w = ProjectionWrite {
+        through: None,
+        entities: Vec::new(),
+        conflicts: vec![row],
+        placements: Vec::new(),
+    };
+    n.app
+        .storage()
+        .open(a)
+        .expect("tenant")
+        .project(&w)
+        .expect("conflict");
+    let (_, v) = n
+        .get(&format!("/v1/conflicts?entity={entity}"), &a_read)
+        .await;
+    let conflict = v["conflicts"][0]["id"]
+        .as_str()
+        .expect("conflict")
         .to_owned();
 
     let a_token = token(&n, a, Scope::Admin, 0, 600);
@@ -210,6 +257,41 @@ async fn every_route_checks_credential_scope_and_tenant() {
             format!("/v1/items/{item}?include=raw"),
             None,
             Need::Read,
+        ),
+        r(
+            "POST",
+            "/v1/mutations",
+            "/v1/mutations".into(),
+            Some(create),
+            Need::Admin,
+        ),
+        r(
+            "GET",
+            "/v1/mutations/{id}",
+            format!("/v1/mutations/{mutation}"),
+            None,
+            Need::Read,
+        ),
+        r(
+            "POST",
+            "/v1/mutations/{id}/resolve",
+            format!("/v1/mutations/{mutation}/resolve"),
+            Some(json!({ "action": "resend" })),
+            Need::Admin,
+        ),
+        r(
+            "GET",
+            "/v1/conflicts",
+            format!("/v1/conflicts?entity={entity}"),
+            None,
+            Need::Read,
+        ),
+        r(
+            "POST",
+            "/v1/conflicts/{id}/resolve",
+            format!("/v1/conflicts/{conflict}/resolve"),
+            Some(json!({ "action": "dismiss" })),
+            Need::Admin,
         ),
         r(
             "GET",
@@ -290,9 +372,13 @@ async fn every_route_checks_credential_scope_and_tenant() {
         "the matrix covers exactly the OpenAPI operations"
     );
 
+    let mut keys = 0..;
     for rt in &routes {
-        let call =
-            async |auth: Option<&str>| n.call(rt.method, &rt.path, auth, rt.body.clone()).await;
+        let mut call = async |auth: Option<&str>| {
+            let key = format!("matrix-{}", keys.next().expect("key"));
+            n.call_with(rt.method, &rt.path, auth, rt.body.clone(), Some(&key))
+                .await
+        };
         let what = format!("{} {}", rt.method, rt.path);
         for bad in [
             None,
@@ -327,6 +413,11 @@ async fn every_route_checks_credential_scope_and_tenant() {
                 "/v1/collections" => assert_eq!(v["collections"], json!([]), "{what}"),
                 "/v1/entities" => assert_eq!(v["occurrences"], json!([]), "{what}"),
                 "/v1/changes" => assert_eq!(v["changes"], json!([]), "{what}"),
+                "/v1/mutations/{id}" => {
+                    assert_eq!(s, 404, "{what}: {v}");
+                    assert!(no_data(&v), "{what}: {v}");
+                }
+                "/v1/conflicts" => assert_eq!(v["conflicts"], json!([]), "{what}"),
                 "/v1/stream" => assert_eq!(s, 200, "B's own stream; content tested below"),
                 "/v1/interest" => assert_eq!(s, 204, "B's own interest: {v}"),
                 t => panic!("no foreign-tenant check for {t}"),
@@ -340,9 +431,14 @@ async fn every_route_checks_credential_scope_and_tenant() {
         };
         for cred in ok {
             let (s, v) = call(Some(cred)).await;
+            // Nothing is uncertain: the handler's own answer.
+            if rt.template == "/v1/mutations/{id}/resolve" {
+                assert_eq!((s, &v["error"]), (409, &json!("not_uncertain")), "{what}");
+                continue;
+            }
             assert!((200..300).contains(&s), "{what} with {cred}: {s} {v}");
-            if rt.need == Need::Instance {
-                break; // deletes and backups succeed once
+            if rt.need == Need::Instance || rt.template == "/v1/conflicts/{id}/resolve" {
+                break; // deletes, backups and dismissals succeed once
             }
         }
     }

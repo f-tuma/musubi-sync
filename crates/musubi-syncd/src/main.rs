@@ -84,6 +84,16 @@ async fn serve(c: Config) -> Result<(), String> {
     let _engine = app.engine().start();
     // Stored items decoded by an older codec or schema; runs once, in the background.
     let _redecode = app.engine().start_redecode(app.tenants()?);
+    // Deliveries of accepted mutations; each tenant's replay resumes its own.
+    let _delivery = app.engine().start_delivery();
+    let (replay, tenants) = (app.clone(), app.tenants()?);
+    tokio::spawn(async move {
+        for t in tenants {
+            if let Err(e) = replay.engine().replay(t).await {
+                tracing::error!(tenant = %t, error = %e, "replaying accepted mutations");
+            }
+        }
+    });
     let listener = tokio::net::TcpListener::bind(c.listen)
         .await
         .map_err(|e| format!("{}: {e}", c.listen))?;

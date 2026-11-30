@@ -181,6 +181,7 @@ paths:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
         - { name: after, in: query, description: "`next` of the previous page", schema: { type: string } }
         - { name: ids_only, in: query, description: Omit `canonical`, schema: { type: boolean, default: false } }
+        - { name: position, in: query, description: "A mutation's `position`: answer only once the projection includes it (at most 2 s, then 503 projection_lagging with Retry-After). The plan's `?after=`; named `position` because `after` is the page cursor here", schema: { type: string } }
         - { name: expand, in: query, schema: { type: string, enum: [occurrences] } }
       responses:
         "200":
@@ -217,9 +218,13 @@ paths:
                         indexed_until: { type: string, format: date-time }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/entities/{id}:
     get:
       summary: One entity
+      description: |
+        Includes accepted mutations not yet projected (the overlay), so a
+        write is visible here as soon as `POST /v1/mutations` answered.
       parameters:
         - $ref: "#/components/parameters/Id"
         - { name: include, in: query, schema: { type: string, enum: [placements] } }
@@ -237,6 +242,11 @@ paths:
                   seq: { type: integer }
                   tombstone: { type: boolean }
                   canonical: {}
+                  delivery:
+                    oneOf:
+                      - { $ref: "#/components/schemas/Delivery" }
+                      - { type: "null" }
+                    description: "The worst delivery state of the entity's placements (failed, conflict, uncertain, diverged, suspended, pending, then synced); null without placements"
                   placements:
                     type: array
                     items:
@@ -249,9 +259,10 @@ paths:
                         direction: { type: string }
                         projection: { type: string }
                         origin: { type: string }
-                        delivery: { type: string }
+                        delivery: { $ref: "#/components/schemas/Delivery" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/items/{id}:
     get:
       summary: One provider item
@@ -290,6 +301,7 @@ paths:
       parameters:
         - { name: since, in: query, required: true, schema: { type: integer, minimum: 0 } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 10000, default: 1000 } }
+        - { name: position, in: query, description: "A mutation's `position`: answer only once the projection includes it (at most 2 s, then 503 projection_lagging with Retry-After). The plan's `?after=`; named `position` as in GET /v1/entities", schema: { type: string } }
       responses:
         "200":
           description: Entries with `seq > since`; `next` is the cursor to continue from.
@@ -301,9 +313,200 @@ paths:
                   changes: { type: array, items: { type: object } }
                   next: { type: integer }
                   more: { type: boolean }
+        "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "410": { $ref: "#/components/responses/CursorTooOld" }
-        "503": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/mutations:
+    post:
+      summary: Accept a mutation (admin scope)
+      description: |
+        Accepted means durable in the accept log and visible through
+        `GET /v1/entities/{id}`; delivery to the providers follows. A create
+        names `collection` (no `entity`, no `base_rev`) and draws the entity
+        id; an update or delete names `entity` and the `base_rev` it was
+        read at (`409 stale_revision` with `current` when it moved on).
+        `patch` is a JSON merge patch of top-level members: a member is
+        replaced whole (lists and maps included), `null` removes it. A patch
+        whose pointer needs a missing parent, or a field the provider cannot
+        hold, answers `422 unsupported_field` with `fields`.
+
+        `participants/*/participationStatus` answers `422 not_own_attendee`
+        until the own attendee of an event is known (phase 3, K8).
+
+        The same `Idempotency-Key` with the same body answers the first
+        acceptance again; with another body `422 idempotency_key_reused`.
+        With `wait`, the answer comes once the deliveries (`primary`: the
+        primary placement, `all`: every placement) ended, as `200` with the
+        mutation's state, or after `timeout_ms` as `202` with the state so far.
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 255 } }
+        - { name: wait, in: query, schema: { type: string, enum: [primary, all] } }
+        - { name: timeout_ms, in: query, description: "With wait; at most 30000", schema: { type: integer, minimum: 0, maximum: 30000, default: 30000 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [op, kind]
+              properties:
+                op: { type: string, enum: [create, update, delete] }
+                kind: { type: string, enum: [event, task, contact, contact_group] }
+                collection: { $ref: "#/components/schemas/Id" }
+                entity: { $ref: "#/components/schemas/Id" }
+                base_rev: { type: integer }
+                patch: { type: object, description: "Canonical members to set; absent for a delete" }
+      responses:
+        "200":
+          description: "With wait: the deliveries ended."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Mutation" }
+        "202":
+          description: Accepted; with wait, the state so far.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Mutation" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/mutations/{id}:
+    get:
+      summary: A mutation and its delivery per placement
+      parameters:
+        - { name: id, in: path, required: true, description: "The mutation's position", schema: { type: string } }
+      responses:
+        "200":
+          description: The mutation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Mutation" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "410":
+          description: "`lost_in_restore`: the node was restored from a backup older than the mutation, which never reached the providers from this node."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/mutations/{id}/resolve:
+    post:
+      summary: Answer an uncertain delivery (admin scope)
+      description: |
+        An `uncertain` delivery (the provider may or may not have the
+        write) lists `candidates`: objects at the provider that may be it.
+        `adopt` takes one as the write; `resend` sends again, risking a
+        duplicate. `409 not_uncertain` when no delivery is uncertain,
+        `422 no_such_candidate` for a key that is not a candidate, `503 busy`
+        (with Retry-After) while the delivery is being worked on.
+      parameters:
+        - { name: id, in: path, required: true, description: "The mutation's position", schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [action, candidate]
+                  properties:
+                    action: { const: adopt }
+                    candidate: { type: string, description: "A candidate's remote key" }
+                - type: object
+                  additionalProperties: false
+                  required: [action]
+                  properties:
+                    action: { const: resend }
+      responses:
+        "200":
+          description: The mutation after the answer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Mutation" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/conflicts:
+    get:
+      summary: An entity's open conflicts
+      description: |
+        Per field, the value that lost a merge or a delivery (`ours`) and the
+        one that won (`theirs`), oldest first. `field` is a JSON pointer
+        without the leading `/`; `""` is the whole entity (an update against
+        a delete, or the reverse).
+      parameters:
+        - { name: entity, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
+      responses:
+        "200":
+          description: Open conflicts.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conflicts:
+                    type: array
+                    items: { $ref: "#/components/schemas/Conflict" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+  /v1/conflicts/{id}/resolve:
+    post:
+      summary: Close a conflict (admin scope)
+      description: |
+        `dismiss` keeps what won (`200`). `restore` accepts a new update
+        mutation that sets the field back to `ours` (needs `Idempotency-Key`;
+        `202` with `mutation` and `position`; `422 not_restorable` for a
+        whole-entity conflict). `409 resolved` once closed, a retry of a
+        restore that went through included.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: Idempotency-Key, in: header, description: "Required with restore", schema: { type: string, minLength: 1, maxLength: 255 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: { type: string, enum: [dismiss, restore] }
+      responses:
+        "200":
+          description: Dismissed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Conflict" }
+        "202":
+          description: Restored as a new mutation.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - { $ref: "#/components/schemas/Conflict" }
+                  - type: object
+                    properties:
+                      mutation: { type: string }
+                      position: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/stream:
     get:
       summary: Server-sent events of committed journal heads
@@ -588,6 +791,43 @@ components:
             message: { type: string }
             at: { type: string, format: date-time }
             permanent: { type: boolean }
+    Delivery:
+      type: string
+      enum: [pending, synced, uncertain, conflict, failed, diverged, suspended]
+    Mutation:
+      type: object
+      properties:
+        mutation: { type: string, description: "The mutation's id: its position" }
+        position: { type: string, description: "Pass as `position` to a read that must include the mutation" }
+        entity: { $ref: "#/components/schemas/Id" }
+        kind: { type: string }
+        op: { type: string, enum: [create, update, delete] }
+        state:
+          description: "pending until projected; then the worst delivery state, synced without deliveries"
+          allOf: [{ $ref: "#/components/schemas/Delivery" }]
+        deliveries:
+          type: array
+          items:
+            type: object
+            properties:
+              placement: { $ref: "#/components/schemas/Id" }
+              state: { $ref: "#/components/schemas/Delivery" }
+              attempts: { type: integer }
+              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported" }
+              message: { type: [string, "null"] }
+              candidates: { type: array, items: { type: string }, description: "Uncertain only: remote keys that may be the write" }
+    Conflict:
+      type: object
+      properties:
+        id: { type: string }
+        entity: { $ref: "#/components/schemas/Id" }
+        placement: { oneOf: [{ $ref: "#/components/schemas/Id" }, { type: "null" }] }
+        field: { type: string }
+        ours: {}
+        theirs: {}
+        base: {}
+        at: { type: string, format: date-time }
+        resolved: { type: boolean }
     Error:
       type: object
       properties:
@@ -595,9 +835,22 @@ components:
         message: { type: string }
         oldest: { type: integer, description: "cursor_too_old: the oldest cursor the journal still reaches; cursor_ahead: the head" }
         hint: { type: string, description: "unauthorized from POST /v1/accounts/dav with profile icloud: what the user should do" }
+        current: { type: integer, description: "stale_revision: the entity's current revision" }
+        fields: { type: array, items: { type: string }, description: "unsupported_field, not_own_attendee: the fields refused" }
   responses:
     Error:
       description: Error.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: |
+        `replaying`: the node replays its accept log after a start;
+        `projection_lagging`: the projection did not reach `position` within
+        2 s; `accept_backpressure`: too many accepted mutations wait for the
+        projection; `stopping`. Retry after `Retry-After` seconds.
+      headers:
+        Retry-After: { schema: { type: integer } }
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }

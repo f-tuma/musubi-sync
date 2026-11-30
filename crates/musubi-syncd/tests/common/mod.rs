@@ -96,9 +96,24 @@ impl Node {
         auth: Option<&str>,
         body: Option<Value>,
     ) -> (u16, Value) {
+        self.call_with(method, path, auth, body, None).await
+    }
+
+    /// [`Node::call`] with an `Idempotency-Key`.
+    pub async fn call_with(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> (u16, Value) {
         let mut r = self
             .http
             .request(method.parse().expect("method"), self.url(path));
+        if let Some(k) = idempotency_key {
+            r = r.header("Idempotency-Key", k);
+        }
         if let Some(a) = auth {
             r = r.bearer_auth(a);
         }
