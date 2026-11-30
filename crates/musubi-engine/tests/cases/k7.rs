@@ -574,6 +574,22 @@ async fn a_rate_limited_read_back_after_a_conflict_blocks_the_account() {
     assert_eq!(remote(&h, "a")["title"], "renamed");
 }
 
+/// A read back after a `Conflict` that fails for good is not a refusal of
+/// our write: the edit is kept and the delivery waits, never compensated.
+#[tokio::test]
+async fn a_permanent_read_back_after_a_conflict_keeps_the_edit() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.script_apply(ApplyOutcome::conflict(None));
+    h.fake.fail(Op::Fetch, SyncError::Permanent("no".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent], "not failed");
+    assert_eq!(title(&stored(&h, e)), "renamed", "not compensated");
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+}
+
 #[tokio::test]
 async fn a_permanent_error_compensates_like_a_rejection() {
     let (h, e, rev, log) = delivering().await;

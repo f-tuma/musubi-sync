@@ -780,12 +780,14 @@ impl<S: Storage + 'static> Engine<S> {
                 Ok(mut v) => v.pop(),
                 // Not applied, the provider's state unknown: the next round,
                 // once the error allows (a rate limit blocks the account).
+                // Handled while the rows are still unsure, so it only waits:
+                // the provider never refused our write.
                 Err(e) => {
-                    self.forget(tenant, p, &t.rows);
-                    let e = e;
-                    return self
+                    let step = self
                         .provider_error(tenant, p, t, &r.rec, r.rev, e, refreshed)
                         .await;
+                    self.forget(tenant, p, &t.rows);
+                    return step;
                 }
             },
         };
