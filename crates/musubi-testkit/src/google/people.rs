@@ -73,6 +73,17 @@ impl FakeGoogle {
         put_contact(&mut self.inner.lock(), epoch, person)
     }
 
+    /// The live contacts, by `resourceName`.
+    pub fn contacts(&self) -> Vec<Value> {
+        let s = self.inner.lock();
+        s.people
+            .contacts
+            .values()
+            .filter(|c| !c.deleted)
+            .map(|c| c.body.clone())
+            .collect()
+    }
+
     /// `n` contacts with a name, an e-mail and a phone each; returns their
     /// resource names.
     pub fn seed_contacts(&self, n: u32) -> Vec<String> {

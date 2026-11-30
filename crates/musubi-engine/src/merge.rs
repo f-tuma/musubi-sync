@@ -14,6 +14,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+/// The stamp the provider (or the engine, on a create) sets on every
+/// write, never a mutation: theirs stands, never a conflict.
+pub(crate) const STAMP: &str = "updated";
+
 /// The entity's canonical form after `op` with `patch` on `doc` (its form
 /// before, `None` if it has none); `None` after a delete. An update or a
 /// delete of an entity without a form does not apply (`UnsupportedField`).
@@ -204,7 +208,7 @@ pub(crate) fn merge3(
     let at = |doc: &Value, k: &str| doc.pointer(&format!("/{k}")).cloned();
     let mut keep = PatchObject::new();
     let mut lost = Vec::new();
-    for (k, ov) in op {
+    for (k, ov) in op.into_iter().filter(|(k, _)| k != STAMP) {
         let overlap = |tk: &String| {
             tk == &k || tk.starts_with(&format!("{k}/")) || k.starts_with(&format!("{tk}/"))
         };
@@ -353,6 +357,18 @@ mod tests {
             (Some("Retro"), Some("room 2"))
         );
         assert!(lost.is_empty());
+    }
+
+    #[test]
+    fn the_stamp_is_theirs_and_never_a_conflict() {
+        let base = ev(json!({ "updated": "2026-11-01T00:00:00Z" }));
+        let ours = ev(json!({ "updated": "2026-11-02T00:00:00Z", "title": "Retro" }));
+        let theirs = ev(json!({ "updated": "2026-11-03T00:00:00Z", "description": "room 2" }));
+        let (d, lost) = merge3(EntityKind::Event, Some(&base), Some(&ours), Some(&theirs));
+        let v = json_of(&d);
+        assert_eq!(v[STAMP], "2026-11-03T00:00:00Z");
+        assert_eq!(v["title"], "Retro");
+        assert!(lost.is_empty(), "{lost:?}");
     }
 
     #[test]

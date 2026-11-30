@@ -1,0 +1,17 @@
+{
+  "name": "write_uncertain_create",
+  "description": "Creates whose answers are lost after the commit are located and synced, one object each (Calendar, Tasks with one match, People; VEVENT, VTODO, vCard).",
+  "kinds": ["event", "task", "contact"],
+  "skip": {
+    "radicale": "Radicale has no fault injection for this: a timeout after the commit cannot be triggered (plan 8)"
+  },
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "inject", "fault": {"type": "timeout_after_commit"}, "times": 3},
+    {"op": "write", "action": "create", "ref": "e", "object": {"kind": "event", "title": "Created event", "day": 2}},
+    {"op": "write", "action": "create", "ref": "t", "object": {"kind": "task", "title": "Created task", "due_day": 3}},
+    {"op": "write", "action": "create", "ref": "c", "object": {"kind": "contact", "name": "Created Contact", "email": "created@example.com"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "t": {"state": "synced"}, "c": {"state": "synced"}}, "remote": [{"ref": "e"}, {"ref": "t"}, {"ref": "c"}], "converged": true, "timeout_ms": 40000}
+  ]
+}

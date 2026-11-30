@@ -1,0 +1,19 @@
+{
+  "name": "write_uncertain_tasks_ambiguous",
+  "description": "A task create whose answer is lost finds two identical tasks: the delivery stays uncertain and nothing more is sent.",
+  "kinds": ["task"],
+  "skip": {
+    "dav-generic": "DAV objects have client-chosen names: a lost create is located by name, never ambiguous",
+    "dav-icloud": "DAV objects have client-chosen names: a lost create is located by name, never ambiguous",
+    "radicale": "DAV objects have client-chosen names: a lost create is located by name, never ambiguous"
+  },
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "put", "ref": "twin", "object": {"kind": "task", "title": "Twin"}},
+    {"op": "inject", "fault": {"type": "timeout_after_commit"}, "times": 1},
+    {"op": "write", "action": "create", "ref": "t", "object": {"kind": "task", "title": "Twin"}},
+    {"op": "expect", "mutations": {"t": {"state": "uncertain", "reason": "ambiguous"}}, "timeout_ms": 40000},
+    {"op": "expect", "no_requests": ["WRITE"]}
+  ]
+}

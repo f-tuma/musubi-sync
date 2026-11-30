@@ -1,0 +1,13 @@
+{
+  "name": "write_update_occurrence",
+  "description": "A change of one occurrence reaches the provider as an exception of the series.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "create", "ref": "s", "object": {"kind": "event", "title": "Series", "day": 1, "hour": 9}, "patch": {"recurrenceRules": ["FREQ=DAILY;COUNT=5"]}},
+    {"op": "expect", "mutations": {"s": {"state": "synced"}}},
+    {"op": "write", "action": "update", "ref": "s", "patch": {"title": "Moved occurrence"}, "occurrence": 2},
+    {"op": "expect", "mutations": {"s": {"state": "synced"}}, "remote": [{"ref": "s", "occurrence": 2, "contains": ["Moved occurrence"]}], "converged": true}
+  ]
+}

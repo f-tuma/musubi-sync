@@ -159,6 +159,9 @@ pub(crate) fn jittered(latency: Duration, jitter: Duration, n: u64) -> Duration 
 pub enum Endpoint {
     /// Matches every route.
     Any,
+    /// Matches every write (`insert`, `patch`, `delete`, `createContact`,
+    /// `updateContact`, `deleteContact`), no read.
+    AnyWrite,
     /// `calendarList.list`.
     CalendarList,
     /// `events.list`.
@@ -199,6 +202,32 @@ pub enum Endpoint {
     PeopleDelete,
     /// OAuth token endpoint.
     Token,
+}
+
+impl Endpoint {
+    /// A request to `endpoint` matches `self`.
+    pub fn covers(self, endpoint: Endpoint) -> bool {
+        use Endpoint::{
+            EventsDelete, EventsInsert, EventsPatch, PeopleCreate, PeopleDelete, PeopleUpdate,
+            TasksDelete, TasksInsert, TasksPatch,
+        };
+        match self {
+            Endpoint::Any => true,
+            Endpoint::AnyWrite => matches!(
+                endpoint,
+                EventsInsert
+                    | EventsPatch
+                    | EventsDelete
+                    | TasksInsert
+                    | TasksPatch
+                    | TasksDelete
+                    | PeopleCreate
+                    | PeopleUpdate
+                    | PeopleDelete
+            ),
+            e => e == endpoint,
+        }
+    }
 }
 
 /// A scripted error response in one of Google's error shapes.
@@ -484,6 +513,10 @@ struct State {
     faults: Vec<(Endpoint, Fault, u32)>,
     /// Writes whose answer is dropped or garbled after the commit.
     lost: Vec<(Endpoint, write::Spoil, u32)>,
+    /// Changes a write finds applied just before its precondition check.
+    stale: Vec<(Endpoint, Value, u32)>,
+    /// Inserts with a client id that find the id taken.
+    occupied: u32,
     latency: Duration,
     jitter: Duration,
     /// Delays drawn so far, the input of [`jittered`].
@@ -736,8 +769,15 @@ impl FakeGoogle {
         self.inner.lock().latency = latency;
     }
 
-    /// Makes every request wait before it is answered, counted in flight,
-    /// until [`FakeGoogle::release`].
+    /// Changes the spread of the delay: each response waits
+    /// `latency ± jitter` from now on (`google::jittered`).
+    pub fn set_jitter(&self, jitter: Duration) {
+        self.inner.lock().jitter = jitter;
+    }
+
+    /// Makes every write ([`Endpoint::AnyWrite`]) wait before it is
+    /// answered, counted in flight, until [`FakeGoogle::release`]; reads go
+    /// on, as the fake DAV's gate does.
     pub fn hold(&self) {
         self.inner.gate.held.send_replace(true);
     }
@@ -942,11 +982,15 @@ impl Inner {
             if !latency.is_zero() {
                 tokio::time::sleep(latency).await;
             }
-            let mut held = self.gate.held.subscribe();
-            // The sender lives in `self`.
-            held.wait_for(|h| !h).await.expect("gate alive");
+            // Only writes are held (and dropped), as the fake DAV's gate does.
+            let write = Endpoint::AnyWrite.covers(endpoint);
+            if write {
+                let mut held = self.gate.held.subscribe();
+                // The sender lives in `self`.
+                held.wait_for(|h| !h).await.expect("gate alive");
+            }
             // Read while counted: `drop_held` waits for the count to reach 0.
-            self.gate.dropping.load(std::sync::atomic::Ordering::SeqCst)
+            write && self.gate.dropping.load(std::sync::atomic::Ordering::SeqCst)
         };
         if dropped {
             return Err(error(
@@ -960,7 +1004,7 @@ impl Inner {
         if let Some(f) = s
             .faults
             .iter_mut()
-            .find(|(e, _, n)| *n > 0 && (*e == Endpoint::Any || *e == endpoint))
+            .find(|(e, _, n)| *n > 0 && e.covers(endpoint))
         {
             f.2 -= 1;
             let fault = f.1.clone();

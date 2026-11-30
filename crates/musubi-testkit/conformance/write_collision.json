@@ -1,0 +1,17 @@
+{
+  "name": "write_collision",
+  "description": "A Google event id the node chose is taken by an event with other content: the delivery fails with remote_id_collision.",
+  "kinds": ["event"],
+  "skip": {
+    "dav-generic": "DAV object names come from the node's placement id and a taken name answers 412, not a collision (plan 8: Google only)",
+    "dav-icloud": "DAV object names come from the node's placement id and a taken name answers 412, not a collision (plan 8: Google only)",
+    "radicale": "DAV object names come from the node's placement id and a taken name answers 412, not a collision (plan 8: Google only)"
+  },
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "inject", "fault": {"type": "remote_id_taken"}, "times": 1},
+    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Collider", "day": 2}},
+    {"op": "expect", "mutations": {"a": {"state": "failed", "reason": "remote_id_collision"}}}
+  ]
+}

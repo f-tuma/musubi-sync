@@ -1,0 +1,18 @@
+{
+  "name": "write_delete",
+  "description": "Deleting through the write API removes the object at the provider; the tombstone and its echo leave the node converged.",
+  "kinds": ["event", "task", "contact"],
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "create", "ref": "e", "object": {"kind": "event", "title": "Created event", "day": 2}},
+    {"op": "write", "action": "create", "ref": "t", "object": {"kind": "task", "title": "Created task", "due_day": 3}},
+    {"op": "write", "action": "create", "ref": "c", "object": {"kind": "contact", "name": "Created Contact", "email": "created@example.com"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "t": {"state": "synced"}, "c": {"state": "synced"}}, "remote": [{"ref": "e", "count": 1}, {"ref": "t", "count": 1}, {"ref": "c", "count": 1}], "converged": true},
+    {"op": "write", "action": "delete", "ref": "e"},
+    {"op": "write", "action": "delete", "ref": "t"},
+    {"op": "write", "action": "delete", "ref": "c"},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "t": {"state": "synced"}, "c": {"state": "synced"}}, "remote": [{"ref": "e", "count": 0}, {"ref": "t", "count": 0}, {"ref": "c", "count": 0}], "converged": true},
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+  ]
+}

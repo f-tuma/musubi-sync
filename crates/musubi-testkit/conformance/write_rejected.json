@@ -1,0 +1,17 @@
+{
+  "name": "write_rejected",
+  "description": "Writes refused with 400 and 403 fail as rejected and the compensating projection restores the provider's state.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Original", "day": 2}},
+    {"op": "expect", "mutations": {"a": {"state": "synced"}}},
+    {"op": "inject", "fault": {"type": "rejected", "status": 400}, "times": 1},
+    {"op": "write", "action": "update", "ref": "a", "patch": {"title": "Refused"}},
+    {"op": "expect", "mutations": {"a": {"state": "failed", "reason": "rejected"}}, "labels": {"a": "Original"}, "remote": [{"ref": "a"}], "converged": true},
+    {"op": "inject", "fault": {"type": "rejected", "status": 403}, "times": 1},
+    {"op": "write", "action": "update", "ref": "a", "patch": {"title": "Forbidden"}},
+    {"op": "expect", "mutations": {"a": {"state": "failed", "reason": "rejected"}}, "labels": {"a": "Original"}, "remote": [{"ref": "a"}], "converged": true}
+  ]
+}

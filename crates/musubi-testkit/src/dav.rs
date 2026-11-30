@@ -43,6 +43,10 @@
     reason = "handlers short-circuit with the HTTP error response itself; size is irrelevant in a test fake"
 )]
 
+mod faults;
+
+pub use faults::set_property;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -241,6 +245,28 @@ pub enum Fault {
     /// a timeout after the server committed. Applies only to `PUT` and
     /// `DELETE`.
     TimeoutAfterCommit,
+    /// Just before the precondition check, the object the request names
+    /// gets `property` set to `value` as a new version (a concurrent edit):
+    /// the client's validator is stale, so a conditional write answers `412`.
+    /// Applies only to `PUT` and `DELETE` of an existing object.
+    StaleValidator {
+        /// Property name (`SUMMARY`, `FN`, `DESCRIPTION`, …).
+        property: String,
+        /// Its new value.
+        value: String,
+    },
+    /// After a successful `PUT` the server sets `property` to `value` in
+    /// what it stored, as a new version, while the answer carries the ETag
+    /// of the body as sent: the plan's `Rewrite` (8), which acts as another
+    /// party's edit right after the write. (Measured iCloud answers the
+    /// ETag of the rewritten body and rewrites only `VTIMEZONE`, T14.)
+    /// Applies only to `PUT`.
+    Rewrite {
+        /// Property name.
+        property: String,
+        /// Its new value.
+        value: String,
+    },
 }
 
 /// Which requests a [`Fault`] applies to.
@@ -308,6 +334,7 @@ struct Inner {
     config: Config,
     bases: BTreeMap<Host, String>,
     state: Mutex<State>,
+    gate: faults::Gate,
 }
 
 #[derive(Default)]
@@ -399,6 +426,7 @@ impl FakeDav {
             config,
             bases,
             state: Mutex::new(state),
+            gate: faults::Gate::default(),
         });
         let mut tasks = Vec::new();
         for (host, listener) in listeners {
@@ -629,6 +657,18 @@ impl State {
         c.changed = v;
     }
 
+    /// Sets `property` of a live object to `value` as a new version.
+    fn edit(&mut self, path: &str, property: &str, value: &str) {
+        let (col, name) = split_object(path);
+        let body = self
+            .collections
+            .get(col)
+            .and_then(|c| c.objects.get(name)?.body.clone());
+        if let Some(b) = body {
+            self.store(col, name, faults::set_property(&b, property, value));
+        }
+    }
+
     fn touch(&mut self, col: &str, name: &str) {
         let v = self.bump();
         let c = self.collections.get_mut(col).expect("collection");
@@ -640,6 +680,12 @@ impl State {
 
     /// The first fault matching the request, consumed.
     fn fault(&mut self, method: &str, path: &str, report: Option<&str>) -> Option<Fault> {
+        let (col, name) = split_object(path);
+        let exists = self
+            .collections
+            .get(col)
+            .and_then(|c| c.objects.get(name))
+            .is_some_and(|o| o.body.is_some());
         let i = self.faults.iter().position(|(req, fault, times)| {
             let hit = match req {
                 Req::Any => true,
@@ -655,6 +701,8 @@ impl State {
                     report.is_some_and(|r| r.ends_with("-multiget"))
                 }
                 Fault::TimeoutAfterCommit => method == "PUT" || method == "DELETE",
+                Fault::StaleValidator { .. } => (method == "PUT" || method == "DELETE") && exists,
+                Fault::Rewrite { .. } => method == "PUT",
                 _ => true,
             };
             *times > 0 && hit && applies
@@ -815,9 +863,14 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
         (latency, s.fault(&method, &path, report.as_deref()))
     };
     tokio::time::sleep(latency).await;
+    if method == "PUT" || method == "DELETE" {
+        inner.gate.pass().await;
+    }
     let mut truncate = None;
     let mut before_multiget = None;
     let mut lost = false;
+    let mut stale = None;
+    let mut rewrite = None;
     match fault {
         Some(Fault::Status {
             status: code,
@@ -855,6 +908,8 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
             before_multiget = Some(f)
         }
         Some(Fault::TimeoutAfterCommit) => lost = true,
+        Some(Fault::StaleValidator { property, value }) => stale = Some((property, value)),
+        Some(Fault::Rewrite { property, value }) => rewrite = Some((property, value)),
         None => {}
     }
     if host == Host::Outside {
@@ -911,11 +966,17 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
             None => (StatusCode::BAD_REQUEST, "REPORT needs a body").into_response(),
         },
         Method::PUT | Method::DELETE => {
+            if let Some((p, v)) = stale {
+                s.edit(&path, &p, &v);
+            }
             let r = if parts.method == Method::PUT {
                 put(&cx, &mut s, &path, &headers, &body)
             } else {
                 delete(&cx, &mut s, &path, &headers)
             };
+            if let Some((p, v)) = rewrite.filter(|_| r.status().is_success()) {
+                s.edit(&path, &p, &v);
+            }
             drop(s);
             if lost {
                 // Ends the connection task without an answer; the panic hook

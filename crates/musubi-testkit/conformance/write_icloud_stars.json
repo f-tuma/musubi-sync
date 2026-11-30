@@ -1,0 +1,25 @@
+{
+  "name": "write_icloud_stars",
+  "description": "The icloud profile sends no If-None-Match: * and no If-Match: *, also when the server rewrites a stored body.",
+  "kinds": ["event", "contact"],
+  "skip": {
+    "google": "only the icloud profile writes without star preconditions (plan 8)",
+    "dav-generic": "only the icloud profile writes without star preconditions (plan 8)",
+    "radicale": "only the icloud profile writes without star preconditions (plan 8)"
+  },
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "inject", "fault": {"type": "rewrite", "kind": "event", "field": "note", "value": "Rewritten by the server"}, "times": 1},
+    {"op": "write", "action": "create", "ref": "e", "object": {"kind": "event", "title": "Created event", "day": 2}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}}},
+    {"op": "write", "action": "create", "ref": "c", "object": {"kind": "contact", "name": "Created Contact", "email": "created@example.com"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "c": {"state": "synced"}}},
+    {"op": "write", "action": "update", "ref": "e", "patch": {"title": "Changed event"}},
+    {"op": "write", "action": "update", "ref": "c", "patch": {"name/full": "Changed Contact"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "c": {"state": "synced"}}, "remote": [{"ref": "e", "contains": ["Rewritten by the server"]}, {"ref": "c"}], "converged": true},
+    {"op": "write", "action": "delete", "ref": "e"},
+    {"op": "write", "action": "delete", "ref": "c"},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "c": {"state": "synced"}}, "remote": [{"ref": "e", "count": 0}, {"ref": "c", "count": 0}], "converged": true, "max_requests": {"IF *": 0}}
+  ]
+}

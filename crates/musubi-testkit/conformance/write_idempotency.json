@@ -1,0 +1,13 @@
+{
+  "name": "write_idempotency",
+  "description": "The same Idempotency-Key with the same request gives the same mutation; with another request it is refused with 422.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Once", "day": 2}, "key": "conformance-once"},
+    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Once", "day": 2}, "key": "conformance-once"},
+    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Twice", "day": 2}, "key": "conformance-once", "status": 422},
+    {"op": "expect", "mutations": {"a": {"state": "synced"}}, "remote": [{"ref": "a"}], "converged": true}
+  ]
+}

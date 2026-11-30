@@ -1,0 +1,17 @@
+{
+  "name": "write_missing_scope",
+  "description": "An account without the write scope fails the delivery with missing_scope.",
+  "kinds": ["event"],
+  "skip": {
+    "dav-generic": "DAV has no write scope: the account reads and writes with one credential (plan 8: Google only)",
+    "dav-icloud": "DAV has no write scope: the account reads and writes with one credential (plan 8: Google only)",
+    "radicale": "DAV has no write scope: the account reads and writes with one credential (plan 8: Google only)"
+  },
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "inject", "fault": {"type": "missing_write_scope"}, "times": 1},
+    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Unwritable", "day": 2}},
+    {"op": "expect", "mutations": {"a": {"state": "failed", "reason": "missing_scope"}}}
+  ]
+}

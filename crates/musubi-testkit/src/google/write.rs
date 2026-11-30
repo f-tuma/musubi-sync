@@ -39,6 +39,22 @@ impl FakeGoogle {
             .lost
             .push((endpoint, Spoil::Garbled, times));
     }
+
+    /// Makes the next `times` conditional writes to `endpoint` (`patch`,
+    /// `delete`, `updateContact`) find their resource changed by `change`
+    /// (a JSON Merge Patch, applied as a new version) just before the
+    /// precondition check: a concurrent edit, so the client's validator is
+    /// stale and the write answers Google's `412` (People: `400
+    /// FAILED_PRECONDITION`).
+    pub fn stale_validators(&self, endpoint: Endpoint, change: Value, times: u32) {
+        self.inner.lock().stale.push((endpoint, change, times));
+    }
+
+    /// Makes the next `times` `events.insert` with a client `id` find that
+    /// id taken by another event (`409 duplicate`), as when an id collides.
+    pub fn occupy_ids(&self, times: u32) {
+        self.inner.lock().occupied += times;
+    }
 }
 
 /// How the answer of a committed write is spoiled.
@@ -56,11 +72,23 @@ impl State {
         let hit = self
             .lost
             .iter_mut()
-            .find(|(e, _, n)| *n > 0 && (*e == Endpoint::Any || *e == endpoint))?;
+            .find(|(e, _, n)| *n > 0 && e.covers(endpoint))?;
         hit.2 -= 1;
         let spoil = hit.1;
         self.lost.retain(|(_, _, n)| *n > 0);
         Some(spoil)
+    }
+
+    /// The concurrent change this write is to find, if any; counts it down.
+    fn stale_change(&mut self, endpoint: Endpoint) -> Option<Value> {
+        let hit = self
+            .stale
+            .iter_mut()
+            .find(|(e, _, n)| *n > 0 && e.covers(endpoint))?;
+        hit.2 -= 1;
+        let change = hit.1.clone();
+        self.stale.retain(|(_, _, n)| *n > 0);
+        Some(change)
     }
 }
 
@@ -77,6 +105,47 @@ fn finish(mut s: std::sync::MutexGuard<'_, State>, endpoint: Endpoint, resp: Res
         Some(Spoil::Dropped) => {
             drop(s);
             drop_answer()
+        }
+    }
+}
+
+/// A resource a conditional write targets.
+enum Resource<'a> {
+    /// Calendar and event id.
+    Event(&'a str, &'a str),
+    /// Task list and task id.
+    Task(&'a str, &'a str),
+    /// `people/…`.
+    Contact(&'a str),
+}
+
+/// Applies the concurrent change a [`FakeGoogle::stale_validators`] fault
+/// scripted for this write, if any, as a new version of the resource.
+fn concurrent(s: &mut State, epoch: jiff::Timestamp, endpoint: Endpoint, r: Resource<'_>) {
+    let Some(change) = s.stale_change(endpoint) else {
+        return;
+    };
+    match r {
+        Resource::Event(cal, id) => {
+            if let Some(ev) = s.calendar(cal).and_then(|c| c.events.get(id)) {
+                let mut body = ev.body.clone();
+                merge(&mut body, &change);
+                s.put(epoch, cal, body);
+            }
+        }
+        Resource::Task(list, id) => {
+            if let Some(t) = tasks::task(s, list, id) {
+                let mut body = t.clone();
+                merge(&mut body, &change);
+                tasks::put_task(s, epoch, list, body);
+            }
+        }
+        Resource::Contact(name) => {
+            if let Some(p) = people::contact(s, name) {
+                let mut body = p.clone();
+                merge(&mut body, &change);
+                people::put_contact(s, epoch, body);
+            }
         }
     }
 }
@@ -221,7 +290,15 @@ pub(super) async fn events_insert(
             );
         }
         // A deleted event keeps its id (T13).
-        if c.events.contains_key(id) {
+        let taken = c.events.contains_key(id);
+        if !taken && s.occupied > 0 {
+            s.occupied -= 1;
+            let squatter = json!({ "id": id, "summary": "Occupied", "start": event["start"], "end": event["end"] });
+            s.put(g.config.epoch, &cal, squatter);
+            let msg = "The requested identifier already exists.";
+            return error(StatusCode::CONFLICT, "global", "duplicate", msg);
+        }
+        if taken {
             let msg = "The requested identifier already exists.";
             return error(StatusCode::CONFLICT, "global", "duplicate", msg);
         }
@@ -254,6 +331,7 @@ pub(super) async fn events_patch(
         Err(r) => return r,
     };
     let mut s = g.lock();
+    concurrent(&mut s, g.config.epoch, e, Resource::Event(&cal, &id));
     // An unchanged instance of a series becomes an event of its own.
     let Some(mut event) = s.calendar(&cal).and_then(|c| event_or_instance(c, &id)) else {
         return not_found();
@@ -292,6 +370,7 @@ pub(super) async fn events_delete(
         Err(r) => return r,
     };
     let mut s = g.lock();
+    concurrent(&mut s, g.config.epoch, e, Resource::Event(&cal, &id));
     let Some(ev) = s.calendar(&cal).and_then(|c| c.events.get(&id)) else {
         return not_found();
     };
@@ -371,6 +450,7 @@ pub(super) async fn tasks_patch(
         Err(r) => return r,
     };
     let mut s = g.lock();
+    concurrent(&mut s, g.config.epoch, e, Resource::Task(&list, &id));
     let Some(old) = tasks::task(&s, &list, &id).filter(|t| t["deleted"] != true) else {
         return not_found();
     };
@@ -407,6 +487,7 @@ pub(super) async fn tasks_delete(
         return r;
     }
     let mut s = g.lock();
+    concurrent(&mut s, g.config.epoch, e, Resource::Task(&list, &id));
     let Some(old) = tasks::task(&s, &list, &id).filter(|t| t["deleted"] != true) else {
         return not_found();
     };
@@ -499,6 +580,7 @@ async fn update_contact(
     };
     let name = format!("people/{id}");
     let mut s = g.lock();
+    concurrent(&mut s, g.config.epoch, e, Resource::Contact(&name));
     let Some(old) = people::contact(&s, &name) else {
         return rpc(
             StatusCode::NOT_FOUND,
