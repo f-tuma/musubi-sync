@@ -23,6 +23,11 @@ tracing.workspace = true
 crash-points = []
 
 [[test]]
+name = "acceptlog_killed"
+# kill -9 of an accepting node, at the applier's crash points.
+required-features = ["crash-points"]
+
+[[test]]
 name = "accept_crash"
 # Named crash points of the accept log (plan K0).
 required-features = ["crash-points"]

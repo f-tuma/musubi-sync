@@ -1641,11 +1641,12 @@ fn conflict_row(
 }
 
 /// The provider's object at `key` is the one the delivery of `item` wrote
-/// (its answer, or `locate` with our content). An ingest that saw it first
+/// (its answer, or `locate` with our content). Where the provider names a
+/// created object itself (Google Tasks, People), an ingest that saw it first
 /// made another item and entity of it: that entity goes, and its item takes
 /// the reserved key `item` frees, so `key` moves to `item` and the provider
-/// keeps one object behind one placement (docs/plan/phase3.md 5.2, K10).
-// shortcut: a mutation a client made of the echo entity in that window is dropped with it; merge it into ours if that window ever matters.
+/// keeps one object behind one placement (docs/plan/phase3.md 5.2, K10). The
+/// engine failed that entity's deliveries before (`absorbed`).
 fn absorb_echo(
     c: &Connection,
     j: &mut Journal,

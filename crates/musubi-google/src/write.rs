@@ -112,6 +112,18 @@ pub fn event_id(collection: &CollectionRef, client_key: &RemoteKey) -> String {
     out
 }
 
+/// The key of the object a create in `collection` makes under `client_key`:
+/// [`event_id`] for an event; `None` where Google names the object itself
+/// (Tasks, People).
+pub fn created_key(
+    collection: &CollectionRef,
+    _kind: EntityKind,
+    client_key: &RemoteKey,
+) -> Option<RemoteKey> {
+    matches!(Target::of(collection), Target::Calendar)
+        .then(|| RemoteKey(event_id(collection, client_key)))
+}
+
 /// A response read to the end.
 struct Reply {
     status: StatusCode,

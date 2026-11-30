@@ -56,6 +56,8 @@ pub struct Writes {
     /// API ids of the event collections.
     pub google_col: String,
     pub dav_col: String,
+    /// Objects per provider before any create of the test.
+    base: BTreeMap<Target, usize>,
 }
 
 impl Writes {
@@ -87,13 +89,16 @@ impl Writes {
             .expect("connect dav");
         assert_eq!(s, 200, "{v}");
         let (google_col, dav_col) = collections(&w, &cal).await;
-        Self {
+        let mut ws = Self {
             w,
             dav,
             cal,
             google_col,
             dav_col,
-        }
+            base: BTreeMap::new(),
+        };
+        ws.base = ws.per_target();
+        ws
     }
 
     pub fn collection(&self, t: Target) -> &str {
@@ -262,12 +267,46 @@ impl Writes {
         out
     }
 
+    fn per_target(&self) -> BTreeMap<Target, usize> {
+        let mut n = BTreeMap::from([(Target::Google, 0), (Target::Dav, 0)]);
+        for (t, _) in self.objects().keys() {
+            *n.get_mut(t).expect("target") += 1;
+        }
+        n
+    }
+
     /// The provider check once every delivery ended: no UID twice at a
     /// provider, every object behind a live placement and every live
-    /// placement on an object, and every entity of `entities` on exactly
-    /// one object (with `uid` for a create).
+    /// placement on an object, every entity of `entities` (every create of
+    /// the test) on exactly one object (with `uid` for a create). By the
+    /// fakes' records, nothing was ever created beyond those: each provider
+    /// has as many objects as creates went to it, never deleted one (the
+    /// test deletes nothing), and DAV got `PUT`s for those objects only.
     pub fn check(&self, entities: &[(EntityId, Target, Option<String>)]) {
         let objects = self.objects();
+        let mut want = self.base.clone();
+        for (_, t, _) in entities {
+            *want.get_mut(t).expect("target") += 1;
+        }
+        assert_eq!(self.per_target(), want, "objects per provider");
+        let google = self.w.fake.snapshot(&self.w.fake.primary());
+        assert_eq!(
+            google.len(),
+            want[&Target::Google],
+            "a Google event was deleted"
+        );
+        let deletes = self.w.fake.requests();
+        let deletes: Vec<_> = deletes.iter().filter(|r| r.starts_with("DELETE")).collect();
+        assert!(deletes.is_empty(), "Google deletes {deletes:?}");
+        assert_eq!(self.dav.count("DELETE"), 0, "DAV deletes");
+        for r in self.dav.requests().iter().filter(|r| r.method == "PUT") {
+            let name = r.path.rsplit('/').next().expect("name");
+            assert!(
+                objects.contains_key(&(Target::Dav, name.to_owned())),
+                "DAV PUT {} has no object",
+                r.path
+            );
+        }
         let placements = self.placements();
         let mut uids = BTreeMap::new();
         for ((t, key), o) in &objects {
@@ -298,6 +337,34 @@ impl Writes {
             if let Some(uid) = uid {
                 assert_eq!(&objects[on[0]].uid, uid, "{entity} on {on:?}");
             }
+        }
+    }
+
+    /// Each `(entity, title)` is what the provider has: the content of an
+    /// acknowledged create or update that ended `synced` landed, unless a
+    /// merge kept the provider's title and recorded ours in `conflicts`.
+    pub fn landed(&self, titles: &[(EntityId, String)]) {
+        let objects = self.objects();
+        let placements = self.placements();
+        let db = self.w.main_db();
+        let lost =
+            "SELECT count(*) FROM conflicts WHERE entity = ?1 AND field = 'title' AND ours = ?2";
+        for (entity, title) in titles {
+            let ours = json!(title).to_string();
+            let n: i64 = db
+                .query_row(lost, rusqlite::params![entity.to_bytes(), ours], |r| {
+                    r.get(0)
+                })
+                .expect("conflicts");
+            if n > 0 {
+                continue;
+            }
+            let at = placements
+                .iter()
+                .find(|(_, p)| p.entity == *entity)
+                .map(|(at, _)| at)
+                .unwrap_or_else(|| panic!("{entity} has no placement"));
+            assert_eq!(&objects[at].title, title, "{entity} on {at:?}");
         }
     }
 

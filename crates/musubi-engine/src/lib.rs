@@ -23,6 +23,8 @@ use musubi_model::control::{
 };
 use musubi_model::event::PatchObject;
 use musubi_model::provider::{Clock, Limiter};
+use musubi_model::remote::{CollectionRef, RemoteKey};
+use musubi_model::store::CollectionState;
 use musubi_model::write::{CodecWrite, KindWrite, Unsupported};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, EntityKind,
@@ -152,7 +154,16 @@ pub struct Codecs {
     pub task_write: Option<WriteFn>,
     /// Writer of contacts.
     pub contact_write: Option<WriteFn>,
+    /// The provider's key of the object a create of a kind makes in a
+    /// collection under a client key, where the provider derives it from that
+    /// key: a provisional item is stored under it, so an ingest that sees the
+    /// object before the answer finds our item. `None`: the provider names
+    /// the object itself.
+    pub created_key: Option<CreatedKeyFn>,
 }
+
+/// [`Codecs::created_key`].
+pub type CreatedKeyFn = fn(&CollectionRef, EntityKind, &RemoteKey) -> Option<RemoteKey>;
 
 impl Codecs {
     /// The writer of `kind`.
@@ -188,6 +199,25 @@ impl Providers {
 
     fn get(&self, id: &ProviderId) -> Option<&(Arc<dyn Provider>, Codecs)> {
         self.map.get(id)
+    }
+}
+
+impl<S: Storage> Inner<S> {
+    /// [`Codecs::created_key`] of the provider of `col`; `None` without one.
+    fn created_key(
+        &self,
+        col: &CollectionState,
+        kind: EntityKind,
+        client_key: &RemoteKey,
+    ) -> Result<Option<RemoteKey>, StoreError> {
+        let Some(rec) = self.control.account(col.account)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .providers
+            .get(&rec.provider)
+            .and_then(|(_, c)| c.created_key)
+            .and_then(|f| f(&col.remote.remote, kind, client_key)))
     }
 }
 
@@ -830,10 +860,12 @@ impl<S: Storage + 'static> Engine<S> {
         let storage = self.inner.storage.clone();
         let (ov, index) = (self.inner.overlays.of(tenant), self.index());
         let delivery = self.inner.delivery.clone();
+        let inner = self.inner.clone();
         let open = move || {
             let mut s = storage.open(tenant)?;
             let head = s.head()?;
-            project::project(&mut s, tenant, &ov, index)?;
+            let keys = |c: &_, k, key: &_| inner.created_key(c, k, key);
+            project::project(&mut s, tenant, &ov, index, &keys)?;
             // Replayed: deliveries cut short by a restart resume now.
             delivery.wake(tenant);
             Ok((s, head))

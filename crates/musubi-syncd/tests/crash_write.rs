@@ -26,7 +26,7 @@ use common::whole::check_store;
 use common::writes::{Request, Target, Writes};
 use musubi_model::EntityId;
 use musubi_testkit::dav::{Fault as DavFault, Req};
-use musubi_testkit::google::Endpoint;
+use musubi_testkit::google::{Endpoint, Fault};
 use musubi_testkit::harness::{CRASH_MARK, Rng};
 
 /// Named crash points on the write path: the accept log (accepts, `Sent`
@@ -128,6 +128,7 @@ async fn round(
     };
     ws.w.kill();
     ws.w.serve(&[]);
+    let mut landed = Vec::new();
     for (i, q) in reqs.iter().enumerate() {
         let (s, v) = ws.answer(q).await;
         let end = v["state"]
@@ -146,11 +147,17 @@ async fn round(
             "round {r}: {} ended {v}",
             q.key
         );
+        let entity: EntityId = v["entity"].as_str().expect("entity").parse().expect("id");
         if q.uid.is_some() {
-            let entity = v["entity"].as_str().expect("entity").parse().expect("id");
             made.push((entity, q.target, q.uid.clone()));
         }
+        // Each entity has one request a round: a synced one is the last word.
+        if state == "synced" {
+            let title = q.body["patch"]["title"].as_str().expect("title");
+            landed.push((entity, title.to_owned()));
+        }
     }
+    ws.landed(&landed);
     hit
 }
 
@@ -236,18 +243,57 @@ async fn parked(ws: &Writes, kill: Kill) -> &'static str {
     }
 }
 
-/// The answer of a Google insert is lost after the commit, and the push of
-/// the new event brings it in before `locate` finds it: the delivery settles
+/// Items in `main.db` matching `filter`, tombstoned ones too: one per
+/// create unless an ingest ever made a second entity of it.
+fn items(ws: &Writes, filter: &str) -> i64 {
+    let sql = format!("SELECT count(*) FROM items {filter}");
+    ws.w.main_db()
+        .query_row(&sql, [], |r| r.get(0))
+        .expect("items")
+}
+
+/// The answer of a Google insert is lost after the commit and `locate`
+/// cannot ask yet; a poll brings the new event in first. It lands on our
+/// provisional item (stored under the event id Google derives from the
+/// reserved key): no second entity ever exists, and the delivery settles
 /// `synced` on that one object (Google stamps `created`, which the create
-/// did not carry), and the ingested echo leaves no second entity.
+/// did not carry).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_insert_answer_settles_on_one_object() {
     let ws = Writes::start(&[]).await;
     ws.w.fake.lose_answers(Endpoint::EventsInsert, 1);
+    ws.w.fake
+        .fail(Endpoint::EventsGet, Fault::backend_error(), u32::MAX);
     let c = ws.create(Target::Google, "lost", "lost");
+    let before = items(&ws, "");
+    let (s, v) = ws.post(&c, "").await.expect("post");
+    assert!(s == 200 || s == 202, "{v}");
+    // The provisional item gets a validator from the first page of it.
+    while items(&ws, "WHERE validator != ''") == before {
+        tokio::time::sleep(POLL).await;
+    }
+    ws.w.fake.clear_faults();
     let v = ws.settle(&c).await;
     assert_eq!(v["state"], "synced", "{v}");
     let id: EntityId = v["entity"].as_str().expect("entity").parse().expect("id");
     ws.check(&[(id, Target::Google, c.uid.clone())]);
-    assert_eq!(ws.objects().len(), 1, "{:?}", ws.objects());
+    assert_eq!(items(&ws, ""), before + 1, "an ingest made a second entity");
+}
+
+/// A DAV create whose object changes between the `PUT` and its read back:
+/// the change comes in on our item, not as a second entity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_changed_before_its_read_back_stays_one_entity() {
+    let ws = Writes::start(&[]).await;
+    ws.dav.fail(
+        Req::Report("calendar-multiget"),
+        DavFault::ChangeBeforeMultiget,
+        1,
+    );
+    let c = ws.create(Target::Dav, "touched", "touched");
+    let v = ws.settle(&c).await;
+    assert_eq!(v["state"], "synced", "{v}");
+    let id: EntityId = v["entity"].as_str().expect("entity").parse().expect("id");
+    ws.check(&[(id, Target::Dav, c.uid.clone())]);
+    assert_eq!(items(&ws, ""), 1, "an ingest made a second entity");
 }

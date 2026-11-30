@@ -36,7 +36,7 @@ use musubi_model::store::{
     MAX_CMD_BODY, OutcomeBody, PageWrite, PlacementWrite, Pos, ProjectionWrite, SentBody,
     StoredObject,
 };
-use musubi_model::store::{Cmd, CmdKind};
+use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
 use musubi_model::{
     AccountId, CollectionRef, EntityKind, PlacementId, Raw, RemoteKey, RemoteObject, Storage,
@@ -621,6 +621,7 @@ impl<S: Storage + 'static> Engine<S> {
                 .await?;
         } else if let Some(o) = object {
             // Applied after the entity moved on: the provider's state comes in.
+            self.rekey(r, o.clone()).await?;
             self.incoming(tenant, cx, r.col, o).await?;
         }
         if !stale.is_empty() {
@@ -636,7 +637,7 @@ impl<S: Storage + 'static> Engine<S> {
     /// entity and records what came of it.
     async fn send(&self, r: &Ready<'_>, mut cx: Cx) -> Result<Step, EngineError> {
         let (tenant, p, t) = (r.tenant, r.p, r.t);
-        let req = match self.request(&r.wf, &r.codecs, t, r.item, r.col) {
+        let req = match self.request(&r.wf, &r.codecs, p, t, r.item, r.col) {
             Ok(req) => req,
             Err(why) => return self.fail(tenant, p, t, "unsupported", Some(why)).await,
         };
@@ -767,8 +768,13 @@ impl<S: Storage + 'static> Engine<S> {
                 let Ok(Some(o)) = self.fetch(cx, vec![at]).await.map(|mut v| v.pop()) else {
                     return Ok(Step::Wait);
                 };
-                // Changed by someone else since our write: an incoming change.
-                if validator.is_some_and(|v| o.validator != v) {
+                // Changed by someone else since our write: an incoming change,
+                // over what we wrote.
+                if let Some(v) = validator.filter(|v| o.validator != *v) {
+                    if let WriteOp::Create { body, .. } = &sent.req.op {
+                        let ours = RemoteObject::new(o.key.clone(), t.entity.kind, v, body.clone());
+                        self.rekey(r, ours).await?;
+                    }
                     self.incoming(tenant, cx, r.col, o).await?;
                     return self
                         .delivered(tenant, p, t, None, false, target, &r.rec)
@@ -779,6 +785,20 @@ impl<S: Storage + 'static> Engine<S> {
         };
         self.delivered(tenant, p, t, Some(object), false, target, &r.rec)
             .await
+    }
+
+    /// Our create's object is at a key our provisional item does not have
+    /// (the provider named it, Google Tasks, People): the item is recorded
+    /// under it with `state` first, so a page of that key lands on our item
+    /// and makes no second entity of it. The rows stay as they are.
+    async fn rekey(&self, r: &Ready<'_>, state: RemoteObject) -> Result<(), EngineError> {
+        if !r.item.validator.0.is_empty() || state.key == r.item.key {
+            return Ok(());
+        }
+        let none = r.t.with(Vec::new());
+        self.delivered(r.tenant, r.p, &none, Some(state), false, None, &r.rec)
+            .await
+            .map(drop)
     }
 
     /// `apply` met a newer state (`current`, read back when the answer has
@@ -993,6 +1013,7 @@ impl<S: Storage + 'static> Engine<S> {
         &self,
         wf: &WriteFn,
         codecs: &crate::Codecs,
+        placement: PlacementId,
         t: &Target,
         item: &ItemView,
         col: &CollectionState,
@@ -1042,7 +1063,9 @@ impl<S: Storage + 'static> Engine<S> {
         let raw = (!provisional).then(|| item.raw.clone()).flatten();
         let body = (wf.encode)(raw.as_ref(), &p).map_err(|e| e.to_string())?;
         let op = match raw {
-            None => WriteOp::create(col.remote.remote.clone(), item.key.clone(), body),
+            // The item may be stored under the provider's key of the object
+            // already (`Codecs::created_key`); the create carries the reserved one.
+            None => WriteOp::create(col.remote.remote.clone(), reserved_key(placement), body),
             Some(raw) => {
                 WriteOp::update(target(), WriteBase::new(item.validator.clone(), raw), body)
             }
@@ -1075,9 +1098,7 @@ impl<S: Storage + 'static> Engine<S> {
         })
     }
 
-    /// The object has the content we sent (projections without `updated`,
-    /// and without `created` when we sent none: the provider stamps it on
-    /// create, as Google does).
+    /// The object has the content we sent (projections without `updated`).
     fn matches(
         &self,
         wf: &WriteFn,
@@ -1088,12 +1109,8 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(target), Some(doc)) = (target, decode(cx, o, self.index())) else {
             return false;
         };
-        let stamped = !target.contains_key("created");
         let strip = |mut m: patch::Map| {
             m.remove("updated");
-            if stamped {
-                m.remove("created");
-            }
             m
         };
         projected(wf, &doc).map(strip) == Some(strip(target.clone()))
@@ -1174,6 +1191,11 @@ impl<S: Storage + 'static> Engine<S> {
             }
             .hash()
         });
+        if let (Some(o), Some(item)) = (&stored, &t.item)
+            && o.key != item.key
+        {
+            self.absorbed(tenant, item, o.key.clone()).await?;
+        }
         let ours: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
         self.write(tenant, move |s| {
             // Synced unless newer mutations wait for the placement.
@@ -1199,6 +1221,45 @@ impl<S: Storage + 'static> Engine<S> {
         self.settle(tenant, p, &t.rows, DeliveryState::Synced, None)
             .await?;
         Ok(Step::Done)
+    }
+
+    /// The provider named the object of our create `item` itself (Google
+    /// Tasks, People) and an ingest saw it at `key` before the answer: it made
+    /// another entity of it, which recording the answer removes (the store
+    /// moves `key` to `item`). Mutations of that entity never reach the
+    /// provider as its own: their deliveries fail first, `absorbed`, and none
+    /// is reported `synced`.
+    // shortcut: failed, not rebased onto our entity; rebase them if clients edit such echoes in that window.
+    async fn absorbed(
+        &self,
+        tenant: TenantId,
+        item: &ItemView,
+        key: RemoteKey,
+    ) -> Result<(), EngineError> {
+        let (col, ours) = (item.collection, item.id);
+        let rows = self
+            .read(tenant, move |s| {
+                let echo = s.items_by_remote(col, &[key])?.into_iter();
+                let Some(echo) = echo.rev().find(|e| e.item != ours && !e.tombstone) else {
+                    return Ok(Vec::new());
+                };
+                let mut rows: Vec<DueDelivery> = s.due_deliveries(BATCH)?;
+                rows.retain(|r| r.entity == echo.entity);
+                Ok(rows)
+            })
+            .await?;
+        let mut by: HashMap<PlacementId, Vec<DueDelivery>> = HashMap::new();
+        for r in rows {
+            by.entry(r.placement).or_default().push(r);
+        }
+        let o = json!({ "reason": "absorbed" });
+        for (p, mut rows) in by {
+            rows.sort_by_key(|r| r.mutation);
+            rows.dedup_by_key(|r| r.mutation);
+            self.settle(tenant, p, &rows, DeliveryState::Failed, Some(o.clone()))
+                .await?;
+        }
+        Ok(())
     }
 
     /// The deliveries failed with `reason` (plan 5.2).
