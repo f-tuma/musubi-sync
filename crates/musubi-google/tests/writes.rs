@@ -295,6 +295,213 @@ async fn send_updates_is_never_none() {
     assert!(lines.iter().all(|l| !l.contains("sendUpdates=none")));
 }
 
+/// A daily series of five from 2026-12-07 09:00 Prague under the client key
+/// `key`, and the update that retitles its second occurrence.
+async fn series_and_moved(e: &Env, key: &str) -> (RemoteObject, WriteRequest) {
+    let s = series(e, key, event_patch("Daily")).await;
+    let req = occurrence(
+        &s,
+        "2026-12-08T09:00:00",
+        json!({ "title": "Moved occurrence" }),
+    );
+    (s, req)
+}
+
+/// A daily series of five from `patch` (its start, zone and length).
+async fn series(e: &Env, key: &str, mut patch: Value) -> RemoteObject {
+    patch["recurrenceRules"] = json!(["FREQ=DAILY;COUNT=5"]);
+    let raw = GoogleCodec::encode(None, &EventPatch(map(patch))).unwrap();
+    applied(e.apply(&create(EntityKind::Event, cal(), key, raw)).await)
+}
+
+/// The update of the series `s` that changes its occurrence `at` by `o`.
+fn occurrence(s: &RemoteObject, at: &str, o: Value) -> WriteRequest {
+    let over = json!({ "recurrenceOverrides": { at: o } });
+    let next = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(over))).unwrap();
+    update(EntityKind::Event, s, cal(), next)
+}
+
+#[tokio::test]
+async fn calendar_changed_occurrence_is_its_instance() {
+    let e = env().await;
+    let (s, req) = series_and_moved(&e, "k1").await;
+    let o = applied(e.apply(&req).await);
+    // The series itself is untouched; the instance is its own event.
+    assert_eq!(o, s);
+    let id = format!("{}_20261208T080000Z", s.key.0);
+    // The engine hands the occurrence over to the instance's own item.
+    let handed = (RemoteKey(id.clone()), "2026-12-08T09:00:00".to_owned());
+    assert_eq!(musubi_google::exceptions(&req), vec![handed]);
+    let patches = writes(&e.g, "PATCH");
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert!(patches[0].contains(&id), "{patches:?}");
+    let inst = &e.g.snapshot("primary")[&id];
+    assert_eq!(inst["summary"], "Moved occurrence");
+    assert_eq!(inst["recurringEventId"], s.key.0.as_str());
+    assert_eq!(
+        inst["originalStartTime"]["dateTime"],
+        "2026-12-08T09:00:00+01:00"
+    );
+    assert_eq!(inst["start"]["dateTime"], "2026-12-08T09:00:00+01:00");
+    // Only the change went to the instance.
+    assert!(!patches[0].contains("recurrence"), "{patches:?}");
+    // A resend (lost answer, merge round) finds it ours: nothing is written.
+    assert_eq!(applied(e.apply(&req).await), s);
+    assert_eq!(writes(&e.g, "PATCH").len(), 1);
+    // A create has no instances to write yet.
+    let mut patch = event_patch("Daily");
+    patch["recurrenceRules"] = json!(["FREQ=DAILY;COUNT=5"]);
+    patch["recurrenceOverrides"] = json!({ "2026-12-08T09:00:00": { "title": "x" } });
+    assert!(GoogleCodec::encode(None, &EventPatch(map(patch))).is_err());
+}
+
+#[tokio::test]
+async fn calendar_instance_ids_follow_the_original_start() {
+    let e = env().await;
+    // All-day: the day of the occurrence.
+    let day = json!({
+        "uid": "d@musubi", "title": "Day", "start": "2026-12-07T00:00:00",
+        "showWithoutTime": true, "duration": "P1D",
+    });
+    let s = series(&e, "d", day).await;
+    let out = e
+        .apply(&occurrence(
+            &s,
+            "2026-12-09T00:00:00",
+            json!({ "title": "Third" }),
+        ))
+        .await;
+    applied(out);
+    let id = format!("{}_20261209", s.key.0);
+    let inst = &e.g.snapshot("primary")[&id];
+    assert_eq!(inst["summary"], "Third");
+    assert_eq!(inst["start"]["date"], "2026-12-09");
+    // A series from summer time: its winter occurrence is an hour later in UTC.
+    let summer = json!({
+        "uid": "s@musubi", "title": "Late", "start": "2026-10-23T09:00:00",
+        "timeZone": "Europe/Prague", "duration": "PT30M",
+    });
+    let s = series(&e, "s", summer).await;
+    let a = occurrence(&s, "2026-10-24T09:00:00", json!({ "title": "Summer" }));
+    applied(e.apply(&a).await);
+    let b = occurrence(&s, "2026-10-26T09:00:00", json!({ "title": "Winter" }));
+    applied(e.apply(&b).await);
+    let snap = e.g.snapshot("primary");
+    assert_eq!(
+        snap[&format!("{}_20261024T070000Z", s.key.0)]["summary"],
+        "Summer"
+    );
+    assert_eq!(
+        snap[&format!("{}_20261026T080000Z", s.key.0)]["summary"],
+        "Winter"
+    );
+}
+
+#[tokio::test]
+async fn calendar_instance_goes_first_then_the_series() {
+    let e = env().await;
+    let s = series(&e, "k1", event_patch("Daily")).await;
+    let both = json!({
+        "title": "Daily 2",
+        "recurrenceOverrides": { "2026-12-08T09:00:00": { "description": "Bring cake" } },
+    });
+    let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both))).unwrap();
+    let o = applied(e.apply(&update(EntityKind::Event, &s, cal(), raw)).await);
+    assert_eq!(body(&o)["summary"], "Daily 2");
+    let id = format!("{}_20261208T080000Z", s.key.0);
+    let patches = writes(&e.g, "PATCH");
+    assert_eq!(patches.len(), 2, "{patches:?}");
+    assert!(
+        patches[0].contains(&id) && !patches[1].contains(&id),
+        "{patches:?}"
+    );
+    // The instance has the series' change too.
+    let inst = &e.g.snapshot("primary")[&id];
+    assert_eq!(
+        (&inst["summary"], &inst["description"]),
+        (&json!("Daily 2"), &json!("Bring cake"))
+    );
+}
+
+#[tokio::test]
+async fn calendar_existing_exception_is_never_written_over() {
+    let e = env().await;
+    let (s, req) = series_and_moved(&e, "k1").await;
+    applied(e.apply(&req).await);
+    let id = format!("{}_20261208T080000Z", s.key.0);
+    // Someone retitles the exception on Google; the old override comes again
+    // with a change of the series (H2): refused, nothing written.
+    let mut theirs = e.g.snapshot("primary")[&id].clone();
+    theirs["summary"] = json!("Z");
+    e.g.put_event("primary", theirs);
+    let both = json!({
+        "title": "Daily 2",
+        "recurrenceOverrides": { "2026-12-08T09:00:00": { "title": "Moved occurrence" } },
+    });
+    let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both))).unwrap();
+    let before = writes(&e.g, "PATCH").len();
+    let out = e.apply(&update(EntityKind::Event, &s, cal(), raw)).await;
+    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    assert_eq!(writes(&e.g, "PATCH").len(), before);
+    let snap = e.g.snapshot("primary");
+    assert_eq!(snap[&id]["summary"], "Z");
+    assert_eq!(snap[&s.key.0]["summary"], "Daily");
+    // An exception we never saw, and a cancelled occurrence, alike.
+    let other = format!("{}_20261209T080000Z", s.key.0);
+    let mut inst = snap[&id].clone();
+    inst["id"] = json!(other);
+    inst["originalStartTime"]["dateTime"] = json!("2026-12-09T09:00:00+01:00");
+    inst["start"]["dateTime"] = json!("2026-12-09T09:00:00+01:00");
+    inst["end"]["dateTime"] = json!("2026-12-09T09:30:00+01:00");
+    e.g.put_event("primary", inst);
+    let req = occurrence(&s, "2026-12-09T09:00:00", json!({ "title": "Mine" }));
+    let out = e.apply(&req).await;
+    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    e.g.delete_event("primary", &id);
+    let out = e
+        .apply(&occurrence(
+            &s,
+            "2026-12-08T09:00:00",
+            json!({ "title": "Mine" }),
+        ))
+        .await;
+    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    assert_eq!(writes(&e.g, "PATCH").len(), before);
+}
+
+#[tokio::test]
+async fn calendar_lost_or_stale_instance_writes() {
+    let e = env().await;
+    let (_, req) = series_and_moved(&e, "k1").await;
+    e.g.lose_answers(Endpoint::EventsPatch, 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::Uncertain);
+    // A stale series: its occurrence is not what Google shows either, a
+    // conflict before anything is written; the merged resend writes both.
+    let s = series(&e, "k2", event_patch("Daily")).await;
+    let mut retitle = Map::new();
+    retitle.insert("title".into(), json!("Other"));
+    let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(retitle)).unwrap();
+    let newer = applied(e.apply(&update(EntityKind::Event, &s, cal(), raw)).await);
+    let both = json!({
+        "title": "Mine",
+        "recurrenceOverrides": { "2026-12-08T09:00:00": { "title": "x" } },
+    });
+    let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both.clone()))).unwrap();
+    let n = writes(&e.g, "PATCH").len();
+    let out = e.apply(&update(EntityKind::Event, &s, cal(), raw)).await;
+    assert!(matches!(out, ApplyOutcome::Conflict { .. }), "{out:?}");
+    assert_eq!(writes(&e.g, "PATCH").len(), n);
+    let raw = GoogleCodec::encode(Some(&newer.raw), &EventPatch(map(both))).unwrap();
+    let o = applied(
+        e.apply(&update(EntityKind::Event, &newer, cal(), raw))
+            .await,
+    );
+    assert_eq!(body(&o)["summary"], "Mine");
+    assert_eq!(writes(&e.g, "PATCH").len(), n + 2);
+    let id = format!("{}_20261208T080000Z", s.key.0);
+    assert_eq!(e.g.snapshot("primary")[&id]["summary"], "x");
+}
+
 // ------------------------------------------------------------------ Tasks
 
 #[tokio::test]

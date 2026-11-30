@@ -248,6 +248,153 @@ async fn a_create_done_before_a_kill_is_located_after_the_restart() {
     assert_eq!(items, 1, "one entity of the create");
 }
 
+/// `patch` of `entity` at its current revision, waited for until synced.
+async fn synced_update(w: &World, entity: &str, key: &str, patch: Value) {
+    let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{entity}")).await;
+    let body = json!({ "op": "update", "kind": "event", "entity": entity,
+                       "base_rev": e["rev"], "patch": patch });
+    let wait = "?wait=primary&timeout_ms=20000";
+    let (s, v) = post(&w.api, &w.admin, Some(key), wait, &body).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_occurrence_is_handed_over_to_its_own_entity() {
+    let w = World::start(google::Config::default(), &[]).await;
+    let col = collection(&w.api, &w.read, "event").await;
+    let body = json!({
+        "op": "create", "kind": "event", "collection": col,
+        "patch": {
+            "uid": "daily@musubi.test", "title": "Daily", "start": "2026-12-07T09:00:00",
+            "timeZone": "Europe/Prague", "duration": "PT30M",
+            "recurrenceRules": ["FREQ=DAILY;COUNT=5"],
+        },
+    });
+    let wait = "?wait=primary&timeout_ms=20000";
+    let (s, v) = post(&w.api, &w.admin, Some("series"), wait, &body).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let series = v["entity"].as_str().expect("entity").to_owned();
+    let moved = json!({ "title": "Moved", "description": "Bring cake" });
+    let over = json!({ "recurrenceOverrides": { "2026-12-08T09:00:00": moved } });
+    synced_update(&w, &series, "moved", over).await;
+
+    // Google: the occurrence is its own instance event.
+    let cal = w.fake.primary();
+    let snap = w.fake.snapshot(&cal);
+    let key = snap
+        .iter()
+        .find(|(_, e)| e["summary"] == "Daily")
+        .map(|(k, _)| k.clone())
+        .expect("the series");
+    let inst = format!("{key}_20261208T080000Z");
+    assert_eq!(snap[&inst]["summary"], "Moved", "{snap:?}");
+    assert_eq!(snap[&inst]["description"], "Bring cake", "{snap:?}");
+    // The store: one representation, the exception's own entity; the
+    // series no longer carries the override.
+    let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{series}")).await;
+    assert_eq!(e["canonical"]["title"], "Daily", "{e}");
+    assert!(e["canonical"].get("recurrenceOverrides").is_none(), "{e}");
+    let range = "/v1/entities?kind=event&from=2026-12-07T00:00:00Z&to=2026-12-12T00:00:00Z";
+    let (_, v) = get(&w.api, &w.read, range).await;
+    let occ = v["occurrences"].as_array().expect("occurrences");
+    let titles: Vec<&Value> = occ.iter().map(|o| &o["canonical"]["title"]).collect();
+    assert_eq!(titles, ["Daily", "Moved", "Daily", "Daily", "Daily"], "{v}");
+    assert_ne!(occ[1]["entity"], json!(series), "{v}");
+    assert_eq!(
+        occ[1]["canonical"]["recurrenceId"], "2026-12-08T09:00:00",
+        "{v}"
+    );
+    // H1: edits of the occurrence go through its own key, a removed field
+    // and a reverted title as well.
+    let exception = occ[1]["entity"].as_str().expect("entity").to_owned();
+    synced_update(&w, &exception, "less", json!({ "description": null })).await;
+    synced_update(&w, &exception, "revert", json!({ "title": "Daily" })).await;
+    let snap = w.fake.snapshot(&cal);
+    assert_eq!(snap[&inst]["summary"], "Daily", "{snap:?}");
+    assert!(snap[&inst].get("description").is_none(), "{snap:?}");
+    assert_eq!(snap[&key]["summary"], "Daily");
+
+    // H2: someone retitles the exception at Google; a later edit of the
+    // series never sends our old override over it.
+    let mut theirs = snap[&inst].clone();
+    theirs["summary"] = json!("Z");
+    w.fake.put_event(&cal, theirs);
+    synced_update(&w, &series, "retitle", json!({ "title": "Daily 2" })).await;
+    let snap = w.fake.snapshot(&cal);
+    assert_eq!(snap[&key]["summary"], "Daily 2");
+    assert_eq!(snap[&inst]["summary"], "Z");
+}
+
+/// `patch` of `entity` at its current revision, not waited for: its position.
+async fn queued_update(w: &World, entity: &str, key: &str, patch: Value) -> String {
+    let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{entity}")).await;
+    let body = json!({ "op": "update", "kind": "event", "entity": entity,
+                       "base_rev": e["rev"], "patch": patch });
+    let (s, v) = post(&w.api, &w.admin, Some(key), "", &body).await;
+    assert_eq!(s, 202, "{v}");
+    v["position"].as_str().expect("position").to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_occurrence_edited_again_before_its_hand_over_is_a_conflict() {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    let col = collection(&w.api, &w.read, "event").await;
+    let rid = "2026-12-08T09:00:00";
+    // The whole member, and a pointer into it (H3), with a field of the
+    // series besides: the stale edit is no change at all.
+    let second = [
+        json!({ "recurrenceOverrides": { rid: { "title": "B" } } }),
+        json!({ format!("recurrenceOverrides/{rid}/title"): "B", "description": "stale" }),
+    ];
+    for (n, second) in second.into_iter().enumerate() {
+        let body = json!({
+            "op": "create", "kind": "event", "collection": col,
+            "patch": {
+                "uid": format!("daily{n}@musubi.test"), "title": format!("Daily {n}"),
+                "start": "2026-12-07T09:00:00", "timeZone": "Europe/Prague", "duration": "PT30M",
+                "recurrenceRules": ["FREQ=DAILY;COUNT=5"],
+            },
+        });
+        let wait = "?wait=primary&timeout_ms=20000";
+        let (s, v) = post(&w.api, &w.admin, Some(&format!("series{n}")), wait, &body).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        let series = v["entity"].as_str().expect("entity").to_owned();
+        let first = json!({ "recurrenceOverrides": { rid: { "title": "A" } } });
+        // The first edit is on its way while the second comes.
+        w.fake.hold();
+        let first = queued_update(&w, &series, &format!("a{n}"), first).await;
+        let second = queued_update(&w, &series, &format!("b{n}"), second).await;
+        w.fake.release();
+        let state = |pos: String| {
+            let w = &w;
+            async move {
+                until("a settled delivery", async || {
+                    let (_, v) = get(&w.api, &w.read, &format!("/v1/mutations/{pos}")).await;
+                    let done = ["synced", "conflict", "failed", "uncertain"];
+                    done.iter()
+                        .any(|d| v["state"] == *d)
+                        .then(|| v["state"].clone())
+                })
+                .await
+            }
+        };
+        assert_eq!(state(first).await, "synced", "{n}");
+        assert_eq!(state(second).await, "conflict", "{n}");
+        let snap = w.fake.snapshot(&w.fake.primary());
+        let (key, _) = snap
+            .iter()
+            .find(|(_, e)| e["summary"] == format!("Daily {n}"))
+            .expect("the series");
+        let inst = format!("{key}_20261208T080000Z");
+        assert_eq!(snap[&inst]["summary"], "A", "{n}");
+        assert!(snap[key].get("description").is_none(), "{n}");
+        let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{series}")).await;
+        assert!(e["canonical"].get("recurrenceOverrides").is_none(), "{e}");
+        assert!(e["canonical"].get("description").is_none(), "{e}");
+    }
+    w.kill();
+}
+
 /// A node in process with the engine and its deliveries running.
 async fn node() -> (Node, Api, impl Drop, impl Drop) {
     let n = Node::start().await;

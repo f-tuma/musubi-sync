@@ -1191,18 +1191,7 @@ impl<S: Storage + 'static> Engine<S> {
     ) -> Result<(Seq, Vec<musubi_model::store::Pos>), EngineError> {
         let (ov, index, now) = (self.inner.overlays.of(tenant), self.index(), self.now());
         self.write(tenant, move |s| {
-            let r = project::rebase_page(s, &mut w, &codecs, now, index)?;
-            let mut st = ov.lock();
-            let seq = s.apply_page(&w)?;
-            for (e, doc, rev) in r.merged {
-                st.rebase(e, doc, rev);
-            }
-            drop(st);
-            // After `main.db`, as in `project::compensate`.
-            if !r.stale.is_empty() {
-                s.insert_deliveries(&[], &[], &r.stale)?;
-            }
-            Ok((seq, r.stale))
+            project::commit_page(s, &mut w, &codecs, &ov, now, index)
         })
         .await
     }

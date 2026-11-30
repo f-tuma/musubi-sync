@@ -22,8 +22,8 @@ use musubi_model::store::{
     ProvisionalItem, created_item, created_placement, reserved_key,
 };
 use musubi_model::{
-    CollectionId, EntityId, EntityKind, MutationError, PlacementId, Raw, RemoteKey, StoreError,
-    TenantId, TenantStore,
+    CollectionId, EntityId, EntityKind, MutationError, PlacementId, Raw, RemoteKey, Seq,
+    StoreError, TenantId, TenantStore,
 };
 use serde_json::value::RawValue;
 
@@ -93,6 +93,43 @@ pub(crate) fn compensate<T: TenantStore>(
     overlay: &overlay::Tenant,
     index: Index,
 ) -> Result<(), StoreError> {
+    let replay = |m: &Mutation, _: &PatchObject| match settled.contains(&m.pos) {
+        true => Replay::Skip,
+        false => Replay::Apply,
+    };
+    let finish = |_: &overlay::State, _: &mut Option<CanonicalJson>| Ok(true);
+    recompute(
+        store, tenant, entity, decode, overlay, index, replay, finish,
+    )
+    .map(drop)
+}
+
+/// What [`recompute`] does with one outstanding mutation.
+enum Replay {
+    Apply,
+    /// Not applied (answered, its outcome not yet in the outbox).
+    Skip,
+    /// Not applied: it no longer reaches the provider, a conflict.
+    Stale,
+}
+
+/// `entity` from the last raw state of its primary item, decoded by
+/// `decode`, with its projected mutations still on their way applied again
+/// as `replay` says, then `finish`ed under the overlay's lock; `finish`
+/// returning `false` writes nothing (and so `false` is returned). A
+/// mutation that no longer applies, or `Stale`, is a conflict, as in
+/// `fold`. Moves no watermark.
+#[allow(clippy::too_many_arguments)]
+fn recompute<T: TenantStore>(
+    store: &mut T,
+    tenant: TenantId,
+    entity: EntityId,
+    decode: impl FnOnce(ItemView) -> Option<CanonicalJson>,
+    overlay: &overlay::Tenant,
+    index: Index,
+    replay: impl Fn(&Mutation, &PatchObject) -> Replay,
+    finish: impl FnOnce(&overlay::State, &mut Option<CanonicalJson>) -> Result<bool, StoreError>,
+) -> Result<bool, StoreError> {
     let Some(mut e) = load(store, entity)? else {
         return Err(StoreError::NotFound);
     };
@@ -117,16 +154,25 @@ pub(crate) fn compensate<T: TenantStore>(
         if m.pos > projected {
             break;
         }
-        if settled.contains(&m.pos) {
-            continue;
-        }
         let patch = patch_of(&m)?;
-        if let Err(err) = e.apply(m.op, &patch) {
+        let err = match replay(&m, &patch) {
+            Replay::Skip => continue,
+            Replay::Stale => None,
+            Replay::Apply => match e.apply(m.op, &patch) {
+                Ok(()) => continue,
+                Err(err) => Some(err),
+            },
+        };
+        if let Some(err) = err {
             // As in `fold`: it no longer applies, so it is a conflict.
             tracing::warn!(%tenant, %entity, pos = m.pos.0, error = %err, "outstanding mutation no longer applies");
-            stale.push(m.pos);
-            conflicts.extend(stale_rows(&m, &patch, &e));
         }
+        stale.push(m.pos);
+        conflicts.extend(stale_rows(&m, &patch, &e));
+    }
+    let mut st = overlay.lock();
+    if !finish(&st, &mut e.canonical)? {
+        return Ok(false);
     }
     e.rev = rev + 1;
     let (doc, rev) = (e.canonical.clone(), e.rev);
@@ -136,7 +182,6 @@ pub(crate) fn compensate<T: TenantStore>(
         conflicts,
         placements: Vec::new(),
     };
-    let mut st = overlay.lock();
     store.project(&w)?;
     st.rebase(entity, doc, rev);
     drop(st);
@@ -145,8 +190,97 @@ pub(crate) fn compensate<T: TenantStore>(
     if !stale.is_empty() {
         store.insert_deliveries(&[], &[], &stale)?;
     }
-    Ok(())
+    Ok(true)
 }
+
+/// Writes the incoming page `w`, rebased onto the mutations still on their
+/// way ([`rebase_page`]). Returns its sequence number and the mutations left
+/// with nothing to deliver.
+pub(crate) fn commit_page<T: TenantStore>(
+    s: &mut T,
+    w: &mut PageWrite,
+    codecs: &Codecs,
+    overlay: &overlay::Tenant,
+    now: Timestamp,
+    index: Index,
+) -> Result<(Seq, Vec<Pos>), StoreError> {
+    let r = rebase_page(s, w, codecs, now, index)?;
+    let mut st = overlay.lock();
+    let seq = s.apply_page(w)?;
+    for (e, doc, rev) in r.merged {
+        st.rebase(e, doc, rev);
+    }
+    drop(st);
+    // After `main.db`, as in `compensate`.
+    if !r.stale.is_empty() {
+        s.insert_deliveries(&[], &[], &r.stale)?;
+    }
+    Ok((seq, r.stale))
+}
+
+/// The series `entity` gave its occurrences `handed` (`recurrenceOverrides`
+/// members, by our delivered mutations `ours`) to exceptions of their own:
+/// recomputed as in [`compensate`], the members leave its canonical form,
+/// so an occurrence has one representation and its edits go through its
+/// own item. Any other outstanding mutation of such a member never reaches
+/// the provider through the series: it is stale, a conflict, no change (as
+/// in `fold`), never reported delivered. `false`, writing nothing, while
+/// the overlay holds a mutation of the entity: every one must be projected
+/// to be checked. Moves no watermark.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hand_over<T: TenantStore>(
+    store: &mut T,
+    tenant: TenantId,
+    entity: EntityId,
+    handed: &[String],
+    ours: &[Pos],
+    decode: impl FnOnce(ItemView) -> Option<CanonicalJson>,
+    overlay: &overlay::Tenant,
+    index: Index,
+) -> Result<bool, StoreError> {
+    let replay = |m: &Mutation, patch: &PatchObject| {
+        let touches = patch.keys().any(|k| match merge::segments(k).as_slice() {
+            [first] => first == OVERRIDES,
+            [first, rid, ..] => first == OVERRIDES && handed.contains(rid),
+            [] => false,
+        });
+        match touches && !ours.contains(&m.pos) {
+            true => Replay::Stale,
+            false => Replay::Apply,
+        }
+    };
+    let corrupt = |e: serde_json::Error| StoreError::Corrupt(format!("entity {entity}: {e}"));
+    let finish = |st: &overlay::State, doc: &mut Option<CanonicalJson>| {
+        if st.last(entity).is_some() {
+            return Ok(false);
+        }
+        let Some(raw) = doc.as_ref() else {
+            return Ok(true);
+        };
+        let mut v: serde_json::Value = serde_json::from_str(raw.get()).map_err(corrupt)?;
+        if let Some(d) = v.as_object_mut() {
+            if let Some(o) = d
+                .get_mut(OVERRIDES)
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                o.retain(|rid, _| !handed.contains(rid));
+            }
+            if d.get(OVERRIDES)
+                .is_some_and(|o| o.as_object().is_some_and(|o| o.is_empty()))
+            {
+                d.remove(OVERRIDES);
+            }
+        }
+        *doc = Some(serde_json::value::to_raw_value(&v).map_err(corrupt)?);
+        Ok(true)
+    };
+    recompute(
+        store, tenant, entity, decode, overlay, index, replay, finish,
+    )
+}
+
+/// The member of a series' changed occurrences.
+const OVERRIDES: &str = "recurrenceOverrides";
 
 /// An incoming page meets mutations still on their way (docs/plan/phase3.md
 /// 5.2, plan 12.4 of the proposal): each upserted entity with projected,

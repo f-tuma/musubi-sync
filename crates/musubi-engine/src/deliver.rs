@@ -50,7 +50,7 @@ pub mod resolve;
 pub mod status;
 
 use crate::jobs::Cx;
-use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest};
+use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, project};
 
 /// Appends a `Sent` or `Outcome` record to the accept log and returns once it
 /// is durable (`Ticket::wait` of `musubi-store-sqlite`). Blocking.
@@ -783,8 +783,78 @@ impl<S: Storage + 'static> Engine<S> {
                 o
             }
         };
+        // Exceptions not read back: stays `sent`, resumed by `locate`.
+        if !self.hand_over(r, cx, &sent.req).await? {
+            return Ok(Step::Wait);
+        }
         self.delivered(tenant, p, t, Some(object), false, target, &r.rec)
             .await
+    }
+
+    /// The occurrences the applied series update `req` made exceptions of
+    /// their own at the provider ([`crate::Codecs::exceptions`]) come in as
+    /// their own items, as an ingest makes them, and leave the series entity
+    /// ([`project::hand_over`]) once every accepted mutation of it is
+    /// projected, so none escapes its check. `false` when an exception
+    /// cannot be read back, or the projection lags.
+    // shortcut: on `false` the delivery stays `sent` and its resend after `locate` no longer knows the hand-over (Google: the instance, ours now, is refused as someone's exception, so the write is reported rejected though it applied); keep the hand-over durable if a lagging projection or a failed read-back is ever seen in practice.
+    async fn hand_over(
+        &self,
+        r: &Ready<'_>,
+        cx: &Cx,
+        req: &WriteRequest,
+    ) -> Result<bool, EngineError> {
+        let handed = cx.codecs.exceptions.map(|f| f(req)).unwrap_or_default();
+        if handed.is_empty() {
+            return Ok(true);
+        }
+        let refs = handed
+            .iter()
+            .map(|(key, _)| RemoteRef {
+                collection: r.col.remote.remote.clone(),
+                key: key.clone(),
+            })
+            .collect();
+        let objects = match self.fetch(cx, refs).await {
+            Ok(v) if v.len() == handed.len() => v,
+            _ => return Ok(false),
+        };
+        let keys: Vec<RemoteKey> = objects.iter().map(|o| o.key.clone()).collect();
+        let id = r.col.id;
+        let known = self
+            .read(r.tenant, move |s| s.items_by_remote(id, &keys))
+            .await?;
+        let (codecs, index, now) = (cx.codecs, self.index(), self.now());
+        let (upserts, unchanged) =
+            blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
+        let w = page(r.col, upserts, unchanged, Vec::new());
+        let ov = self.inner.overlays.of(r.tenant);
+        let e = r.t.entity.id;
+        let ours: Vec<Pos> = r.t.rows.iter().map(|x| x.mutation).collect();
+        let rids: Vec<String> = handed.into_iter().map(|(_, rid)| rid).collect();
+        // Twice at most: an edit accepted between the wait and the write
+        // leaves the delivery `sent` for the next round.
+        for _ in 0..2 {
+            let last = ov.lock().last(e).map(|x| x.pos);
+            if let Some(pos) = last
+                && self.wait_projected(r.tenant, pos).await.is_err()
+            {
+                return Ok(false);
+            }
+            let (mut w, ov, rids, ours) = (w.clone(), ov.clone(), rids.clone(), ours.clone());
+            let tenant = r.tenant;
+            let done = self
+                .write(tenant, move |s| {
+                    project::commit_page(s, &mut w, &codecs, &ov, now, index)?;
+                    let decode = |item| ingest::redecode_write(item, &codecs, index)?.canonical;
+                    project::hand_over(s, tenant, e, &rids, &ours, decode, &ov, index)
+                })
+                .await?;
+            if done {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Our create's object is at a key our provisional item does not have

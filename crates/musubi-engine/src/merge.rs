@@ -70,10 +70,7 @@ pub(crate) fn apply_patch(
 /// Sets (or with `null` removes) the target of `path` in `doc`; `None` if the
 /// pointer has an empty segment or its parent is not an object.
 fn set(doc: &mut Value, path: &str, value: &Value) -> Option<()> {
-    let segs: Vec<String> = path
-        .split('/')
-        .map(|s| s.replace("~1", "/").replace("~0", "~"))
-        .collect();
+    let segs = segments(path);
     if segs.iter().any(String::is_empty) {
         return None;
     }
@@ -89,6 +86,13 @@ fn set(doc: &mut Value, path: &str, value: &Value) -> Option<()> {
         o.insert(last.clone(), value.clone());
     }
     Some(())
+}
+
+/// The unescaped segments of the JSON pointer `path` (without its leading `/`).
+pub(crate) fn segments(path: &str) -> Vec<String> {
+    path.split('/')
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect()
 }
 
 /// `v` as canonical `T`; `None` if it is not one or if `T` drops a part of it.
