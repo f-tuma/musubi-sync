@@ -992,3 +992,20 @@ mod killed {
         }
     }
 }
+
+/// An applier that stops on an error says why to everyone who feeds it next.
+#[test]
+fn acceptlog_applier_stop_names_its_cause() {
+    let d = TempDir::new().unwrap();
+    let n = Node::new(d.path(), &[A]);
+    let a = n.open().unwrap();
+    // The tenant's directory vanishes without a tombstone: its outbox cannot be created.
+    std::fs::remove_dir(n.dir.join("tenants").join(A.to_string())).unwrap();
+    put(&a, A, "K", 1).unwrap();
+    let e = a.prune().unwrap_err().to_string();
+    assert!(
+        e.contains("the applier stopped: ") && e.contains("unable to open"),
+        "{e}"
+    );
+    assert!(a.close().is_err());
+}

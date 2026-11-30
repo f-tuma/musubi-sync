@@ -430,6 +430,8 @@ struct Shared {
     /// Signalled when `Front::acked` grows or the writer fails.
     acked_cv: Condvar,
     probe: Probe,
+    /// Why the applier stopped, set before it drops its feed.
+    applier_error: Mutex<Option<String>>,
 }
 
 struct Front {
@@ -484,6 +486,15 @@ impl Ticket {
 impl Shared {
     fn front(&self) -> MutexGuard<'_, Front> {
         self.front.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The error of a feed to the applier that found it stopped, with its cause.
+    fn applier_stopped(&self) -> AcceptLogError {
+        let cause = self.applier_error.lock().unwrap_or_else(|p| p.into_inner());
+        AcceptLogError::Failed(match &*cause {
+            Some(e) => format!("the applier stopped: {e}"),
+            None => "the applier stopped".into(),
+        })
     }
 }
 
@@ -540,6 +551,7 @@ impl Opening {
             }),
             acked_cv: Condvar::new(),
             probe,
+            applier_error: Mutex::new(None),
         });
         let w = Writer::new(shared.clone(), active, next, feed, &o);
         let writer = std::thread::Builder::new()

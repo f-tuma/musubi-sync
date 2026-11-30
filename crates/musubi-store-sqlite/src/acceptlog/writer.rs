@@ -137,9 +137,7 @@ impl Writer {
     /// Hands `f` to the applier; an applier that stopped stops the log too.
     fn feed(&self, f: Fed) -> Result<(), AcceptLogError> {
         match &self.feed {
-            Some(tx) => tx
-                .send(f)
-                .map_err(|_| AcceptLogError::Failed("the applier stopped".into())),
+            Some(tx) => tx.send(f).map_err(|_| self.shared.applier_stopped()),
             None => Ok(()),
         }
     }

@@ -145,6 +145,8 @@ pub struct Acceptor {
     tenants: PathBuf,
     /// The applier's feed for prune requests and step 1; `None` once stopped.
     feed: Arc<Mutex<Option<Sender<Fed>>>>,
+    /// The log's state, for why the applier stopped.
+    shared: Arc<super::Shared>,
     applier: Option<JoinHandle<Result<(), AcceptLogError>>>,
 }
 
@@ -232,6 +234,7 @@ impl Acceptor {
             .name("accept-applier".into())
             .spawn(move || a.run(rx))?;
         Ok(Acceptor {
+            shared: log.shared.clone(),
             log: Some(log),
             control,
             pending,
@@ -327,7 +330,7 @@ impl Acceptor {
     /// (rotation does it too). Returns the mutations pruned.
     pub fn prune(&self) -> Result<usize, AcceptLogError> {
         let (tx, rx) = mpsc::sync_channel(1);
-        let stopped = || AcceptLogError::Failed("the applier stopped".into());
+        let stopped = || self.shared.applier_stopped();
         send(&self.feed, Fed::Prune(tx)).map_err(|_| stopped())?;
         rx.recv()
             .map_err(|_| stopped())?
@@ -340,8 +343,9 @@ impl Acceptor {
     /// closed it fails.
     pub fn outbox_writer(&self) -> OutboxWriter {
         let feed = self.feed.clone();
+        let shared = self.shared.clone();
         Arc::new(move |tenant, recomputed, deliveries, stale| {
-            let stopped = || StoreError::Backend("the accept applier stopped".into());
+            let stopped = || StoreError::Backend(shared.applier_stopped().to_string().into());
             let (reply, rx) = mpsc::sync_channel(1);
             let f = Fed::Deliveries {
                 tenant,
@@ -572,7 +576,19 @@ impl Applier {
             };
             if let Err(e) = r {
                 // Returning drops `rx`: the writer's next feed fails and the log stops.
-                tracing::error!("accept applier stopped: {e}");
+                // The whole source chain: `StoreError::Backend` shows none of its cause.
+                let mut why = e.to_string();
+                let mut src = std::error::Error::source(&e);
+                while let Some(s) = src {
+                    let s_text = s.to_string();
+                    // A variant that prints its source already ends with it.
+                    if !why.ends_with(&s_text) {
+                        why = format!("{why}: {s_text}");
+                    }
+                    src = s.source();
+                }
+                tracing::error!("accept applier stopped: {why}");
+                *lock(&self.log.applier_error) = Some(why);
                 return Err(e);
             }
         }
