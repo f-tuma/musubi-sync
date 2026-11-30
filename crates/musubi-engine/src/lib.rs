@@ -161,15 +161,14 @@ pub struct Codecs {
     /// the object itself.
     pub created_key: Option<CreatedKeyFn>,
     /// The occurrences an applied update of a series made exceptions of
-    /// their own at the provider (Google's instances), each its key, the
-    /// `recurrenceOverrides` member it takes over and that member's value as
-    /// sent. The delivery hands them over before it records the write.
+    /// their own at the provider (Google's instances), each its key and the
+    /// `recurrenceOverrides` member it takes over. The delivery hands them over before it records the write.
     /// `None`: the provider keeps exceptions in the series.
     pub exceptions: Option<ExceptionsFn>,
 }
 
 /// [`Codecs::exceptions`].
-pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String, serde_json::Value)>;
+pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String)>;
 
 /// [`Codecs::created_key`].
 pub type CreatedKeyFn = fn(&CollectionRef, EntityKind, &RemoteKey) -> Option<RemoteKey>;

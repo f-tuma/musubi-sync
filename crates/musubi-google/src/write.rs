@@ -215,17 +215,15 @@ struct Instance {
 }
 
 /// The exceptions an applied series update `req` made of its occurrences
-/// ([`INSTANCES`]), each its own event now: its key, the
-/// `recurrenceOverrides` member it takes over from the series, and that
-/// member's value as sent. The engine's `Codecs::exceptions`.
-pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String, Value)> {
+/// ([`INSTANCES`]), each its own event now: its key and the
+/// `recurrenceOverrides` member it takes over from the series. The
+/// engine's `Codecs::exceptions`.
+pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String)> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Entry {
         id: String,
         recurrence_id: String,
-        #[serde(rename = "override")]
-        over: Value,
     }
     let WriteOp::Update { target, body, .. } = &req.op else {
         return Vec::new();
@@ -241,7 +239,7 @@ pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String, Value)> {
         .into_iter()
         .map(|e| {
             let key = RemoteKey(format!("{}_{}", target.key.0, e.id));
-            (key, e.recurrence_id, e.over)
+            (key, e.recurrence_id)
         })
         .collect()
 }
@@ -742,6 +740,7 @@ impl GoogleProvider {
             }
             let (Some(now), true) = (now, seen.as_ref() == Some(&i.before)) else {
                 let out = match self.current(cx, series.clone()).await {
+                    // shortcut: our own earlier write of the instance, applied but never handed over (`deliver::hand_over` returned false) and changed at Google since, is refused here too, reporting a write that applied as rejected; a `Conflict` would resend forever over the unchanged series, so tell it apart only once such a hand-over failure is seen.
                     Ok(Some(s)) if s.validator == *validator => ApplyOutcome::rejected(
                         Rejection::Other("the occurrence is an exception on Google".into()),
                     ),

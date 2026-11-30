@@ -330,12 +330,7 @@ async fn calendar_changed_occurrence_is_its_instance() {
     assert_eq!(o, s);
     let id = format!("{}_20261208T080000Z", s.key.0);
     // The engine hands the occurrence over to the instance's own item.
-    let over = json!({ "title": "Moved occurrence" });
-    let handed = (
-        RemoteKey(id.clone()),
-        "2026-12-08T09:00:00".to_owned(),
-        over,
-    );
+    let handed = (RemoteKey(id.clone()), "2026-12-08T09:00:00".to_owned());
     assert_eq!(musubi_google::exceptions(&req), vec![handed]);
     let patches = writes(&e.g, "PATCH");
     assert_eq!(patches.len(), 1, "{patches:?}");

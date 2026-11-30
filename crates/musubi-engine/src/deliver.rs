@@ -794,8 +794,10 @@ impl<S: Storage + 'static> Engine<S> {
     /// The occurrences the applied series update `req` made exceptions of
     /// their own at the provider ([`crate::Codecs::exceptions`]) come in as
     /// their own items, as an ingest makes them, and leave the series entity
-    /// ([`project::hand_over`]), in one write. `false` when an exception
-    /// cannot be read back.
+    /// ([`project::hand_over`]) once every accepted mutation of it is
+    /// projected, so none escapes its check. `false` when an exception
+    /// cannot be read back, or the projection lags.
+    // shortcut: on `false` the delivery stays `sent` and its resend after `locate` no longer knows the hand-over (Google: the instance, ours now, is refused as someone's exception, so the write is reported rejected though it applied); keep the hand-over durable if a lagging projection or a failed read-back is ever seen in practice.
     async fn hand_over(
         &self,
         r: &Ready<'_>,
@@ -808,7 +810,7 @@ impl<S: Storage + 'static> Engine<S> {
         }
         let refs = handed
             .iter()
-            .map(|(key, ..)| RemoteRef {
+            .map(|(key, _)| RemoteRef {
                 collection: r.col.remote.remote.clone(),
                 key: key.clone(),
             })
@@ -825,17 +827,34 @@ impl<S: Storage + 'static> Engine<S> {
         let (codecs, index, now) = (cx.codecs, self.index(), self.now());
         let (upserts, unchanged) =
             blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
-        let mut w = page(r.col, upserts, unchanged, Vec::new());
+        let w = page(r.col, upserts, unchanged, Vec::new());
         let ov = self.inner.overlays.of(r.tenant);
-        let (e, ours): (_, Vec<Pos>) =
-            (r.t.entity.id, r.t.rows.iter().map(|x| x.mutation).collect());
-        let handed: Vec<_> = handed.into_iter().map(|(_, rid, v)| (rid, v)).collect();
-        self.write(r.tenant, move |s| {
-            project::commit_page(s, &mut w, &codecs, &ov, now, index)?;
-            project::hand_over(s, e, &handed, &ours, &ov, index)
-        })
-        .await?;
-        Ok(true)
+        let e = r.t.entity.id;
+        let ours: Vec<Pos> = r.t.rows.iter().map(|x| x.mutation).collect();
+        let rids: Vec<String> = handed.into_iter().map(|(_, rid)| rid).collect();
+        // Twice at most: an edit accepted between the wait and the write
+        // leaves the delivery `sent` for the next round.
+        for _ in 0..2 {
+            let last = ov.lock().last(e).map(|x| x.pos);
+            if let Some(pos) = last
+                && self.wait_projected(r.tenant, pos).await.is_err()
+            {
+                return Ok(false);
+            }
+            let (mut w, ov, rids, ours) = (w.clone(), ov.clone(), rids.clone(), ours.clone());
+            let tenant = r.tenant;
+            let done = self
+                .write(tenant, move |s| {
+                    project::commit_page(s, &mut w, &codecs, &ov, now, index)?;
+                    let decode = |item| ingest::redecode_write(item, &codecs, index)?.canonical;
+                    project::hand_over(s, tenant, e, &rids, &ours, decode, &ov, index)
+                })
+                .await?;
+            if done {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Our create's object is at a key our provisional item does not have
