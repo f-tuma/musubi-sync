@@ -568,3 +568,37 @@ fn a_conflict_placement_is_journalled() {
     );
     assert!(rows[0].base.is_none());
 }
+
+/// The applier, the accept lookup and the tenant's reader all open an outbox
+/// on first use: concurrent first opens of a missing file all succeed (a new
+/// file switched to WAL by one of them used to fail the other with `Busy`)
+/// and leave nothing but the outbox behind.
+#[test]
+fn concurrent_first_opens_of_a_missing_outbox() {
+    let d = TempDir::new();
+    for i in 0..200 {
+        let dir = d.path().join(i.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("outbox.db");
+        let go = Arc::new(std::sync::Barrier::new(2));
+        let opens: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, go) = (path.clone(), go.clone());
+                std::thread::spawn(move || {
+                    go.wait();
+                    Outbox::open(&path).map(drop)
+                })
+            })
+            .collect();
+        for o in opens {
+            o.join().unwrap().unwrap();
+        }
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.starts_with("outbox.db"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(Outbox::read_meta(&path).unwrap(), Default::default());
+    }
+}

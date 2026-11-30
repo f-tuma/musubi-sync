@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::Timestamp;
 use musubi_model::error::StoreError;
@@ -310,10 +311,48 @@ fn outcome(tx: &Connection, pos: Pos, b: &OutcomeBody) -> Result<()> {
     })
 }
 
+/// Creates the missing outbox at `path`: built aside, then linked into place,
+/// so the file only ever appears with its schema and in WAL mode. `PRAGMA
+/// journal_mode=WAL` on a new file that another connection has open fails with
+/// `SQLITE_BUSY` at once, without the busy timeout; the applier, the accept
+/// lookup and the tenant's reader all open the outbox on first use and must
+/// never meet a new file. If another opener links first, its file is kept.
+fn create(path: &Path) -> Result<(), StoreError> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{n}.new", std::process::id()));
+    // shortcut: a crash between build and unlink leaves this hidden file behind; it goes with the tenant's directory.
+    let tmp = path.with_file_name(name);
+    let built = (|| -> Result<()> {
+        let mut c = connect(&tmp, "NORMAL", 1000)?;
+        migrate(&mut c, OUTBOX_MIGRATIONS)?;
+        // Closing the last connection checkpoints and removes `-wal` and `-shm`.
+        c.close().map_err(|(_, e)| e)?;
+        match std::fs::hard_link(&tmp, path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+        let dir = dir.unwrap_or(Path::new("."));
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = std::fs::remove_file(&tmp)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!("removing {}: {e}", tmp.display());
+    }
+    Ok(built?)
+}
+
 impl Outbox {
     /// Opens (creating if missing) and migrates the outbox at `path`. A newer
     /// file is `SchemaTooNew` before any pragma or write touches it.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if !path.exists() {
+            create(path)?;
+        }
         let found = crate::schema::probe_version(path)?;
         let supported = OUTBOX_MIGRATIONS.len() as u32;
         if found > supported {
