@@ -676,6 +676,11 @@ impl FakeGoogle {
         self.inner.lock().faults.push((endpoint, fault, times));
     }
 
+    /// Drops every fault [`FakeGoogle::fail`] added: a withdrawn scope is granted again.
+    pub fn clear_faults(&self) {
+        self.inner.lock().faults.clear();
+    }
+
     /// Makes `calendar` behave as `quirk` from now on. Unknown calendars are ignored.
     pub fn quirk(&self, calendar: &str, quirk: Quirk) {
         let mut s = self.inner.lock();

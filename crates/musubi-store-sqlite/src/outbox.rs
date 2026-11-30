@@ -706,6 +706,34 @@ impl Outbox {
         lost.map(|p| Ok(IdemHit::Lost { pos: pos(p)? })).transpose()
     }
 
+    /// Whether a restore lost this tenant's mutation at `pos` (plan 3.5): a
+    /// position in (`restored_from`, `restored_at_pos`] that `lost_in_restore`
+    /// has, or any there below `meta.restored_keys_from`, where the log no
+    /// longer told whose it was. An outbox marked without that key knows no
+    /// keys. The caller checks first that the outbox lacks `pos`.
+    pub fn lost_in_restore(&self, pos: Pos) -> Result<bool, StoreError> {
+        let m = meta_of(&self.c)?;
+        if pos.0 <= m.restored_from || pos.0 > m.restored_at_pos {
+            return Ok(false);
+        }
+        let r = (|| -> Result<bool> {
+            let p = pos_sql(pos.0)?;
+            let known_from: Option<i64> = self
+                .c
+                .prepare_cached("SELECT v FROM meta WHERE k = 'restored_keys_from'")?
+                .query_row([], |r| r.get(0))
+                .optional()?;
+            if known_from.is_none_or(|k| p < k) {
+                return Ok(true);
+            }
+            Ok(self
+                .c
+                .prepare_cached("SELECT 1 FROM lost_in_restore WHERE pos = ?1")?
+                .exists([p])?)
+        })();
+        Ok(r?)
+    }
+
     /// Prunes settled mutations accepted before `before` with their deliveries
     /// (their keys become free, plan 3.3), and `lost_in_restore` rows written
     /// before it. A mutation is settled once every delivery it has is `synced`
@@ -739,12 +767,14 @@ impl Outbox {
     /// Writes the restore marker into the outbox at `path` (plan 3.5), creating
     /// an empty outbox of the latest version for a phase-2 backup:
     /// `restored_from` = its `applied`, `restored_at_pos` = `applied` =
-    /// `durable` = `r`, and the keys the restore lost. The file is
+    /// `durable` = `r`, the keys the restore lost and `restored_keys_from` =
+    /// `known_from`, the first position `lost` covers. The file is
     /// checkpointed and synced. Returns the meta before the marker.
     pub fn mark_restored(
         path: &Path,
         r: Pos,
         lost: &[(String, Pos)],
+        known_from: Pos,
         at: Timestamp,
     ) -> Result<OutboxMeta, StoreError> {
         let mut o = Outbox::open(path)?;
@@ -757,6 +787,7 @@ impl Outbox {
             for k in ["restored_at_pos", "applied", "durable"] {
                 set(&tx, k, r.0)?;
             }
+            set(&tx, "restored_keys_from", known_from.0)?;
             for (key, pos) in lost {
                 tx.execute(
                     "INSERT INTO lost_in_restore VALUES (?1, ?2, ?3)

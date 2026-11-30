@@ -1471,7 +1471,6 @@ impl TenantStore for SqliteTenant {
             projected,
             applied: Pos(m.applied),
             restored_at_pos: Pos(m.restored_at_pos),
-            restored_from: Pos(m.restored_from),
         })
     }
 
@@ -1520,6 +1519,10 @@ impl TenantStore for SqliteTenant {
 
     fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError> {
         self.shared.outbox(|o| o.deliveries_of(mutation))
+    }
+
+    fn lost_in_restore(&self, pos: Pos) -> Result<bool, StoreError> {
+        self.shared.outbox(|o| o.lost_in_restore(pos))
     }
 
     fn revivable(&self) -> Result<Vec<DueDelivery>, StoreError> {

@@ -332,6 +332,11 @@ pub trait TenantStore: Send {
     /// Every delivery of `mutation`, whatever its state (reads `outbox.db`).
     fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError>;
 
+    /// Whether a restore lost this tenant's mutation at `pos`, which the
+    /// outbox does not have (docs/plan/phase3.md 3.5; reads `outbox.db`).
+    /// Another tenant's position is not lost here.
+    fn lost_in_restore(&self, pos: Pos) -> Result<bool, StoreError>;
+
     /// The `failed` deliveries whose outcome reason ([`OutcomeBody::outcome`]
     /// `{"reason": …}`) is in [`REVIVABLE`] (reads `outbox.db`): what a new
     /// login or consent revives (docs/plan/phase3.md 5.2).
@@ -365,10 +370,6 @@ pub struct ProjectionState {
     /// `outbox.db` `meta.restored_at_pos`: positions at or below it are
     /// settled by a restore (docs/plan/phase3.md 3.5).
     pub restored_at_pos: Pos,
-    /// `outbox.db` `meta.restored_from`: `applied` of the restored backup. A
-    /// position above it and at or below `restored_at_pos` that the outbox
-    /// does not have was lost in the restore.
-    pub restored_from: Pos,
 }
 
 /// Position in the accept log, and the id of the mutation accepted there:

@@ -398,7 +398,7 @@ fn fill(data: &Path, from: &Path, marker: &RestoreMarker) -> Result<usize, Strin
         // Creates the outbox of a phase-2 backup; synced inside.
         let outbox = tmp.join("outbox.db");
         let lost = marker.lost.get(t).map_or(&[][..], Vec::as_slice);
-        Outbox::mark_restored(&outbox, marker.r, lost, now)
+        Outbox::mark_restored(&outbox, marker.r, lost, marker.known_from, now)
             .map_err(|e| format!("{}: {e}", outbox.display()))?;
         set_mode(&outbox, 0o600).map_err(|e| at(&outbox, e))?;
         sync_dir(&tmp)?;

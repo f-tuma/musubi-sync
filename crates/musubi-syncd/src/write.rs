@@ -601,6 +601,8 @@ pub(crate) async fn resolve_conflict(
     Json(req): Json<ConflictResolveRequest>,
 ) -> Out {
     let tenant = caller.tenant(Scope::Admin)?;
+    // `engine.entity` replays without a limit; this answers `503` instead.
+    replayed(&app, tenant).await?;
     let cid: u64 = cid
         .parse()
         .map_err(|_| ApiError::bad_request("bad conflict id"))?;

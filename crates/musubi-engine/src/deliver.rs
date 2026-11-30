@@ -407,8 +407,14 @@ impl<S: Storage + 'static> Engine<S> {
     ) -> Result<Option<Target>, EngineError> {
         let t = self.load(tenant, p).await?;
         // An uncertain delivery waits for the application (K9): nothing of
-        // the placement is sent past it.
-        Ok(t.filter(|t| !t.rows.iter().any(|r| r.state == DeliveryState::Uncertain)))
+        // the placement is sent past it. A `Resend` recorded a `Sent` that
+        // the applier may not have applied yet: that delivery waits no more.
+        let seen = lock(&self.inner.delivery.seen);
+        let waits = |r: &DueDelivery| {
+            r.state == DeliveryState::Uncertain
+                && !matches!(seen.get(&(tenant, r.mutation, p)), Some(Seen::Sent { .. }))
+        };
+        Ok(t.filter(|t| !t.rows.iter().any(waits)))
     }
 
     /// The placement's due deliveries (uncertain ones too) with its entity,

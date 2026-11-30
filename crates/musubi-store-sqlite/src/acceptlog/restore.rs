@@ -41,6 +41,9 @@ pub struct RestoreMarker {
     /// that are still in the log: a key whose record went with a deleted
     /// segment is not known, and a retry of it is a new mutation.
     pub lost: HashMap<TenantId, Vec<(String, Pos)>>,
+    /// The first position `lost` covers: the log's first record, `r + 1`
+    /// without a record or a log. Below it, whose a position was is not known.
+    pub known_from: Pos,
     /// Where a log behind the backup went.
     pub discarded: Option<PathBuf>,
 }
@@ -69,6 +72,7 @@ pub fn restore_log(o: &Restore) -> Result<RestoreMarker, AcceptLogError> {
             let from: HashMap<TenantId, u64> = o.applied.iter().copied().collect();
             let (log, rec) = opening.start(None)?;
             log.close()?;
+            let known_from = Pos(rec.records.first().map_or(rec.head + 1, |r| r.pos.0));
             let mut lost: HashMap<TenantId, Vec<(String, Pos)>> = HashMap::new();
             for r in rec.records {
                 if let (Some(&applied), CmdKind::Accept { idem_key, .. }) =
@@ -84,6 +88,7 @@ pub fn restore_log(o: &Restore) -> Result<RestoreMarker, AcceptLogError> {
                 r: Pos(rec.head),
                 log_id,
                 lost,
+                known_from,
                 discarded: None,
             });
         }
@@ -125,6 +130,7 @@ pub fn restore_log(o: &Restore) -> Result<RestoreMarker, AcceptLogError> {
         r: Pos(r),
         log_id,
         lost: HashMap::new(),
+        known_from: Pos(r + 1),
         discarded,
     })
 }

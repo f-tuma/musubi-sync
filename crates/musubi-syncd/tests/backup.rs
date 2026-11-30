@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::whole::{BIN, World, check_store, head};
 use jiff::SignedDuration;
 use musubi_testkit::google::{self, Seed};
-use musubi_testkit::harness::ADMIN_KEY;
+use musubi_testkit::harness::{ADMIN_KEY, Sse};
 use serde_json::{Value, json};
 
 /// The whole journal and every occurrence within 400 days of the fake's
@@ -304,6 +304,31 @@ fn position(v: &Value) -> u64 {
         .expect("number")
 }
 
+/// The id of the node's event titled `title` on 2026-12-01, once it has one.
+async fn titled(w: &World, title: &str) -> Option<String> {
+    let day = "/v1/entities?from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z&kind=event";
+    let (s, v) = w
+        .api
+        .call("GET", day, Some(&w.read), None)
+        .await
+        .expect("range");
+    assert_eq!(s, 200, "{v}");
+    for o in v["occurrences"].as_array().expect("occurrences") {
+        let id = o["entity"].as_str().expect("entity");
+        let path = format!("/v1/entities/{id}");
+        let (s, e) = w
+            .api
+            .call("GET", &path, Some(&w.read), None)
+            .await
+            .expect("entity");
+        assert_eq!(s, 200, "{e}");
+        if e["canonical"]["title"] == title {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
 /// Events at the fake titled `title`.
 fn copies(w: &World, title: &str) -> usize {
     let cal = w.fake.primary();
@@ -368,11 +393,20 @@ async fn restore_older_backup(log_kept: bool) {
         .expect("mutation");
     assert_eq!((s, &m["error"]), (410, &json!("lost_in_restore")), "{m}");
     // The delivered create comes back from the fake under a new entity id.
+    let mut sse = Sse::open(&w.api, &w.read).await;
     w.api
         .call("POST", "/v1/interest", Some(&w.read), None)
         .await
         .expect("interest");
-    w.converge(Duration::from_secs(60), |_| true).await;
+    let back = sse
+        .until(
+            "the delivered create",
+            Duration::from_secs(60),
+            async || titled(&w, "after the backup").await,
+        )
+        .await;
+    drop(sse);
+    assert_ne!(json!(back), lost["entity"], "a new entity id");
     let entity = format!("/v1/entities/{}", lost["entity"].as_str().expect("entity"));
     let (s, e) = w
         .api

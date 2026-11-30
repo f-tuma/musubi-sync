@@ -1,7 +1,7 @@
 //! What became of a mutation (docs/plan/phase3.md K9): its deliveries as the
 //! outbox and this process know them, and waiting for them to end.
 
-use futures_util::future::select;
+use futures_util::future::{Either, select};
 use musubi_model::store::{DeliveryState, DueDelivery, MutationOp, Pos};
 use musubi_model::{
     EntityId, EntityKind, MutationError, PlacementId, Storage, TenantId, TenantStore,
@@ -45,7 +45,7 @@ impl MutationStatus {
 impl<S: Storage + 'static> Engine<S> {
     /// The durable mutation at `pos` of `tenant`; `None` if the tenant has
     /// none there (never accepted, another tenant's, pruned), and
-    /// `LostInRestore` for a position a restore lost (plan 3.5).
+    /// `LostInRestore` for a position of the tenant a restore lost (plan 3.5).
     pub async fn mutation(
         &self,
         tenant: TenantId,
@@ -76,8 +76,7 @@ impl<S: Storage + 'static> Engine<S> {
             if pending.is_some() {
                 return Ok(pending);
             }
-            let st = store.projection()?;
-            if pos > st.restored_from && pos <= st.restored_at_pos {
+            if store.lost_in_restore(pos)? {
                 return Err(MutationError::LostInRestore.into());
             }
             Ok(None)
@@ -122,9 +121,10 @@ impl<S: Storage + 'static> Engine<S> {
             }
             // A projection applies a mutation without deliveries, too.
             let changed = std::pin::pin!(projected.changed());
-            let woken = tokio::time::timeout_at(until, select(settled, changed));
-            if woken.await.is_err() {
-                return Ok(m);
+            match tokio::time::timeout_at(until, select(settled, changed)).await {
+                // The overlay's sender is gone with its tenant: nothing projects any more.
+                Ok(Either::Right((Err(_), _))) | Err(_) => return Ok(m),
+                Ok(_) => {}
             }
         }
     }

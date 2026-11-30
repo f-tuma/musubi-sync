@@ -68,3 +68,34 @@ async fn an_uncertain_delivery_is_sent_again_on_request() {
     assert_eq!((calls.apply, calls.locate), (2, 1), "sent again without asking");
     assert_eq!(remote(&h, "a")["title"], "renamed");
 }
+
+/// The applier lags behind a `Resend`: the outbox still shows the delivery
+/// `uncertain`, and the worker sends it again at once, not at the recovery pass.
+#[tokio::test(start_paused = true)]
+async fn a_resend_is_sent_before_the_applier_applies_it() {
+    let (h, log, m) = ambiguous().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let held = log.clone();
+    h.engine.record_log(Arc::new(move |cmd: Cmd| {
+        let outcome = matches!(cmd.kind, CmdKind::Outcome);
+        let mut l = held.0.lock().unwrap();
+        let pos = Pos(l.len() as u64 + 1);
+        l.push((pos, cmd));
+        if outcome {
+            let _ = tx.send(tokio::time::Instant::now());
+        }
+        Ok(pos)
+    }));
+    let _worker = h.engine.start_delivery();
+    let start = tokio::time::Instant::now();
+    let r = h.engine.resolve(TENANT, m, Resolve::Resend).await.unwrap();
+    assert_eq!(r, Resolved::Done);
+    let done = rx.recv().await.unwrap();
+    // Paused time moves only to a due timer: the recovery pass (15 s) did not run.
+    assert!(done - start < Duration::from_secs(15), "{:?}", done - start);
+    assert_eq!(states(&h, m), vec![DeliveryState::Uncertain], "nothing applied yet");
+    log.apply(&h);
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(h.fake.calls().apply, 2);
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+}

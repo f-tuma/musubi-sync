@@ -220,7 +220,7 @@ ALTER TABLE tenants ADD COLUMN deleted_at INTEGER;
 pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1, OUTBOX_V2];
 
 /// `outbox.db` (docs/plan/phase3.md 4.2). `meta` keys: `schema`, `applied`,
-/// `durable`, `restored_from`, `restored_at_pos`. A key in `mutations_idem`
+/// `durable`, `restored_from`, `restored_at_pos`, `restored_keys_from`. A key in `mutations_idem`
 /// stays taken until its mutation is settled and pruned (plan 3.3).
 /// `mutations.collection` is a create's target collection.
 const OUTBOX_V1: &str = r#"
