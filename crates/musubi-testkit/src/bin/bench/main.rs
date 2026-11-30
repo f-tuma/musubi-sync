@@ -1,13 +1,15 @@
 //! Benchmarks B1–B7 (and B7n) of plan 6.5, D1, D2 and D4 of phase 2 plan 11.2
-//! and B3t of phase 2 plan 12.7: the
+//! B3t of phase 2 plan 12.7 and the write benchmarks Z1–Z4, Z7 and Z8 of
+//! phase 3 plan 12.2 (`writes.rs`): the
 //! release `musubi-syncd` binary as a child process over the fake Google or
 //! DAV server, measured from the client side (HTTP over loopback included).
 //! B8/B9 and D3 are crate benches (`musubi-google`, `musubi-recurrence`,
 //! `musubi-ical`).
 //!
-//! `bench [--smoke] [--syncd PATH] [--only B1,D2,...]`
+//! `bench [--smoke] [--syncd PATH] [--only B1,D2,Z1,...]`
 //!
-//! `--smoke` runs small and fails only on an order-of-magnitude miss (10× a
+//! `--smoke` runs small (and of the Z benchmarks only Z1, Z2, Z4 and Z7,
+//! plan 12.1) and fails only on an order-of-magnitude miss (10× a
 //! time budget); without it the scale and budgets are plan 6.5's. Prints a
 //! Markdown table; exits 1 when a budget (or smoke guard) is missed.
 
@@ -22,6 +24,10 @@ use musubi_testkit::google::{self, FakeGoogle, Seed};
 use musubi_testkit::harness::{ADMIN_KEY, Api, Daemon, Rng, Sse, config, free_addr};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+
+mod dav_sync;
+mod resources;
+mod writes;
 
 /// The engine's push coalescing window (`musubi_engine::COALESCE`).
 const COALESCE: Duration = Duration::from_millis(150);
@@ -534,212 +540,6 @@ async fn b3t(o: &Opts) -> Vec<Row> {
     rows
 }
 
-/// B6: the largest WAL while a big tenant imports and two clients read.
-async fn b6(o: &Opts) -> Vec<Row> {
-    let per_cal = if o.smoke { 200 } else { 5000 };
-    let fake = google::Config {
-        seed: Seed {
-            seed: 6,
-            calendars: 9,
-            events: per_cal,
-        },
-        ..google::Config::default()
-    };
-    let n = Arc::new(Node::start(&o.syncd, fake).await);
-    let t = Arc::new(n.tenant().await);
-    let stop = Arc::new(AtomicBool::new(false));
-    let wal_max = Arc::new(AtomicU64::new(0));
-    let t0 = Instant::now();
-    n.api.connect(&t.admin).await;
-    let wal = n
-        .dir
-        .path()
-        .join("data/tenants")
-        .join(&t.id)
-        .join("main.db-wal");
-    let watcher = {
-        let (stop, wal_max) = (stop.clone(), wal_max.clone());
-        tokio::spawn(async move {
-            while !stop.load(Ordering::Relaxed) {
-                if let Ok(m) = std::fs::metadata(&wal) {
-                    wal_max.fetch_max(m.len(), Ordering::Relaxed);
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-    };
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let mut readers = Vec::new();
-    for r in 0..2 {
-        let (n, t, stop, reads) = (n.clone(), t.clone(), stop.clone(), reads.clone());
-        readers.push(tokio::spawn(async move {
-            let week = (
-                epoch().to_string(),
-                (epoch() + SignedDuration::from_hours(24 * 7)).to_string(),
-            );
-            while !stop.load(Ordering::Relaxed) {
-                let t1 = Instant::now();
-                if r == 0 {
-                    let path = format!(
-                        "/v1/entities?from={}&to={}&limit=1000&ids_only=true",
-                        week.0, week.1
-                    );
-                    n.get(&path, &t.read).await;
-                } else {
-                    n.api.changes(&t.read, 0, 500).await.expect("changes");
-                }
-                reads.lock().await.push(t1.elapsed());
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }));
-    }
-    n.full(&t, Duration::from_secs(1800)).await;
-    let import = t0.elapsed();
-    stop.store(true, Ordering::Relaxed);
-    watcher.await.expect("watcher");
-    for r in readers {
-        r.await.expect("reader");
-    }
-    let reads = reads.lock().await;
-    let wal_mb = wal_max.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
-    let events = 10 * per_cal;
-    vec![
-        Row {
-            id: "B6",
-            what: format!("largest WAL, import of {events} events with 2 readers"),
-            value: format!("{wal_mb:.1} MB"),
-            budget: "< 256 MB".into(),
-            ok: wal_mb < 256.0,
-        },
-        Row {
-            id: "B6",
-            what: format!(
-                "import time; reader p99 {} / max {} over {} reads",
-                ms(pct(&reads, 0.99)),
-                ms(pct(&reads, 1.0)),
-                reads.len()
-            ),
-            value: format!("{:.1} s", import.as_secs_f64()),
-            budget: "report".into(),
-            ok: true,
-        },
-    ]
-}
-
-/// Most threads the node may have at any moment of B7 and B7n, whatever the
-/// account count: runtime workers, the blocking pool in use (store and control
-/// calls of at most `sync_concurrency + background_concurrency` jobs plus the
-/// API) and the fixed threads (checkpointer, signals).
-const THREAD_CEILING: u64 = 128;
-
-/// B7: RSS per account and the node's threads, one tenant per account.
-/// Without `normal` the accounts sleep. A tenant sleeps 7 days after its last
-/// interest; the run puts the engine's sleeping bounds (plan 7.2) in place of
-/// the normal ones instead of waiting, as D2 does. B7n (`normal`) polls every
-/// account at the floor of the normal bounds, every 120 s (smoke 2 s), and
-/// each poll writes its tenant's collection state: the worst case for writer
-/// threads, which grew with the account count until writers shared the
-/// runtime's blocking pool.
-async fn b7(o: &Opts, normal: bool) -> Vec<Row> {
-    let accounts: usize = if o.smoke { 20 } else { 10_000 };
-    let id = if normal { "B7n" } else { "B7" };
-    let every = if o.smoke { 2.0 } else { 120.0 };
-    let bounds = if normal {
-        json!({ "min": every, "max": every })
-    } else {
-        json!({ "min": 3600.0, "max": 21_600.0 })
-    };
-    let n = Arc::new(
-        Node::start_with(&o.syncd, google::Config::default(), |c| {
-            c["sync"] = json!({ "normal": bounds });
-        })
-        .await,
-    );
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let (base_rss, base_threads) = (n.proc_status("VmRSS:"), n.proc_status("Threads:"));
-    // The highest thread count over the whole run, not just at its end.
-    let peak = Arc::new(AtomicU64::new(base_threads));
-    let sampler = {
-        let (n, peak) = (n.clone(), peak.clone());
-        tokio::spawn(async move {
-            loop {
-                peak.fetch_max(n.proc_status("Threads:"), Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-    };
-    let t0 = Instant::now();
-    let mut set = tokio::task::JoinSet::new();
-    for _ in 0..accounts {
-        if set.len() >= 32 {
-            set.join_next().await.expect("task").expect("connect");
-        }
-        let n = n.clone();
-        set.spawn(async move {
-            let t = n.tenant().await;
-            n.api.connect(&t.admin).await;
-        });
-    }
-    while let Some(r) = set.join_next().await {
-        r.expect("connect");
-    }
-    // Every account has synced and holds its channel.
-    let deadline = Instant::now() + Duration::from_secs(1800);
-    while n.fake.channels().len() < accounts {
-        assert!(
-            Instant::now() < deadline,
-            "{} of {accounts} channels",
-            n.fake.channels().len()
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let connect = t0.elapsed();
-    let polls = |n: &Node| {
-        let r = n.fake.requests();
-        r.iter().filter(|r| r.contains("/connections")).count()
-    };
-    let (mark, window) = (polls(&n), Instant::now());
-    // Normal: two and a half poll intervals. Asleep: past the engine's writer
-    // idle stop (30 s) and tokio's blocking-pool keep-alive (10 s).
-    let wait = if normal { every * 2.5 } else { 40.0 };
-    tokio::time::sleep(Duration::from_secs_f64(wait)).await;
-    let rate = (polls(&n) - mark) as f64 / window.elapsed().as_secs_f64();
-    let (rss, threads) = (n.proc_status("VmRSS:"), n.proc_status("Threads:"));
-    sampler.abort();
-    let peak = peak.load(Ordering::Relaxed).max(threads);
-    let per = rss.saturating_sub(base_rss) as f64 / accounts as f64;
-    // Smoke: 20 accounts make the per-account figure noise; 10× as elsewhere.
-    let budget = RSS_BUDGET_KIB * if o.smoke { 10 } else { 1 };
-    let mut names = std::collections::BTreeMap::<String, usize>::new();
-    let tasks = std::fs::read_dir(format!("/proc/{}/task", n.daemon.pid())).expect("/proc");
-    for t in tasks.flatten() {
-        let comm = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
-        *names.entry(comm.trim().to_owned()).or_default() += 1;
-    }
-    let level = if normal {
-        format!("polled every {every} s ({rate:.1} People polls/s)")
-    } else {
-        "sleeping".into()
-    };
-    vec![Row {
-        id,
-        what: format!(
-            "RSS per account, {accounts} accounts {level} ({} → {} MiB, threads {base_threads} → {threads}, peak {peak}, connected in {:.0} s)",
-            base_rss / 1024,
-            rss / 1024,
-            connect.as_secs_f64()
-        ),
-        value: format!("{per:.1} KiB"),
-        budget: format!(
-            "under {budget} KiB; threads at most {THREAD_CEILING} at any moment, now {names:?}"
-        ),
-        ok: per < budget as f64 && peak <= THREAD_CEILING,
-    }]
-}
-
-/// Plan 6.5, B7: RSS per account.
-const RSS_BUDGET_KIB: u64 = 512;
-
 /// A node allowing private DAV servers, its `sync` section set to `sync`,
 /// and a fresh tenant on it.
 async fn dav_node(o: &Opts, sync: Value) -> (Node, Tenant) {
@@ -804,211 +604,6 @@ fn window(now: jiff::Timestamp) -> (jiff::Timestamp, jiff::Timestamp) {
     )
 }
 
-/// D1: from `POST /v1/accounts/dav` to every event of the window around
-/// today readable, 50 ms per fake request, events spread over ±2 years.
-/// Measured, not guarded.
-async fn d1(o: &Opts) -> Vec<Row> {
-    let events = if o.smoke { 500 } else { 2000 };
-    let dav = FakeDav::start(DavConfig {
-        latency: Duration::from_millis(50),
-        ..DavConfig::default()
-    })
-    .await
-    .expect("fake dav");
-    let cal = dav.add_collection(Kind::Calendar(&["VEVENT"]), "home", "Home");
-    let now = jiff::Timestamp::now();
-    let (from, to) = window(now);
-    let mut rng = Rng::new(11);
-    let mut in_window = 0;
-    for i in 0..events {
-        let start = now + SignedDuration::from_mins(rng.below(4 * 525_600) as i64 - 2 * 525_600);
-        in_window += usize::from(start >= from && start < to);
-        dav.put(
-            &cal,
-            &format!("d1-{i}.ics"),
-            &vevent(&format!("d1-{i}"), start),
-        );
-    }
-    let (n, t) = dav_node(o, json!({})).await;
-    let t0 = Instant::now();
-    connect_dav(&n, &t, &dav).await;
-    let path = format!("/v1/entities?from={from}&to={to}&limit=1000&ids_only=true");
-    let first_window = loop {
-        let v = n.get(&path, &t.read).await;
-        if v["occurrences"].as_array().map_or(0, Vec::len) >= in_window {
-            break t0.elapsed();
-        }
-        assert!(t0.elapsed() < Duration::from_secs(120), "no window: {v}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    n.full(&t, Duration::from_secs(600)).await;
-    let full = t0.elapsed();
-    let report = |what: String, d: Duration, budget: &str| Row {
-        id: "D1",
-        what,
-        value: ms(d),
-        budget: budget.into(),
-        ok: true,
-    };
-    vec![
-        report(
-            format!(
-                "connect → window of {in_window} events around today readable, {events} events, 50 ms fake"
-            ),
-            first_window,
-            "report (target < 2 s, not guarded)",
-        ),
-        report(
-            format!("connect → full read of {events} events"),
-            full,
-            "report",
-        ),
-    ]
-}
-
-/// D2: requests per hour of an unchanged collection at each interest level.
-/// Time runs `scale`× faster (every bound divided by it), so one hour is
-/// `3600 / scale` s. Guarded: active ≤ 240, normal ≤ 30, sleeping ≤ 6, and a
-/// cheap check is one request (every request in the hour is one).
-async fn d2(o: &Opts) -> Vec<Row> {
-    let scale = if o.smoke { 60.0 } else { 20.0 };
-    // The engine's defaults (plan 7.2).
-    let (active, normal, sleeping) = ((15.0, 60.0), (120.0, 900.0), (3600.0, 21_600.0));
-    let b = |(min, max): (f64, f64)| json!({ "min": min / scale, "max": max / scale });
-    // A tenant sleeps 7 days after its last interest; the run puts the
-    // sleeping bounds in place of the normal ones instead of waiting.
-    let levels = [
-        (
-            "active",
-            json!({ "active": b(active), "normal": b(normal) }),
-            240.0,
-        ),
-        ("normal", json!({ "normal": b(normal) }), 30.0),
-        ("sleeping", json!({ "normal": b(sleeping) }), 6.0),
-    ];
-    let runs = levels.map(|(level, sync, budget)| async move {
-        let dav = FakeDav::start(DavConfig::default()).await.expect("fake dav");
-        let cal = dav.add_collection(Kind::Calendar(&["VEVENT"]), "sync", "Sync token");
-        let book = dav.add_collection(Kind::AddressBook, "ctag", "Ctag only");
-        dav.quirk(&book, Quirk::NoSync);
-        let hashed = dav.add_collection(Kind::Calendar(&["VEVENT"]), "hashed", "No ETags");
-        for q in [Quirk::NoSync, Quirk::NoCtag, Quirk::NoEtag] {
-            dav.quirk(&hashed, q);
-        }
-        let now = jiff::Timestamp::now();
-        for i in 0..20 {
-            dav.put(&cal, &format!("e{i}.ics"), &vevent(&format!("e{i}"), now));
-            dav.put(&hashed, &format!("h{i}.ics"), &vevent(&format!("h{i}"), now));
-            let card = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c{i}\r\nFN:C {i}\r\nEND:VCARD\r\n");
-            dav.put(&book, &format!("c{i}.vcf"), &card);
-        }
-        let (n, t) = dav_node(o, sync).await;
-        connect_dav(&n, &t, &dav).await;
-        n.full(&t, Duration::from_secs(60)).await;
-        let interest = || n.api.call("POST", "/v1/interest", Some(&t.read), None);
-        let mark = dav.requests().len();
-        let hour = Duration::from_secs_f64(3600.0 / scale);
-        let t0 = Instant::now();
-        while t0.elapsed() < hour {
-            if level == "active" {
-                let (s, _) = interest().await.expect("interest");
-                assert_eq!(s, 204);
-            }
-            tokio::time::sleep(Duration::from_secs(30).min(hour.saturating_sub(t0.elapsed()))).await;
-        }
-        let reqs = dav.requests()[mark..].to_vec();
-        let on = |col: &str| reqs.iter().filter(|r| r.path.starts_with(col)).collect::<Vec<_>>();
-        let cheap = |r: &&dav::Request| {
-            r.label() == "REPORT sync-collection"
-                || (r.method == "PROPFIND" && r.depth.as_deref() == Some("0"))
-        };
-        let mut rows = Vec::new();
-        for (col, what) in [(&cal, "sync token"), (&book, "ctag only")] {
-            let rs = on(col);
-            let all_cheap = rs.iter().all(cheap);
-            rows.push(Row {
-                id: "D2",
-                what: format!("{level}: requests per hour, unchanged collection ({what}), time ×{scale}"),
-                value: format!("{}{}", rs.len(), if all_cheap { ", each a cheap check" } else { ", NOT all cheap checks" }),
-                budget: format!("≤ {budget}, 1 request per check"),
-                ok: rs.len() as f64 <= budget && all_cheap,
-            });
-        }
-        if level == "active" {
-            let rs = on(&hashed);
-            rows.push(Row {
-                id: "D2",
-                what: format!("{level}: requests per hour, unchanged collection without ETags or ctag (polled at normal bounds), time ×{scale}"),
-                value: rs.len().to_string(),
-                budget: "report".into(),
-                ok: true,
-            });
-        }
-        rows
-    });
-    let [a, b, c] = runs;
-    let (a, b, c) = tokio::join!(a, b, c);
-    [a, b, c].into_iter().flatten().collect()
-}
-
-/// D4: a DAV change → its SSE event while the tenant is active, at random
-/// moments. Bounded by the level's interval plus one delta; the distribution
-/// is reported, not guarded. Smoke runs 60× faster bounds.
-async fn d4(o: &Opts) -> Vec<Row> {
-    let (scale, samples) = if o.smoke { (60.0, 5) } else { (1.0, 15) };
-    let (min, max) = (15.0 / scale, 60.0 / scale);
-    let dav = FakeDav::start(DavConfig {
-        latency: Duration::from_millis(50),
-        ..DavConfig::default()
-    })
-    .await
-    .expect("fake dav");
-    let cal = dav.add_collection(Kind::Calendar(&["VEVENT"]), "home", "Home");
-    let now = jiff::Timestamp::now();
-    dav.put(&cal, "seed.ics", &vevent("seed", now));
-    let (n, t) = dav_node(o, json!({ "active": { "min": min, "max": max } })).await;
-    connect_dav(&n, &t, &dav).await;
-    n.full(&t, Duration::from_secs(60)).await;
-    let n = Arc::new(n);
-    let keep = {
-        let (n, key) = (n.clone(), t.read.clone());
-        tokio::spawn(async move {
-            loop {
-                let _ = n.api.call("POST", "/v1/interest", Some(&key), None).await;
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
-        })
-    };
-    let mut sse = Sse::open(&n.api, &t.read).await;
-    let mut last = n.head(&t).await;
-    let mut rng = Rng::new(4);
-    let mut lat = Vec::new();
-    for i in 0..samples {
-        let gap = Duration::from_secs_f64(max * 1.5 * rng.below(1000) as f64 / 1000.0);
-        tokio::time::sleep(gap).await;
-        let t0 = Instant::now();
-        dav.put(
-            &cal,
-            &format!("d4-{i}.ics"),
-            &vevent(&format!("d4-{i}"), now),
-        );
-        last = sse.past(last).await;
-        lat.push(t0.elapsed());
-    }
-    keep.abort();
-    vec![Row {
-        id: "D4",
-        what: format!(
-            "DAV change → SSE, active level ({min}–{max} s), 50 ms fake, {samples} changes at random moments: p50 {}, p90 {}",
-            ms(pct(&lat, 0.5)),
-            ms(pct(&lat, 0.9))
-        ),
-        value: ms(pct(&lat, 1.0)),
-        budget: format!("report (bound: {max} s interval + one delta)"),
-        ok: true,
-    }]
-}
-
 fn opts() -> Opts {
     let default_syncd = std::env::current_exe()
         .expect("exe")
@@ -1032,7 +627,7 @@ fn opts() -> Opts {
                         .collect(),
                 )
             }
-            _ => panic!("usage: bench [--smoke] [--syncd PATH] [--only B1,B3,...]"),
+            _ => panic!("usage: bench [--smoke] [--syncd PATH] [--only B1,B3,Z1,...]"),
         }
     }
     // The daemon next to this binary is built by cargo, which knows whether it is current;
@@ -1058,7 +653,10 @@ fn opts() -> Opts {
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let o = opts();
-    let want = |id: &str| o.only.as_ref().is_none_or(|v| v.iter().any(|x| x == id));
+    let want = |id: &str| match &o.only {
+        Some(v) => v.iter().any(|x| x == id),
+        None => !(o.smoke && ["Z3", "Z8"].contains(&id)),
+    };
     let mut rows = Vec::new();
     if want("B1") {
         rows.extend(b1(&o).await);
@@ -1076,22 +674,40 @@ async fn main() {
         rows.extend(b5(&o).await);
     }
     if want("B6") {
-        rows.extend(b6(&o).await);
+        rows.extend(resources::b6(&o).await);
     }
     if want("B7") {
-        rows.extend(b7(&o, false).await);
+        rows.extend(resources::b7(&o, false).await);
     }
     if want("B7n") {
-        rows.extend(b7(&o, true).await);
+        rows.extend(resources::b7(&o, true).await);
     }
     if want("D1") {
-        rows.extend(d1(&o).await);
+        rows.extend(dav_sync::d1(&o).await);
     }
     if want("D2") {
-        rows.extend(d2(&o).await);
+        rows.extend(dav_sync::d2(&o).await);
     }
     if want("D4") {
-        rows.extend(d4(&o).await);
+        rows.extend(dav_sync::d4(&o).await);
+    }
+    if want("Z1") {
+        rows.extend(writes::z1(&o).await);
+    }
+    if want("Z2") {
+        rows.extend(writes::z2(&o).await);
+    }
+    if want("Z3") {
+        rows.extend(writes::z3(&o).await);
+    }
+    if want("Z4") {
+        rows.extend(writes::z4(&o).await);
+    }
+    if want("Z7") {
+        rows.extend(writes::z7(&o).await);
+    }
+    if want("Z8") {
+        rows.extend(writes::z8(&o).await);
     }
     println!("| # | measured | value | budget | |\n| --- | --- | --- | --- | --- |");
     for r in &rows {

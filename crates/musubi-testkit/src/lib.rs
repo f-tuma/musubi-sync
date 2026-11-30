@@ -23,11 +23,13 @@
 //! local Radicale, and [`conformance`] holds the scenario format and the
 //! `Target` trait of the conformance runner (`tests/conformance.rs`).
 //! [`store`] turns tenant files back into earlier schemas for upgrade tests.
+//! [`lazyfs`] drives a LazyFS mount for the power-loss tests.
 
 pub mod conformance;
 pub mod dav;
 pub mod google;
 pub mod harness;
+pub mod lazyfs;
 pub mod radicale;
 pub mod store;
 

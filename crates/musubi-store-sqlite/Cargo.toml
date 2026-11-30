@@ -39,6 +39,8 @@ harness = false
 required-features = ["crash-points"]
 
 [dev-dependencies]
+# The LazyFS mount of tests/powerloss.rs.
+musubi-testkit.workspace = true
 # `hooks` for the progress handler that counts VM steps in a unit test.
 rusqlite = { workspace = true, features = ["hooks"] }
 tempfile.workspace = true

@@ -694,7 +694,7 @@ impl Provider for GoogleProvider {
         );
         // Writes after T13 (docs/research/phase3/live-t13.md 8): `If-Match`
         // answers `412` for both; event ids are client-chosen base32hex
-        // (`crate::write::event_id` derives them from the client key).
+        // (`crate::write::event_id`: the reserved key).
         events.write = true;
         events.conditional_update = ConditionalWrite::StrongValidator;
         events.conditional_delete = ConditionalWrite::StrongValidator;

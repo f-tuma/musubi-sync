@@ -39,8 +39,17 @@ pub struct World {
 impl World {
     /// Starts the fake and the node, creates a tenant and connects the account.
     pub async fn start(fake: google::Config, env: &[(&str, String)]) -> Self {
+        Self::start_in(tempfile::tempdir().expect("tempdir"), fake, env).await
+    }
+
+    /// [`World::start`] in `dir`, whose `data` may already exist (a link to
+    /// another file system, in the power-loss test).
+    pub async fn start_in(
+        dir: tempfile::TempDir,
+        fake: google::Config,
+        env: &[(&str, String)],
+    ) -> Self {
         let fake = FakeGoogle::start(fake).await.expect("fake google");
-        let dir = tempfile::tempdir().expect("tempdir");
         let addr = free_addr();
         let config = dir.path().join("config.json");
         let c = self::config(addr, &dir.path().join("data"), &fake);

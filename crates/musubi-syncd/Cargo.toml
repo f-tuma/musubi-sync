@@ -57,6 +57,11 @@ required-features = ["crash-points"]
 name = "crash_replay"
 required-features = ["crash-points"]
 
+# Needs LazyFS; run by scripts/powerloss/run.sh (CI job `powerloss`).
+[[test]]
+name = "powerloss"
+required-features = ["crash-points"]
+
 # Needs `MUSUBI_RADICALE`; run by the CI job `conformance`.
 [[test]]
 name = "radicale"

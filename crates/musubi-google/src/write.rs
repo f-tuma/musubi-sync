@@ -39,15 +39,15 @@ use jiff::{SignedDuration, Timestamp};
 use musubi_model::provider::Provider;
 use musubi_model::remote::RemoteRef;
 use musubi_model::{
-    AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, ProviderWrite, Raw,
-    Rejection, RemoteKey, RemoteObject, SendUpdates, SyncError, WriteOp, WriteRequest,
+    AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId,
+    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, SyncError, WriteOp,
+    WriteRequest,
 };
 use reqwest::header::{IF_MATCH, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::encode::same_task;
 use crate::people::PERSON_FIELDS;
@@ -89,39 +89,34 @@ impl PeopleLocks {
     }
 }
 
-/// The Calendar event id of a create: base32hex of SHA-256 over the
-/// collection and the client key.
-pub fn event_id(collection: &CollectionRef, client_key: &RemoteKey) -> String {
-    const ALPHABET: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
-    let mut h = Sha256::new();
-    h.update(collection.0.as_bytes());
-    h.update([0]);
-    h.update(client_key.0.as_bytes());
-    let (mut acc, mut bits, mut out) = (0u32, 0, String::with_capacity(52));
-    for b in h.finalize() {
-        acc = (acc << 8) | u32::from(b);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.push(char::from(ALPHABET[(acc >> bits) as usize & 31]));
-        }
-    }
-    if bits > 0 {
-        out.push(char::from(ALPHABET[(acc << (5 - bits)) as usize & 31]));
-    }
-    out
+/// The Calendar event id of a create: the client key itself, which is the
+/// reserved key of the created placement (plan 4.1; 26 characters of
+/// lowercase base32hex, an id Google accepts). The echo of the create in a
+/// delta then lands on the provisional item's key. `None` for any other key:
+/// the engine never makes one, so the write is rejected.
+pub fn event_id(client_key: &RemoteKey) -> Option<String> {
+    client_key
+        .0
+        .parse::<PlacementId>()
+        .is_ok()
+        .then(|| client_key.0.clone())
 }
 
 /// The key of the object a create in `collection` makes under `client_key`:
 /// [`event_id`] for an event; `None` where Google names the object itself
-/// (Tasks, People).
+/// (Tasks, People) or for a key that is no reserved key.
 pub fn created_key(
     collection: &CollectionRef,
     _kind: EntityKind,
     client_key: &RemoteKey,
 ) -> Option<RemoteKey> {
-    matches!(Target::of(collection), Target::Calendar)
-        .then(|| RemoteKey(event_id(collection, client_key)))
+    event_id(client_key)
+        .filter(|_| matches!(Target::of(collection), Target::Calendar))
+        .map(RemoteKey)
+}
+
+fn not_reserved() -> SyncError {
+    permanent("client key is not a reserved key")
 }
 
 /// A response read to the end.
@@ -361,7 +356,7 @@ impl ProviderWrite for GoogleProvider {
                 },
                 Target::Calendar,
             ) => {
-                let key = RemoteKey(event_id(collection, client_key));
+                let key = RemoteKey(event_id(client_key).ok_or_else(not_reserved)?);
                 let r = RemoteRef {
                     collection: collection.clone(),
                     key,
@@ -395,7 +390,7 @@ impl GoogleProvider {
             WriteOp::Create {
                 client_key, body, ..
             } => {
-                let id = event_id(col, client_key);
+                let id = event_id(client_key).ok_or_else(not_reserved)?;
                 let mut sent = object(body)?;
                 sent.insert("id".into(), id.clone().into());
                 let mut url = self.url(&["calendars", &col.0, "events"]);
@@ -818,19 +813,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn event_id_is_a_valid_google_id() {
-        let id = event_id(&CollectionRef("primary".into()), &RemoteKey("k1".into()));
-        assert_eq!(id.len(), 52);
-        assert!(
-            id.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'v').contains(&b))
-        );
-        let other = event_id(&CollectionRef("primary".into()), &RemoteKey("k2".into()));
-        assert_ne!(id, other);
-        assert_eq!(
-            id,
-            event_id(&CollectionRef("primary".into()), &RemoteKey("k1".into()))
-        );
+    fn event_id_is_the_reserved_key_and_nothing_else() {
+        let key = RemoteKey("lrdmrik4ft7ji83vvvmkgfhc3k".into());
+        assert_eq!(event_id(&key), Some(key.0.clone()));
+        for bad in [
+            "k1",
+            "lrdmrik4ft7ji83vvvmkgfhc3",
+            "LRDMRIK4FT7JI83VVVMKGFHC3K",
+        ] {
+            assert_eq!(event_id(&RemoteKey(bad.into())), None, "{bad}");
+        }
     }
 
     #[test]

@@ -86,6 +86,40 @@ Varianta testu, v níž promítnutí krok 1 přidalo doručení k umístění, k
 
 Jednou za zhruba 600 kol se LazyFS zasekl: všechna jeho vlákna ve `futex_wait`, vlákna potomka ve `fuse_chan_send`, v logu LazyFS dávka hlášek `Calling a sparse write` (zápis za konec souboru; že jde o alokaci `-shm` SQLite, je **(neověřeno)**) a pak nic. Příčinu uvnitř LazyFS test nezkoumal (`ptrace` na cizí proces bez roota nejde). Je to chyba nástroje, ne uzlu: když potomek 30 s nic nevypíše, test zkusí `stat` na mountu; když ani ten do 10 s nevrátí, LazyFS zabije a kolo ověří jako výpadek (režim `hung`). Když `stat` projde, potomek se zasekl sám a test selže. Ověřeno ručně: `SIGSTOP` na LazyFS dá kolo `hung` a test projde; `SIGSTOP` na potomka dá „the child stalled“ a test selže. Je to jediný časový limit v testu a slouží jen k rozpoznání zaseknutí, ne k určení bodu pádu.
 
+## 5a. Celý uzel nad falešným Googlem (K10)
+
+K10, položky 4 a 5 Hotovo: test výše končí u outboxu a promítnutí, nevidí `locate` ani počet zápisů u poskytovatele. Proto druhý test, `crates/musubi-syncd/tests/powerloss.rs` (feature `crash-points`, `#[ignore]`, stejné proměnné `MUSUBI_LAZYFS`, `MUSUBI_PL_WORK`, `MUSUBI_PL_ROUNDS`, `MUSUBI_PL_SEED`): binárka `musubi-syncd` s datovým adresářem na mountu LazyFS (`control.db`, `main.db`, `outbox.db` i accept log), falešný Google v procesu testu, zápisy přes `POST /v1/mutations`. `run.sh` ho pouští po testu úložiště a vyžaduje řádek `powerloss-syncd: ok rounds=<N> …`; job `powerloss` tedy běží oba se stejným počtem kol.
+
+| Režim | Zastavení | Ověření po startu |
+| --- | --- | --- |
+| `held` | falešný Google provede vložení a odpověď zadrží (`hold_answers`); `kill -9` + `clear-cache` | žádné nové vložení události (počítadlo `POST …/events` falešného serveru), událost u Googlu právě jednou, stav `synced`: `Sent` bez `Outcome` se nikdy neposílá znovu, řeší se přes `locate` |
+| `lost` | Google požadavek zadrží, po výpadku ho zahodí bez provedení (`drop_held`, 503) | `locate` nic nenajde, právě jedno nové vložení, událost u Googlu právě jednou, stav `synced` |
+| `acks` | vytváření do bodu pádu (`MUSUBI_CRASH_AT`, 7 bodů logu, aplikátoru a promítnutí) nebo do n potvrzení; pak výpadek | každé dosud potvrzené vytvoření (ze všech kol) skončí `synced` s právě jednou událostí u Googlu |
+
+Po každém startu `meta.projected` (`main.db`) ≤ `meta.applied` (`outbox.db`, `Outbox::read_meta`). Stav jiný než `synced` u potvrzené mutace test shodí: Google tu nic neodmítá a id události je rezervovaný klíč, takže `locate` vždy rozhodne (`uncertain` je chyba).
+
+### Výsledek
+
+Lokálně (2026-11-30, CachyOS, jádro 7.3.6, `/tmp` na tmpfs pod LazyFS), po opravách níže, **bez nálezu**:
+
+- `run.sh <lazyfs> 30` (oba testy, náhodný seed): úložiště 30 kol (7 `clear`, 6 `acks`, 11 `kill`, 4 `torn`, 2 `restore`, 0 `hung`; 1501 přijetí), uzel 30 kol (9 `held`, 9 `lost`, 12 `acks`; 94 potvrzených vytvoření, z toho 7 až po opakování bez odpovědi, všechna `synced`; body `acceptlog-after-sync` 2, `acceptlog-after-write` 2, `project` 2, `insert-deliveries` 1, `project-committed` 1).
+- seed `1796039493138505009` (ten, na kterém dřívější verze testu selhala, viz níže), 40 kol: 9 `held`, 16 `lost`, 15 `acks`; 122 potvrzených, všechna `synced`; body `insert-deliveries` 3, `acceptlog-after-write`, `outbox-apply`, `project`, `project-committed` po 2, `acceptlog-after-sync`, `acceptlog-apply-committed` po 1; 84 s.
+- Před úpravou opakování (níže) seed 7, 40 kol, a seed 11, 30 kol: bez nálezu.
+
+`uncertain` nevzniklo ani jednou: `locate` vždy rozhodl. Ve všech kolech `lost` šlo vytvoření po startu znovu právě jednou, v kolech `held` ani jednou.
+
+Chyba testu, ne uzlu: první verze počítala vložení u Googlu za celé kolo, takže vytvoření bez odpovědi z předchozího kola `acks`, doručené až po restartu, se připočetlo kolu `lost` („sent 2 times“). Kolo `acks` teď po restartu zopakuje vytvoření bez odpovědi se stejným klíčem (jako klient) a počká, až se vyřeší.
+
+Dříve test našel tři chyby v produkčním kódu; 1 a 2 opravuje tento PR, 3 už opravil #77:
+
+1. **Výpadek vzal zpět objevenou kolekci.** `apply_discovery` zapisoval kolekce se `synchronous=NORMAL`; po výpadku je nové objevení založilo s novým náhodným id a potvrzené vytvoření v kolekci, jejíž id klient dostal, skončilo `404 not_found`. Id kolekce si uzel vymýšlí a klient je používá v potvrzených mutacích, takže zápis objevení je teď trvalý (`write_durable` zapisovače `main.db` v `storage.rs`, `synchronous=FULL` jen pro tu transakci; `crates/musubi-store-sqlite/src/tenant.rs`, `apply_discovery`).
+2. **Ozvěna vytvoření v Google Kalendáři vznikla jako druhá entita.** Google provider odvozoval id události hashem z kolekce a klientského klíče, ale prozatímní položka nese klientský klíč (kontrakt `WriteOp::Create::client_key`: „the remote id where the provider takes one (Google Calendar …)“, plán 4.1). Stažení delty mezi provedením vložení a odpovědí (s výpadkem okno trvá až do restartu) tedy založilo cizí položku s klíčem Googlu a `delivered` pak navždy padalo na `UNIQUE constraint failed: items.collection, items.key`. `event_id` teď je klientský klíč, tedy rezervovaný klíč vytvořeného umístění (`reserved_key`, 26 znaků base32hex); jiný klíč je trvalé odmítnutí, žádný hash (`crates/musubi-google/src/write.rs`, `event_id` a `created_key` z #77 z něj odvozují totéž). Přechod z dřívějších hashových id podporovaný není: nic ještě nevyšlo.
+3. **`locate` po restartu nepoznal vlastní událost.** Porovnání s odeslaným cílem ignorovalo jen `updated`, ne `created`, které Google k události doplní; výsledek byl `remote_id_collision` a doručení `failed`. Opraveno v #77: `project_event` v `crates/musubi-google/src/encode.rs` vynechá pole, která nastavuje server.
+
+Chyby 2 a 3 pokrývá i rychlý test bez LazyFS `a_create_done_before_a_kill_is_located_after_the_restart` (`crates/musubi-syncd/tests/write.rs`, `kill -9` místo výpadku); bez kterékoli z oprav selže.
+
+Omezení: jen Google (DAV a iCloud test nepokrývá), jen vytváření událostí v jednom kalendáři, jeden tenant. Kolo `held` dojde ke vyřešení až průchodem obnovy doručení (15 s po startu) nebo otevřením zapisovače tenanta.
+
 ## 6. `dm-log-writes`
 
 `scripts/powerloss/dm-log-writes.sh <ext4|xfs|btrfs> <testovací binárka> <replay-log>` (**nespuštěno**; spouští koordinátor ručně podle kapitoly 9: při přijetí změn `acceptlog` a před K11). Postup ve VM (`virtme-ng` nebo libvirt, root):
@@ -102,3 +136,4 @@ Skript založí uzel na zařízení `log-writes`, potomek přijímá až do `acc
 - `torn-op` cílí jen na první segment potomka; utržené zápisy do WAL `outbox.db`/`main.db` test nevkládá (SQLite má vlastní kontrolní součty WAL).
 - Obnova označí outboxy na místě, bez kopie zálohy přes ně; kopie patří `musubi-syncd restore` (test K7).
 - Jen 4 vlákna a 16 tenantů na jednom uzlu, zátěž pod limity `max_write`.
+- Test celého uzlu (kapitola 5a): jen Google, jen vytváření událostí, jeden tenant; scénáře `rsvp_*` a `organizer_*` čekají na K8.

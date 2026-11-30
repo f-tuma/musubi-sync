@@ -1,0 +1,443 @@
+//! Power loss of the whole node on LazyFS (docs/plan/phase3.md chapter 9,
+//! K2; the accept log alone is `musubi-store-sqlite/tests/powerloss.rs`).
+//!
+//! `musubi-syncd` runs over the fake Google with its data directory on a
+//! LazyFS mount and creates events. Each round cuts the power — `kill -9`,
+//! then `lazyfs::clear-cache` (every byte without `fsync` is gone) — in one
+//! of three moments, and the node starts on the remains:
+//!
+//! - `held`: the create reached Google and was done there, its answer held:
+//!   the delivery is `Sent` without an `Outcome`. The restart must resolve
+//!   it by `locate` (synced) and never send it again: no insert reaches the
+//!   fake after the restart.
+//! - `lost`: the create reached Google, which held it and then dropped it
+//!   undone. The restart's `locate` finds nothing; one insert follows, so
+//!   the event exists once.
+//! - `acks`: creates back to back, stopped at a named crash point of the
+//!   accept log, the outbox or the projection (or after some
+//!   acknowledgements). A create without an answer is repeated with its
+//!   key after the restart, as a client would. Every acknowledged create is
+//!   there after the restart and reaches Google once.
+//!
+//! Every create ends `synced`, never `uncertain`: an event's id is its
+//! reserved key, so `locate` always decides.
+//!
+//! After every start and once the round settled, `meta.projected` of
+//! `main.db` is never above `meta.applied` of `outbox.db` (chapter 9: the
+//! replay makes up transactions `synchronous=NORMAL` lost). No event is ever
+//! twice at Google. A round that stalls fails.
+//!
+//! Run by `scripts/powerloss/run.sh` (`powerloss` is ignored and fails
+//! without its environment: a run that did not happen never passes).
+
+#![cfg(feature = "crash-points")]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::whole::{BIN, World, open};
+use musubi_store_sqlite::outbox::Outbox;
+use musubi_testkit::google::{self, Seed};
+use musubi_testkit::harness::{CRASH_MARK, Daemon, Rng};
+use musubi_testkit::lazyfs::Lazy;
+use serde_json::{Value, json};
+
+/// Crash points on a create's way, with the largest pass.
+const POINTS: &[(&str, u64)] = &[
+    ("acceptlog-after-write", 12),
+    ("acceptlog-after-sync", 12),
+    ("acceptlog-apply-committed", 12),
+    ("outbox-apply", 12),
+    ("insert-deliveries", 6),
+    ("project", 6),
+    ("project-committed", 6),
+];
+/// Most creates of an `acks` round; a crash point not reached by then is
+/// counted as unreached.
+const MAX_CREATES: u64 = 30;
+/// Only notices a stall: everything waited on here takes well under it.
+const STALL: Duration = Duration::from_secs(60);
+
+fn env(k: &str) -> String {
+    std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set: run scripts/powerloss/run.sh"))
+}
+
+/// (Re)starts the node, at a crash point `name:k` when given. Returns
+/// whether it stopped at the point during the start, before listening.
+fn start(w: &mut World, at: Option<&str>) -> bool {
+    w.kill();
+    let mut cmd = Command::new(BIN);
+    cmd.arg("serve").arg("--config").arg(&w.config);
+    match at {
+        Some(a) => cmd.env("MUSUBI_CRASH_AT", a),
+        None => cmd.env_remove("MUSUBI_CRASH_AT"),
+    };
+    let d = Daemon::spawn(cmd).expect("spawn musubi-syncd");
+    let l = tokio::task::block_in_place(|| {
+        d.wait_any(&["musubi-syncd: listening on", CRASH_MARK], STALL)
+    })
+    .unwrap_or_else(|| panic!("the start stopped:\n{}", d.tail(40)));
+    w.node = Some(d);
+    l.contains(CRASH_MARK)
+}
+
+/// `kill -9`, then the power loss.
+fn power_off(w: &mut World, lazy: &mut Lazy) {
+    w.kill();
+    tokio::task::block_in_place(|| lazy.clear_cache());
+}
+
+/// A create of the event `uid` in `col`; the position once acknowledged
+/// (`202`). `None` when the node stopped at the crash point marked `crash`
+/// first (a crash point in the accept log's writer holds the answer for
+/// good) or when the node is gone.
+async fn post(w: &World, col: &str, uid: &str, crash: Option<&str>) -> Option<String> {
+    let body = json!({
+        "op": "create", "kind": "event", "collection": col,
+        "patch": {
+            "uid": format!("{uid}@musubi.test"), "title": uid,
+            "start": "2026-12-01T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H",
+        },
+    });
+    let send = w
+        .api
+        .http
+        .post(format!("{}/v1/mutations", w.api.base))
+        .bearer_auth(&w.admin)
+        .header("Idempotency-Key", uid)
+        // Only notices a stall: an acknowledgement takes milliseconds.
+        .timeout(STALL)
+        .json(&body)
+        .send();
+    let stopped = async {
+        match crash {
+            Some(m) => w.node().wait_any_async(&[m], STALL).await,
+            None => std::future::pending().await,
+        }
+    };
+    let r = tokio::select! {
+        r = send => r.ok()?,
+        Some(_) = stopped => return None,
+    };
+    let s = r.status();
+    if s != reqwest::StatusCode::ACCEPTED {
+        panic!("create {uid}: {s} {}", r.text().await.unwrap_or_default());
+    }
+    let v: Value = r.json().await.ok()?;
+    Some(v["position"].as_str().expect("position").to_owned())
+}
+
+/// Polls `check` until it gives a value; panics with the node's log after
+/// [`STALL`].
+async fn until<T>(w: &World, what: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + STALL;
+    loop {
+        if let Some(v) = check().await {
+            return v;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: nothing within {STALL:?}\n{}",
+            w.node.as_ref().map_or(String::new(), |n| n.tail(40))
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The id of the tenant's collection of events, once discovered.
+async fn collection(w: &World) -> String {
+    until(w, "the collection of events", async || {
+        let (_, v) = w
+            .api
+            .call("GET", "/v1/collections", Some(&w.read), None)
+            .await
+            .ok()?;
+        v["collections"]
+            .as_array()?
+            .iter()
+            .find(|c| c["remote"]["kind"] == "event")
+            .map(|c| c["id"].as_str().expect("id").to_owned())
+    })
+    .await
+}
+
+/// Waits until the one delivery of an acknowledged create left `pending` and
+/// `sent`; it must be `synced`. Google refuses nothing here, and `locate`
+/// of an event always decides, so `uncertain` fails too.
+async fn settled(w: &World, uid: &str, pos: &str) {
+    until(w, &format!("mutation {pos} settled"), async || {
+        let path = format!("/v1/mutations/{pos}");
+        let (s, v) = w.api.call("GET", &path, Some(&w.read), None).await.ok()?;
+        assert_eq!(s, 200, "acknowledged mutation {pos} is gone: {v}");
+        let state = v["state"].as_str().expect("state");
+        if ["pending", "sent"].contains(&state) {
+            return None;
+        }
+        assert_eq!(v["deliveries"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(
+            state,
+            "synced",
+            "acknowledged mutation {pos} ({uid}): {v}\nat Google: {:#?}\n{}",
+            w.fake
+                .snapshot(&w.fake.primary())
+                .values()
+                .filter(|e| e["summary"] == uid)
+                .collect::<Vec<_>>(),
+            w.node().tail(30)
+        );
+        Some(())
+    })
+    .await
+}
+
+/// Live events of `uid` at Google.
+fn on_google(w: &World, uid: &str) -> usize {
+    let want = json!(format!("{uid}@musubi.test"));
+    w.fake
+        .snapshot(&w.fake.primary())
+        .values()
+        .filter(|e| e["iCalUID"] == want && e["status"] != "cancelled")
+        .count()
+}
+
+/// Event inserts the fake received so far.
+fn inserts(w: &World) -> usize {
+    w.fake
+        .requests()
+        .iter()
+        .filter(|r| r.starts_with("POST /calendar/v3/calendars/") && !r.contains("/watch"))
+        .count()
+}
+
+/// `meta.projected` (main.db) is not above `meta.applied` (outbox.db).
+fn check_meta(w: &World, what: &str) -> (u64, u64) {
+    let t = w.data().join("tenants").join(&w.tenant);
+    // Projected first: `applied` only grows, read after it it bounds it.
+    let projected: i64 = open(&t.join("main.db"))
+        .query_row("SELECT v FROM meta WHERE k = 'projected'", [], |r| r.get(0))
+        .expect("meta.projected");
+    let applied = Outbox::read_meta(&t.join("outbox.db"))
+        .expect("outbox meta")
+        .applied;
+    let projected = projected as u64;
+    assert!(
+        projected <= applied,
+        "{what}: meta.projected {projected} above meta.applied {applied}"
+    );
+    (projected, applied)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+    Held,
+    Lost,
+    /// Creates until a crash point `name:k`, or until this many acks.
+    Acks(Option<(&'static str, u64)>, u64),
+}
+
+/// What the rounds saw.
+#[derive(Default)]
+struct Report {
+    modes: BTreeMap<&'static str, u64>,
+    points: BTreeMap<&'static str, u64>,
+    unreached: u64,
+    /// `lost` rounds whose create was sent again after the restart.
+    resent: u64,
+    /// Acknowledged creates: uid → position.
+    acked: BTreeMap<String, String>,
+    /// Creates without an answer before the power loss, acknowledged on
+    /// their repeat after the restart.
+    unacked: Vec<String>,
+}
+
+async fn round(w: &mut World, lazy: &mut Lazy, col: &str, r: u64, mode: Mode, rep: &mut Report) {
+    let what = format!("round {r} {mode:?}");
+    let uid = format!("pl{r}");
+    let mark = inserts(w);
+    match mode {
+        Mode::Held => {
+            w.fake.hold_answers();
+            let pos = post(w, col, &uid, None).await.expect("acknowledged");
+            until(w, "the held create done at Google", async || {
+                (on_google(w, &uid) == 1).then_some(())
+            })
+            .await;
+            let mark = inserts(w);
+            power_off(w, lazy);
+            w.fake.release_answers();
+            start(w, None);
+            check_meta(w, &format!("{what} start"));
+            settled(w, &uid, &pos).await;
+            assert_eq!(
+                inserts(w),
+                mark,
+                "{what}: a Sent without Outcome was sent again"
+            );
+            assert_eq!(on_google(w, &uid), 1, "{what}");
+            rep.acked.insert(uid, pos);
+        }
+        Mode::Lost => {
+            w.fake.hold();
+            let pos = post(w, col, &uid, None).await.expect("acknowledged");
+            until(w, "the create at Google", async || {
+                (inserts(w) > mark).then_some(())
+            })
+            .await;
+            power_off(w, lazy);
+            w.fake.drop_held().await;
+            assert_eq!(on_google(w, &uid), 0, "{what}: the dropped create was done");
+            let mark = inserts(w);
+            start(w, None);
+            check_meta(w, &format!("{what} start"));
+            settled(w, &uid, &pos).await;
+            let (n, again) = (on_google(w, &uid), inserts(w) - mark);
+            assert_eq!(again, 1, "{what}: sent {again} times after the restart");
+            assert_eq!(n, 1, "{what}: synced with {n} events");
+            rep.resent += again as u64;
+            rep.acked.insert(uid, pos);
+        }
+        Mode::Acks(at, n) => {
+            let spec = at.map(|(p, k)| format!("{p}:{k}"));
+            let node_mark = at.map(|(p, _)| format!("{CRASH_MARK}{p}"));
+            let hit = |w: &World| {
+                node_mark
+                    .as_ref()
+                    .is_some_and(|m| w.node().wait_line(m, Duration::ZERO).is_some())
+            };
+            let mut stopped = start(w, spec.as_deref());
+            let mut got = 0;
+            for i in 0..MAX_CREATES {
+                if stopped || (at.is_none() && got >= n) {
+                    break;
+                }
+                let uid = format!("pl{r}-{i}");
+                if let Some(pos) = post(w, col, &uid, node_mark.as_deref()).await {
+                    got += 1;
+                    rep.acked.insert(uid, pos);
+                } else {
+                    assert!(hit(w), "{what}: no answer\n{}", w.node().tail(40));
+                    rep.unacked.push(uid);
+                }
+                stopped = hit(w);
+            }
+            match at {
+                Some((p, _)) if stopped => *rep.points.entry(p).or_default() += 1,
+                Some(_) => rep.unreached += 1,
+                None => {}
+            }
+            power_off(w, lazy);
+            start(w, None);
+            check_meta(w, &format!("{what} start"));
+            // A client repeats what got no answer, with the same key: the
+            // node either has it (its position) or takes it now. Either way
+            // it settles in this round, not amid the next one's counting.
+            let retry: Vec<String> = rep
+                .unacked
+                .iter()
+                .filter(|u| u.starts_with(&format!("pl{r}-")))
+                .cloned()
+                .collect();
+            for uid in retry {
+                let pos = post(w, col, &uid, None)
+                    .await
+                    .expect("the repeat acknowledged");
+                rep.acked.insert(uid, pos);
+            }
+            for (uid, pos) in rep
+                .acked
+                .iter()
+                .filter(|(u, _)| u.starts_with(&format!("pl{r}-")))
+            {
+                settled(w, uid, pos).await;
+                let n = on_google(w, uid);
+                assert_eq!(n, 1, "{what}: {uid} synced with {n} events");
+            }
+        }
+    }
+    check_meta(w, &format!("{what} settled"));
+    // No event twice, of any round.
+    for uid in rep.acked.keys() {
+        assert!(on_google(w, uid) <= 1, "{what}: {uid} twice at Google");
+    }
+    let name = match mode {
+        Mode::Held => "held",
+        Mode::Lost => "lost",
+        Mode::Acks(..) => "acks",
+    };
+    *rep.modes.entry(name).or_default() += 1;
+    println!(
+        "round {r} {mode:?}: ok, {} acknowledged so far",
+        rep.acked.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs LazyFS: scripts/powerloss/run.sh"]
+async fn powerloss() {
+    let bin = PathBuf::from(env("MUSUBI_LAZYFS"));
+    let work = PathBuf::from(env("MUSUBI_PL_WORK"));
+    let rounds: u64 = env("MUSUBI_PL_ROUNDS").parse().expect("rounds");
+    assert!(rounds > 0);
+    assert!(
+        std::fs::read_dir(&work).expect("work").next().is_none(),
+        "{} is not empty",
+        work.display()
+    );
+    let seed = std::env::var("MUSUBI_PL_SEED")
+        .map(|s| s.parse().expect("seed"))
+        .unwrap_or(jiff::Timestamp::now().as_nanosecond() as u64);
+    println!("powerloss-syncd: seed {seed}");
+    let mut rng = Rng::new(seed);
+
+    let mut lazy = Lazy::new(bin, work);
+    std::fs::create_dir(lazy.root().join("node")).expect("node dir");
+    tokio::task::block_in_place(|| lazy.mount(""));
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::os::unix::fs::symlink(lazy.mnt().join("node"), dir.path().join("data")).expect("link");
+    let fake = google::Config {
+        seed: Seed {
+            seed,
+            calendars: 0,
+            events: 0,
+        },
+        ..google::Config::default()
+    };
+    let mut w = World::start_in(dir, fake, &[]).await;
+    let col = collection(&w).await;
+
+    let mut rep = Report::default();
+    for r in 0..rounds {
+        let mode = match rng.below(10) {
+            0..3 => Mode::Held,
+            3..6 => Mode::Lost,
+            6 => Mode::Acks(None, 1 + rng.below(12)),
+            _ => {
+                let (p, k) = POINTS[rng.below(POINTS.len() as u64) as usize];
+                Mode::Acks(Some((p, 1 + rng.below(k))), 0)
+            }
+        };
+        round(&mut w, &mut lazy, &col, r, mode, &mut rep).await;
+    }
+    w.kill();
+    drop(w);
+    drop(lazy);
+    println!("powerloss-syncd: modes {:?}", rep.modes);
+    println!(
+        "powerloss-syncd: points {:?}, unreached {}",
+        rep.points, rep.unreached
+    );
+    assert!(
+        rep.points.values().sum::<u64>() > 0,
+        "powerloss-syncd: no round reached its crash point"
+    );
+    println!(
+        "powerloss-syncd: ok rounds={rounds} acked={} unacked={} lost-resent={}",
+        rep.acked.len(),
+        rep.unacked.len(),
+        rep.resent
+    );
+}
