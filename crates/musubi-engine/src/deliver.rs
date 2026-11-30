@@ -866,10 +866,20 @@ impl<S: Storage + 'static> Engine<S> {
         if !r.item.validator.0.is_empty() {
             return Ok(());
         }
+        // Never `synced`: the create's own answer is recorded after this.
         let none = r.t.with(Vec::new());
-        self.delivered(r.tenant, r.p, &none, Some(state), false, None, &r.rec)
-            .await
-            .map(drop)
+        self.store_state(
+            r.tenant,
+            r.p,
+            &none,
+            Some(state),
+            false,
+            None,
+            &r.rec,
+            false,
+        )
+        .await
+        .map(drop)
     }
 
     /// `apply` met a newer state (`current`, read back when the answer has
@@ -1128,8 +1138,8 @@ impl<S: Storage + 'static> Engine<S> {
         if provisional {
             let at = jiff::Timestamp::from_second(now.as_second()).map_err(|e| e.to_string())?;
             let at = serde_json::to_value(at).map_err(|e| e.to_string())?;
-            p.insert("updated".into(), at.clone());
-            sent.insert("updated".into(), at);
+            p.insert(merge::STAMP.into(), at.clone());
+            sent.insert(merge::STAMP.into(), at);
         }
         let raw = (!provisional).then(|| item.raw.clone()).flatten();
         let body = (wf.encode)(raw.as_ref(), &p).map_err(|e| e.to_string())?;
@@ -1232,6 +1242,33 @@ impl<S: Storage + 'static> Engine<S> {
         target: Option<&patch::Map>,
         rec: &AccountRecord,
     ) -> Result<Step, EngineError> {
+        if !self
+            .store_state(tenant, p, t, object, gone, target, rec, true)
+            .await?
+        {
+            return self.fail(tenant, p, t, "placement_gone", None).await;
+        }
+        self.settle(tenant, p, &t.rows, DeliveryState::Synced, None)
+            .await?;
+        Ok(Step::Done)
+    }
+
+    /// [`Engine::delivered`]'s record of the provider's state: `false` when
+    /// the placement went while we sent. `synced` lets it mark the placement
+    /// synced when no other mutation waits for it; without, its delivery
+    /// state stays as it is.
+    #[allow(clippy::too_many_arguments)]
+    async fn store_state(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        t: &Target,
+        object: Option<RemoteObject>,
+        gone: bool,
+        target: Option<&patch::Map>,
+        rec: &AccountRecord,
+        synced: bool,
+    ) -> Result<bool, EngineError> {
         let stored = match object {
             Some(o) => {
                 let codecs = self
@@ -1269,46 +1306,40 @@ impl<S: Storage + 'static> Engine<S> {
         }
         let ours: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
         let e = t.entity.id;
-        let live = self
-            .write(tenant, move |s| {
-                // The placement went while we sent (absorbed, deleted at the
-                // provider): the answer is late and records nothing.
-                let inc = Include {
-                    placements: true,
-                    raw: false,
-                };
-                let on = s
-                    .entity(e, inc)?
-                    .is_some_and(|v| v.placements.iter().any(|x| x.id == p));
-                if !gone && !on {
-                    return Ok(false);
-                }
-                // Synced unless newer mutations wait for the placement.
-                let more = s
+        self.write(tenant, move |s| {
+            // The placement went while we sent (absorbed, deleted at the
+            // provider): the answer is late and records nothing.
+            let inc = Include {
+                placements: true,
+                raw: false,
+            };
+            let on = s
+                .entity(e, inc)?
+                .is_some_and(|v| v.placements.iter().any(|x| x.id == p));
+            if !gone && !on {
+                return Ok(false);
+            }
+            // Synced unless newer mutations wait for the placement.
+            let done = synced
+                && !s
                     .due_deliveries(BATCH)?
                     .iter()
                     .any(|r| r.placement == p && !ours.contains(&r.mutation));
-                let w = ProjectionWrite {
-                    through: None,
-                    entities: Vec::new(),
-                    conflicts: Vec::new(),
-                    placements: vec![PlacementWrite {
-                        placement: p,
-                        stored,
-                        gone,
-                        delivered_hash: hash,
-                        delivery: (!more).then_some(Delivery::Synced),
-                    }],
-                };
-                s.project(&w).map(|_| true)
-            })
-            .await?;
-        if !live {
-            return self.fail(tenant, p, t, "placement_gone", None).await;
-        }
-        self.settle(tenant, p, &t.rows, DeliveryState::Synced, None)
-            .await?;
-        Ok(Step::Done)
+            let w = ProjectionWrite {
+                through: None,
+                entities: Vec::new(),
+                conflicts: Vec::new(),
+                placements: vec![PlacementWrite {
+                    placement: p,
+                    stored,
+                    gone,
+                    delivered_hash: hash,
+                    delivery: done.then_some(Delivery::Synced),
+                }],
+            };
+            s.project(&w).map(|_| true)
+        })
+        .await
     }
 
     /// The provider named the object of our create `item` itself (Google

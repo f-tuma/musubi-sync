@@ -360,6 +360,18 @@ mod tests {
     }
 
     #[test]
+    fn the_stamp_is_theirs_and_never_a_conflict() {
+        let base = ev(json!({ "updated": "2026-11-01T00:00:00Z" }));
+        let ours = ev(json!({ "updated": "2026-11-02T00:00:00Z", "title": "Retro" }));
+        let theirs = ev(json!({ "updated": "2026-11-03T00:00:00Z", "description": "room 2" }));
+        let (d, lost) = merge3(EntityKind::Event, Some(&base), Some(&ours), Some(&theirs));
+        let v = json_of(&d);
+        assert_eq!(v[STAMP], "2026-11-03T00:00:00Z");
+        assert_eq!(v["title"], "Retro");
+        assert!(lost.is_empty(), "{lost:?}");
+    }
+
+    #[test]
     fn the_same_field_keeps_theirs_and_loses_ours() {
         let base = ev(json!({}));
         let ours = ev(json!({ "title": "Retro" }));
