@@ -81,7 +81,7 @@ impl<S: Storage + 'static> Engine<S> {
     where
         E: From<EngineError> + Send + 'static,
     {
-        self.replayed(tenant).await?;
+        self.replay(tenant).await?;
         let ov = self.inner.overlays.of(tenant);
         let (storage, cap, entity) = (
             self.inner.storage.clone(),
@@ -152,7 +152,7 @@ impl<S: Storage + 'static> Engine<S> {
         tenant: TenantId,
         id: EntityId,
     ) -> Result<Option<EntityView>, EngineError> {
-        self.replayed(tenant).await?;
+        self.replay(tenant).await?;
         let ov = self.inner.overlays.of(tenant);
         let storage = self.inner.storage.clone();
         blocking(move || {
@@ -171,7 +171,7 @@ impl<S: Storage + 'static> Engine<S> {
     /// returns too. A position settled by a restore (`meta.restored_at_pos`)
     /// is reached at once. Meant for positions of the tenant's own records.
     pub async fn wait_projected(&self, tenant: TenantId, after: Pos) -> Result<(), EngineError> {
-        self.replayed(tenant).await?;
+        self.replay(tenant).await?;
         let st = self.read(tenant, |s| s.projection()).await?;
         if after <= st.projected || after <= st.restored_at_pos {
             return Ok(());
@@ -239,8 +239,10 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// Opens the tenant's writer once, which replays its outbox, so the
-    /// overlay is complete before it is read or checked.
-    async fn replayed(&self, tenant: TenantId) -> Result<(), EngineError> {
+    /// overlay is complete before it is read or checked. Accepts, reads of
+    /// one's own writes and mutation lookups call it first; the API answers
+    /// `503` while it runs (plan K9).
+    pub async fn replay(&self, tenant: TenantId) -> Result<(), EngineError> {
         if self.inner.overlays.of(tenant).watch().borrow().is_none() {
             self.write(tenant, |_| Ok(())).await?;
         }

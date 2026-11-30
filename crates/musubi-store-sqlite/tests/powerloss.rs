@@ -359,7 +359,7 @@ fn powerloss_restore_child() {
     assert!(m.lost.is_empty());
     println!("restore {}", m.r.0);
     for i in 0..TENANTS {
-        Outbox::mark_restored(&path(tenant(i)), m.r, &[], now).unwrap();
+        Outbox::mark_restored(&path(tenant(i)), m.r, &[], m.known_from, now).unwrap();
         println!("marked {}", tenant(i));
     }
     SqliteControl::open(&node.join("control.db"))

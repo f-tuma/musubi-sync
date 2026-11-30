@@ -43,6 +43,7 @@ mod dav;
 mod oauth;
 mod push;
 mod read;
+mod write;
 
 // Linked so that the dependency graph matches docs/plan/phase1.md chapter 2.
 use musubi_recurrence as _;
@@ -69,6 +70,7 @@ use musubi_model::control::{ApiKeyHash, Scope};
 use musubi_model::provider::Clock;
 use musubi_model::{Contact, Event, Task};
 use musubi_model::{ControlStore, Seq, Storage, StoreError, TenantId};
+use musubi_store_sqlite::acceptlog::Acceptor;
 use musubi_store_sqlite::{SqliteControl, SqliteStorage};
 use reqwest::Url;
 use secrecy::SecretString;
@@ -106,6 +108,8 @@ pub struct App {
     /// `DavSetup::icloud()`, or `dav.icloud_test_entries`.
     icloud_entry: DavSetup,
     engine: SyncEngine,
+    /// The accept log: every mutation and delivery record goes through it.
+    acceptor: Arc<Acceptor>,
     oauth: oauth::Client,
     http: reqwest::Client,
     signer: Signer,
@@ -181,8 +185,9 @@ impl App {
                         task: Some(DecodeFn::of::<TasksCodec>()),
                         contact: Some(DecodeFn::of::<PeopleCodec>()),
                         contact_group: None,
-                        // K5 adds the Google writers.
-                        ..Codecs::default()
+                        event_write: Some(WriteFn::of::<Event, GoogleCodec>()),
+                        task_write: Some(WriteFn::of::<Task, TasksCodec>()),
+                        contact_write: Some(WriteFn::of::<Contact, PeopleCodec>()),
                     },
                 )
                 .with(dav.clone(), dav_codecs())
@@ -204,6 +209,7 @@ impl App {
                 ..Default::default()
             })?,
         );
+        let acceptor = write::open_acceptor(c, &control, &storage, &engine)?;
         Ok(Arc::new(Self {
             control,
             storage,
@@ -212,6 +218,7 @@ impl App {
             icloud,
             icloud_entry,
             engine,
+            acceptor,
             oauth: oauth::Client {
                 client_id: g.client_id.clone(),
                 client_secret: SecretString::from(g.client_secret.clone()),
@@ -245,6 +252,10 @@ impl App {
             .route("/v1/entities/{id}", get(read::entity))
             .route("/v1/items/{id}", get(read::item))
             .route("/v1/changes", get(read::changes))
+            .route("/v1/mutations/{id}", get(write::mutation))
+            .route("/v1/mutations/{id}/resolve", post(write::resolve))
+            .route("/v1/conflicts", get(write::conflicts))
+            .route("/v1/conflicts/{id}/resolve", post(write::resolve_conflict))
             .route("/v1/tokens", post(tokens))
             .route("/v1/oauth/google/callback", get(oauth::callback))
             .route("/v1/webhooks/google", post(push::google))
@@ -257,6 +268,14 @@ impl App {
                 StatusCode::SERVICE_UNAVAILABLE,
                 REQUEST_TIMEOUT,
             ));
+        // A mutation may wait up to `write::WAIT_MAX` for its deliveries.
+        let mutate = Router::new()
+            .route("/v1/mutations", post(write::mutate))
+            .layer(GlobalConcurrencyLimitLayer::new(CONCURRENCY))
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                write::WAIT_MAX + REQUEST_TIMEOUT,
+            ));
         // Long-lived: the stream has its own per-tenant cap (`read::stream`),
         // a backup and a tenant deletion take as long as the data needs.
         Router::new()
@@ -264,6 +283,7 @@ impl App {
             .route("/v1/admin/backup", post(admin::backup_route))
             .route("/v1/admin/tenants/{id}", delete(admin::delete_tenant))
             .merge(bounded)
+            .merge(mutate)
             .fallback(|| async { ApiError::not_found() })
             .layer(axum::middleware::map_response(json_errors))
             .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -455,7 +475,10 @@ pub(crate) struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
-    oldest: Option<Seq>,
+    /// A field of the body beyond `error` and `message` (`oldest`, `current`, `fields`).
+    extra: Option<Box<(&'static str, serde_json::Value)>>,
+    /// `Retry-After` in seconds.
+    retry_after: Option<u64>,
     /// What the user should do, beyond the message (`musubi_dav::Profile::reauth_hint`).
     hint: Option<&'static str>,
 }
@@ -466,7 +489,8 @@ impl ApiError {
             status,
             code,
             message: message.into(),
-            oldest: None,
+            extra: None,
+            retry_after: None,
             hint: None,
         }
     }
@@ -513,7 +537,7 @@ impl From<StoreError> for ApiError {
                 Self::new(StatusCode::CONFLICT, "conflict", "already exists")
             }
             StoreError::CursorTooOld { oldest } => Self {
-                oldest: Some(oldest),
+                extra: Some(Box::new(("oldest", json!(oldest)))),
                 ..Self::new(
                     StatusCode::GONE,
                     "cursor_too_old",
@@ -531,13 +555,17 @@ impl From<StoreError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut body = json!({ "error": self.code, "message": self.message });
-        if let Some(o) = self.oldest {
-            body["oldest"] = json!(o);
+        if let Some((k, v)) = self.extra.map(|b| *b) {
+            body[k] = v;
         }
         if let Some(h) = self.hint {
             body["hint"] = json!(h);
         }
         let mut r = (self.status, Json(body)).into_response();
+        if let Some(s) = self.retry_after {
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(s));
+        }
         if self.status == StatusCode::UNAUTHORIZED {
             r.headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));

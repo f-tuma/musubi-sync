@@ -142,7 +142,7 @@ async fn the_same_field_keeps_theirs_and_records_ours() {
     assert_eq!(title(&stored(&h, e)), "theirs");
     let rows = h.store().conflicts(e).unwrap();
     assert_eq!(rows.len(), 1);
-    let r = &rows[0];
+    let r = &rows[0].1;
     assert_eq!(r.field, "title");
     assert_eq!(r.ours.as_ref().map(|v| v.get()), Some("\"ours\""));
     assert_eq!(r.theirs.as_ref().map(|v| v.get()), Some("\"theirs\""));
@@ -158,7 +158,7 @@ async fn an_update_against_a_delete_is_a_conflict() {
     assert!(stored(&h, e).tombstone, "the deletion wins");
     assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
     let rows = h.store().conflicts(e).unwrap();
-    assert!(rows.iter().any(|r| r.field.is_empty()), "{rows:?}");
+    assert!(rows.iter().any(|(_, r)| r.field.is_empty()), "{rows:?}");
     assert!(h.store().due_deliveries(100).unwrap().is_empty());
 }
 
@@ -374,7 +374,9 @@ async fn a_create_carries_updated_from_the_clock() {
         .expect("a create names its key");
     let sent = remote(&h, &key.0);
     assert_eq!(sent["uid"], "new");
-    assert_eq!(sent["updated"], json!(h.clock_now()));
+    // To the second: iCalendar's DTSTAMP holds no fraction.
+    let second = jiff::Timestamp::from_second(h.clock_now().as_second()).unwrap();
+    assert_eq!(sent["updated"], json!(second));
     assert!(!h.item("cal1", &key.0).validator.0.is_empty(), "no longer provisional");
 }
 

@@ -82,6 +82,16 @@ impl FakeGoogle {
         put_task(&mut self.inner.lock(), epoch, list, task)
     }
 
+    /// The tasks of `list`, deleted ones included.
+    ///
+    /// # Panics
+    /// If the list does not exist.
+    pub fn tasks(&self, list: &str) -> Vec<Value> {
+        let s = self.inner.lock();
+        let l = s.task_lists.get(list).expect("task list");
+        l.tasks.values().map(|t| t.body.clone()).collect()
+    }
+
     /// Deletes a task: it stays with `deleted: true` for `showDeleted`.
     ///
     /// # Panics

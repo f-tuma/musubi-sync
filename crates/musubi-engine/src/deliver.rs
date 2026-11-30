@@ -46,6 +46,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+pub mod resolve;
+pub mod status;
+
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest};
 
@@ -73,6 +76,8 @@ pub(crate) struct Worker {
     seen: Mutex<HashMap<(TenantId, Pos, PlacementId), Seen>>,
     /// Contact deliveries of an account, one at a time.
     people: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Woken after every outcome recorded ([`Engine::wait_delivered`]).
+    settled: Notify,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,11 +246,13 @@ impl SentWrite {
 }
 
 /// An error that `apply` or `locate` gives before anything is known of the
-/// write, and that a new sign-in or consent resolves.
+/// write, and that a new sign-in resolves: the delivery waits for it. A
+/// missing scope is not one: the delivery fails `missing_scope` and resumes
+/// once a discovery clears the collection's marker (plan 3.5, K9).
 fn credentials(e: &SyncError) -> bool {
     matches!(
         e,
-        SyncError::Unauthorized | SyncError::ReauthRequired { .. } | SyncError::MissingScope { .. }
+        SyncError::Unauthorized | SyncError::ReauthRequired { .. }
     )
 }
 
@@ -398,57 +405,68 @@ impl<S: Storage + 'static> Engine<S> {
         tenant: TenantId,
         p: PlacementId,
     ) -> Result<Option<Target>, EngineError> {
-        let seen = lock(&self.inner.delivery.seen).clone();
-        let t = self
-            .read(tenant, move |s| {
-                let mut rows: Vec<DueDelivery> = s
-                    .due_deliveries(BATCH)?
-                    .into_iter()
-                    .chain(s.revivable()?)
-                    .filter(|r| r.placement == p)
-                    .filter(|r| !matches!(seen.get(&(tenant, r.mutation, p)), Some(Seen::Done(_))))
-                    .collect();
-                rows.sort_by_key(|r| r.mutation);
-                rows.dedup_by_key(|r| r.mutation);
-                let Some(first) = rows.first() else {
-                    return Ok(None);
-                };
-                let Some(entity) = s.entity(
-                    first.entity,
-                    Include {
-                        placements: true,
-                        raw: false,
-                    },
-                )?
-                else {
-                    return Ok(None);
-                };
-                let item = match entity.placements.iter().find(|pl| pl.id == p) {
-                    Some(pl) => s.item(
-                        pl.item,
-                        Include {
-                            placements: false,
-                            raw: true,
-                        },
-                    )?,
-                    None => None,
-                };
-                // A read error is no missing collection: it fails the pass, not the delivery.
-                let col = match &item {
-                    Some(i) => s.collections()?.into_iter().find(|c| c.id == i.collection),
-                    None => None,
-                };
-                Ok(Some(Target {
-                    rows,
-                    entity,
-                    item,
-                    col,
-                }))
-            })
-            .await?;
+        let t = self.load(tenant, p).await?;
         // An uncertain delivery waits for the application (K9): nothing of
-        // the placement is sent past it.
-        Ok(t.filter(|t| !t.rows.iter().any(|r| r.state == DeliveryState::Uncertain)))
+        // the placement is sent past it. A `Resend` recorded a `Sent` that
+        // the applier may not have applied yet: that delivery waits no more.
+        let seen = lock(&self.inner.delivery.seen);
+        let waits = |r: &DueDelivery| {
+            r.state == DeliveryState::Uncertain
+                && !matches!(seen.get(&(tenant, r.mutation, p)), Some(Seen::Sent { .. }))
+        };
+        Ok(t.filter(|t| !t.rows.iter().any(waits)))
+    }
+
+    /// The placement's due deliveries (uncertain ones too) with its entity,
+    /// item and collection; `None` without a due delivery.
+    async fn load(&self, tenant: TenantId, p: PlacementId) -> Result<Option<Target>, EngineError> {
+        let seen = lock(&self.inner.delivery.seen).clone();
+        self.read(tenant, move |s| {
+            let mut rows: Vec<DueDelivery> = s
+                .due_deliveries(BATCH)?
+                .into_iter()
+                .chain(s.revivable()?)
+                .filter(|r| r.placement == p)
+                .filter(|r| !matches!(seen.get(&(tenant, r.mutation, p)), Some(Seen::Done(_))))
+                .collect();
+            rows.sort_by_key(|r| r.mutation);
+            rows.dedup_by_key(|r| r.mutation);
+            let Some(first) = rows.first() else {
+                return Ok(None);
+            };
+            let Some(entity) = s.entity(
+                first.entity,
+                Include {
+                    placements: true,
+                    raw: false,
+                },
+            )?
+            else {
+                return Ok(None);
+            };
+            let item = match entity.placements.iter().find(|pl| pl.id == p) {
+                Some(pl) => s.item(
+                    pl.item,
+                    Include {
+                        placements: false,
+                        raw: true,
+                    },
+                )?,
+                None => None,
+            };
+            // A read error is no missing collection: it fails the pass, not the delivery.
+            let col = match &item {
+                Some(i) => s.collections()?.into_iter().find(|c| c.id == i.collection),
+                None => None,
+            };
+            Ok(Some(Target {
+                rows,
+                entity,
+                item,
+                col,
+            }))
+        })
+        .await
     }
 
     async fn attempt(
@@ -577,9 +595,7 @@ impl<S: Storage + 'static> Engine<S> {
                 return step.await.map(Some);
             }
             Ok(Resume::Ambiguous(c)) => {
-                let cands: Vec<String> = c.iter().map(|c| c.key.0.clone()).collect();
-                let o = json!({ "reason": "ambiguous", "candidates": cands });
-                return self.uncertain(tenant, p, &unsure, o).await.map(Some);
+                return self.ambiguous(tenant, p, &unsure, &c).await.map(Some);
             }
             Ok(Resume::Later) => return Ok(Some(Step::Wait)),
             Err(e) => return self.locate_error(r, &t.with(unsure), e).await.map(Some),
@@ -715,6 +731,7 @@ impl<S: Storage + 'static> Engine<S> {
                     Ok(Resume::Collision) => {
                         self.fail(tenant, p, t, "remote_id_collision", None).await
                     }
+                    Ok(Resume::Ambiguous(c)) => self.ambiguous(tenant, p, &t.rows, &c).await,
                     Err(e) => self.locate_error(r, t, e).await,
                     _ => Ok(Step::Wait),
                 }
@@ -844,6 +861,20 @@ impl<S: Storage + 'static> Engine<S> {
             .await?;
         self.mark(tenant, p, Delivery::Uncertain).await?;
         Ok(Step::Wait)
+    }
+
+    /// `locate` found several objects that may be the write of `rows`: the
+    /// application picks one or sends again (K9).
+    async fn ambiguous(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        rows: &[DueDelivery],
+        candidates: &[RemoteRef],
+    ) -> Result<Step, EngineError> {
+        let keys: Vec<&str> = candidates.iter().map(|c| c.key.0.as_str()).collect();
+        let o = json!({ "reason": "ambiguous", "candidates": keys });
+        self.uncertain(tenant, p, rows, o).await
     }
 
     /// `r` may have reached the provider: `Sent` of a write recorded and not
@@ -1000,9 +1031,11 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(None);
         }
         let mut sent = ours;
-        // The codec has no clock and iCalendar needs a DTSTAMP (K4).
+        // The codec has no clock and iCalendar needs a DTSTAMP (K4), which
+        // holds whole seconds.
         if provisional {
-            let at = serde_json::to_value(now).map_err(|e| e.to_string())?;
+            let at = jiff::Timestamp::from_second(now.as_second()).map_err(|e| e.to_string())?;
+            let at = serde_json::to_value(at).map_err(|e| e.to_string())?;
             p.insert("updated".into(), at.clone());
             sent.insert("updated".into(), at);
         }
@@ -1351,6 +1384,7 @@ impl<S: Storage + 'static> Engine<S> {
             })
             .await?;
             lock(&self.inner.delivery.seen).insert((tenant, r.mutation, p), Seen::Done(state));
+            self.inner.delivery.settled.notify_waiters();
         }
         Ok(())
     }
@@ -1456,6 +1490,7 @@ mod tests {
             remote_key: None,
             state,
             sent: None,
+            outcome: None,
             stale: false,
             attempts: 0,
             sent_at: None,

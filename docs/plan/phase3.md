@@ -187,7 +187,7 @@ Po obnově nastane jeden ze tří případů:
   - **Když log existuje,** `restore` posbírá klíče ze záznamů `Accept` každého obnoveného tenanta s pozicí v (`restored_from`, `R`] a zapíše je do tabulky `lost_in_restore` v jeho `outbox.db`. Opakovaný požadavek s takovým klíčem dostane `410 lost_in_restore`, ne novou mutaci. Doručené vytvoření tak nevznikne u poskytovatele podruhé. Řádky se prořezávají po okně deduplikace.
   - **Když log chybí,** klíče ztracených mutací obnova nezná. Opakovaný požadavek s takovým klíčem je nová mutace s pozicí nad `R`. U vytvoření, které stihlo odejít k poskytovateli, to znamená druhou kopii (nové id umístění), u Googlu, Tasks, People i DAV. API to dokumentuje: okno deduplikace obnovu ze zálohy bez logu nepřežije a po obnově má aplikace nejdřív číst.
 - **Potvrzení, která klienti už dostali:** mutace tenanta s pozicí v (`restored_from`, `R`] jsou ztracené, i když je klient má potvrzené.
-  - `GET /v1/mutations/{id}` vrátí `410 lost_in_restore` jen pro pozici v (`restored_from`, `R`] tohoto tenanta, která v outboxu chybí. Pozice pod `restored_from` (třeba mutace prořezaná po okně) se chová jako dřív. Pozice v tom intervalu, která patřila jinému tenantovi nebo záznamu `Sent`/`Outcome`, dostane také `410`, ne `404`. Id mutace ale dostává jen klient téhož tenanta, takže to nic neprozradí. Nikdy nevrátí jinou mutaci, protože pozice do `R` se znovu nepoužijí.
+  - `GET /v1/mutations/{id}` vrátí `410 lost_in_restore` jen pro pozici v (`restored_from`, `R`] tohoto tenanta, která v outboxu chybí. Pozice pod `restored_from` (třeba mutace prořezaná po okně) se chová jako dřív. Pozice v tom intervalu, která patřila jinému tenantovi nebo záznamu `Sent`/`Outcome`, dostane `404`: od prvního záznamu, který log ještě měl (`meta.restored_keys_from` v `outbox.db`), rozhoduje tabulka `lost_in_restore`. Bez logu a pod touto pozicí se neví, čí pozice byla, a vrací se `410`. Id mutace ale dostává jen klient téhož tenanta, takže to nic neprozradí. Nikdy nevrátí jinou mutaci, protože pozice do `R` se znovu nepoužijí.
   - `?after=<position>` s pozicí ≤ `R` je splněné hned: pozice je buď v obnoveném stavu, nebo ztracená.
   - Výchozí revize z doby po záloze je vyšší než obnovená, takže zápis nad ní vrátí `409 stale_revision` s aktuální revizí.
   - Ztracená mutace, která stihla odejít k poskytovateli, se vrátí v deltě jako příchozí změna. **Id entit vytvořených po záloze se nevrátí:** doručené vytvoření se vrátí jako nová entita s novým id. Po `410` má aplikace číst, ne slepě opakovat (dokumentace API).
@@ -299,6 +299,7 @@ Potvrzení předchází řádku v `outbox.db` i v `main.db` (kapitola 3.5 návrh
 - `POST /v1/mutations` vrací `position` (neprůhledný řetězec) a `entity`.
 - `GET /v1/entities/{id}` a `GET /v1/mutations/{id}` vrátí promítnutý stav s aplikovanými mutacemi z překryvu (stejná funkce `merge::apply_patch` jako promítnutí, takže výsledek je bajtově stejný jako po promítnutí) a stav doručení `pending`.
 - `range`, `changes` a výpisy překryv nečtou (index výskytů nové události neexistuje, dokud se nepromítne). Přijmou `?after=<position>` a počkají, až `meta.projected` pozici dožene, nejvýš 2 s; pak vrátí `503 projection_lagging` s `Retry-After`. Výchozí čekání 2 s rozhodl vlastník 29. 11. 2026. Pozice ≤ `meta.restored_at_pos` je splněná hned (kapitola 3.5).
+- `?after=<position>` je v API implementované jako `?position=<position>`, protože `after` je už stránkovací kurzor `GET /v1/entities` (K9).
 - Překryv má strop (výchozí 10 000 mutací na tenanta). Nad ním přijetí vrací `503 accept_backpressure`. Hlídá to riziko R12 (import téhož tenanta drží zapisovatele tenanta a promítnutí zaostává).
 
 ## 5. Doručení, konflikty a nejistota
@@ -652,6 +653,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
   - dokumentace API: první výjimka, připomínka nebo účastník se posílá jako celý člen (prázdné mapy kanonický JSON vynechává, RFC 8984), ukazatel pod chybějícího rodiče vrátí `422` s ukazatelem;
   - `GET /v1/conflicts?entity=…` a `POST /v1/conflicts/{id}/resolve` (vrátit poraženou hodnotu = nová mutace);
   - `?after=<position>` u `range`, `changes` a výpisů (kapitola 4.4);
+  - `?after=` je implementované jako `?position=`, protože `after` je už stránkovací kurzor `GET /v1/entities`;
   - přijetí jen po skončení replaye tenanta (do té doby `503`).
 - **Přijetí:**
   - e2e: vytvoření události proti falešnému Googlu, Radicale a falešnému iCloudu, `wait=primary` vrátí `synced`; změna v proudu změn se stavem `pending` a pak `synced`;
@@ -780,7 +782,7 @@ Měří binárka `crates/musubi-testkit/src/bin/bench.rs` (nové podpříkazy `z
 | 3 | Google Tasks: nejisté vytvoření se dvěma shodnými kopiemi | **`uncertain` pro aplikaci**, engine nikdy nevybírá sám. Aplikace rozhodne přes `resolve` (`adopt`, `resend`) | kapitoly 5.3 a 6 (`Located::Ambiguous`), K5, K9, R6 |
 | 4 | „Tento a následující" | **mimo fázi 3** | kapitoly 5.4 a 11 |
 | 5 | CRC-32, nebo CRC-32C | **CRC-32 ze spiku**, žádná nová závislost | kapitola 2 |
-| 6 | Výchozí čekání `?after=` | **2 s**, pak `503 projection_lagging` | kapitola 4.4 |
+| 6 | Výchozí čekání `?after=` | **2 s**, pak `503 projection_lagging`. `?after=` je implementované jako `?position=`, protože `after` je už stránkovací kurzor `GET /v1/entities` | kapitola 4.4 |
 | 7 | Důkaz výpadku, když LazyFS na runneru nepoběží | stačí **ruční `dm-log-writes` ve VM** s výsledkem v `powerloss.md`; runner s rootem je odložený | kapitola 9, K2, R2, kapitola 11 |
 | 8 | Cena záznamu o potvrzení | záznam o potvrzení dávky N se zapíše **s daty dávky N+1 pod jejich `fdatasync`**, na cestě potvrzení žádný druhý `fdatasync`. Nečinné vyprázdnění samostatným `C`. Potvrzení po `fdatasync`, který dávku udělá trvalou. Záznam slouží jen obnově. Poslední potvrzená dávka bez `C` se neodřízne, když je neporušená (CRC záznamů a hranice dávky). Pravidla zastavení a odříznutí ověří K2; při nesouladu náhradní návrh se dvěma `fdatasync` (R1) | kapitoly 3.1 a 3.2, K0, K2, Z4, R1 |
 | 9 | Účty pro T9 | **akce vlastníka před K8:** druhý testovací účet Google a adresa mimo Google, kterou vlastník vlastní | K8, kapitola 11.1 (T9) |

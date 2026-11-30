@@ -379,6 +379,11 @@ fn acceptlog_restore() {
         );
     }
     assert!(n.meta(A).restored_from < a2.0);
+    // A's lost position is lost for A; C's position in the window is not A's.
+    let outbox = Outbox::open_reader(&n.outbox(A)).unwrap();
+    assert!(outbox.lost_in_restore(a2).unwrap());
+    assert!(!outbox.lost_in_restore(c1).unwrap());
+    drop(outbox);
     for i in 0..2 {
         let acc = n.open().unwrap();
         assert!(
@@ -417,6 +422,11 @@ fn acceptlog_restore_without_a_log() {
         (m.restored_from, m.applied, m.restored_at_pos),
         (0, RESTORE_GAP, RESTORE_GAP)
     );
+    // Without a log whose a position was is not known: all of the window is lost.
+    let outbox = Outbox::open_reader(&r.node.outbox(A)).unwrap();
+    assert!(outbox.lost_in_restore(Pos(1)).unwrap());
+    assert!(!outbox.lost_in_restore(Pos(RESTORE_GAP + 1)).unwrap());
+    drop(outbox);
     let acc = r.node.open().unwrap();
     assert_eq!(put(&acc, A, "k", 1).unwrap(), (Pos(RESTORE_GAP + 1), true));
     acc.close().unwrap();
@@ -567,7 +577,14 @@ fn restore_into(
         let dst = data.join("tenants").join(t.to_string());
         copy_dir(&backup.join(t.to_string()), &dst);
         let lost = m.lost.get(&t).map_or(&[][..], Vec::as_slice);
-        Outbox::mark_restored(&dst.join("outbox.db"), m.r, lost, Timestamp::now()).unwrap();
+        Outbox::mark_restored(
+            &dst.join("outbox.db"),
+            m.r,
+            lost,
+            m.known_from,
+            Timestamp::now(),
+        )
+        .unwrap();
     }
     node.control.set_restore_marker(m.r.0, m.log_id).unwrap();
     // A kept log may lie outside the data directory (R13).

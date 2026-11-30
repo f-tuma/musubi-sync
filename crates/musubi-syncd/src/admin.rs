@@ -242,8 +242,8 @@ fn backup_into(app: &App, to: &Path) -> Result<usize, ApiError> {
         }
     }
     // Read after the tenants, so every outbox copied has `meta.applied` at or below it.
-    // shortcut: the node runs no accept log before K9, so no position is acknowledged and the head is 0; ops.rs fails once the node runs one.
-    let backup_log_head: i64 = 0;
+    let backup_log_head =
+        i64::try_from(crate::write::acked_head(app)?).map_err(|e| ApiError::internal(&e))?;
     rusqlite::Connection::open(dest)
         .and_then(|c| {
             c.execute(
@@ -398,7 +398,7 @@ fn fill(data: &Path, from: &Path, marker: &RestoreMarker) -> Result<usize, Strin
         // Creates the outbox of a phase-2 backup; synced inside.
         let outbox = tmp.join("outbox.db");
         let lost = marker.lost.get(t).map_or(&[][..], Vec::as_slice);
-        Outbox::mark_restored(&outbox, marker.r, lost, now)
+        Outbox::mark_restored(&outbox, marker.r, lost, marker.known_from, now)
             .map_err(|e| format!("{}: {e}", outbox.display()))?;
         set_mode(&outbox, 0o600).map_err(|e| at(&outbox, e))?;
         sync_dir(&tmp)?;

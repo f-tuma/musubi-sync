@@ -1513,16 +1513,45 @@ impl TenantStore for SqliteTenant {
         self.shared.outbox(|o| o.due_deliveries(projected, limit))
     }
 
+    fn mutation(&self, pos: Pos) -> Result<Option<Mutation>, StoreError> {
+        self.shared.outbox(|o| o.mutation(pos))
+    }
+
     fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError> {
         self.shared.outbox(|o| o.deliveries_of(mutation))
+    }
+
+    fn lost_in_restore(&self, pos: Pos) -> Result<bool, StoreError> {
+        self.shared.outbox(|o| o.lost_in_restore(pos))
     }
 
     fn revivable(&self) -> Result<Vec<DueDelivery>, StoreError> {
         self.shared.outbox(|o| o.revivable())
     }
 
-    fn conflicts(&self, entity: EntityId) -> Result<Vec<ConflictRow>, StoreError> {
-        Ok(self.shared.read(|c| open_conflicts(c, entity))?)
+    fn conflicts(&self, entity: EntityId) -> Result<Vec<(u64, ConflictRow)>, StoreError> {
+        let rows = self
+            .shared
+            .read(|c| read_conflicts(c, "entity = ?1 AND resolved IS NULL", entity.to_bytes()))?;
+        Ok(rows.into_iter().map(|(id, r, _)| (id, r)).collect())
+    }
+
+    fn conflict(&self, id: u64) -> Result<Option<(ConflictRow, bool)>, StoreError> {
+        let id = i64::try_from(id).map_err(|_| StoreError::NotFound)?;
+        let mut rows = self.shared.read(|c| read_conflicts(c, "id = ?1", id))?;
+        Ok(rows.pop().map(|(_, r, resolved)| (r, resolved)))
+    }
+
+    fn resolve_conflict(&mut self, id: u64) -> Result<bool, StoreError> {
+        let id = i64::try_from(id).map_err(|_| StoreError::NotFound)?;
+        Ok(self.shared.write(|c| {
+            let n = c
+                .prepare_cached(
+                    "UPDATE conflicts SET resolved = ?2 WHERE id = ?1 AND resolved IS NULL",
+                )?
+                .execute(params![id, us(Timestamp::now())])?;
+            Ok(n == 1)
+        })?)
     }
 }
 
@@ -1671,36 +1700,48 @@ fn placement_write(
     Ok(())
 }
 
-/// The open `conflicts` rows of `entity` ([`TenantStore::conflicts`]).
-fn open_conflicts(c: &Connection, entity: EntityId) -> Result<Vec<ConflictRow>> {
-    let mut st = c.prepare_cached(
-        "SELECT placement, field, ours, theirs, base, at FROM conflicts
-         WHERE entity = ?1 AND resolved IS NULL ORDER BY id",
-    )?;
+/// The `conflicts` rows matching `filter` (one parameter, `?1`), with their
+/// ids and whether they are resolved.
+fn read_conflicts(
+    c: &Connection,
+    filter: &str,
+    p: impl rusqlite::ToSql,
+) -> Result<Vec<(u64, ConflictRow, bool)>> {
+    let mut st = c.prepare_cached(&format!(
+        "SELECT id, entity, placement, field, ours, theirs, base, at, resolved IS NOT NULL
+         FROM conflicts
+         WHERE {filter} ORDER BY id"
+    ))?;
     let rows = st
-        .query_map([entity.to_bytes()], |r| {
+        .query_map([p], |r| {
             Ok((
-                r.get::<_, [u8; 16]>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(0)?,
+                r.get::<_, [u8; 16]>(1)?,
+                r.get::<_, [u8; 16]>(2)?,
+                r.get::<_, String>(3)?,
                 r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, bool>(8)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
-        .map(|(placement, field, ours, theirs, base, at)| {
-            Ok(ConflictRow {
-                entity,
-                placement: Some(PlacementId::from_bytes(placement)),
-                field,
-                ours: canonical(ours)?,
-                theirs: canonical(theirs)?,
-                base: canonical(base)?,
-                at: ts(at)?,
-            })
-        })
+        .map(
+            |(id, entity, placement, field, ours, theirs, base, at, resolved)| {
+                let row = ConflictRow {
+                    entity: EntityId::from_bytes(entity),
+                    placement: Some(PlacementId::from_bytes(placement)),
+                    field,
+                    ours: canonical(ours)?,
+                    theirs: canonical(theirs)?,
+                    base: canonical(base)?,
+                    at: ts(at)?,
+                };
+                Ok((id as u64, row, resolved))
+            },
+        )
         .collect()
 }
 

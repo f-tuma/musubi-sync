@@ -559,14 +559,19 @@ fn a_conflict_placement_is_journalled() {
     assert_eq!(v.placements[0].delivery, Delivery::Conflict);
     let rows = tenant.conflicts(entity).unwrap();
     assert_eq!(rows.len(), 1);
+    let (id, row) = &rows[0];
     assert_eq!(
-        (
-            rows[0].field.as_str(),
-            rows[0].ours.as_ref().map(|v| v.get())
-        ),
+        (row.field.as_str(), row.ours.as_ref().map(|v| v.get())),
         ("title", Some("\"ours\""))
     );
-    assert!(rows[0].base.is_none());
+    assert!(row.base.is_none());
+    // Resolved once: then closed, and no longer listed.
+    assert!(matches!(tenant.conflict(*id).unwrap(), Some((_, false))));
+    assert!(tenant.resolve_conflict(*id).unwrap());
+    assert!(!tenant.resolve_conflict(*id).unwrap());
+    assert!(matches!(tenant.conflict(*id).unwrap(), Some((_, true))));
+    assert!(tenant.conflicts(entity).unwrap().is_empty());
+    assert!(tenant.conflict(id + 1).unwrap().is_none());
 }
 
 /// The applier, the accept lookup and the tenant's reader all open an outbox
