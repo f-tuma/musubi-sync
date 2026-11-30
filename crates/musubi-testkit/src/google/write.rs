@@ -5,7 +5,8 @@
 //! (`musubi-google/tests/fixtures/live/t13/`, FIDELITY.md "Writes").
 //!
 //! `patch` applies a JSON Merge Patch (RFC 7386) as Google does. Every
-//! write commits before [`FakeGoogle::lose_answers`] can drop its answer.
+//! write commits before [`FakeGoogle::lose_answers`] can drop its answer or
+//! [`FakeGoogle::garble_answers`] can spoil it.
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State as AxState};
@@ -24,21 +25,42 @@ impl FakeGoogle {
     /// Makes the next `times` writes to `endpoint` commit and then drop the
     /// connection without an answer (a timeout after the server stored it).
     pub fn lose_answers(&self, endpoint: Endpoint, times: u32) {
-        self.inner.lock().lost.push((endpoint, times));
+        self.inner
+            .lock()
+            .lost
+            .push((endpoint, Spoil::Dropped, times));
+    }
+
+    /// Makes the next `times` writes to `endpoint` commit and then answer
+    /// `200` with a body that is not JSON (a proxy mangling the answer).
+    pub fn garble_answers(&self, endpoint: Endpoint, times: u32) {
+        self.inner
+            .lock()
+            .lost
+            .push((endpoint, Spoil::Garbled, times));
     }
 }
 
+/// How the answer of a committed write is spoiled.
+#[derive(Clone, Copy)]
+pub(super) enum Spoil {
+    /// No answer at all.
+    Dropped,
+    /// `200` with a body that is not JSON.
+    Garbled,
+}
+
 impl State {
-    /// Whether this answer is to be lost; counts it down.
-    fn lose(&mut self, endpoint: Endpoint) -> bool {
+    /// How this answer is to be spoiled, if at all; counts it down.
+    fn spoil(&mut self, endpoint: Endpoint) -> Option<Spoil> {
         let hit = self
             .lost
             .iter_mut()
-            .find(|(e, n)| *n > 0 && (*e == Endpoint::Any || *e == endpoint));
-        let Some(hit) = hit else { return false };
-        hit.1 -= 1;
-        self.lost.retain(|(_, n)| *n > 0);
-        true
+            .find(|(e, _, n)| *n > 0 && (*e == Endpoint::Any || *e == endpoint))?;
+        hit.2 -= 1;
+        let spoil = hit.1;
+        self.lost.retain(|(_, _, n)| *n > 0);
+        Some(spoil)
     }
 }
 
@@ -47,13 +69,16 @@ fn drop_answer() -> ! {
     std::panic::resume_unwind(Box::new("answer lost after commit"))
 }
 
-/// Answers `resp` unless the answer is to be lost.
+/// Answers `resp` unless the answer is to be spoiled.
 fn finish(mut s: std::sync::MutexGuard<'_, State>, endpoint: Endpoint, resp: Response) -> Response {
-    if s.lose(endpoint) {
-        drop(s);
-        drop_answer();
+    match s.spoil(endpoint) {
+        None => resp,
+        Some(Spoil::Garbled) => (StatusCode::OK, "<html>garbled</html>").into_response(),
+        Some(Spoil::Dropped) => {
+            drop(s);
+            drop_answer()
+        }
     }
-    resp
 }
 
 /// T13: a stale `If-Match` on `patch` (Calendar and Tasks alike).
@@ -123,13 +148,26 @@ fn object(body: &[u8]) -> Result<Value, Response> {
     }
 }
 
-/// `sendUpdates` as Google accepts it.
-fn send_updates(q: Vec<(String, String)>) -> Result<(), Response> {
+/// `sendUpdates` as Google accepts it; `true` for `none`.
+fn send_updates(q: Vec<(String, String)>) -> Result<bool, Response> {
     let p = params(q, &["sendUpdates"])?;
     match p.get("sendUpdates").map(String::as_str) {
-        None | Some("all" | "externalOnly" | "none") => Ok(()),
+        None | Some("all" | "externalOnly") => Ok(false),
+        Some("none") => Ok(true),
         Some(_) => Err(bad_request("Invalid sendUpdates value")),
     }
+}
+
+/// Refuses a silent write of an event with attendees. Google accepts it;
+/// the fake does not, because musubi never writes one (plan 5.5).
+fn not_silent(none: bool, event: &Value) -> Result<(), Response> {
+    let attendees = event["attendees"].as_array().is_some_and(|a| !a.is_empty());
+    if none && attendees {
+        return Err(bad_request(
+            "sendUpdates=none on an event with attendees (fake guard, plan 5.5)",
+        ));
+    }
+    Ok(())
 }
 
 // --------------------------------------------------------------- Calendar
@@ -146,13 +184,17 @@ pub(super) async fn events_insert(
     if let Err(r) = g.enter(e, req_line("POST", &uri), &h).await {
         return r;
     }
-    if let Err(r) = send_updates(q) {
-        return r;
-    }
+    let none = match send_updates(q) {
+        Ok(none) => none,
+        Err(r) => return r,
+    };
     let event = match object(&body) {
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Err(r) = not_silent(none, &event) {
+        return r;
+    }
     if when(&event["start"]).is_none() || when(&event["end"]).is_none() {
         return error(
             StatusCode::BAD_REQUEST,
@@ -203,9 +245,10 @@ pub(super) async fn events_patch(
     if let Err(r) = g.enter(e, req_line("PATCH", &uri), &h).await {
         return r;
     }
-    if let Err(r) = send_updates(q) {
-        return r;
-    }
+    let none = match send_updates(q) {
+        Ok(none) => none,
+        Err(r) => return r,
+    };
     let patch = match object(&body) {
         Ok(v) => v,
         Err(r) => return r,
@@ -222,6 +265,9 @@ pub(super) async fn events_patch(
     event["id"] = json!(id);
     if !is_cancelled(&event) && when(&event["start"]).is_none() {
         return bad_request("Invalid start time.");
+    }
+    if let Err(r) = not_silent(none, &event) {
+        return r;
     }
     s.put(g.config.epoch, &cal, event);
     let cal = s.resolve(&cal);
@@ -241,9 +287,10 @@ pub(super) async fn events_delete(
     if let Err(r) = g.enter(e, req_line("DELETE", &uri), &h).await {
         return r;
     }
-    if let Err(r) = send_updates(q) {
-        return r;
-    }
+    let none = match send_updates(q) {
+        Ok(none) => none,
+        Err(r) => return r,
+    };
     let mut s = g.lock();
     let Some(ev) = s.calendar(&cal).and_then(|c| c.events.get(&id)) else {
         return not_found();
@@ -258,6 +305,9 @@ pub(super) async fn events_delete(
     }
     if !matches(&h, &ev.body["etag"]) {
         return stale_delete();
+    }
+    if let Err(r) = not_silent(none, &ev.body) {
+        return r;
     }
     let mut tombstone = ev.body.clone();
     tombstone["status"] = json!("cancelled");

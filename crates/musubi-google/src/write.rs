@@ -18,8 +18,9 @@
 //! `null` for a removed one: Google keeps everything else as stored. The
 //! response (the full resource with its new etag) is the new base.
 //!
-//! Once a request is out, a lost answer (timeout, reset, an unreadable body)
-//! and every `5xx` is [`ApplyOutcome::Uncertain`] (K1). `401`, `429` and a
+//! Once a request is out, a lost answer (timeout, reset, an unreadable body,
+//! a `2xx` whose body does not parse) and every `5xx` is
+//! [`ApplyOutcome::Uncertain`] (K1). `401`, `429` and a
 //! rate-limit or missing-scope `403` are errors: Google refused before
 //! applying anything.
 //!
@@ -52,8 +53,9 @@ use crate::encode::same_task;
 use crate::people::PERSON_FIELDS;
 use crate::provider::{GoogleProvider, Target, classify, join, permanent, raw_object, retry_after};
 
-/// `clientData` key of the People marker.
-const MARKER: &str = "musubi.key";
+/// `clientData` key of the People marker; its value is the client key, the
+/// placement id in text form (plan 5.3).
+pub const PEOPLE_MARKER: &str = "musubi.placement";
 
 /// How long a new contact may be missing from `connections.list` (plan 5.3).
 const PEOPLE_DELAY: SignedDuration = SignedDuration::from_mins(10);
@@ -76,6 +78,7 @@ const UPDATABLE: &[&str] = &[
 ];
 
 /// One lock per account for People writes.
+// shortcut: per process and per AccountId, so two daemons or two tenants on one Google user can still write at once; upgrade to a lock keyed by the Google user across processes if O8's limit shows up as People errors.
 #[derive(Debug, Default)]
 pub(crate) struct PeopleLocks(Mutex<HashMap<AccountId, Arc<futures_util::lock::Mutex<()>>>>);
 
@@ -148,6 +151,13 @@ fn op(req: &WriteRequest) -> Result<Op<'_>, SyncError> {
             req.kind
         )));
     }
+    // `url::Url` drops `.` and `..` segments; People keys are checked by `person_id`.
+    if let WriteOp::Update { target: t, .. } | WriteOp::Delete { target: t, .. } = &req.op
+        && !matches!(target, Target::People)
+        && (matches!(t.key.0.as_str(), "" | "." | "..") || t.key.0.contains('/'))
+    {
+        return Err(permanent("not a Google resource id"));
+    }
     Ok(Op { collection, target })
 }
 
@@ -200,6 +210,18 @@ fn stored(kind: EntityKind, body: &[u8]) -> Result<RemoteObject, SyncError> {
     }
     .ok_or_else(|| permanent("write response without a key"))?;
     Ok(raw_object(&raw, &key, kind, meta.etag.as_deref()))
+}
+
+/// A `2xx` write answer: the stored object, or `Uncertain` when the body does
+/// not parse, since Google applied the write and `locate` finds it.
+fn applied(kind: EntityKind, body: &[u8]) -> ApplyOutcome {
+    match stored(kind, body) {
+        Ok(o) => ApplyOutcome::applied(o),
+        Err(e) => {
+            tracing::warn!(error = %e, "Google write answer unreadable");
+            ApplyOutcome::Uncertain
+        }
+    }
 }
 
 impl GoogleProvider {
@@ -373,7 +395,7 @@ impl GoogleProvider {
                     return Ok(ApplyOutcome::Uncertain);
                 };
                 match r.status.as_u16() {
-                    200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+                    200..=299 => Ok(applied(kind, &r.body)),
                     // The id is taken: our earlier send, someone else's event
                     // (the engine compares), or a tombstone (no live holder).
                     409 => match self
@@ -384,10 +406,16 @@ impl GoogleProvider {
                                 key: RemoteKey(id),
                             },
                         )
-                        .await?
+                        .await
                     {
-                        Some(now) => Ok(ApplyOutcome::key_taken(Some(now))),
-                        None => Ok(ApplyOutcome::rejected(Rejection::RemoteIdCollision)),
+                        Ok(Some(now)) => Ok(ApplyOutcome::key_taken(Some(now))),
+                        Ok(None) => Ok(ApplyOutcome::rejected(Rejection::RemoteIdCollision)),
+                        // The insert was answered 409, so nothing was applied:
+                        // `KeyTaken` without content, as DAV's 412 (K1); the engine locates.
+                        Err(e) => {
+                            tracing::warn!(error = %e, "get after events.insert 409 failed");
+                            Ok(ApplyOutcome::key_taken(None))
+                        }
                     },
                     404 => Err(SyncError::Rediscover),
                     _ => common(&r, kind, "events.insert"),
@@ -439,7 +467,7 @@ impl GoogleProvider {
                     return Ok(ApplyOutcome::Uncertain);
                 };
                 match r.status.as_u16() {
-                    200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+                    200..=299 => Ok(applied(kind, &r.body)),
                     404 => Err(SyncError::Rediscover),
                     _ => common(&r, kind, "tasks.insert"),
                 }
@@ -483,8 +511,8 @@ impl GoogleProvider {
                     Some(Value::Array(d)) => d,
                     _ => Vec::new(),
                 };
-                data.retain(|d| d["key"] != MARKER);
-                data.push(serde_json::json!({ "key": MARKER, "value": client_key.0 }));
+                data.retain(|d| d["key"] != PEOPLE_MARKER);
+                data.push(serde_json::json!({ "key": PEOPLE_MARKER, "value": client_key.0 }));
                 sent.insert("clientData".into(), data.into());
                 let mut url = join(base, &["people:createContact"]);
                 url.query_pairs_mut()
@@ -496,7 +524,7 @@ impl GoogleProvider {
                     return Ok(ApplyOutcome::Uncertain);
                 };
                 match r.status.as_u16() {
-                    200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+                    200..=299 => Ok(applied(kind, &r.body)),
                     _ => common(&r, kind, "people.createContact"),
                 }
             }
@@ -538,7 +566,7 @@ impl GoogleProvider {
                     return Ok(ApplyOutcome::Uncertain);
                 };
                 match r.status.as_u16() {
-                    200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+                    200..=299 => Ok(applied(kind, &r.body)),
                     // A stale etag (T13: no reasons, only the status).
                     400 if r.rpc_status().as_deref() == Some("FAILED_PRECONDITION") => {
                         Ok(ApplyOutcome::conflict(None))
@@ -584,7 +612,7 @@ impl GoogleProvider {
             return Ok(ApplyOutcome::Uncertain);
         };
         match r.status.as_u16() {
-            200..=299 => Ok(ApplyOutcome::applied(stored(kind, &r.body)?)),
+            200..=299 => Ok(applied(kind, &r.body)),
             404 | 410 | 412 => Ok(ApplyOutcome::conflict(None)),
             _ => common(&r, kind, what),
         }
@@ -733,7 +761,7 @@ impl GoogleProvider {
                 let m: Meta = serde_json::from_str(item.get())
                     .map_err(|e| permanent(format!("person: {e}")))?;
                 let ours = m.client_data.iter().any(|d| {
-                    d.key.as_deref() == Some(MARKER) && d.value.as_deref() == Some(&key.0)
+                    d.key.as_deref() == Some(PEOPLE_MARKER) && d.value.as_deref() == Some(&key.0)
                 });
                 if ours {
                     hits.push(raw_object(

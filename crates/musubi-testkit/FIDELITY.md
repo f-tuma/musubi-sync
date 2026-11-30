@@ -357,7 +357,9 @@ People `people:createContact`, `people/{id}:updateContact` and
   event, a `cancelled` tombstone included, answers `409 duplicate` "The
   requested identifier already exists.". `sendUpdates` accepts `all`,
   `externalOnly` and `none` and is logged in `requests()`; the fake sends no
-  invitations.
+  invitations. *Deliberate difference:* `none` on an event with attendees
+  (insert, patch or delete) answers `400`, which Google does not: musubi
+  never writes such an event silently (plan 5.5).
 - **Calendar patch** is a JSON Merge Patch (RFC 7386): objects merge, `null`
   removes, arrays replace. The response is the stored event with its new
   `etag`. A missing event is `404`.
@@ -380,8 +382,13 @@ People `people:createContact`, `people/{id}:updateContact` and
   NOT_FOUND` without T13's `details`. It takes no etag.
 - **Lost answers**: `lose_answers(endpoint, n)` commits the next `n` writes
   to `endpoint` and then drops the connection without an answer, as a
-  timeout after the server stored the write. `fail` faults still answer
-  before anything is stored.
+  timeout after the server stored the write. `garble_answers(endpoint, n)`
+  commits and answers `200` with a body that is not JSON. `fail` faults
+  still answer before anything is stored.
+- **Concurrency probes**: `hold`/`release` keep every request waiting
+  before its answer; `reached(n)` waits until `n` requests wait (in the
+  latency or held) and `max_in_flight()` is the most that ever waited at
+  once.
 - **Write scopes are not modelled**: any valid access token may write;
   `calendar.app.created`'s limit to app-created calendars (T13) is not
   checked. A missing scope comes from `fail` with

@@ -17,4 +17,4 @@ pub use codec::GoogleCodec;
 pub use people::PeopleCodec;
 pub use provider::{GoogleConfig, GoogleProvider};
 pub use tasks::TasksCodec;
-pub use write::event_id;
+pub use write::{PEOPLE_MARKER, event_id};

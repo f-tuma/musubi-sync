@@ -1,7 +1,7 @@
 //! Google writes against the fake Google server, no engine (plan K5).
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
@@ -389,7 +389,7 @@ async fn people_create_update_delete() {
     let b = body(&o);
     assert_eq!(
         b["clientData"],
-        json!([{ "key": "musubi.key", "value": "k1" }])
+        json!([{ "key": musubi_google::PEOPLE_MARKER, "value": "k1" }])
     );
     assert_eq!(b["names"][0]["givenName"], "Ada");
     assert_eq!(b["emailAddresses"][0]["type"], "home");
@@ -469,30 +469,30 @@ async fn people_lost_create_and_visibility_delay() {
 #[tokio::test]
 async fn people_writes_run_one_at_a_time_per_account() {
     let e = env().await;
-    e.g.set_latency(Duration::from_millis(200));
+    // The latency gives a second request room to overlap the first.
+    e.g.set_latency(Duration::from_millis(100));
     let a = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
     let b = create(EntityKind::Contact, contacts(), "b", new_contact("Bea"));
-    let t = Instant::now();
     let (x, y) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b));
-    assert!(
-        t.elapsed() >= Duration::from_millis(400),
-        "{:?}",
-        t.elapsed()
-    );
     applied(x.unwrap());
     applied(y.unwrap());
-    // Calendar writes are not serialised.
+    assert_eq!(e.g.max_in_flight(), 1);
+    // Calendar writes are not serialised: both wait in the fake at once.
+    e.g.set_latency(Duration::ZERO);
+    e.g.hold();
     let a = create(EntityKind::Event, cal(), "a", new_event("A"));
     let b = create(EntityKind::Event, cal(), "b", new_event("B"));
-    let t = Instant::now();
-    let (x, y) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b));
-    assert!(
-        t.elapsed() < Duration::from_millis(400),
-        "{:?}",
-        t.elapsed()
-    );
+    let both = async {
+        // A serialised second request would never arrive while the first waits.
+        tokio::time::timeout(Duration::from_secs(30), e.g.reached(2))
+            .await
+            .expect("calendar writes were serialised");
+        e.g.release();
+    };
+    let (x, y, ()) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b), both);
     applied(x.unwrap());
     applied(y.unwrap());
+    assert_eq!(e.g.max_in_flight(), 2);
 }
 
 // ----------------------------------------------------------------- errors
@@ -576,6 +576,49 @@ async fn failures_after_sending_are_uncertain() {
     let req = create(EntityKind::Event, cal(), "k2", new_event("E"));
     e.g.fail(Endpoint::EventsInsert, Fault::forbidden(), 1);
     assert!(matches!(e.apply(&req).await, ApplyOutcome::Rejected { .. }));
+}
+
+#[tokio::test]
+async fn unreadable_success_is_uncertain_and_located() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k", new_event("E"));
+    e.g.garble_answers(Endpoint::EventsInsert, 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::Uncertain);
+    let Located::Found { object, .. } = e.locate(&req).await else {
+        panic!("not found");
+    };
+    assert_eq!(body(&object)["summary"], "E");
+}
+
+#[tokio::test]
+async fn a_failed_get_after_409_is_key_taken_without_content() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k", new_event("E"));
+    applied(e.apply(&req).await);
+    e.g.fail(Endpoint::EventsGet, Fault::backend_error(), 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::key_taken(None));
+}
+
+#[tokio::test]
+async fn dot_segment_and_slash_keys_are_refused_before_sending() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k", new_event("E"));
+    let o = applied(e.apply(&req).await);
+    let before = e.g.requests().len();
+    for key in ["", ".", "..", "a/b"] {
+        let mut bad = o.clone();
+        bad.key = RemoteKey(key.into());
+        for req in [
+            delete(EntityKind::Event, &bad, cal()),
+            update(EntityKind::Event, &bad, cal(), o.raw.clone()),
+        ] {
+            let err = e.p.apply(&e.cx, &req).await.unwrap_err();
+            assert!(matches!(err, SyncError::Permanent(_)), "{key:?}: {err:?}");
+            let err = e.p.locate(&e.cx, &req).await.unwrap_err();
+            assert!(matches!(err, SyncError::Permanent(_)), "{key:?}: {err:?}");
+        }
+    }
+    assert_eq!(e.g.requests().len(), before);
 }
 
 #[tokio::test]
