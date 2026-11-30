@@ -5,7 +5,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use common::{get, get_anon, keys, post_form, post_json, receiver, set};
+use common::{get, get_anon, keys, post_form, post_json, receiver, set, write};
 use jiff::Timestamp;
 use musubi_testkit::google::{Config, Endpoint, FakeGoogle, Fault, Seed, Step};
 use serde_json::{Value, json};
@@ -833,7 +833,9 @@ async fn unknown_routes_answer_json_404_and_are_logged() {
     let r = get(&format!("{}/calendars/primary/acl", g.calendar_api()), &t).await;
     assert_eq!(r.status, 404);
     assert_eq!(r.json["error"]["errors"][0]["reason"], "notFound");
-    let r = post_json(&events_url(&g, "primary", ""), &t, &json!({})).await;
+    // `events.insert` is routed; a POST on one event (no such method) is not.
+    let one = format!("{}/calendars/primary/events/e1", g.calendar_api());
+    let r = post_json(&one, &t, &json!({})).await;
     assert_eq!(
         r.json["error"]["errors"][0]["reason"], "notFound",
         "wrong method"
@@ -1486,4 +1488,62 @@ async fn scope_and_api_faults_match_recorded_t10_shapes() {
         );
     }
     assert_eq!(get(&url, &t).await.status, 200, "faults are counted");
+}
+
+/// The fake's write errors are the bodies T13 recorded live (K5).
+#[tokio::test]
+async fn write_errors_match_recorded_t13_bodies() {
+    let t13 = |name: &str| -> (u16, Value) {
+        let path = format!(
+            "{}/../musubi-google/tests/fixtures/live/t13/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect(&path)).expect(&path);
+        (
+            v["status"].as_u64().expect("status") as u16,
+            v["body"].clone(),
+        )
+    };
+    let g = start(Seed::default()).await;
+    let t = g.access_token();
+    let stale = "\"stale\"";
+    let got = |r: common::Resp| (r.status.as_u16(), r.json);
+
+    let event = json!({ "id": "abcde12345", "start": { "date": "2026-12-01" }, "end": { "date": "2026-12-02" } });
+    let events = format!("{}/calendars/primary/events", g.calendar_api());
+    assert_eq!(post_json(&events, &t, &event).await.status, 200);
+    let dup = post_json(&events, &t, &event).await;
+    assert_eq!(got(dup), t13("calendar.events.insert.duplicate"));
+    let one = format!("{events}/abcde12345");
+    let r = write("PATCH", &one, &t, stale, Some(&json!({}))).await;
+    assert_eq!(got(r), t13("calendar.events.patch.if-match.stale"));
+    let r = write("DELETE", &one, &t, stale, None).await;
+    assert_eq!(got(r), t13("calendar.events.delete.if-match.stale"));
+
+    let list = g.put_task_list("Inbox");
+    let id = g.put_task(&list, json!({ "title": "T" }));
+    let task = format!("{}/lists/{list}/tasks/{id}", g.tasks_api());
+    let r = write("PATCH", &task, &t, stale, Some(&json!({}))).await;
+    assert_eq!(got(r), t13("tasks.patch.if-match.stale"));
+    let r = write("DELETE", &task, &t, stale, None).await;
+    assert_eq!(got(r), t13("tasks.delete.if-match.stale"));
+
+    let name = g.put_contact(json!({ "names": [{ "givenName": "A" }] }));
+    let url = format!(
+        "{}/{name}:updateContact?updatePersonFields=names",
+        g.people_api()
+    );
+    let body = json!({ "etag": "%Egstale", "names": [] });
+    let r = write("PATCH", &url, &t, "*", Some(&body)).await;
+    assert_eq!(got(r), t13("people.updateContact.stale"));
+    let r = write("PATCH", &url, &t, "*", Some(&json!({ "names": [] }))).await;
+    assert_eq!(got(r), t13("people.updateContact.no-etag"));
+    let gone = format!("{}/people/c1:deleteContact", g.people_api());
+    let r = write("DELETE", &gone, &t, "*", None).await;
+    let (status, live) = t13("people.deleteContact.missing");
+    assert_eq!(
+        (r.status.as_u16(), &r.json["error"]["status"]),
+        (status, &live["error"]["status"])
+    );
 }

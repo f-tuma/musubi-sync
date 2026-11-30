@@ -77,55 +77,9 @@ impl FakeGoogle {
     /// # Panics
     /// If the list does not exist, `task` is not an object or its `due` is
     /// not an RFC 3339 timestamp.
-    pub fn put_task(&self, list: &str, mut task: Value) -> String {
-        assert!(task.is_object(), "task must be a JSON object");
+    pub fn put_task(&self, list: &str, task: Value) -> String {
         let epoch = self.inner.config.epoch;
-        let mut s = self.inner.lock();
-        s.version += 1;
-        let v = s.version;
-        let l = s.task_lists.get_mut(list).expect("unknown task list");
-        let old = task["id"].as_str().and_then(|id| l.tasks.get(id));
-        // A task edit keeps its place; like a rename (T10), it does not move the list's `updated`.
-        let (id, position) = match old {
-            Some(t) => (
-                t.body["id"].as_str().unwrap_or_default().to_owned(),
-                t.body["position"].clone(),
-            ),
-            None => {
-                l.changed = v;
-                let id = format!("T{}", b32hex(v.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
-                (id, json!(format!("{v:020}")))
-            }
-        };
-        let updated = logical(epoch, v).to_string();
-        if let Some(due) = task.get("due").and_then(Value::as_str) {
-            let due: Timestamp = due.parse().expect("due is an RFC 3339 timestamp");
-            let date = due.to_zoned(jiff::tz::TimeZone::UTC).date();
-            task["due"] = json!(format!("{date}T00:00:00.000Z"));
-        }
-        task["kind"] = json!("tasks#task");
-        task["id"] = json!(id);
-        task["etag"] = json!(etag(v));
-        task["updated"] = json!(updated);
-        task["selfLink"] = json!(format!(
-            "https://www.googleapis.com/tasks/v1/lists/{list}/tasks/{id}"
-        ));
-        task["webViewLink"] = json!(format!("https://tasks.google.com/task/{id}?sa=6"));
-        if task["status"] == "completed" {
-            merge_defaults(&mut task, json!({ "completed": updated }));
-        }
-        merge_defaults(
-            &mut task,
-            json!({ "title": "", "status": "needsAction", "position": position, "links": [] }),
-        );
-        l.tasks.insert(
-            id.clone(),
-            TaskEntry {
-                body: task,
-                version: v,
-            },
-        );
-        id
+        put_task(&mut self.inner.lock(), epoch, list, task)
     }
 
     /// Deletes a task: it stays with `deleted: true` for `showDeleted`.
@@ -134,15 +88,7 @@ impl FakeGoogle {
     /// If the list or the task does not exist.
     pub fn delete_task(&self, list: &str, id: &str) {
         let epoch = self.inner.config.epoch;
-        let mut s = self.inner.lock();
-        s.version += 1;
-        let v = s.version;
-        let l = s.task_lists.get_mut(list).expect("unknown task list");
-        let t = l.tasks.get_mut(id).expect("unknown task");
-        t.body["deleted"] = json!(true);
-        t.body["etag"] = json!(etag(v));
-        t.body["updated"] = json!(logical(epoch, v).to_string());
-        t.version = v;
+        delete_task(&mut self.inner.lock(), epoch, list, id)
     }
 }
 
@@ -309,4 +255,71 @@ pub(super) async fn tasks_get(
         Some(t) => ok(t.body.clone()),
         None => not_found(),
     }
+}
+
+/// [`FakeGoogle::put_task`] under a held lock.
+pub(super) fn put_task(s: &mut State, epoch: Timestamp, list: &str, mut task: Value) -> String {
+    assert!(task.is_object(), "task must be a JSON object");
+    s.version += 1;
+    let v = s.version;
+    let l = s.task_lists.get_mut(list).expect("unknown task list");
+    let old = task["id"].as_str().and_then(|id| l.tasks.get(id));
+    // A task edit keeps its place; like a rename (T10), it does not move the list's `updated`.
+    let (id, position) = match old {
+        Some(t) => (
+            t.body["id"].as_str().unwrap_or_default().to_owned(),
+            t.body["position"].clone(),
+        ),
+        None => {
+            l.changed = v;
+            let id = format!("T{}", b32hex(v.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            (id, json!(format!("{v:020}")))
+        }
+    };
+    let updated = logical(epoch, v).to_string();
+    if let Some(due) = task.get("due").and_then(Value::as_str) {
+        let due: Timestamp = due.parse().expect("due is an RFC 3339 timestamp");
+        let date = due.to_zoned(jiff::tz::TimeZone::UTC).date();
+        task["due"] = json!(format!("{date}T00:00:00.000Z"));
+    }
+    task["kind"] = json!("tasks#task");
+    task["id"] = json!(id);
+    task["etag"] = json!(etag(v));
+    task["updated"] = json!(updated);
+    task["selfLink"] = json!(format!(
+        "https://www.googleapis.com/tasks/v1/lists/{list}/tasks/{id}"
+    ));
+    task["webViewLink"] = json!(format!("https://tasks.google.com/task/{id}?sa=6"));
+    if task["status"] == "completed" {
+        merge_defaults(&mut task, json!({ "completed": updated }));
+    }
+    merge_defaults(
+        &mut task,
+        json!({ "title": "", "status": "needsAction", "position": position, "links": [] }),
+    );
+    l.tasks.insert(
+        id.clone(),
+        TaskEntry {
+            body: task,
+            version: v,
+        },
+    );
+    id
+}
+
+/// [`FakeGoogle::delete_task`] under a held lock.
+pub(super) fn delete_task(s: &mut State, epoch: Timestamp, list: &str, id: &str) {
+    s.version += 1;
+    let v = s.version;
+    let l = s.task_lists.get_mut(list).expect("unknown task list");
+    let t = l.tasks.get_mut(id).expect("unknown task");
+    t.body["deleted"] = json!(true);
+    t.body["etag"] = json!(etag(v));
+    t.body["updated"] = json!(logical(epoch, v).to_string());
+    t.version = v;
+}
+
+/// Task `id` of `list` as stored, a deleted one included.
+pub(super) fn task<'a>(s: &'a State, list: &str, id: &str) -> Option<&'a Value> {
+    s.task_lists.get(list)?.tasks.get(id).map(|t| &t.body)
 }

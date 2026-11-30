@@ -81,6 +81,25 @@ pub async fn post_json(url: &str, token: &str, body: &Value) -> Resp {
     send(url, req).await
 }
 
+/// A write request with an `If-Match` header and an optional JSON body.
+pub async fn write(
+    method: &str,
+    url: &str,
+    token: &str,
+    if_match: &str,
+    body: Option<&Value>,
+) -> Resp {
+    let b = builder(method, url, Some(token)).header("if-match", if_match);
+    let req = match body {
+        Some(v) => b
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string())),
+        None => b.body(Body::empty()),
+    }
+    .expect("req");
+    send(url, req).await
+}
+
 pub async fn post_form(url: &str, form: &str) -> Resp {
     let req = builder("POST", url, None)
         .header("content-type", "application/x-www-form-urlencoded")
