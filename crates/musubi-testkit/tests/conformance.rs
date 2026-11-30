@@ -40,6 +40,11 @@ use musubi_testkit::harness::{self, Api, Daemon, free_addr};
 use musubi_testkit::radicale::{self, Radicale};
 use serde_json::{Value, json};
 
+#[path = "conformance/remote.rs"]
+mod remote;
+#[path = "conformance/write.rs"]
+mod write;
+
 /// Target names, in report order.
 const TARGETS: &[&str] = &["google", "dav-generic", "dav-icloud", "radicale"];
 
@@ -60,6 +65,27 @@ const TABLE: &[(&str, &str)] = &[
     ("unauthorized_kind", "y---"),
     ("unchanged", "yyyy"),
     ("unknown_fields", "yyyy"),
+    // The write suite (plan, chapter 8). `s` is a "—" cell of the plan's
+    // table, the reason in the scenario's `skip`. `rsvp_*` and
+    // `organizer_*` (chapter 5.5) are pending K8.
+    ("write_cancel_occurrence", "yyyy"),
+    ("write_coalesce", "yyyy"),
+    ("write_collision", "ysss"),
+    ("write_conflict_disjoint", "yyyy"),
+    ("write_conflict_same_field", "yyyy"),
+    ("write_create_contact", "yyyy"),
+    ("write_create_event", "yyyy"),
+    ("write_create_task", "yyyy"),
+    ("write_delete", "yyyy"),
+    ("write_icloud_stars", "ssys"),
+    ("write_idempotency", "yyyy"),
+    ("write_missing_scope", "ysss"),
+    ("write_rejected", "yyyy"),
+    ("write_uncertain_create", "yyys"),
+    ("write_uncertain_tasks_ambiguous", "ysss"),
+    ("write_uncertain_update", "yyys"),
+    ("write_update_occurrence", "syyy"),
+    ("write_update_series", "yyyy"),
 ];
 
 /// The node's `sync` settings in every run: fast polling and rediscovery so
@@ -219,6 +245,10 @@ fn run_one(bin: &Path, s: &Scenario, name: &str, only: Option<&str>) -> Outcome 
     if only.is_some_and(|f| !format!("{}@{name}", s.name).contains(f)) {
         return Outcome::Filtered;
     }
+    if let Some(why) = s.skip.get(name) {
+        eprintln!("conformance: {} @ {name}: s (scenario skip)", s.name);
+        return Outcome::Skip(why.clone());
+    }
     let started = Instant::now();
     let result = catch_unwind(AssertUnwindSafe(|| {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -363,6 +393,15 @@ struct Run<'a> {
     /// Journal head and request counts at the previous `expect`.
     mark: u64,
     marked: BTreeMap<String, usize>,
+    /// Written refs: ref → entity id, ref → its last mutation id.
+    entities: BTreeMap<String, String>,
+    mutations: BTreeMap<String, String>,
+    /// `Idempotency-Key` → the mutation it gave.
+    keys: BTreeMap<String, String>,
+    /// Ref → kind, for every ref the scenario binds.
+    kinds: BTreeMap<String, Kind>,
+    /// `WRITE` requests at [`Step::Hold`].
+    hold_mark: usize,
 }
 
 async fn run(bin: &Path, s: &Scenario, target: &mut dyn Target) -> Result<(), Stop> {
@@ -370,7 +409,14 @@ async fn run(bin: &Path, s: &Scenario, target: &mut dyn Target) -> Result<(), St
         .steps
         .iter()
         .filter_map(|st| match st {
-            Step::Expect(e) => Some(e.no_requests.clone()),
+            Step::Expect(e) => Some(
+                e.no_requests
+                    .iter()
+                    .chain(e.max_requests.keys())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
+            Step::Hold => Some(vec!["WRITE".to_owned()]),
             _ => None,
         })
         .flatten()
@@ -407,6 +453,11 @@ async fn run(bin: &Path, s: &Scenario, target: &mut dyn Target) -> Result<(), St
         collections: BTreeMap::new(),
         mark: 0,
         marked: BTreeMap::new(),
+        entities: BTreeMap::new(),
+        mutations: BTreeMap::new(),
+        keys: BTreeMap::new(),
+        kinds: write::ref_kinds(&s.steps),
+        hold_mark: 0,
     };
     for (i, step) in s.steps.iter().enumerate() {
         r.step(step, &counted).await.map_err(|e| match e {
@@ -480,7 +531,16 @@ impl Run<'_> {
                 self.daemon = Daemon::serve(&self.bin, &self.config, &[]);
             }
             Step::Wait { ms } => tokio::time::sleep(Duration::from_millis(*ms)).await,
+            Step::Write(w) => self.write(w).await?,
+            Step::Hold => {
+                self.hold_mark = self.target.requests("WRITE")?;
+                self.target.hold().await?;
+            }
+            Step::Release => self.target.release().await?,
             Step::Expect(e) => {
+                for (r, label) in &e.labels {
+                    self.relabel(r, label);
+                }
                 let refs = e
                     .window_first
                     .iter()
@@ -586,7 +646,7 @@ impl Run<'_> {
         }
     }
 
-    async fn check(&self, e: &Expect) -> Result<(), String> {
+    async fn check(&mut self, e: &Expect) -> Result<(), String> {
         let j = self.journal().await?;
         if e.converged || !e.window_first.is_empty() || e.raw_contains.is_some() {
             let ents = self.entities(&j).await?;
@@ -700,7 +760,7 @@ impl Run<'_> {
                 ));
             }
         }
-        Ok(())
+        self.check_writes(e).await
     }
 }
 
@@ -880,15 +940,29 @@ async fn connect_dav(api: &Api, admin: &str, body: Value) -> String {
 struct GoogleTarget {
     g: FakeGoogle,
     tasks: String,
+    /// The fake's logical clock starts at the real time of `started` and is
+    /// moved on by `advanced` ([`GoogleTarget::catch_up`]).
+    started: Instant,
+    advanced: Duration,
 }
 
 impl GoogleTarget {
     async fn start() -> Self {
-        let g = FakeGoogle::start(google::Config::default())
-            .await
-            .expect("fake Google");
+        // `updated` near the real clock: locating a task lists `updatedMin`
+        // a minute before the send.
+        let g = FakeGoogle::start(google::Config {
+            epoch: Timestamp::now(),
+            ..google::Config::default()
+        })
+        .await
+        .expect("fake Google");
         let tasks = g.put_task_list("My Tasks");
-        Self { g, tasks }
+        Self {
+            g,
+            tasks,
+            started: Instant::now(),
+            advanced: Duration::ZERO,
+        }
     }
 }
 
@@ -917,6 +991,7 @@ impl Target for GoogleTarget {
         object: &Object,
         _refs: &BTreeMap<String, String>,
     ) -> Result<String, Skip> {
+        self.catch_up();
         let old: Vec<&str> = handle.map(|h| h.split('\n').collect()).unwrap_or_default();
         match object {
             Object::Event {
@@ -1069,6 +1144,7 @@ impl Target for GoogleTarget {
             Fault::UnauthorizedKind { kind } => {
                 return Err(Skip::because(format!("google has no scope for {kind:?}")));
             }
+            other => return self.inject_write(other, times),
         }
         Ok(())
     }
@@ -1105,12 +1181,37 @@ impl Target for GoogleTarget {
     }
 
     fn requests(&self, label: &str) -> Result<usize, Skip> {
+        if label == "WRITE" {
+            return Ok(self.writes());
+        }
         Ok(self
             .g
             .requests()
             .iter()
             .filter(|r| r.starts_with(label))
             .count())
+    }
+
+    async fn remote(&mut self, handle: &str) -> Result<Option<String>, Skip> {
+        Ok(self.remote_body(handle))
+    }
+
+    async fn find(&mut self, kind: Kind, label: &str) -> Result<Vec<String>, Skip> {
+        Ok(self.find_objects(kind, label))
+    }
+
+    async fn hold(&mut self) -> Result<(), Skip> {
+        self.g.hold();
+        Ok(())
+    }
+
+    async fn release(&mut self) -> Result<(), Skip> {
+        self.g.release();
+        Ok(())
+    }
+
+    fn home(&self, kind: Kind) -> Result<String, Skip> {
+        self.home_of(kind)
     }
 }
 
@@ -1268,6 +1369,7 @@ impl Target for DavTarget {
             Fault::UnauthorizedKind { .. } => {
                 return Err(Skip::because("DAV has no per-kind authorization"));
             }
+            other => return self.inject_write(other, times),
         }
         Ok(())
     }
@@ -1296,7 +1398,29 @@ impl Target for DavTarget {
     }
 
     fn requests(&self, label: &str) -> Result<usize, Skip> {
-        Ok(self.d.count(label))
+        Ok(self.count(label))
+    }
+
+    async fn remote(&mut self, handle: &str) -> Result<Option<String>, Skip> {
+        Ok(self.d.body(handle))
+    }
+
+    async fn find(&mut self, kind: Kind, label: &str) -> Result<Vec<String>, Skip> {
+        Ok(self.find_objects(kind, label))
+    }
+
+    async fn hold(&mut self) -> Result<(), Skip> {
+        self.d.hold();
+        Ok(())
+    }
+
+    async fn release(&mut self) -> Result<(), Skip> {
+        self.d.release();
+        Ok(())
+    }
+
+    fn home(&self, kind: Kind) -> Result<String, Skip> {
+        Ok(self.defaults[&kind].clone())
     }
 }
 
@@ -1308,6 +1432,9 @@ struct RadicaleTarget {
     g: FakeGoogle,
     proxy: String,
     log: Arc<Mutex<Vec<String>>>,
+    faults: Arc<Mutex<remote::ProxyFaults>>,
+    /// The proxy holds `PUT` and `DELETE` while this is true.
+    held: Arc<tokio::sync::watch::Sender<bool>>,
     serve: tokio::task::JoinHandle<()>,
     password: String,
     account: Option<String>,
@@ -1325,10 +1452,13 @@ struct Proxy {
     upstream: String,
     http: reqwest::Client,
     log: Arc<Mutex<Vec<String>>>,
+    faults: Arc<Mutex<remote::ProxyFaults>>,
+    held: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Forwards one request to Radicale and logs its label (`METHOD`, or
-/// `REPORT <root element>`).
+/// `REPORT <root element>`). Writes wait while held and play the injected
+/// faults ([`remote::ProxyFaults`]).
 async fn forward(
     axum::extract::State(p): axum::extract::State<Proxy>,
     req: axum::extract::Request,
@@ -1347,6 +1477,22 @@ async fn forward(
     };
     p.log.lock().expect("log").push(label);
     let path = parts.uri.path_and_query().map_or("/", |q| q.as_str());
+    let method = parts.method.as_str();
+    if method == "PUT" || method == "DELETE" {
+        // The sender lives in the target, which outlives its proxy.
+        let mut held = p.held.subscribe();
+        held.wait_for(|h| !h).await.expect("hold alive");
+    }
+    let (stale, rejected) = p.faults.lock().expect("faults").take(method);
+    if let Some(s) = rejected {
+        let status = axum::http::StatusCode::from_u16(s).expect("status");
+        return status.into_response();
+    }
+    if let Some((property, value)) = stale {
+        let url = format!("{}{path}", p.upstream);
+        let auth = parts.headers.get(header::AUTHORIZATION);
+        remote::edit_upstream(&p.http, &url, auth, &property, &value).await;
+    }
     let mut headers = parts.headers.clone();
     headers.remove(header::HOST);
     headers.remove(header::CONTENT_LENGTH);
@@ -1375,7 +1521,11 @@ impl RadicaleTarget {
     async fn start() -> Self {
         let r = Radicale::start().await;
         let log = Arc::new(Mutex::new(Vec::new()));
+        let faults = Arc::new(Mutex::new(remote::ProxyFaults::default()));
+        let held = Arc::new(tokio::sync::watch::Sender::new(false));
         let proxy = Proxy {
+            faults: faults.clone(),
+            held: held.clone(),
             upstream: r.url().trim_end_matches('/').to_owned(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -1398,6 +1548,8 @@ impl RadicaleTarget {
                 .expect("fake Google"),
             proxy: format!("http://{addr}/"),
             log,
+            faults,
+            held,
             serve,
             password: radicale::PASSWORD.to_owned(),
             account: None,
@@ -1496,13 +1648,13 @@ impl Target for RadicaleTarget {
         Ok(())
     }
 
-    async fn inject(&mut self, fault: &Fault, _times: u32) -> Result<(), Skip> {
+    async fn inject(&mut self, fault: &Fault, times: u32) -> Result<(), Skip> {
         if *fault == Fault::Unauthorized {
             self.password = "changed".into();
             self.r.set_password(&self.password);
             return Ok(());
         }
-        Err(Skip::because(format!("Radicale cannot inject {fault:?}")))
+        self.inject_write(fault, times)
     }
 
     async fn reconnect(&mut self, api: &Api, admin: &str) -> Result<(), Skip> {
@@ -1544,13 +1696,29 @@ impl Target for RadicaleTarget {
     }
 
     fn requests(&self, label: &str) -> Result<usize, Skip> {
-        Ok(self
-            .log
-            .lock()
-            .expect("log")
-            .iter()
-            .filter(|l| *l == label)
-            .count())
+        Ok(self.count(label))
+    }
+
+    async fn remote(&mut self, handle: &str) -> Result<Option<String>, Skip> {
+        Ok(Self::remote_body(handle))
+    }
+
+    async fn find(&mut self, kind: Kind, label: &str) -> Result<Vec<String>, Skip> {
+        Ok(self.find_objects(kind, label))
+    }
+
+    async fn hold(&mut self) -> Result<(), Skip> {
+        self.held.send_replace(true);
+        Ok(())
+    }
+
+    async fn release(&mut self) -> Result<(), Skip> {
+        self.held.send_replace(false);
+        Ok(())
+    }
+
+    fn home(&self, kind: Kind) -> Result<String, Skip> {
+        Ok(self.home_of(kind))
     }
 }
 

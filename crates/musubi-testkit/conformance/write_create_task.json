@@ -1,0 +1,12 @@
+{
+  "name": "write_create_task",
+  "description": "A task created through the write API reaches the provider once and is synced; its echo changes nothing and sends nothing.",
+  "kinds": ["task"],
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "task", "title": "Created task", "due_day": 3}},
+    {"op": "expect", "mutations": {"a": {"state": "synced"}}, "remote": [{"ref": "a"}], "converged": true},
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+  ]
+}

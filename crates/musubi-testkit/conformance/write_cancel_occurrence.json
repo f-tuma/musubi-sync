@@ -1,0 +1,13 @@
+{
+  "name": "write_cancel_occurrence",
+  "description": "A cancelled occurrence reaches the provider as an exclusion of the series.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "create", "ref": "s", "object": {"kind": "event", "title": "Series", "day": 1, "hour": 9}, "patch": {"recurrenceRules": ["FREQ=DAILY;COUNT=5"]}},
+    {"op": "expect", "mutations": {"s": {"state": "synced"}}},
+    {"op": "write", "action": "update", "ref": "s", "patch": {"excluded": true}, "occurrence": 2},
+    {"op": "expect", "mutations": {"s": {"state": "synced"}}, "remote": [{"ref": "s", "contains": ["EXDATE"]}], "converged": true}
+  ]
+}

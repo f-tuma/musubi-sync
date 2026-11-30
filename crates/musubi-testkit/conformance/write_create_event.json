@@ -1,0 +1,12 @@
+{
+  "name": "write_create_event",
+  "description": "A event created through the write API reaches the provider once and is synced; its echo changes nothing and sends nothing.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Created event", "day": 2}},
+    {"op": "expect", "mutations": {"a": {"state": "synced"}}, "remote": [{"ref": "a"}], "converged": true},
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+  ]
+}

@@ -321,6 +321,18 @@ impl Api {
         auth: Option<&str>,
         body: Option<Value>,
     ) -> reqwest::Result<(u16, Value)> {
+        self.call_with(method, path, auth, body, &[]).await
+    }
+
+    /// [`Api::call`] with extra request headers (`Idempotency-Key`).
+    pub async fn call_with(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> reqwest::Result<(u16, Value)> {
         let url = if path.starts_with("http") {
             path.to_owned()
         } else {
@@ -332,6 +344,9 @@ impl Api {
         }
         if let Some(b) = body {
             r = r.json(&b);
+        }
+        for (k, v) in headers {
+            r = r.header(*k, *v);
         }
         let resp = r.send().await?;
         let status = resp.status().as_u16();

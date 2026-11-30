@@ -1,0 +1,17 @@
+{
+  "name": "write_coalesce",
+  "description": "Twenty changes of one entity while a write waits at the provider: at most two writes reach it.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Coalesced", "day": 2}},
+    {"op": "expect", "mutations": {"a": {"state": "synced"}}},
+    {"op": "hold"},
+    {"op": "write", "action": "update", "ref": "a", "patch": {"title": "First"}},
+    {"op": "expect", "held": 1},
+    {"op": "write", "action": "update", "ref": "a", "patch": {"title": "Rev"}, "repeat": 19},
+    {"op": "release"},
+    {"op": "expect", "mutations": {"a": {"state": "synced"}}, "remote": [{"ref": "a"}], "converged": true, "max_requests": {"WRITE": 1}}
+  ]
+}

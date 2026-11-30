@@ -52,7 +52,7 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::harness::Api;
 
@@ -69,6 +69,10 @@ pub struct Scenario {
     /// Targets the scenario applies to ([`Target::name`]); all when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub only: Option<Vec<String>>,
+    /// Targets that skip the scenario, each with the reason (the "—" cells
+    /// of the plan's write table, chapter 8): reported as skipped, not run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skip: BTreeMap<String, String>,
     /// The steps, in order.
     pub steps: Vec<Step>,
 }
@@ -278,12 +282,69 @@ pub enum Step {
         /// Milliseconds.
         ms: u64,
     },
+    /// A mutation through the node's write API (`POST /v1/mutations`).
+    Write(Write),
+    /// The provider holds every write until [`Step::Release`]
+    /// ([`Target::hold`]).
+    Hold,
+    /// Lets held writes go on ([`Target::release`]).
+    Release,
     /// Wait until every given condition holds (or fail at the timeout).
     Expect(Expect),
 }
 
 fn one() -> u32 {
     1
+}
+
+/// See [`Step::Write`]. The runner keeps the ref's entity id and base
+/// revision; `create` and a patch with `title` (or `name.full`) set the
+/// ref's label.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Write {
+    /// What the mutation does.
+    pub action: Action,
+    /// Scenario-local name of the entity; a `create` binds it.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// `create`: the content, rendered to the canonical form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<Object>,
+    /// `create`: canonical fields added to the rendered object (a
+    /// recurrence rule). `update`: the patch (keys are JSON pointers
+    /// without the leading `/`, `null` removes).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub patch: Map<String, Value>,
+    /// `update`: the patch is for one occurrence of the series, the one on
+    /// this day (offset from today) at the series' hour: it is sent as the
+    /// whole `recurrenceOverrides` member with that key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<i64>,
+    /// `Idempotency-Key`; a fresh one when absent. A key used before must
+    /// give the same mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The HTTP status the API must answer; any `2xx` when absent. A
+    /// refused write leaves the ref as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// `update` with a `title`: post it this many times, the title
+    /// suffixed with ` 1`, ` 2`, … (coalescing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<u32>,
+}
+
+/// The kind of a [`Write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// A new entity in the default collection of its kind.
+    Create,
+    /// A patch of the ref's entity at its current revision.
+    Update,
+    /// Deletion of the ref's entity at its current revision.
+    Delete,
 }
 
 /// Conditions over the node's API. Each given field must hold; the runner
@@ -328,9 +389,69 @@ pub struct Expect {
     /// collections of these kinds, which the node keeps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<Kind>,
+    /// The expected labels of these refs from now on (what a merge, a
+    /// rollback or a winning provider change leaves), for `converged` and
+    /// `remote`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// The last mutation of each ref (`GET /v1/mutations/{id}`) is in this
+    /// state, with this reason when given.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mutations: BTreeMap<String, Outcome>,
+    /// What the provider holds, read without the node ([`Target::find`],
+    /// [`Target::remote`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote: Vec<Remote>,
+    /// The number of open conflicts of each ref's entity (`GET
+    /// /v1/conflicts?entity=`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub conflicts: BTreeMap<String, usize>,
+    /// At most this many requests with each label ([`Target::requests`];
+    /// `WRITE` counts every write) since the previous `expect` step.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_requests: BTreeMap<String, usize>,
+    /// At least this many writes reached the provider since [`Step::Hold`]
+    /// (`WRITE` requests, all of them waiting there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<usize>,
     /// Give up after this many milliseconds (default 20000).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+/// See [`Expect::mutations`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outcome {
+    /// `synced`, `failed`, `uncertain`, `conflict`, …
+    pub state: String,
+    /// The reason of the delivery in that state (`rejected`,
+    /// `remote_id_collision`, `ambiguous`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// See [`Expect::remote`]: the provider's live objects of the ref's kind
+/// with the ref's label.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    /// The object.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// How many there are (default 1; 0 after a deletion).
+    #[serde(default = "one_usize")]
+    pub count: usize,
+    /// Texts every one of them contains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contains: Vec<String>,
+    /// Texts none of them contains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lacks: Vec<String>,
+}
+
+fn one_usize() -> usize {
+    1
 }
 
 /// See [`Expect::raw_contains`].
@@ -370,6 +491,63 @@ pub enum Fault {
         /// Delay in milliseconds.
         ms: u64,
     },
+    /// Every response is delayed by `ms` plus up to `jitter_ms`, a share
+    /// that varies by request (plan Z2).
+    Latency {
+        /// Base delay in milliseconds.
+        ms: u64,
+        /// Extra delay of at most this many milliseconds.
+        jitter_ms: u64,
+    },
+    /// The next writes are done, then the connection closes without an
+    /// answer (a timeout after the provider committed).
+    TimeoutAfterCommit,
+    /// The next conditional write of an object of `kind` finds the object
+    /// changed at the provider just before its precondition check: `field`
+    /// set to `value`. Its validator is stale, so the provider refuses it
+    /// (`412`; Google People `400 FAILED_PRECONDITION`).
+    StaleValidator {
+        /// Kind of the object written.
+        kind: Kind,
+        /// The field the concurrent edit sets.
+        field: Field,
+        /// Its value.
+        value: String,
+    },
+    /// After the next `PUT` of an object of `kind`, the server sets `field`
+    /// to `value` in what it stored, while its answer carries the ETag of
+    /// the body as sent (iCloud, T14).
+    Rewrite {
+        /// Kind of the object written.
+        kind: Kind,
+        /// The field the server sets.
+        field: Field,
+        /// Its value.
+        value: String,
+    },
+    /// The next writes that carry content are refused with `status`
+    /// (`400` or `403`, not a scope or rate error).
+    Rejected {
+        /// HTTP status.
+        status: u16,
+    },
+    /// Every write fails as the account lacks the write scope.
+    MissingWriteScope,
+    /// The next creates that choose the remote id find it taken by an
+    /// object with other content.
+    RemoteIdTaken,
+}
+
+/// A field a provider-side edit changes ([`Fault::StaleValidator`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Field {
+    /// The label: a title (`SUMMARY`, Google `summary`/`title`), a
+    /// contact's full name (`FN`, People `names`).
+    Label,
+    /// The note: `DESCRIPTION`, vCard `NOTE`, Google `description`/`notes`,
+    /// People `biographies`.
+    Note,
 }
 
 /// Why a target cannot run a step; the scenario is reported as skipped.
@@ -448,10 +626,49 @@ pub trait Target: Send {
     }
 
     /// How many requests with this label the provider has received (for
-    /// [`Expect::no_requests`]).
+    /// [`Expect::no_requests`] and [`Expect::max_requests`]; `WRITE` counts
+    /// every write).
     fn requests(&self, label: &str) -> Result<usize, Skip> {
         Err(Skip::because(format!(
             "{} does not count {label} requests",
+            self.name()
+        )))
+    }
+
+    /// The provider's current body of an object (a handle from [`Target::find`]
+    /// or [`Target::put`]), read without the node; `None` when it is gone.
+    async fn remote(&mut self, handle: &str) -> Result<Option<String>, Skip> {
+        Err(Skip::because(format!(
+            "{} cannot read {handle} directly",
+            self.name()
+        )))
+    }
+
+    /// Handles of the provider's live objects of `kind` labelled `label`
+    /// ([`Object::label`]), read without the node.
+    async fn find(&mut self, kind: Kind, label: &str) -> Result<Vec<String>, Skip> {
+        Err(Skip::because(format!(
+            "{} cannot list {kind:?} {label:?} directly",
+            self.name()
+        )))
+    }
+
+    /// Makes the provider hold every write until [`Target::release`].
+    async fn hold(&mut self) -> Result<(), Skip> {
+        Err(Skip::because(format!("{} cannot hold writes", self.name())))
+    }
+
+    /// Lets held writes go on.
+    async fn release(&mut self) -> Result<(), Skip> {
+        Err(Skip::because(format!("{} cannot hold writes", self.name())))
+    }
+
+    /// The default collection of `kind` as the end of the node's remote
+    /// collection reference (`GET /v1/collections`), where [`Step::Write`]
+    /// creates.
+    fn home(&self, kind: Kind) -> Result<String, Skip> {
+        Err(Skip::because(format!(
+            "{} has no home for {kind:?}",
             self.name()
         )))
     }

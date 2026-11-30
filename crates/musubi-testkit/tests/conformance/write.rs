@@ -1,0 +1,370 @@
+//! The write side of the runner (plan, chapter 8): [`Step::Write`] through
+//! `POST /v1/mutations` and the write conditions of [`Expect`].
+
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use musubi_testkit::conformance::{Action, Expect, Kind, Object, Step, Write};
+use serde_json::{Map, Value, json};
+
+use super::{Run, Stop, day};
+
+impl Run<'_> {
+    /// Posts one [`Write`] (or `repeat` of them) and records what it binds.
+    pub(super) async fn write(&mut self, w: &Write) -> Result<(), Stop> {
+        let Some(n) = w.repeat else {
+            return self.post(w, w.patch.clone()).await;
+        };
+        let title = w
+            .patch
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Stop::Fail("`repeat` needs a patch with a `title`".into()))?;
+        for i in 1..=n {
+            let mut patch = w.patch.clone();
+            patch.insert("title".into(), json!(format!("{title} {i}")));
+            self.post(w, patch).await?;
+        }
+        Ok(())
+    }
+
+    async fn post(&mut self, w: &Write, patch: Map<String, Value>) -> Result<(), Stop> {
+        let fail = |m: String| Stop::Fail(m);
+        let r = &w.reference;
+        let mut body = match w.action {
+            Action::Create => {
+                let object = w
+                    .object
+                    .as_ref()
+                    .ok_or_else(|| fail(format!("create {r} needs an object")))?;
+                let home = self.target.home(object.kind())?;
+                let collection = self.collection_of(&home).await.map_err(fail)?;
+                // The same per ref: a repeated create is the same request.
+                let uid = format!("{r}@conformance.musubi.test");
+                let mut p = canonical(object, &uid).map_err(fail)?;
+                p.extend(patch.clone());
+                json!({ "op": "create", "kind": object.kind().api(), "collection": collection, "patch": p })
+            }
+            Action::Update | Action::Delete => {
+                let id = self
+                    .entities
+                    .get(r)
+                    .ok_or_else(|| fail(format!("no written ref {r}")))?;
+                let e = self
+                    .get(&format!("/v1/entities/{id}"))
+                    .await
+                    .map_err(fail)?;
+                let op = if w.action == Action::Update {
+                    "update"
+                } else {
+                    "delete"
+                };
+                let patch = match w.occurrence {
+                    Some(d) => {
+                        let hour = match self.live.get(r) {
+                            Some(Object::Event { hour, .. }) => *hour,
+                            _ => return Err(fail(format!("{r} is no live event"))),
+                        };
+                        let at = format!("{}T{hour:02}:00:00", day(d));
+                        let mut p = Map::new();
+                        p.insert("recurrenceOverrides".into(), json!({ at: patch }));
+                        p
+                    }
+                    None => patch.clone(),
+                };
+                json!({ "op": op, "kind": e["kind"], "entity": id, "base_rev": e["rev"], "patch": patch })
+            }
+        };
+        if let Some(p) = body.get_mut("patch").and_then(Value::as_object_mut) {
+            p.retain(|_, v| !v.is_null() || w.action != Action::Create);
+        }
+        let key = w.key.clone().unwrap_or_else(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            format!("{r}-{nanos}")
+        });
+        let (status, v) = self
+            .api
+            .call_with(
+                "POST",
+                "/v1/mutations",
+                Some(&self.admin),
+                Some(body),
+                &[("idempotency-key", &key)],
+            )
+            .await
+            .map_err(|e| fail(format!("POST /v1/mutations: {e}")))?;
+        let ok = (200..300).contains(&status);
+        match w.status {
+            Some(want) if want != status => {
+                return Err(fail(format!(
+                    "POST /v1/mutations: {status} {v}, want {want}"
+                )));
+            }
+            None if !ok => return Err(fail(format!("POST /v1/mutations: {status} {v}"))),
+            _ if !ok => return Ok(()),
+            _ => {}
+        }
+        let mutation = v["mutation"]
+            .as_str()
+            .ok_or_else(|| fail(format!("no mutation id in {v}")))?
+            .to_owned();
+        if let Some(k) = &w.key
+            && let Some(old) = self.keys.insert(k.clone(), mutation.clone())
+            && old != mutation
+        {
+            return Err(fail(format!(
+                "key {k} gave mutation {mutation}, before {old}"
+            )));
+        }
+        self.mutations.insert(r.clone(), mutation);
+        match w.action {
+            Action::Create => {
+                let entity = v["entity"]
+                    .as_str()
+                    .ok_or("no entity id")
+                    .map_err(|e| fail(e.into()))?;
+                self.entities.insert(r.clone(), entity.to_owned());
+                let object = w.object.clone().expect("checked above");
+                self.labels.insert(r.clone(), object.label().to_owned());
+                self.live.insert(r.clone(), object);
+            }
+            Action::Update if w.occurrence.is_none() => {
+                if let Some(label) = label_of(&patch) {
+                    self.relabel(r, &label);
+                }
+            }
+            Action::Update => {}
+            Action::Delete => {
+                self.live.remove(r);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the expected label of a ref.
+    pub(super) fn relabel(&mut self, reference: &str, label: &str) {
+        self.labels.insert(reference.to_owned(), label.to_owned());
+        if let Some(o) = self.live.get_mut(reference) {
+            *o.label_mut() = label.to_owned();
+        }
+    }
+
+    /// The node's collection id whose remote reference ends with `home`,
+    /// once discovery has found it (polled like an `expect`, 20 s).
+    async fn collection_of(&self, home: &str) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let cols = self.get("/v1/collections").await?;
+            let found = cols["collections"]
+                .as_array()
+                .ok_or("collections")?
+                .iter()
+                .find(|c| {
+                    c["gone"] != true
+                        && c["remote"]["remote"]
+                            .as_str()
+                            .is_some_and(|r| r.ends_with(home))
+                })
+                .and_then(|c| c["id"].as_str());
+            if let Some(id) = found {
+                return Ok(id.to_owned());
+            }
+            if Instant::now() > deadline {
+                return Err(format!("no collection {home} in {cols}"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The write conditions of `e`.
+    pub(super) async fn check_writes(&mut self, e: &Expect) -> Result<(), String> {
+        for (r, want) in &e.mutations {
+            let m = self
+                .mutations
+                .get(r)
+                .ok_or_else(|| format!("no mutation of {r}"))?;
+            let v = self.get(&format!("/v1/mutations/{m}")).await?;
+            let state = v["state"].as_str().unwrap_or_default();
+            let reasons: Vec<&str> = v["deliveries"]
+                .as_array()
+                .map(|d| {
+                    d.iter()
+                        .filter(|d| d["state"] == state)
+                        .filter_map(|d| d["reason"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let reason_ok = want.reason.as_deref().is_none_or(|w| reasons.contains(&w));
+            if state != want.state || !reason_ok {
+                return Err(format!("mutation of {r}: {v}, want {want:?}"));
+            }
+        }
+        for (r, n) in &e.conflicts {
+            let id = self
+                .entities
+                .get(r)
+                .ok_or_else(|| format!("no written ref {r}"))?;
+            let v = self.get(&format!("/v1/conflicts?entity={id}")).await?;
+            let got = v["conflicts"].as_array().map_or(0, Vec::len);
+            if got != *n {
+                return Err(format!("{got} conflicts of {r}, want {n}: {v}"));
+            }
+        }
+        for rc in &e.remote {
+            let r = &rc.reference;
+            let label = self
+                .labels
+                .get(r)
+                .ok_or_else(|| format!("no ref {r}"))?
+                .clone();
+            let kind = self.kind_of(r)?;
+            let handles = self.target.find(kind, &label).await.map_err(|s| s.0)?;
+            if handles.len() != rc.count {
+                return Err(format!(
+                    "{} {kind:?} {label:?} at the provider, want {}: {handles:?}",
+                    handles.len(),
+                    rc.count
+                ));
+            }
+            for h in &handles {
+                let body = self
+                    .target
+                    .remote(h)
+                    .await
+                    .map_err(|s| s.0)?
+                    .ok_or_else(|| format!("{h} vanished"))?;
+                if let Some(t) = rc.contains.iter().find(|t| !body.contains(t.as_str())) {
+                    return Err(format!("{h} lacks {t:?}: {body}"));
+                }
+                if let Some(t) = rc.lacks.iter().find(|t| body.contains(t.as_str())) {
+                    return Err(format!("{h} has {t:?}: {body}"));
+                }
+            }
+        }
+        for (l, max) in &e.max_requests {
+            let now = self.target.requests(l).map_err(|s| s.0)?;
+            let then = self.marked.get(l).copied().unwrap_or(0);
+            if now - then > *max {
+                return Err(format!("{} {l} request(s), want at most {max}", now - then));
+            }
+        }
+        if let Some(n) = e.held {
+            let got = self.target.requests("WRITE").map_err(|s| s.0)? - self.hold_mark;
+            if got < n {
+                return Err(format!("{got} held at the provider, want {n}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn kind_of(&self, reference: &str) -> Result<Kind, String> {
+        self.kinds
+            .get(reference)
+            .copied()
+            .ok_or_else(|| format!("unknown kind of {reference}"))
+    }
+}
+
+/// The kind of every ref a scenario binds (`put` and `create`).
+pub(super) fn ref_kinds(steps: &[Step]) -> std::collections::BTreeMap<String, Kind> {
+    steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Put {
+                reference, object, ..
+            }
+            | Step::Write(Write {
+                reference,
+                object: Some(object),
+                ..
+            }) => Some((reference.clone(), object.kind())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The new label a patch sets: `title`, `name/full` or `name.full`.
+fn label_of(patch: &Map<String, Value>) -> Option<String> {
+    patch
+        .get("title")
+        .or_else(|| patch.get("name/full"))
+        .or_else(|| patch.get("name").and_then(|n| n.get("full")))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// An object as the canonical patch of a create.
+fn canonical(object: &Object, uid: &str) -> Result<Map<String, Value>, String> {
+    let v = match object {
+        Object::Event {
+            unknown: Some(_), ..
+        }
+        | Object::Task {
+            unknown: Some(_), ..
+        }
+        | Object::Contact {
+            unknown: Some(_), ..
+        } => return Err("the write API does not take unknown fields".into()),
+        Object::Event {
+            title,
+            day: d,
+            all_day: true,
+            ..
+        } => json!({
+            "uid": uid, "title": title, "start": format!("{}T00:00:00", day(*d)),
+            "showWithoutTime": true, "duration": "P1D",
+        }),
+        Object::Event {
+            title,
+            day: d,
+            hour,
+            minutes,
+            ..
+        } => json!({
+            "uid": uid, "title": title, "start": format!("{}T{hour:02}:00:00", day(*d)),
+            "timeZone": "Etc/UTC", "duration": duration(*minutes),
+        }),
+        Object::Task {
+            title,
+            due_day,
+            done,
+            ..
+        } => {
+            let mut t = json!({
+                "uid": uid, "title": title, "showWithoutTime": true,
+                "progress": if *done { "completed" } else { "needs-action" },
+            });
+            if let Some(d) = due_day {
+                t["due"] = json!(format!("{}T00:00:00", day(*d)));
+            }
+            t
+        }
+        Object::Contact { name, email, .. } => {
+            let mut c = json!({ "uid": uid, "name": { "full": name } });
+            if let Some(e) = email {
+                c["emails"] = json!([{ "address": e }]);
+            }
+            c
+        }
+        Object::Group { .. } => return Err("the write API does not create groups".into()),
+    };
+    Ok(v.as_object().cloned().unwrap_or_default())
+}
+
+/// `minutes` as an ISO 8601 duration in hours and minutes, as providers
+/// give it back (`PT1H30M`, not `PT90M`).
+fn duration(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("PT{m}M"),
+        (h, 0) => format!("PT{h}H"),
+        (h, m) => format!("PT{h}H{m}M"),
+    }
+}
+
+#[test]
+fn durations_come_in_hours_and_minutes() {
+    assert_eq!(duration(90), "PT1H30M");
+    assert_eq!(duration(60), "PT1H");
+    assert_eq!(duration(15), "PT15M");
+}
