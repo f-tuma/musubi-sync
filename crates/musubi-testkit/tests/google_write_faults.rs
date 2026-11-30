@@ -103,6 +103,38 @@ async fn an_occupied_id_answers_409_duplicate_with_other_content() {
 }
 
 #[tokio::test]
+async fn tasks_insert_ignores_the_client_id() {
+    let g = start().await;
+    let t = g.access_token();
+    let list = g.put_task_list("Tasks");
+    let url = format!("{}/lists/{list}/tasks", g.tasks_api());
+    let r = post_json(&url, &t, &json!({ "id": "client-chosen", "title": "A" })).await;
+    assert_eq!(r.status, 200);
+    let id = r.json["id"].as_str().expect("id");
+    assert_ne!(id, "client-chosen", "the server names the task (T10)");
+    assert_eq!(g.tasks(&list)[0]["id"], id);
+}
+
+#[tokio::test]
+async fn held_writes_wait_and_reads_go_on() {
+    let g = start().await;
+    let t = g.access_token();
+    let events = format!("{}/calendars/primary/events", g.calendar_api());
+    g.hold();
+    assert_eq!(common::get(&events, &t).await.status, 200, "a read passes");
+    let (url, token) = (events.clone(), t.clone());
+    let put =
+        tokio::spawn(async move { post_json(&url, &token, &event("abcde12345")).await.status });
+    g.reached(1).await;
+    assert!(
+        g.snapshot("primary").is_empty(),
+        "held before it is handled"
+    );
+    g.release();
+    assert_eq!(put.await.expect("join"), 200);
+}
+
+#[tokio::test]
 async fn any_write_faults_writes_and_not_reads() {
     let g = start().await;
     let t = g.access_token();

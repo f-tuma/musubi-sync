@@ -60,6 +60,9 @@ async fn a_stale_validator_answers_412_after_a_concurrent_version() {
         value: "Theirs".into(),
     };
     dav.fail(Req::Any, fault, 1);
+    // A create names no existing object: it passes and leaves the fault.
+    let new = format!("{}{cal}n.ics", dav.server_url().trim_end_matches('/'));
+    assert_eq!(write("PUT", &new, None, &ics("n")).await.status, 201);
     let r = write("PUT", &url, Some(&etag), &ics("a")).await;
     assert_eq!(r.status, 412);
     assert!(dav.body(&path).expect("live").contains("SUMMARY:Theirs"));

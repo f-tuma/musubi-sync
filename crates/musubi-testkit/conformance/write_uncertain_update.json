@@ -1,17 +1,21 @@
 {
   "name": "write_uncertain_update",
-  "description": "An update whose answer is lost after the commit is located and synced, one object.",
-  "kinds": ["event"],
+  "description": "Updates whose answers are lost after the commit are located and synced, one object each (event, task, contact).",
+  "kinds": ["event", "task", "contact"],
   "skip": {
     "radicale": "Radicale has no fault injection for this: a timeout after the commit cannot be triggered (plan 8)"
   },
   "steps": [
     {"op": "connect"},
     {"op": "expect", "converged": true},
-    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Before", "day": 2}},
-    {"op": "expect", "mutations": {"a": {"state": "synced"}}},
-    {"op": "inject", "fault": {"type": "timeout_after_commit"}, "times": 1},
-    {"op": "write", "action": "update", "ref": "a", "patch": {"title": "After"}},
-    {"op": "expect", "mutations": {"a": {"state": "synced"}}, "remote": [{"ref": "a"}], "converged": true, "timeout_ms": 40000}
+    {"op": "write", "action": "create", "ref": "e", "object": {"kind": "event", "title": "Before", "day": 2}},
+    {"op": "write", "action": "create", "ref": "t", "object": {"kind": "task", "title": "Task before", "due_day": 3}},
+    {"op": "write", "action": "create", "ref": "c", "object": {"kind": "contact", "name": "Contact Before", "email": "before@example.com"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "t": {"state": "synced"}, "c": {"state": "synced"}}},
+    {"op": "inject", "fault": {"type": "timeout_after_commit"}, "times": 3},
+    {"op": "write", "action": "update", "ref": "e", "patch": {"title": "After"}},
+    {"op": "write", "action": "update", "ref": "t", "patch": {"title": "Task after"}},
+    {"op": "write", "action": "update", "ref": "c", "patch": {"name/full": "Contact After"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "t": {"state": "synced"}, "c": {"state": "synced"}}, "remote": [{"ref": "e", "contains": ["After"]}, {"ref": "t", "contains": ["Task after"]}, {"ref": "c", "contains": ["Contact After"]}], "converged": true, "timeout_ms": 40000}
   ]
 }

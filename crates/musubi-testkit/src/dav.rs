@@ -680,6 +680,12 @@ impl State {
 
     /// The first fault matching the request, consumed.
     fn fault(&mut self, method: &str, path: &str, report: Option<&str>) -> Option<Fault> {
+        let (col, name) = split_object(path);
+        let exists = self
+            .collections
+            .get(col)
+            .and_then(|c| c.objects.get(name))
+            .is_some_and(|o| o.body.is_some());
         let i = self.faults.iter().position(|(req, fault, times)| {
             let hit = match req {
                 Req::Any => true,
@@ -694,9 +700,8 @@ impl State {
                 Fault::ChangeBeforeMultiget | Fault::DeleteBeforeMultiget => {
                     report.is_some_and(|r| r.ends_with("-multiget"))
                 }
-                Fault::TimeoutAfterCommit | Fault::StaleValidator { .. } => {
-                    method == "PUT" || method == "DELETE"
-                }
+                Fault::TimeoutAfterCommit => method == "PUT" || method == "DELETE",
+                Fault::StaleValidator { .. } => (method == "PUT" || method == "DELETE") && exists,
                 Fault::Rewrite { .. } => method == "PUT",
                 _ => true,
             };

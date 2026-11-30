@@ -3,7 +3,7 @@
   "description": "A change of one occurrence reaches the provider as an exception of the series.",
   "kinds": ["event"],
   "skip": {
-    "google": "pending: the Google writer sends no occurrence content: an override other than a cancellation is unsupported (musubi-google encode.rs write_recurrence)"
+    "google": "pending k5-instance PR"
   },
   "steps": [
     {"op": "connect"},

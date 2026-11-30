@@ -1,14 +1,22 @@
 {
   "name": "write_conflict_same_field",
-  "description": "A provider change of the same field before our write: the incoming value wins and the node records a conflict.",
-  "kinds": ["event"],
+  "description": "A provider change of the same field before our write (412; People 400 FAILED_PRECONDITION): the incoming value wins and the node records a conflict. Event, task and contact in turn.",
+  "kinds": ["event", "task", "contact"],
   "steps": [
     {"op": "connect"},
     {"op": "expect", "converged": true},
-    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Same field", "day": 2}},
-    {"op": "expect", "mutations": {"a": {"state": "synced"}}},
+    {"op": "write", "action": "create", "ref": "e", "object": {"kind": "event", "title": "Same field", "day": 2}},
+    {"op": "write", "action": "create", "ref": "t", "object": {"kind": "task", "title": "Same field task", "due_day": 3}},
+    {"op": "write", "action": "create", "ref": "c", "object": {"kind": "contact", "name": "Same Field", "email": "same@example.com"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "t": {"state": "synced"}, "c": {"state": "synced"}}},
     {"op": "inject", "fault": {"type": "stale_validator", "kind": "event", "field": "label", "value": "Their title"}, "times": 1},
-    {"op": "write", "action": "update", "ref": "a", "patch": {"title": "Our title"}},
-    {"op": "expect", "labels": {"a": "Their title"}, "conflicts": {"a": 1}, "remote": [{"ref": "a"}], "converged": true}
+    {"op": "write", "action": "update", "ref": "e", "patch": {"title": "Our title"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}}, "labels": {"e": "Their title"}, "conflicts": {"e": 1}, "remote": [{"ref": "e"}], "converged": true},
+    {"op": "inject", "fault": {"type": "stale_validator", "kind": "task", "field": "label", "value": "Their task"}, "times": 1},
+    {"op": "write", "action": "update", "ref": "t", "patch": {"title": "Our task"}},
+    {"op": "expect", "mutations": {"t": {"state": "synced"}}, "labels": {"t": "Their task"}, "conflicts": {"t": 1}, "remote": [{"ref": "t"}], "converged": true},
+    {"op": "inject", "fault": {"type": "stale_validator", "kind": "contact", "field": "label", "value": "Their Name"}, "times": 1},
+    {"op": "write", "action": "update", "ref": "c", "patch": {"name/full": "Our Name"}},
+    {"op": "expect", "mutations": {"c": {"state": "synced"}}, "labels": {"c": "Their Name"}, "conflicts": {"c": 1}, "remote": [{"ref": "c"}], "converged": true}
   ]
 }

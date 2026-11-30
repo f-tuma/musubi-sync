@@ -1,14 +1,22 @@
 {
   "name": "write_conflict_disjoint",
-  "description": "A provider change of another field before our write: the precondition fails, the node merges both changes and writes again.",
-  "kinds": ["event"],
+  "description": "A provider change of another field before our write: the precondition fails (412; People 400 FAILED_PRECONDITION), the node merges both changes and writes again. Event, task and contact in turn.",
+  "kinds": ["event", "task", "contact"],
   "steps": [
     {"op": "connect"},
     {"op": "expect", "converged": true},
-    {"op": "write", "action": "create", "ref": "a", "object": {"kind": "event", "title": "Disjoint", "day": 2}},
-    {"op": "expect", "mutations": {"a": {"state": "synced"}}},
+    {"op": "write", "action": "create", "ref": "e", "object": {"kind": "event", "title": "Disjoint", "day": 2}},
+    {"op": "write", "action": "create", "ref": "t", "object": {"kind": "task", "title": "Disjoint task", "due_day": 3}},
+    {"op": "write", "action": "create", "ref": "c", "object": {"kind": "contact", "name": "Disjoint Contact", "email": "disjoint@example.com"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}, "t": {"state": "synced"}, "c": {"state": "synced"}}},
     {"op": "inject", "fault": {"type": "stale_validator", "kind": "event", "field": "note", "value": "Their note"}, "times": 1},
-    {"op": "write", "action": "update", "ref": "a", "patch": {"title": "Our title"}},
-    {"op": "expect", "mutations": {"a": {"state": "synced"}}, "conflicts": {"a": 0}, "remote": [{"ref": "a", "contains": ["Their note"]}], "converged": true}
+    {"op": "write", "action": "update", "ref": "e", "patch": {"title": "Our title"}},
+    {"op": "expect", "mutations": {"e": {"state": "synced"}}, "conflicts": {"e": 0}, "remote": [{"ref": "e", "contains": ["Their note", "Our title"]}], "converged": true},
+    {"op": "inject", "fault": {"type": "stale_validator", "kind": "task", "field": "note", "value": "Their note"}, "times": 1},
+    {"op": "write", "action": "update", "ref": "t", "patch": {"title": "Our task"}},
+    {"op": "expect", "mutations": {"t": {"state": "synced"}}, "conflicts": {"t": 0}, "remote": [{"ref": "t", "contains": ["Their note", "Our task"]}], "converged": true},
+    {"op": "inject", "fault": {"type": "stale_validator", "kind": "contact", "field": "note", "value": "Their note"}, "times": 1},
+    {"op": "write", "action": "update", "ref": "c", "patch": {"name/full": "Our Contact"}},
+    {"op": "expect", "mutations": {"c": {"state": "synced"}}, "conflicts": {"c": 0}, "remote": [{"ref": "c", "contains": ["Their note", "Our Contact"]}], "converged": true}
   ]
 }

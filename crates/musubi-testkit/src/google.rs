@@ -775,8 +775,9 @@ impl FakeGoogle {
         self.inner.lock().jitter = jitter;
     }
 
-    /// Makes every request wait before it is answered, counted in flight,
-    /// until [`FakeGoogle::release`].
+    /// Makes every write ([`Endpoint::AnyWrite`]) wait before it is
+    /// answered, counted in flight, until [`FakeGoogle::release`]; reads go
+    /// on, as the fake DAV's gate does.
     pub fn hold(&self) {
         self.inner.gate.held.send_replace(true);
     }
@@ -981,11 +982,15 @@ impl Inner {
             if !latency.is_zero() {
                 tokio::time::sleep(latency).await;
             }
-            let mut held = self.gate.held.subscribe();
-            // The sender lives in `self`.
-            held.wait_for(|h| !h).await.expect("gate alive");
+            // Only writes are held (and dropped), as the fake DAV's gate does.
+            let write = Endpoint::AnyWrite.covers(endpoint);
+            if write {
+                let mut held = self.gate.held.subscribe();
+                // The sender lives in `self`.
+                held.wait_for(|h| !h).await.expect("gate alive");
+            }
             // Read while counted: `drop_held` waits for the count to reach 0.
-            self.gate.dropping.load(std::sync::atomic::Ordering::SeqCst)
+            write && self.gate.dropping.load(std::sync::atomic::Ordering::SeqCst)
         };
         if dropped {
             return Err(error(
