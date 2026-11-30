@@ -1,0 +1,41 @@
+---
+source: crates/musubi-google/tests/writes_golden.rs
+expression: json(&raw)
+---
+{
+  "attendees": [
+    {
+      "displayName": "C",
+      "email": "c@example.com",
+      "optional": true,
+      "responseStatus": "needsAction"
+    }
+  ],
+  "description": "Daily",
+  "end": {
+    "dateTime": "2026-12-07T09:30:00+01:00",
+    "timeZone": "Europe/Prague"
+  },
+  "iCalUID": "u1@musubi",
+  "location": "Room 1",
+  "recurrence": [
+    "RRULE:FREQ=WEEKLY;BYDAY=MO"
+  ],
+  "reminders": {
+    "overrides": [
+      {
+        "method": "popup",
+        "minutes": 10
+      }
+    ],
+    "useDefault": false
+  },
+  "start": {
+    "dateTime": "2026-12-07T09:00:00+01:00",
+    "timeZone": "Europe/Prague"
+  },
+  "status": "confirmed",
+  "summary": "Standup",
+  "transparency": "transparent",
+  "visibility": "default"
+}

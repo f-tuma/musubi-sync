@@ -379,7 +379,7 @@ struct GTask {
     hidden: Option<bool>,
 }
 
-fn decode(raw: &Raw) -> Result<CalendarTask, String> {
+pub(crate) fn decode(raw: &Raw) -> Result<CalendarTask, String> {
     if raw.media_type != MediaType::Json {
         return Err(format!("unexpected media type {:?}", raw.media_type));
     }
