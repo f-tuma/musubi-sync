@@ -113,6 +113,7 @@ impl H {
                 tasks_base: g.tasks_api().parse().expect("url"),
                 people_base: g.people_api().parse().expect("url"),
                 discover_tasks_people: false,
+                requests_per_minute: Some(600),
             },
             Arc::new(clock.clone()),
         )

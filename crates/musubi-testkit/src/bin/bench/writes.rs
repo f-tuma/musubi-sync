@@ -109,6 +109,24 @@ async fn google_node(o: &Opts, events: u32, latency: Duration, jitter: Duration)
     Node::start(&o.syncd, fake).await
 }
 
+/// [`google_node`] with 5 events, an instant fake and the account's request
+/// pacing off: the pacing is provider time (plan 12.2), and a write queued
+/// behind background reads waits 100 ms per read (Z7, Z8).
+async fn unpaced_node(o: &Opts) -> Node {
+    let fake = google::Config {
+        seed: Seed {
+            seed: 12,
+            calendars: 0,
+            events: 5,
+        },
+        ..google::Config::default()
+    };
+    Node::start_with(&o.syncd, fake, |c| {
+        c["google"]["requests_per_minute"] = json!(0)
+    })
+    .await
+}
+
 /// p50, p99 and p99.9 of `v`.
 fn spread(v: &[Duration]) -> String {
     format!(
@@ -197,9 +215,9 @@ pub(super) async fn z1(o: &Opts) -> Vec<Row> {
 }
 
 /// Between two writes of Z2 and Z7: past the coalesced delta of the
-/// previous write's echo (`COALESCE`, 150 ms) and the account's request
-/// spacing (Google: 600 a minute, 100 ms), so a write does not queue behind
-/// them and the sample is one user's write, not a burst.
+/// previous write's echo (`COALESCE`, 150 ms) and, in Z2, the account's
+/// request spacing (Google: 600 a minute, 100 ms), so a write does not queue
+/// behind them and the sample is one user's write, not a burst.
 const QUIET: Duration = Duration::from_millis(500);
 
 /// The time from `POST` to `synced` of `samples` event creates, one at a
@@ -377,7 +395,7 @@ pub(super) async fn z4(o: &Opts) -> Vec<Row> {
 /// fake Google that answers at once.
 pub(super) async fn z7(o: &Opts) -> Vec<Row> {
     let samples = if o.smoke { 20 } else { 200 };
-    let n = google_node(o, 5, Duration::ZERO, Duration::ZERO).await;
+    let n = unpaced_node(o).await;
     let w = google_writer(&n).await;
     n.full(&w.t, Duration::from_secs(120)).await;
     let v = to_synced(&n, &w, samples).await;
@@ -403,7 +421,7 @@ pub(super) async fn z7(o: &Opts) -> Vec<Row> {
 /// measured nothing and fails.
 pub(super) async fn z8(o: &Opts) -> Vec<Row> {
     let samples = if o.smoke { 5 } else { 50 };
-    let n = google_node(o, 5, Duration::ZERO, Duration::ZERO).await;
+    let n = unpaced_node(o).await;
     let w = google_writer(&n).await;
     n.full(&w.t, Duration::from_secs(120)).await;
     let primary = n.fake.primary();

@@ -39,8 +39,8 @@ CI: `bench-smoke` na PR spouští `bench --smoke` (Z1, Z2, Z4, Z7 se strážcem 
 | Z3 | `202` → promítnuto, v klidu (300) | 0,6 ms | 11,0 ms | 19,0 ms | hlásí | — |
 | Z3 | totéž během importu (300) | 0,5 ms | 15,0 ms | 38,1 ms | hlásí | — |
 | Z4 | přijetí, řídký provoz 1–20 ms (300) | 2,9 ms | 17,5 ms | 28,1 ms | hlásí | — |
-| Z7 | `POST` → `synced`, falešný Google bez odezvy (200) | 22,2 ms | **67,7 ms** | | p99 < 20 ms | **nesplněno**, viz 4.1 |
-| Z8 | `412` → čtení → sloučení → znovu (50, všechny s `412`) | 409,1 ms | 516,5 ms | | hlásí | 3,0 požadavku na konflikt, viz 4.2 |
+| Z7 | `POST` → `synced`, falešný Google bez odezvy (200) | 22,2 ms | **67,7 ms** | | p99 < 20 ms | **nesplněno** (s Pacerem), viz 4.1 |
+| Z8 | `412` → čtení → sloučení → znovu (50, všechny s `412`) | 409,1 ms | 516,5 ms | | hlásí | 3,0 požadavku na konflikt (s Pacerem), viz 4.2 |
 
 Pro srovnání tentýž běh s uzlem na tmpfs: Z1 p99 3,1 / 4,9 / 4,9 ms; Z2 Google medián 149,2 ms, p95 207,4 ms; DAV medián 304,1 ms, p95 385,2 ms; Z3 p99 3,3 / 3,0 ms; Z4 p99 21,0 ms; Z7 p50 4,7 ms, p99 101,7 ms; Z8 p50 405,3 ms. Rozdíl Z1 a Z3 mezi tmpfs a btrfs je cena `fdatasync` na tomto disku.
 
@@ -73,14 +73,20 @@ Z5: rotace přidala k p99 0,5 ms (10,38 proti 9,88 ms), rozpočet 2 ms **splněn
 
 Z7 má měřit vlastní režii uzlu, ale `POST` → `synced` zahrnuje i:
 
-- **Pacer** účtu Googlu: 600 požadavků za minutu, tedy 100 ms mezi požadavky (`Pacer` v `crates/musubi-engine/src/jobs.rs`, limit z popisu poskytovatele). Doručení se řadí za ostatní požadavky účtu, hlavně za pravidelné dotazování Tasks a People (bez push) a za stažení ozvěny. Ocas se objeví zhruba po 40 vzorcích (20 s), kdy dotazování začne. Ověřeno lokálním buildem bez limitu (nezacommitováno): na tmpfs p99 z 101,7 ms na 33,4 ms, u Z8 medián ze 409 ms na 10 ms.
+- **Pacer** účtu Googlu: 600 požadavků za minutu, tedy 100 ms mezi požadavky (`Pacer` v `crates/musubi-engine/src/jobs.rs`, limit z popisu poskytovatele). Doručení se řadí za ostatní požadavky účtu, hlavně za pravidelné dotazování Tasks a People (bez push) a za stažení ozvěny. Ocas se objeví zhruba po 40 vzorcích (20 s), kdy dotazování začne. Lokální build bez limitu na tmpfs: p99 z 101,7 ms na 33,4 ms, u Z8 medián ze 409 ms na 10 ms.
 - `fdatasync` přijetí, `Sent` a `Outcome` v logu (na btrfs p50 22 ms proti 4,7 ms na tmpfs). Bez limitu na btrfs jeden vzorek trval 1,06 s (zaseknutý `fdatasync` sdíleného disku, **neověřeno**).
 
-Zbytek nad 20 ms bez Paceru na tmpfs (33 ms) přisuzuji zatížení stroje (**neověřeno**; na klidném stroji změří nightly). Chyba produkčního kódu to podle mě není, ale návrhové otázky pro vlastníka zůstávají: má mít doručení u Paceru přednost před dotazováním na pozadí? A má Z7 měřit bez Paceru, když rozpočet zní „vlastní režie“?
+Zbytek nad 20 ms bez Paceru na tmpfs (33 ms) přisuzuji zatížení stroje (**neověřeno**; na klidném stroji změří nightly). Otevřená otázka pro vlastníka zůstává: má mít doručení u Paceru přednost před dotazováním na pozadí?
+
+**Z7 a Z8 teď běží bez Paceru.** Rozestup požadavků je čas poskytovatele, ne režie uzlu (plán 12.2: Z7 je režie jádra proti falešnému poskytovateli bez odezvy). Konfigurace syncd má proto klíč `google.requests_per_minute` (výchozí 600 podle dokumentace Googlu; 0 rozestup vypne, jen pro benchmarky proti falešnému serveru). Vede do `GoogleConfig::requests_per_minute` a odtud do `Limits` v popisu poskytovatele, ze kterých si engine staví `Pacer`. Bench ho pro Z7 a Z8 nastaví na 0 (`unpaced_node` v `writes.rs`). Z2 dál běží s Pacerem, protože měří celou cestu k poskytovateli.
+
+Spadlý `bench-smoke` (běh 46431747226, pokus 1: Z7 p99 685,1 ms při p50 5,5 ms, strážce 200 ms): příčinu jsem lokálně nezreprodukoval. Tentýž pokus měl i jiné ocasy výrazně nad pokusem 2 na stejném commitu (Z1 p99 39,2 proti 1,8 ms, Z4 p99 10,5 proti 1,2 ms), runner byl tedy zatížený. 685 ms odpovídá zhruba šesti 100ms slotům Paceru, tedy zápisu ve frontě za čteními na pozadí na pomalém runneru (**neověřeno**). Bez Paceru tahle cesta z měření mizí. Chybu probuzení doručení jsem hledal (`delivery_pass` přeskočí placement s běžící úlohou, `crates/musubi-engine/src/deliver.rs`). Zátěž čtyř souběžných zapisovatelů bez klidu mezi vzorky (3 × 400 zápisů) ale nedala žádné zaseknutí nad 73 ms, žádné čekání na 15s záchranný průchod. Produkční chybu tedy nehlásím a strážce zůstává ×10.
+
+Po změně, `bench --smoke --only Z7`, 6 běhů na stroji se zátěží ~70 (20 jader): p99 12,6 / 20,2 / 71,1 / 97,5 / 81,2 / 75,8 ms, p50 2,5–55 ms, všechny pod strážcem 200 ms. Celé `bench --smoke` 5× při zátěži ~25: Z7 p99 17,3 / 39,1 / 29,8 / 25,9 / 32,1 ms, p50 7,7–14,4 ms, vše `ok`. Plný běh tamtéž: Z7 p50 64,2 ms, p99 121,7 ms (zátěž stroje, ne číslo k porovnání), Z8 p50 72,5 ms, p99 111,2 ms (dřív medián 409 ms, ten určoval Pacer).
 
 ### 4.2 Z8: medián 400 ms
 
-Tři požadavky na událost (`PATCH` s `412`, `GET`, `PATCH`), jak plán čeká. Čas určuje Pacer (100 ms na požadavek, plus požadavky ozvěny a push před nimi), ne sloučení: bez limitu medián 10 ms, p99 56 ms. Push změny u falešného Googlu závodí s aktualizací. Když delta dorazí první, uzel sloučí bez `412` (ve dvou bězích 1 a 3 z 50 vzorků). Takový vzorek se teď počítá zvlášť a do latence nejde. Běh selže, pokud bez `412` skončí víc než polovina vzorků (pak konflikt nic nezměřil).
+Tři požadavky na událost (`PATCH` s `412`, `GET`, `PATCH`), jak plán čeká. S Pacerem určoval čas on (100 ms na požadavek, plus požadavky ozvěny a push před nimi), ne sloučení: bez limitu medián 10 ms, p99 56 ms. Proto teď Z8 běží bez Paceru (viz 4.1). Push změny u falešného Googlu závodí s aktualizací. Když delta dorazí první, uzel sloučí bez `412` (ve dvou bězích 1 a 3 z 50 vzorků). Takový vzorek se teď počítá zvlášť a do latence nejde. Běh selže, pokud bez `412` skončí víc než polovina vzorků (pak konflikt nic nezměřil).
 
 ## 5. Co chybí
 

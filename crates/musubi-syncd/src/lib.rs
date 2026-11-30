@@ -154,6 +154,7 @@ impl App {
                     tasks_base: url("google.tasks_api_base", &g.tasks_api_base)?,
                     people_base: url("google.people_api_base", &g.people_api_base)?,
                     discover_tasks_people: true,
+                    requests_per_minute: Some(g.requests_per_minute),
                 },
                 clock.clone(),
             )
