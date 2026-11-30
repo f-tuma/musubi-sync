@@ -14,6 +14,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+/// The stamp the provider (or the engine, on a create) sets on every
+/// write, never a mutation: theirs stands, never a conflict.
+pub(crate) const STAMP: &str = "updated";
+
 /// The entity's canonical form after `op` with `patch` on `doc` (its form
 /// before, `None` if it has none); `None` after a delete. An update or a
 /// delete of an entity without a form does not apply (`UnsupportedField`).
@@ -204,7 +208,7 @@ pub(crate) fn merge3(
     let at = |doc: &Value, k: &str| doc.pointer(&format!("/{k}")).cloned();
     let mut keep = PatchObject::new();
     let mut lost = Vec::new();
-    for (k, ov) in op {
+    for (k, ov) in op.into_iter().filter(|(k, _)| k != STAMP) {
         let overlap = |tk: &String| {
             tk == &k || tk.starts_with(&format!("{k}/")) || k.starts_with(&format!("{tk}/"))
         };

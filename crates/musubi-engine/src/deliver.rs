@@ -50,7 +50,7 @@ pub mod resolve;
 pub mod status;
 
 use crate::jobs::Cx;
-use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, project};
+use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, merge, project};
 
 /// Appends a `Sent` or `Outcome` record to the accept log and returns once it
 /// is durable (`Ticket::wait` of `musubi-store-sqlite`). Blocking.
@@ -621,7 +621,7 @@ impl<S: Storage + 'static> Engine<S> {
                 .await?;
         } else if let Some(o) = object {
             // Applied after the entity moved on: the provider's state comes in.
-            self.rekey(r, o.clone()).await?;
+            self.bind_created(r, o.clone()).await?;
             self.incoming(tenant, cx, r.col, o).await?;
         }
         if !stale.is_empty() {
@@ -773,7 +773,7 @@ impl<S: Storage + 'static> Engine<S> {
                 if let Some(v) = validator.filter(|v| o.validator != *v) {
                     if let WriteOp::Create { body, .. } = &sent.req.op {
                         let ours = RemoteObject::new(o.key.clone(), t.entity.kind, v, body.clone());
-                        self.rekey(r, ours).await?;
+                        self.bind_created(r, ours).await?;
                     }
                     self.incoming(tenant, cx, r.col, o).await?;
                     return self
@@ -857,12 +857,13 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(false)
     }
 
-    /// Our create's object is at a key our provisional item does not have
-    /// (the provider named it, Google Tasks, People): the item is recorded
-    /// under it with `state` first, so a page of that key lands on our item
-    /// and makes no second entity of it. The rows stay as they are.
-    async fn rekey(&self, r: &Ready<'_>, state: RemoteObject) -> Result<(), EngineError> {
-        if !r.item.validator.0.is_empty() || state.key == r.item.key {
+    /// Our create's object is `state`: the provisional item is recorded with
+    /// it first, under its key (the provider may have named it, Google Tasks,
+    /// People), so a page of that key lands on our item as a change over what
+    /// we wrote, not as the echo of our create, and makes no second entity of
+    /// it. The rows stay as they are.
+    async fn bind_created(&self, r: &Ready<'_>, state: RemoteObject) -> Result<(), EngineError> {
+        if !r.item.validator.0.is_empty() {
             return Ok(());
         }
         let none = r.t.with(Vec::new());
@@ -1104,7 +1105,7 @@ impl<S: Storage + 'static> Engine<S> {
         // `updated` is the engine's to set: the provider's (or the one our
         // create carried) is no change of ours.
         let strip = |mut m: patch::Map| {
-            m.remove("updated");
+            m.remove(merge::STAMP);
             m
         };
         let ours = strip(projected(wf, doc).ok_or("the entity does not project")?);
@@ -1180,7 +1181,7 @@ impl<S: Storage + 'static> Engine<S> {
             return false;
         };
         let strip = |mut m: patch::Map| {
-            m.remove("updated");
+            m.remove(merge::STAMP);
             m
         };
         projected(wf, &doc).map(strip) == Some(strip(target.clone()))
