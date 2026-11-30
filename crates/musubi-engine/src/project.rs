@@ -17,9 +17,9 @@ use jiff::Timestamp;
 use musubi_model::event::PatchObject;
 use musubi_model::remote::MediaType;
 use musubi_model::store::{
-    CanonicalJson, ConflictRow, DeliveryWrite, EntityProjection, Include, ItemView, Mutation,
-    MutationOp, Occurrences, PageWrite, PlacementView, Pos, ProjectionWrite, ProvisionalItem,
-    created_item, created_placement, reserved_key,
+    CanonicalJson, CollectionState, ConflictRow, DeliveryWrite, EntityProjection, Include,
+    ItemView, Mutation, MutationOp, Occurrences, PageWrite, PlacementView, Pos, ProjectionWrite,
+    ProvisionalItem, created_item, created_placement, reserved_key,
 };
 use musubi_model::{
     CollectionId, EntityId, EntityKind, MutationError, PlacementId, Raw, RemoteKey, StoreError,
@@ -41,6 +41,7 @@ pub(crate) fn project<T: TenantStore>(
     tenant: TenantId,
     overlay: &overlay::Tenant,
     index: Index,
+    keys: Keys<'_>,
 ) -> Result<(Pos, Vec<(PlacementId, CollectionId)>), StoreError> {
     let mut due = Vec::new();
     loop {
@@ -52,7 +53,7 @@ pub(crate) fn project<T: TenantStore>(
             overlay.projected(ps.projected.max(ps.applied));
             return Ok((ps.projected, due));
         };
-        let b = fold(store, tenant, &muts, index)?;
+        let b = fold(store, tenant, &muts, index, keys)?;
         let recomputed: Vec<Pos> = muts.iter().map(|m| m.pos).collect();
         store.insert_deliveries(&recomputed, &b.deliveries, &b.stale)?;
         for p in b.due {
@@ -352,13 +353,20 @@ pub(crate) struct Batch {
     pub due: Vec<(PlacementId, CollectionId)>,
 }
 
+/// The provider's key of a create of a kind in a collection under its
+/// reserved key, where the provider derives it ([`crate::Codecs::created_key`]).
+pub(crate) type Keys<'a> =
+    &'a dyn Fn(&CollectionState, EntityKind, &RemoteKey) -> Result<Option<RemoteKey>, StoreError>;
+
 /// Folds the mutations of a batch over their entities as `main.db` has them.
 pub(crate) fn fold<T: TenantStore>(
     store: &T,
     tenant: TenantId,
     muts: &[Mutation],
     index: Index,
+    keys: Keys<'_>,
 ) -> Result<Batch, StoreError> {
+    let mut cols: Option<Vec<CollectionState>> = None;
     let mut order: Vec<EntityId> = Vec::new();
     let mut folds: HashMap<EntityId, Option<Fold>> = HashMap::new();
     let mut b = Batch::default();
@@ -372,6 +380,17 @@ pub(crate) fn fold<T: TenantStore>(
         let applied = match (m.op, slot.as_mut()) {
             (MutationOp::Create { collection }, None) => {
                 let mut f = created(tenant, m, collection);
+                let cols = match &mut cols {
+                    Some(c) => c,
+                    None => cols.insert(store.collections()?),
+                };
+                if let (Some(col), Some(c)) =
+                    (cols.iter().find(|c| c.id == collection), &mut f.created)
+                    && let Some(key) = keys(col, m.kind, &c.key)?
+                {
+                    c.key = key.clone();
+                    f.key = Some(key);
+                }
                 f.apply(m.op, &patch).map(|()| *slot = Some(f))
             }
             (MutationOp::Update | MutationOp::Delete, Some(f)) => f.apply(m.op, &patch),
@@ -389,7 +408,7 @@ pub(crate) fn fold<T: TenantStore>(
                             .created
                             .as_ref()
                             .filter(|c| c.placement == p.id)
-                            .map(|c| c.key.clone()),
+                            .map(|c| reserved_key(c.placement)),
                     });
                 }
             }
@@ -632,6 +651,50 @@ mod tests {
         }
     }
 
+    /// A provider that does not derive the key of a create.
+    fn reserved(
+        _: &CollectionState,
+        _: EntityKind,
+        _: &RemoteKey,
+    ) -> Result<Option<RemoteKey>, StoreError> {
+        Ok(None)
+    }
+
+    /// A provider that derives the key of a create (Google Calendar, DAV)
+    /// gets the provisional item under that key: an ingest of the object
+    /// before the delivery's answer finds our item there, and makes no
+    /// second entity of it. The create still carries the reserved key.
+    #[test]
+    fn a_derived_create_key_is_where_ingest_finds_the_provisional_item() {
+        let node = Node::new("derived");
+        let derived = |c: &CollectionState, k: EntityKind, key: &RemoteKey| {
+            assert_eq!((c.remote.remote.0.as_str(), k), ("cal", EntityKind::Event));
+            Ok(Some(RemoteKey(format!("cal/{}.ics", key.0))))
+        };
+        let mut t = node.storage.open(TENANT).unwrap();
+        project(
+            &mut t,
+            TENANT,
+            &overlay::Tenant::default(),
+            index(),
+            &derived,
+        )
+        .unwrap();
+        let col = t.collections().unwrap()[0].id;
+        let pl = created_placement(TENANT, Pos(1), col);
+        let key = RemoteKey(format!("cal/{}.ics", reserved_key(pl).0));
+        let found = t.items_by_remote(col, std::slice::from_ref(&key)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].entity, ENTITY);
+        assert!(
+            t.items_by_remote(col, &[reserved_key(pl)])
+                .unwrap()
+                .is_empty()
+        );
+        let due = t.due_deliveries(10).unwrap();
+        assert_eq!(due[0].remote_key, Some(reserved_key(pl)), "{due:?}");
+    }
+
     /// A crash after step 1 (the real fold's deliveries are in the outbox,
     /// `main.db` has nothing) replays to what one uninterrupted projection
     /// writes.
@@ -643,6 +706,7 @@ mod tests {
             TENANT,
             &overlay::Tenant::default(),
             index(),
+            &reserved,
         )
         .unwrap();
 
@@ -650,7 +714,7 @@ mod tests {
         {
             let mut t = crashed.storage.open(TENANT).unwrap();
             let muts = t.unprojected(Pos(0), BATCH).unwrap();
-            let b = fold(&t, TENANT, &muts, index()).unwrap();
+            let b = fold(&t, TENANT, &muts, index(), &reserved).unwrap();
             assert_eq!(
                 b.deliveries.len(),
                 2,
@@ -666,6 +730,7 @@ mod tests {
             TENANT,
             &overlay::Tenant::default(),
             index(),
+            &reserved,
         )
         .unwrap();
         assert_eq!(crashed.result(), whole.result());

@@ -4,6 +4,7 @@
 
 pub mod tasks;
 pub mod whole;
+pub mod writes;
 
 use std::path::Path;
 use std::sync::Arc;

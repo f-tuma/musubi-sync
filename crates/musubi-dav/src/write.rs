@@ -18,7 +18,7 @@
 //!   never an error (K1, `musubi_model::write`): only `locate` can tell
 //!   whether the write happened, and its `GET` backs off on its own.
 
-use musubi_model::remote::MediaType;
+use musubi_model::remote::{CollectionRef, MediaType};
 use musubi_model::{
     AccountCx, ApplyOutcome, EntityKind, Located, Raw, Rejection, RemoteKey, RemoteObject,
     SyncError, Validator, WriteOp, WriteRequest,
@@ -51,6 +51,26 @@ fn format(kind: EntityKind) -> Result<(MediaType, &'static str, &'static str), S
     }
 }
 
+/// The key of the resource a create of `kind` makes in `collection` under
+/// `client_key`: `<collection>/<client_key>.ics|.vcf`. `None` for a client
+/// key that is no safe resource name or a kind DAV does not write.
+pub fn created_key(
+    collection: &CollectionRef,
+    kind: EntityKind,
+    client_key: &RemoteKey,
+) -> Option<RemoteKey> {
+    let name = &client_key.0;
+    // The key becomes one path segment: nothing that could leave it.
+    let safe = !name.is_empty()
+        && name.len() <= 200
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let (_, ext, _) = format(kind).ok()?;
+    let dir = collection.0.trim_end_matches('/');
+    safe.then(|| RemoteKey(format!("{dir}/{name}.{ext}")))
+}
+
 /// The object a request names: the new resource of a create, else its target.
 fn target(st: &State, req: &WriteRequest) -> Result<Target, SyncError> {
     let (collection, key) = match &req.op {
@@ -59,21 +79,11 @@ fn target(st: &State, req: &WriteRequest) -> Result<Target, SyncError> {
             client_key,
             ..
         } => {
-            let name = &client_key.0;
-            // The key becomes one path segment: nothing that could leave it.
-            let safe = !name.is_empty()
-                && name.len() <= 200
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-            if !safe {
-                return Err(SyncError::Permanent(
-                    "client key is not a safe resource name".into(),
-                ));
-            }
-            let (_, ext, _) = format(req.kind)?;
-            let dir = collection.0.trim_end_matches('/');
-            (&collection.0, format!("{dir}/{name}.{ext}"))
+            format(req.kind)?;
+            let key = created_key(collection, req.kind, client_key).ok_or_else(|| {
+                SyncError::Permanent("client key is not a safe resource name".into())
+            })?;
+            (&collection.0, key.0)
         }
         WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => {
             (&target.collection.0, target.key.0.clone())

@@ -521,6 +521,21 @@ impl FakeDav {
         c.etag(o)
     }
 
+    /// The live objects of `collection` (no tombstones): name → body.
+    /// Empty for an unknown collection.
+    pub fn bodies(&self, collection: &str) -> BTreeMap<String, String> {
+        let s = self.inner.lock();
+        s.collections
+            .get(collection)
+            .map(|c| {
+                c.objects
+                    .iter()
+                    .filter_map(|(n, o)| Some((n.clone(), o.body.clone()?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Makes the next `times` matching requests misbehave as `fault`. Faults
     /// are checked in the order they were added; [`Fault::Truncate`] and the
     /// multiget faults skip requests they do not apply to.

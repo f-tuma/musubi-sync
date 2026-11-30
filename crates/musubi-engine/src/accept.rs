@@ -192,9 +192,16 @@ impl<S: Storage + 'static> Engine<S> {
     /// commit (`AcceptorOptions::on_applied` of `musubi-store-sqlite`).
     /// Returns the watermark.
     pub async fn project(&self, tenant: TenantId) -> Result<Pos, EngineError> {
-        let (ov, index) = (self.inner.overlays.of(tenant), self.index());
+        let (ov, index, inner) = (
+            self.inner.overlays.of(tenant),
+            self.index(),
+            self.inner.clone(),
+        );
         let (pos, due) = self
-            .write(tenant, move |s| project::project(s, tenant, &ov, index))
+            .write(tenant, move |s| {
+                let keys = |c: &_, k, key: &_| inner.created_key(c, k, key);
+                project::project(s, tenant, &ov, index, &keys)
+            })
             .await?;
         if !due.is_empty() {
             self.wake_delivery(tenant);

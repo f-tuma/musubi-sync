@@ -42,6 +42,7 @@ use musubi_model::{
 
 pub use profile::Profile;
 pub use state::{DavSetup, Principals};
+pub use write::created_key;
 
 /// Largest page of [`Provider::changes`].
 const MAX_PAGE: u32 = 500;

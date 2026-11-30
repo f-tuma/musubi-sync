@@ -38,7 +38,7 @@ tracing-subscriber = { workspace = true, features = ["fmt", "ansi"] }
 zeroize.workspace = true
 
 [features]
-# Test-only kill points for tests/crash.rs; never enabled in release builds.
+# Test-only kill points for tests/crash*.rs; never enabled in release builds.
 crash-points = ["musubi-store-sqlite/crash-points"]
 
 [dev-dependencies]
@@ -47,6 +47,14 @@ tempfile.workspace = true
 
 [[test]]
 name = "crash"
+required-features = ["crash-points"]
+
+[[test]]
+name = "crash_write"
+required-features = ["crash-points"]
+
+[[test]]
+name = "crash_replay"
 required-features = ["crash-points"]
 
 # Needs `MUSUBI_RADICALE`; run by the CI job `conformance`.

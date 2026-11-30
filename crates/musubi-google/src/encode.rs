@@ -56,8 +56,11 @@ type Res<T> = Result<T, Unsupported>;
 /// How one kind is encoded.
 struct Spec<T> {
     decode: fn(&Raw) -> Result<T, String>,
+    /// What a client can store: without the members the server sets
+    /// (never written, never compared).
     project: fn(&T) -> T,
-    /// Members the server sets: never written, never compared.
+    /// Those members, which `project` leaves empty: never written, and out
+    /// of the comparable view.
     server: &'static [&'static str],
     /// Field the server assigns on create (Tasks `id`, People
     /// `resourceName`), filled with a placeholder to decode a new body.
@@ -286,6 +289,8 @@ fn done(bad: Vec<String>, what: &str) -> Res<()> {
 /// (days for all-day events, hours between the two instants otherwise).
 fn project_event(c: &CalendarEvent) -> CalendarEvent {
     let mut c = c.clone();
+    // Set by the server.
+    (c.created, c.updated, c.sequence) = (None, None, 0);
     if c.locations.len() == 1 {
         c.locations = std::mem::take(&mut c.locations)
             .into_values()
@@ -589,6 +594,10 @@ fn write_attendees(raw: &mut Map, e: &CalendarEvent) -> Vec<String> {
 fn project_task(c: &CalendarTask) -> CalendarTask {
     let mut c = c.clone();
     c.show_without_time = true;
+    // Set by the server: the id, the stamps, hiding of cleared tasks. The
+    // `uid` stays a member (empty) so a create's patch decodes.
+    c.uid.clear();
+    (c.created, c.updated, c.sequence, c.hidden) = (None, None, 0, false);
     c
 }
 
@@ -640,6 +649,9 @@ fn write_task(raw: &mut Map, t: &CalendarTask, changed: &BTreeSet<&str>, _: bool
 /// `pref` is not stored.
 fn project_contact(c: &ContactCard) -> ContactCard {
     let mut c = c.clone();
+    // Set by the server (`resourceName`, `metadata.sources[].updateTime`).
+    c.uid.clear();
+    c.updated = None;
     c.emails.iter_mut().for_each(|e| e.pref = None);
     c.phones.iter_mut().for_each(|p| p.pref = None);
     c.addresses.iter_mut().for_each(|a| a.pref = None);

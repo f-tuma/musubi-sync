@@ -188,6 +188,7 @@ impl App {
                         event_write: Some(WriteFn::of::<Event, GoogleCodec>()),
                         task_write: Some(WriteFn::of::<Task, TasksCodec>()),
                         contact_write: Some(WriteFn::of::<Contact, PeopleCodec>()),
+                        created_key: Some(musubi_google::created_key),
                     },
                 )
                 .with(dav.clone(), dav_codecs())
@@ -362,6 +363,7 @@ fn dav_codecs() -> Codecs {
         event_write: Some(WriteFn::of::<Event, IcalCodec>()),
         task_write: Some(WriteFn::of::<Task, IcalCodec>()),
         contact_write: Some(WriteFn::of::<Contact, VCardCodec>()),
+        created_key: Some(musubi_dav::created_key),
     }
 }
 
