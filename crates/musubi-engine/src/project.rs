@@ -22,8 +22,8 @@ use musubi_model::store::{
     ProvisionalItem, created_item, created_placement, reserved_key,
 };
 use musubi_model::{
-    CollectionId, EntityId, EntityKind, MutationError, PlacementId, Raw, RemoteKey, StoreError,
-    TenantId, TenantStore,
+    CollectionId, EntityId, EntityKind, MutationError, PlacementId, Raw, RemoteKey, Seq,
+    StoreError, TenantId, TenantStore,
 };
 use serde_json::value::RawValue;
 
@@ -142,6 +142,115 @@ pub(crate) fn compensate<T: TenantStore>(
     drop(st);
     // After `main.db`: a crash between leaves them pending, and their
     // delivery finds nothing of them to send.
+    if !stale.is_empty() {
+        store.insert_deliveries(&[], &[], &stale)?;
+    }
+    Ok(())
+}
+
+/// Writes the incoming page `w`, rebased onto the mutations still on their
+/// way ([`rebase_page`]). Returns its sequence number and the mutations left
+/// with nothing to deliver.
+pub(crate) fn commit_page<T: TenantStore>(
+    s: &mut T,
+    w: &mut PageWrite,
+    codecs: &Codecs,
+    overlay: &overlay::Tenant,
+    now: Timestamp,
+    index: Index,
+) -> Result<(Seq, Vec<Pos>), StoreError> {
+    let r = rebase_page(s, w, codecs, now, index)?;
+    let mut st = overlay.lock();
+    let seq = s.apply_page(w)?;
+    for (e, doc, rev) in r.merged {
+        st.rebase(e, doc, rev);
+    }
+    drop(st);
+    // After `main.db`, as in `compensate`.
+    if !r.stale.is_empty() {
+        s.insert_deliveries(&[], &[], &r.stale)?;
+    }
+    Ok((seq, r.stale))
+}
+
+/// The series `entity` gave its occurrences `handed` (`recurrenceOverrides`
+/// members, with the values our delivered mutations `ours` sent) to
+/// exceptions of their own: each member leaves its canonical form, so an
+/// occurrence has one representation and its edits go through its own item.
+/// An outstanding mutation after ours that changed such a member never
+/// reaches the provider through the series: it is stale, a conflict, never
+/// reported delivered. Moves no watermark.
+// shortcut: a stale mutation loses its other members to the conflict too, and one not yet projected is not caught (its edit of the member meets the exception at the provider: rejected, or a removal that writes nothing); rebase them onto the exception if clients edit an occurrence again before its first edit is delivered.
+pub(crate) fn hand_over<T: TenantStore>(
+    store: &mut T,
+    entity: EntityId,
+    handed: &[(String, serde_json::Value)],
+    ours: &[Pos],
+    overlay: &overlay::Tenant,
+    index: Index,
+) -> Result<(), StoreError> {
+    let corrupt = |e: serde_json::Error| StoreError::Corrupt(format!("entity {entity}: {e}"));
+    let Some(mut f) = load(store, entity)? else {
+        return Ok(());
+    };
+    let Some(doc) = &f.canonical else {
+        return Ok(());
+    };
+    let mut doc: serde_json::Value = serde_json::from_str(doc.get()).map_err(corrupt)?;
+    let Some(over) = doc
+        .get_mut("recurrenceOverrides")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let (mut removed, mut changed) = (false, Vec::new());
+    for (rid, sent) in handed {
+        let was = over.remove(rid);
+        removed |= was.is_some();
+        if was.as_ref() != Some(sent) {
+            changed.push(rid.as_str());
+        }
+    }
+    if over.is_empty() {
+        doc.as_object_mut().map(|d| d.remove("recurrenceOverrides"));
+    }
+    let projected = store.projection()?.projected;
+    let (mut stale, mut conflicts) = (Vec::new(), Vec::new());
+    for m in store.outstanding(entity)? {
+        if m.pos > projected {
+            break;
+        }
+        if ours.contains(&m.pos) {
+            continue;
+        }
+        let patch = patch_of(&m)?;
+        let touches = match patch.get("recurrenceOverrides") {
+            Some(serde_json::Value::Object(o)) => changed.iter().any(|r| o.contains_key(*r)),
+            Some(_) => !changed.is_empty(),
+            None => false,
+        };
+        if touches {
+            conflicts.extend(stale_rows(&m, &patch, &f));
+            stale.push(m.pos);
+        }
+    }
+    // Handed over before (a resumed delivery): nothing left to do.
+    if !removed && stale.is_empty() {
+        return Ok(());
+    }
+    f.canonical = Some(serde_json::value::to_raw_value(&doc).map_err(corrupt)?);
+    f.rev += 1;
+    let (doc, rev) = (f.canonical.clone(), f.rev);
+    let w = ProjectionWrite {
+        through: None,
+        entities: vec![f.into_projection(entity, index)?],
+        conflicts,
+        placements: Vec::new(),
+    };
+    let mut st = overlay.lock();
+    store.project(&w)?;
+    st.rebase(entity, doc, rev);
+    drop(st);
     if !stale.is_empty() {
         store.insert_deliveries(&[], &[], &stale)?;
     }

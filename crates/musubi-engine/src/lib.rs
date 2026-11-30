@@ -25,7 +25,7 @@ use musubi_model::event::PatchObject;
 use musubi_model::provider::{Clock, Limiter};
 use musubi_model::remote::{CollectionRef, RemoteKey};
 use musubi_model::store::CollectionState;
-use musubi_model::write::{CodecWrite, KindWrite, Unsupported};
+use musubi_model::write::{CodecWrite, KindWrite, Unsupported, WriteRequest};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, EntityKind,
     Event, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId,
@@ -160,7 +160,16 @@ pub struct Codecs {
     /// object before the answer finds our item. `None`: the provider names
     /// the object itself.
     pub created_key: Option<CreatedKeyFn>,
+    /// The occurrences an applied update of a series made exceptions of
+    /// their own at the provider (Google's instances), each its key, the
+    /// `recurrenceOverrides` member it takes over and that member's value as
+    /// sent. The delivery hands them over before it records the write.
+    /// `None`: the provider keeps exceptions in the series.
+    pub exceptions: Option<ExceptionsFn>,
 }
+
+/// [`Codecs::exceptions`].
+pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String, serde_json::Value)>;
 
 /// [`Codecs::created_key`].
 pub type CreatedKeyFn = fn(&CollectionRef, EntityKind, &RemoteKey) -> Option<RemoteKey>;

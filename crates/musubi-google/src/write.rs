@@ -45,8 +45,8 @@ use musubi_model::provider::Provider;
 use musubi_model::remote::RemoteRef;
 use musubi_model::{
     AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId,
-    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, SyncError, WriteOp,
-    WriteRequest,
+    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, SyncError, Validator,
+    WriteOp, WriteRequest,
 };
 use reqwest::header::{IF_MATCH, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
@@ -54,7 +54,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use crate::encode::{INSTANCES, same_task};
+use crate::encode::{INSTANCES, event_view, same_task};
 use crate::people::PERSON_FIELDS;
 use crate::provider::{GoogleProvider, Target, classify, join, permanent, raw_object, retry_after};
 
@@ -209,6 +209,59 @@ struct Instance {
     /// Suffix of the instance event id.
     id: String,
     patch: Map<String, Value>,
+    /// Comparable views of the occurrence, unchanged and changed.
+    before: Map<String, Value>,
+    after: Map<String, Value>,
+}
+
+/// The exceptions an applied series update `req` made of its occurrences
+/// ([`INSTANCES`]), each its own event now: its key, the
+/// `recurrenceOverrides` member it takes over from the series, and that
+/// member's value as sent. The engine's `Codecs::exceptions`.
+pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String, Value)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        id: String,
+        recurrence_id: String,
+        #[serde(rename = "override")]
+        over: Value,
+    }
+    let WriteOp::Update { target, body, .. } = &req.op else {
+        return Vec::new();
+    };
+    let Ok(mut m) = object(body) else {
+        return Vec::new();
+    };
+    let entries: Vec<Entry> = m
+        .remove(INSTANCES)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    entries
+        .into_iter()
+        .map(|e| {
+            let key = RemoteKey(format!("{}_{}", target.key.0, e.id));
+            (key, e.recurrence_id, e.over)
+        })
+        .collect()
+}
+
+/// The outcome of a write of a delivery that already wrote (`wrote`) an
+/// instance: anything but `Applied` or a `Conflict` (which the engine
+/// merges and resends) is `Uncertain`, since an error or a rejection would
+/// claim nothing was applied.
+fn after_write(
+    out: Result<ApplyOutcome, SyncError>,
+    wrote: bool,
+) -> Result<ApplyOutcome, SyncError> {
+    match out {
+        Ok(out @ (ApplyOutcome::Applied { .. } | ApplyOutcome::Conflict { .. })) => Ok(out),
+        out if !wrote => out,
+        _ => {
+            tracing::warn!("Google write failed after an instance was written");
+            Ok(ApplyOutcome::Uncertain)
+        }
+    }
 }
 
 /// The stored object from a write response, keyed by `id` or `resourceName`.
@@ -358,6 +411,7 @@ impl ProviderWrite for GoogleProvider {
                 let _held = lock.lock().await;
                 Ok(found(self.current(cx, target.clone()).await?))
             }
+            // shortcut: a series update with instances is located by the series alone, so a lost answer is resent and the resend finds its instances ours (`patch_instances`); locate the instances too if a resend ever costs more than one read each.
             (WriteOp::Update { target, .. } | WriteOp::Delete { target, .. }, _) => {
                 Ok(found(self.current(cx, target.clone()).await?))
             }
@@ -451,7 +505,19 @@ impl GoogleProvider {
                     None => Vec::new(),
                 };
                 let patch = changes(&object(&base.raw)?, &new);
-                let (series, wrote) = if patch.is_empty() && !instances.is_empty() {
+                // The instances first: their etags change with the series.
+                let at = RemoteRef {
+                    collection: col.clone(),
+                    key: target.key.clone(),
+                };
+                let wrote = match self
+                    .patch_instances(cx, req, &at, &base.validator, &instances)
+                    .await?
+                {
+                    Ok(wrote) => wrote,
+                    Err(out) => return Ok(out),
+                };
+                if patch.is_empty() && !instances.is_empty() {
                     // Only occurrences changed: the series stays as it is.
                     let o = RemoteObject::new(
                         target.key.clone(),
@@ -459,23 +525,15 @@ impl GoogleProvider {
                         base.validator.clone(),
                         base.raw.clone(),
                     );
-                    (o, false)
-                } else {
-                    let mut url = self.url(&["calendars", &col.0, "events", &target.key.0]);
-                    url.query_pairs_mut().append_pair("sendUpdates", notify);
-                    let req = self
-                        .request(Method::PATCH, url, Some(&patch))
-                        .header(IF_MATCH, &base.validator.0);
-                    match self.finish_update(cx, req, kind, "events.patch").await? {
-                        ApplyOutcome::Applied {
-                            object: Some(o), ..
-                        } if !instances.is_empty() => (o, true),
-                        out => return Ok(out),
-                    }
-                };
-                self.patch_instances(cx, req, col, &target.key, &instances, wrote)
-                    .await
-                    .map(|out| out.unwrap_or_else(|| ApplyOutcome::applied(series)))
+                    return Ok(ApplyOutcome::applied(o));
+                }
+                let mut url = self.url(&["calendars", &col.0, "events", &target.key.0]);
+                url.query_pairs_mut().append_pair("sendUpdates", notify);
+                let rb = self
+                    .request(Method::PATCH, url, Some(&patch))
+                    .header(IF_MATCH, &base.validator.0);
+                let out = self.finish_update(cx, rb, kind, "events.patch").await;
+                after_write(out, wrote)
             }
             WriteOp::Delete {
                 target, validator, ..
@@ -646,42 +704,51 @@ impl GoogleProvider {
     }
 
     /// `events.patch` of each changed occurrence of the series `series`,
-    /// with `If-Match` of the instance as `events.get` gives it (Google has
-    /// one for every occurrence, changed or not). `None` once all are
-    /// applied; else the outcome of the delivery. After a write of this
-    /// delivery (`wrote`), an error is [`ApplyOutcome::Uncertain`]: `Err`
-    /// would claim nothing was applied.
+    /// only while it is no exception yet: the instance as `events.get` gives
+    /// it (Google has one for every occurrence, changed or not) must still
+    /// be the unchanged occurrence, or already ours (a resend). Anything
+    /// else is never written over: a `Conflict` when the series moved past
+    /// `validator` (the merge computes the occurrence anew), else someone's
+    /// exception, which no resend changes: `Rejected`. The `If-Match` is the
+    /// instance read's etag. `Ok(wrote)` once all are applied; else the
+    /// outcome of the delivery.
     async fn patch_instances(
         &self,
         cx: &AccountCx,
         req: &WriteRequest,
-        col: &CollectionRef,
-        series: &RemoteKey,
+        series: &RemoteRef,
+        validator: &Validator,
         instances: &[Instance],
-        mut wrote: bool,
-    ) -> Result<Option<ApplyOutcome>, SyncError> {
-        let kind = EntityKind::Event;
-        let lost = |e: SyncError, wrote: bool| {
-            if wrote {
-                tracing::warn!(error = %e, "Google instance write failed after a write");
-                Ok(Some(ApplyOutcome::Uncertain))
-            } else {
-                Err(e)
-            }
-        };
+    ) -> Result<Result<bool, ApplyOutcome>, SyncError> {
+        let col = &series.collection;
+        let mut wrote = false;
         for i in instances.iter().filter(|i| !i.patch.is_empty()) {
-            let key = RemoteKey(format!("{}_{}", series.0, i.id));
+            let key = RemoteKey(format!("{}_{}", series.key.0, i.id));
             let at = RemoteRef {
                 collection: col.clone(),
                 key: key.clone(),
             };
-            // A cancelled or unknown occurrence: the series changed meanwhile.
             let now = match self.current(cx, at).await {
-                Ok(Some(now)) if object(&now.raw)?.get("status") != Some(&"cancelled".into()) => {
-                    now
-                }
-                Ok(_) => return Ok(Some(ApplyOutcome::conflict(None))),
-                Err(e) => return lost(e, wrote),
+                Ok(now) => now,
+                Err(e) => return after_write(Err(e), wrote).map(Err),
+            };
+            let seen = now
+                .as_ref()
+                .and_then(|o| object(&o.raw).ok())
+                .filter(|m| m.get("status") != Some(&"cancelled".into()))
+                .and_then(|m| event_view(&m));
+            if seen.as_ref() == Some(&i.after) {
+                continue;
+            }
+            let (Some(now), true) = (now, seen.as_ref() == Some(&i.before)) else {
+                let out = match self.current(cx, series.clone()).await {
+                    Ok(Some(s)) if s.validator == *validator => ApplyOutcome::rejected(
+                        Rejection::Other("the occurrence is an exception on Google".into()),
+                    ),
+                    Ok(s) => ApplyOutcome::conflict(s),
+                    Err(e) => return after_write(Err(e), wrote).map(Err),
+                };
+                return after_write(Ok(out), wrote).map(Err);
             };
             let mut url = self.url(&["calendars", &col.0, "events", &key.0]);
             url.query_pairs_mut()
@@ -689,13 +756,15 @@ impl GoogleProvider {
             let rb = self
                 .request(Method::PATCH, url, Some(&i.patch))
                 .header(IF_MATCH, &now.validator.0);
-            match self.finish_update(cx, rb, kind, "events.patch").await {
-                Ok(ApplyOutcome::Applied { .. }) => wrote = true,
-                Ok(out) => return Ok(Some(out)),
-                Err(e) => return lost(e, wrote),
+            let out = self
+                .finish_update(cx, rb, EntityKind::Event, "events.patch")
+                .await;
+            match after_write(out, wrote)? {
+                ApplyOutcome::Applied { .. } => wrote = true,
+                out => return Ok(Err(out)),
             }
         }
-        Ok(None)
+        Ok(Ok(wrote))
     }
 
     /// Calendar and Tasks `patch` with `If-Match`.

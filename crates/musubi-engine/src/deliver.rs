@@ -50,7 +50,7 @@ pub mod resolve;
 pub mod status;
 
 use crate::jobs::Cx;
-use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest};
+use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, project};
 
 /// Appends a `Sent` or `Outcome` record to the accept log and returns once it
 /// is durable (`Ticket::wait` of `musubi-store-sqlite`). Blocking.
@@ -783,8 +783,59 @@ impl<S: Storage + 'static> Engine<S> {
                 o
             }
         };
+        // Exceptions not read back: stays `sent`, resumed by `locate`.
+        if !self.hand_over(r, cx, &sent.req).await? {
+            return Ok(Step::Wait);
+        }
         self.delivered(tenant, p, t, Some(object), false, target, &r.rec)
             .await
+    }
+
+    /// The occurrences the applied series update `req` made exceptions of
+    /// their own at the provider ([`crate::Codecs::exceptions`]) come in as
+    /// their own items, as an ingest makes them, and leave the series entity
+    /// ([`project::hand_over`]), in one write. `false` when an exception
+    /// cannot be read back.
+    async fn hand_over(
+        &self,
+        r: &Ready<'_>,
+        cx: &Cx,
+        req: &WriteRequest,
+    ) -> Result<bool, EngineError> {
+        let handed = cx.codecs.exceptions.map(|f| f(req)).unwrap_or_default();
+        if handed.is_empty() {
+            return Ok(true);
+        }
+        let refs = handed
+            .iter()
+            .map(|(key, ..)| RemoteRef {
+                collection: r.col.remote.remote.clone(),
+                key: key.clone(),
+            })
+            .collect();
+        let objects = match self.fetch(cx, refs).await {
+            Ok(v) if v.len() == handed.len() => v,
+            _ => return Ok(false),
+        };
+        let keys: Vec<RemoteKey> = objects.iter().map(|o| o.key.clone()).collect();
+        let id = r.col.id;
+        let known = self
+            .read(r.tenant, move |s| s.items_by_remote(id, &keys))
+            .await?;
+        let (codecs, index, now) = (cx.codecs, self.index(), self.now());
+        let (upserts, unchanged) =
+            blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
+        let mut w = page(r.col, upserts, unchanged, Vec::new());
+        let ov = self.inner.overlays.of(r.tenant);
+        let (e, ours): (_, Vec<Pos>) =
+            (r.t.entity.id, r.t.rows.iter().map(|x| x.mutation).collect());
+        let handed: Vec<_> = handed.into_iter().map(|(_, rid, v)| (rid, v)).collect();
+        self.write(r.tenant, move |s| {
+            project::commit_page(s, &mut w, &codecs, &ov, now, index)?;
+            project::hand_over(s, e, &handed, &ours, &ov, index)
+        })
+        .await?;
+        Ok(true)
     }
 
     /// Our create's object is at a key our provisional item does not have
