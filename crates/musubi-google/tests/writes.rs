@@ -1,0 +1,666 @@
+//! Google writes against the fake Google server, no engine (plan K5).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::Timestamp;
+use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
+use musubi_model::capability::ConditionalWrite;
+use musubi_model::provider::{Clock, Credential};
+use musubi_model::remote::RemoteRef;
+use musubi_model::write::{
+    CodecWrite, ContactPatch, EventPatch, SendUpdates, TaskPatch, WriteBase,
+};
+use musubi_model::{
+    AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, Provider,
+    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SyncError, WriteOp, WriteRequest,
+};
+use musubi_testkit::account_cx;
+use musubi_testkit::google::{Config, Endpoint, FakeGoogle, Fault};
+use secrecy::SecretString;
+use serde_json::{Map, Value, json};
+
+const CONTACTS: &str = "people/me/connections";
+
+struct WallClock;
+
+impl Clock for WallClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+}
+
+struct Env {
+    g: FakeGoogle,
+    p: GoogleProvider,
+    cx: AccountCx,
+}
+
+async fn env() -> Env {
+    let g = FakeGoogle::start(Config::default()).await.unwrap();
+    let mut google = GoogleConfig::new("client", SecretString::from("secret"));
+    google.api_base = g.calendar_api().parse().unwrap();
+    google.tasks_base = g.tasks_api().parse().unwrap();
+    google.people_base = g.people_api().parse().unwrap();
+    google.token_url = g.token_url().parse().unwrap();
+    google.discover_tasks_people = true;
+    let p = GoogleProvider::new(google, Arc::new(WallClock)).unwrap();
+    let mut cx = account_cx(AccountId::from_u128(1), Timestamp::now());
+    cx.credential = Credential::Bearer(g.access_token().into());
+    cx.clock = Arc::new(WallClock);
+    Env { g, p, cx }
+}
+
+fn map(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => panic!("not an object"),
+    }
+}
+
+fn cal() -> CollectionRef {
+    CollectionRef("primary".into())
+}
+
+fn contacts() -> CollectionRef {
+    CollectionRef(CONTACTS.into())
+}
+
+fn event_patch(title: &str) -> Value {
+    json!({
+        "uid": "u1@musubi",
+        "title": title,
+        "start": "2026-12-07T09:00:00",
+        "timeZone": "Europe/Prague",
+        "duration": "PT30M",
+    })
+}
+
+fn new_event(title: &str) -> Raw {
+    GoogleCodec::encode(None, &EventPatch(map(event_patch(title)))).unwrap()
+}
+
+fn new_task(title: &str) -> Raw {
+    let patch = json!({ "uid": "t", "title": title, "due": "2026-12-01T00:00:00" });
+    TasksCodec::encode(None, &TaskPatch(map(patch))).unwrap()
+}
+
+fn new_contact(given: &str) -> Raw {
+    let patch = json!({
+        "uid": "c",
+        "name": {
+            "components": [{ "kind": "given", "value": given }, { "kind": "surname", "value": "Lovelace" }],
+            "full": format!("{given} Lovelace"),
+        },
+        "emails": [{ "address": "ada@example.com", "contexts": ["private"] }],
+    });
+    PeopleCodec::encode(None, &ContactPatch(map(patch))).unwrap()
+}
+
+fn create(kind: EntityKind, col: CollectionRef, key: &str, body: Raw) -> WriteRequest {
+    WriteRequest::new(
+        kind,
+        WriteOp::create(col, RemoteKey(key.into()), body),
+        Timestamp::now(),
+    )
+}
+
+fn update(kind: EntityKind, base: &RemoteObject, col: CollectionRef, body: Raw) -> WriteRequest {
+    let target = RemoteRef {
+        collection: col,
+        key: base.key.clone(),
+    };
+    let base = WriteBase::new(base.validator.clone(), base.raw.clone());
+    WriteRequest::new(kind, WriteOp::update(target, base, body), Timestamp::now())
+}
+
+fn delete(kind: EntityKind, base: &RemoteObject, col: CollectionRef) -> WriteRequest {
+    let target = RemoteRef {
+        collection: col,
+        key: base.key.clone(),
+    };
+    WriteRequest::new(
+        kind,
+        WriteOp::delete(target, base.validator.clone()),
+        Timestamp::now(),
+    )
+}
+
+fn applied(out: ApplyOutcome) -> RemoteObject {
+    match out {
+        ApplyOutcome::Applied {
+            object: Some(o),
+            refetch: false,
+            ..
+        } => o,
+        other => panic!("expected Applied with the object, got {other:?}"),
+    }
+}
+
+fn is_deleted(out: &ApplyOutcome) -> bool {
+    matches!(
+        out,
+        ApplyOutcome::Applied {
+            object: None,
+            validator: None,
+            refetch: false,
+            ..
+        }
+    )
+}
+
+fn body(o: &RemoteObject) -> Value {
+    serde_json::from_slice(&o.raw.body).unwrap()
+}
+
+/// The write requests to `path` the fake received.
+fn writes(g: &FakeGoogle, method: &str) -> Vec<String> {
+    g.requests()
+        .into_iter()
+        .filter(|r| r.starts_with(method))
+        .collect()
+}
+
+impl Env {
+    async fn apply(&self, req: &WriteRequest) -> ApplyOutcome {
+        self.p.apply(&self.cx, req).await.unwrap()
+    }
+
+    async fn locate(&self, req: &WriteRequest) -> Located {
+        self.p.locate(&self.cx, req).await.unwrap()
+    }
+}
+
+// --------------------------------------------------------------- Calendar
+
+#[tokio::test]
+async fn calendar_insert_patch_delete() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k1", new_event("Standup"));
+    let o = applied(e.apply(&req).await);
+    // The id is derived: base32hex, the same for the same delivery.
+    assert_eq!(o.key.0.len(), 52);
+    assert!(
+        o.key
+            .0
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'v').contains(&b))
+    );
+    assert!(e.g.snapshot("primary").contains_key(&o.key.0));
+    assert_eq!(body(&o)["summary"], "Standup");
+    assert_eq!(body(&o)["start"]["timeZone"], "Europe/Prague");
+
+    let base = o.raw.clone();
+    let mut patch = Map::new();
+    patch.insert("title".into(), json!("Retro"));
+    let next = GoogleCodec::encode(Some(&base), &EventPatch(patch)).unwrap();
+    let o2 = applied(
+        e.apply(&update(EntityKind::Event, &o, cal(), next.clone()))
+            .await,
+    );
+    assert_ne!(o2.validator, o.validator);
+    assert_eq!(body(&o2)["summary"], "Retro");
+    // Only the changed field went out.
+    let patches = writes(&e.g, "PATCH");
+    assert_eq!(patches.len(), 1);
+
+    // The stale validator is a conflict, for patch and delete alike (412).
+    let stale = e.apply(&update(EntityKind::Event, &o, cal(), next)).await;
+    assert!(matches!(stale, ApplyOutcome::Conflict { .. }), "{stale:?}");
+    let stale = e.apply(&delete(EntityKind::Event, &o, cal())).await;
+    assert!(matches!(stale, ApplyOutcome::Conflict { .. }), "{stale:?}");
+
+    let gone = e.apply(&delete(EntityKind::Event, &o2, cal())).await;
+    assert!(is_deleted(&gone), "{gone:?}");
+    assert_eq!(e.g.snapshot("primary")[&o.key.0]["status"], "cancelled");
+    // A cancelled event is absent: the delete took effect, the create is gone.
+    assert_eq!(
+        e.locate(&delete(EntityKind::Event, &o2, cal())).await,
+        Located::Absent
+    );
+    assert_eq!(e.locate(&req).await, Located::Absent);
+}
+
+#[tokio::test]
+async fn calendar_lost_insert_is_located_and_taken_by_ourselves() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k1", new_event("Standup"));
+    assert_eq!(e.locate(&req).await, Located::Absent);
+    e.g.lose_answers(Endpoint::EventsInsert, 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::Uncertain);
+    let Located::Found { object, .. } = e.locate(&req).await else {
+        panic!("not found");
+    };
+    assert_eq!(body(&object)["summary"], "Standup");
+    // A second send meets its own event: `409`, the engine compares content.
+    match e.apply(&req).await {
+        ApplyOutcome::KeyTaken {
+            current: Some(now), ..
+        } => assert_eq!(now, object),
+        other => panic!("expected KeyTaken, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn calendar_collisions() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k1", new_event("Standup"));
+    let id = applied(e.apply(&req).await).key;
+    // Someone else's event under a derived id: `KeyTaken` with its content,
+    // which the engine compares (and fails as `remote_id_collision`).
+    let other = create(EntityKind::Event, cal(), "k2", new_event("Mine"));
+    let other_id = musubi_google::event_id(&cal(), &RemoteKey("k2".into()));
+    e.g.put_event(
+        "primary",
+        json!({ "id": other_id, "summary": "Theirs", "start": { "date": "2026-12-01" }, "end": { "date": "2026-12-02" } }),
+    );
+    match e.apply(&other).await {
+        ApplyOutcome::KeyTaken {
+            current: Some(now), ..
+        } => assert_eq!(body(&now)["summary"], "Theirs"),
+        out => panic!("expected KeyTaken, got {out:?}"),
+    }
+    // A tombstone holds its id for good: a re-create with the same key is a
+    // collision, never an overwrite.
+    e.g.delete_event("primary", &id.0);
+    let again = e.apply(&req).await;
+    assert_eq!(again, ApplyOutcome::rejected(Rejection::RemoteIdCollision));
+}
+
+#[tokio::test]
+async fn send_updates_is_never_none() {
+    let e = env().await;
+    let mut patch = event_patch("Meeting");
+    patch["participants"] = json!({
+        "c": { "email": "c@example.com", "roles": { "attendee": true } },
+    });
+    let raw = GoogleCodec::encode(None, &EventPatch(map(patch))).unwrap();
+    let mut req = create(EntityKind::Event, cal(), "k1", raw);
+    let o = applied(e.apply(&req).await);
+    assert_eq!(body(&o)["attendees"][0]["email"], "c@example.com");
+    req.send_updates = SendUpdates::ExternalOnly;
+    let mut d = delete(EntityKind::Event, &o, cal());
+    d.send_updates = SendUpdates::ExternalOnly;
+    assert!(is_deleted(&e.apply(&d).await));
+    let lines: Vec<_> =
+        e.g.requests()
+            .into_iter()
+            .filter(|r| !r.starts_with("GET"))
+            .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("sendUpdates=all"), "{lines:?}");
+    assert!(lines[1].contains("sendUpdates=externalOnly"), "{lines:?}");
+    assert!(lines.iter().all(|l| !l.contains("sendUpdates=none")));
+}
+
+// ------------------------------------------------------------------ Tasks
+
+#[tokio::test]
+async fn tasks_insert_patch_delete() {
+    let e = env().await;
+    let list = e.g.put_task_list("Inbox");
+    let col = CollectionRef(format!("tasks/{list}"));
+    let o = applied(
+        e.apply(&create(
+            EntityKind::Task,
+            col.clone(),
+            "k1",
+            new_task("Milk"),
+        ))
+        .await,
+    );
+    // Google assigns the id.
+    assert!(o.key.0.starts_with('T'), "{}", o.key.0);
+    assert_eq!(body(&o)["due"], "2026-12-01T00:00:00.000Z");
+
+    let mut patch = Map::new();
+    patch.insert("progress".into(), json!("completed"));
+    patch.insert("progressUpdated".into(), json!("2026-12-02T10:00:00Z"));
+    let next = TasksCodec::encode(Some(&o.raw), &TaskPatch(patch)).unwrap();
+    let o2 = applied(
+        e.apply(&update(EntityKind::Task, &o, col.clone(), next.clone()))
+            .await,
+    );
+    assert_eq!(body(&o2)["status"], "completed");
+    assert_eq!(body(&o2)["title"], "Milk");
+
+    let stale = e
+        .apply(&update(EntityKind::Task, &o, col.clone(), next))
+        .await;
+    assert!(matches!(stale, ApplyOutcome::Conflict { .. }), "{stale:?}");
+    let stale = e.apply(&delete(EntityKind::Task, &o, col.clone())).await;
+    assert!(matches!(stale, ApplyOutcome::Conflict { .. }), "{stale:?}");
+    assert!(is_deleted(
+        &e.apply(&delete(EntityKind::Task, &o2, col.clone())).await
+    ));
+    assert_eq!(
+        e.locate(&delete(EntityKind::Task, &o2, col)).await,
+        Located::Absent
+    );
+}
+
+#[tokio::test]
+async fn tasks_locate_by_content_from_sent_at() {
+    let e = env().await;
+    let list = e.g.put_task_list("Inbox");
+    let col = CollectionRef(format!("tasks/{list}"));
+    let mut req = create(EntityKind::Task, col.clone(), "k1", new_task("Milk"));
+    // The fake's `updated` runs on its logical clock from the epoch.
+    req.sent_at = Config::default().epoch;
+    // A different task does not match.
+    e.g.put_task(&list, json!({ "title": "Bread" }));
+    assert_eq!(e.locate(&req).await, Located::Absent);
+    e.g.lose_answers(Endpoint::TasksInsert, 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::Uncertain);
+    let Located::Found { object, .. } = e.locate(&req).await else {
+        panic!("not found");
+    };
+    assert_eq!(body(&object)["title"], "Milk");
+    let since = (req.sent_at - jiff::SignedDuration::from_secs(60)).to_string();
+    let line = e.g.requests().pop().unwrap();
+    assert!(
+        line.contains(&format!("updatedMin={}", since.replace(':', "%3A"))),
+        "{line}"
+    );
+
+    // Two identical copies: the application decides.
+    e.g.put_task(
+        &list,
+        json!({ "title": "Milk", "due": "2026-12-01T00:00:00Z" }),
+    );
+    match e.locate(&req).await {
+        Located::Ambiguous { candidates, .. } => {
+            assert_eq!(candidates.len(), 2);
+            assert!(candidates.iter().any(|c| c.key == object.key));
+            assert!(candidates.iter().all(|c| c.collection == col));
+        }
+        other => panic!("expected Ambiguous, got {other:?}"),
+    }
+}
+
+// ----------------------------------------------------------------- People
+
+#[tokio::test]
+async fn people_create_update_delete() {
+    let e = env().await;
+    let req = create(EntityKind::Contact, contacts(), "k1", new_contact("Ada"));
+    let o = applied(e.apply(&req).await);
+    assert!(o.key.0.starts_with("people/c"));
+    let b = body(&o);
+    assert_eq!(
+        b["clientData"],
+        json!([{ "key": musubi_google::PEOPLE_MARKER, "value": "k1" }])
+    );
+    assert_eq!(b["names"][0]["givenName"], "Ada");
+    assert_eq!(b["emailAddresses"][0]["type"], "home");
+    // The marker finds it.
+    let Located::Found { object, .. } = e.locate(&req).await else {
+        panic!("not found");
+    };
+    assert_eq!(object.key, o.key);
+
+    let mut patch = Map::new();
+    patch.insert("nicknames".into(), json!(["Countess"]));
+    let next = PeopleCodec::encode(Some(&o.raw), &ContactPatch(patch)).unwrap();
+    let o2 = applied(
+        e.apply(&update(EntityKind::Contact, &o, contacts(), next.clone()))
+            .await,
+    );
+    assert_eq!(body(&o2)["nicknames"][0]["value"], "Countess");
+    assert_eq!(body(&o2)["clientData"], b["clientData"]);
+    let line = writes(&e.g, "PATCH").pop().unwrap();
+    assert!(line.contains("updatePersonFields=nicknames&"), "{line}");
+
+    // A stale etag: `400 FAILED_PRECONDITION` is a conflict.
+    let stale = e
+        .apply(&update(EntityKind::Contact, &o, contacts(), next.clone()))
+        .await;
+    assert!(matches!(stale, ApplyOutcome::Conflict { .. }), "{stale:?}");
+    // `400 INVALID_ARGUMENT` (no etag, T13) is a rejection.
+    let invalid = Fault {
+        status: 400,
+        domain: "people.googleapis.com",
+        reason: "",
+        rpc_status: Some("INVALID_ARGUMENT"),
+        message: "Request must set person.etag.",
+        retry_after: None,
+        legacy: None,
+    };
+    e.g.fail(Endpoint::PeopleUpdate, invalid, 1);
+    let mut patch = Map::new();
+    patch.insert("nicknames".into(), json!(["Ada"]));
+    let other = PeopleCodec::encode(Some(&o2.raw), &ContactPatch(patch)).unwrap();
+    let out = e
+        .apply(&update(EntityKind::Contact, &o2, contacts(), other))
+        .await;
+    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+
+    // `deleteContact` takes no etag: a stale validator is caught first.
+    let stale = e.apply(&delete(EntityKind::Contact, &o, contacts())).await;
+    assert!(matches!(stale, ApplyOutcome::Conflict { .. }), "{stale:?}");
+    assert!(is_deleted(
+        &e.apply(&delete(EntityKind::Contact, &o2, contacts())).await
+    ));
+    assert_eq!(
+        e.locate(&delete(EntityKind::Contact, &o2, contacts()))
+            .await,
+        Located::Absent
+    );
+}
+
+#[tokio::test]
+async fn people_lost_create_and_visibility_delay() {
+    let e = env().await;
+    let req = create(EntityKind::Contact, contacts(), "k1", new_contact("Ada"));
+    // Within the listing delay a miss is not proof.
+    assert_eq!(e.locate(&req).await, Located::NotVisibleYet);
+    let mut late = account_cx(AccountId::from_u128(1), Timestamp::now());
+    late.credential = Credential::Bearer(e.g.access_token().into());
+    late.clock = Arc::new(musubi_testkit::FixedClock(
+        req.sent_at + jiff::SignedDuration::from_mins(11),
+    ));
+    assert_eq!(e.p.locate(&late, &req).await.unwrap(), Located::Absent);
+
+    e.g.lose_answers(Endpoint::PeopleCreate, 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::Uncertain);
+    assert!(matches!(e.locate(&req).await, Located::Found { .. }));
+}
+
+#[tokio::test]
+async fn people_writes_run_one_at_a_time_per_account() {
+    let e = env().await;
+    // The latency gives a second request room to overlap the first.
+    e.g.set_latency(Duration::from_millis(100));
+    let a = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
+    let b = create(EntityKind::Contact, contacts(), "b", new_contact("Bea"));
+    let (x, y) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b));
+    applied(x.unwrap());
+    applied(y.unwrap());
+    assert_eq!(e.g.max_in_flight(), 1);
+    // Calendar writes are not serialised: both wait in the fake at once.
+    e.g.set_latency(Duration::ZERO);
+    e.g.hold();
+    let a = create(EntityKind::Event, cal(), "a", new_event("A"));
+    let b = create(EntityKind::Event, cal(), "b", new_event("B"));
+    let both = async {
+        // A serialised second request would never arrive while the first waits.
+        tokio::time::timeout(Duration::from_secs(30), e.g.reached(2))
+            .await
+            .expect("calendar writes were serialised");
+        e.g.release();
+    };
+    let (x, y, ()) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b), both);
+    applied(x.unwrap());
+    applied(y.unwrap());
+    assert_eq!(e.g.max_in_flight(), 2);
+}
+
+// ----------------------------------------------------------------- errors
+
+#[tokio::test]
+async fn refusals_before_applying_are_errors() {
+    let e = env().await;
+    let list = e.g.put_task_list("Inbox");
+    let tasks = CollectionRef(format!("tasks/{list}"));
+    let cases = [
+        (
+            Endpoint::EventsInsert,
+            Fault::insufficient_permissions(),
+            create(EntityKind::Event, cal(), "k", new_event("E")),
+        ),
+        (
+            Endpoint::TasksInsert,
+            Fault::insufficient_permissions(),
+            create(EntityKind::Task, tasks.clone(), "k", new_task("T")),
+        ),
+        (
+            Endpoint::PeopleCreate,
+            Fault::scope_insufficient(),
+            create(EntityKind::Contact, contacts(), "k", new_contact("C")),
+        ),
+    ];
+    for (endpoint, fault, req) in cases {
+        e.g.fail(endpoint, fault, 1);
+        let err = e.p.apply(&e.cx, &req).await.unwrap_err();
+        assert!(
+            matches!(err, SyncError::MissingScope { kind } if kind == req.kind),
+            "{err:?}"
+        );
+        e.g.fail(endpoint, Fault::rate_limited(Some(7)), 1);
+        let err = e.p.apply(&e.cx, &req).await.unwrap_err();
+        assert!(
+            matches!(err, SyncError::RateLimited { retry_after: Some(d) } if d == Duration::from_secs(7)),
+            "{err:?}"
+        );
+    }
+    assert!(e.g.snapshot("primary").is_empty());
+    e.g.expire_access_tokens();
+    let req = create(EntityKind::Event, cal(), "k", new_event("E"));
+    let err = e.p.apply(&e.cx, &req).await.unwrap_err();
+    assert!(matches!(err, SyncError::Unauthorized), "{err:?}");
+}
+
+#[tokio::test]
+async fn failures_after_sending_are_uncertain() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k", new_event("E"));
+    e.g.fail(Endpoint::EventsInsert, Fault::backend_error(), 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::Uncertain);
+    let o = applied(e.apply(&req).await);
+    e.g.fail(
+        Endpoint::EventsPatch,
+        Fault {
+            status: 500,
+            ..Fault::backend_error()
+        },
+        1,
+    );
+    let mut patch = Map::new();
+    patch.insert("title".into(), json!("F"));
+    let next = GoogleCodec::encode(Some(&o.raw), &EventPatch(patch)).unwrap();
+    assert_eq!(
+        e.apply(&update(EntityKind::Event, &o, cal(), next)).await,
+        ApplyOutcome::Uncertain
+    );
+    e.g.lose_answers(Endpoint::EventsDelete, 1);
+    assert_eq!(
+        e.apply(&delete(EntityKind::Event, &o, cal())).await,
+        ApplyOutcome::Uncertain
+    );
+    // The delete went through.
+    assert_eq!(
+        e.locate(&delete(EntityKind::Event, &o, cal())).await,
+        Located::Absent
+    );
+    // A `403` that is neither scope nor rate is a rejection.
+    let req = create(EntityKind::Event, cal(), "k2", new_event("E"));
+    e.g.fail(Endpoint::EventsInsert, Fault::forbidden(), 1);
+    assert!(matches!(e.apply(&req).await, ApplyOutcome::Rejected { .. }));
+}
+
+#[tokio::test]
+async fn unreadable_success_is_uncertain_and_located() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k", new_event("E"));
+    e.g.garble_answers(Endpoint::EventsInsert, 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::Uncertain);
+    let Located::Found { object, .. } = e.locate(&req).await else {
+        panic!("not found");
+    };
+    assert_eq!(body(&object)["summary"], "E");
+}
+
+#[tokio::test]
+async fn a_failed_get_after_409_is_key_taken_without_content() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k", new_event("E"));
+    applied(e.apply(&req).await);
+    e.g.fail(Endpoint::EventsGet, Fault::backend_error(), 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::key_taken(None));
+}
+
+#[tokio::test]
+async fn dot_segment_and_slash_keys_are_refused_before_sending() {
+    let e = env().await;
+    let req = create(EntityKind::Event, cal(), "k", new_event("E"));
+    let o = applied(e.apply(&req).await);
+    let before = e.g.requests().len();
+    for key in ["", ".", "..", "a/b"] {
+        let mut bad = o.clone();
+        bad.key = RemoteKey(key.into());
+        for req in [
+            delete(EntityKind::Event, &bad, cal()),
+            update(EntityKind::Event, &bad, cal(), o.raw.clone()),
+        ] {
+            let err = e.p.apply(&e.cx, &req).await.unwrap_err();
+            assert!(matches!(err, SyncError::Permanent(_)), "{key:?}: {err:?}");
+            let err = e.p.locate(&e.cx, &req).await.unwrap_err();
+            assert!(matches!(err, SyncError::Permanent(_)), "{key:?}: {err:?}");
+        }
+    }
+    assert_eq!(e.g.requests().len(), before);
+}
+
+#[tokio::test]
+async fn a_kind_goes_only_to_its_api() {
+    let e = env().await;
+    let req = create(EntityKind::Task, cal(), "k", new_task("T"));
+    assert!(matches!(
+        e.p.apply(&e.cx, &req).await,
+        Err(SyncError::Permanent(_))
+    ));
+    assert!(e.g.requests().is_empty());
+}
+
+#[test]
+fn capabilities_after_t13() {
+    let p = GoogleProvider::new(
+        GoogleConfig::new("client", SecretString::from("secret")),
+        Arc::new(WallClock),
+    )
+    .unwrap();
+    assert!(p.writer().is_some());
+    let d = p.descriptor();
+    let kind = |k| d.kinds.iter().find(|c| c.kind == k).unwrap();
+    for k in [EntityKind::Event, EntityKind::Task, EntityKind::Contact] {
+        assert!(kind(k).write, "{k:?}");
+        assert_eq!(
+            kind(k).conditional_update,
+            ConditionalWrite::StrongValidator
+        );
+    }
+    assert_eq!(
+        kind(EntityKind::Event).conditional_delete,
+        ConditionalWrite::StrongValidator
+    );
+    assert_eq!(
+        kind(EntityKind::Task).conditional_delete,
+        ConditionalWrite::StrongValidator
+    );
+    assert_eq!(
+        kind(EntityKind::Contact).conditional_delete,
+        ConditionalWrite::None
+    );
+    assert!(kind(EntityKind::Event).client_id.is_some());
+    assert!(kind(EntityKind::Task).client_id.is_none());
+}

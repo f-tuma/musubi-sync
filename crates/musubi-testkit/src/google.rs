@@ -58,7 +58,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 mod people;
@@ -417,6 +417,35 @@ struct Inner {
     config: Config,
     state: Mutex<State>,
     notices: mpsc::UnboundedSender<Notice>,
+    gate: Gate,
+}
+
+/// Requests waiting in [`Inner::enter`] (latency or a hold), for
+/// concurrency checks.
+struct Gate {
+    in_flight: watch::Sender<usize>,
+    max_in_flight: std::sync::atomic::AtomicUsize,
+    held: watch::Sender<bool>,
+}
+
+/// Counts one request in flight until dropped (a cancelled handler included).
+struct InFlight<'a>(&'a Gate);
+
+impl<'a> InFlight<'a> {
+    fn enter(gate: &'a Gate) -> Self {
+        gate.in_flight.send_modify(|n| {
+            *n += 1;
+            gate.max_in_flight
+                .fetch_max(*n, std::sync::atomic::Ordering::SeqCst);
+        });
+        InFlight(gate)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.send_modify(|n| *n -= 1);
+    }
 }
 
 #[derive(Default)]
@@ -431,8 +460,8 @@ struct State {
     codes: BTreeMap<String, AuthCode>,
     issued: u64,
     faults: Vec<(Endpoint, Fault, u32)>,
-    /// Writes whose answer is dropped after the commit.
-    lost: Vec<(Endpoint, u32)>,
+    /// Writes whose answer is dropped or garbled after the commit.
+    lost: Vec<(Endpoint, write::Spoil, u32)>,
     latency: Duration,
     requests: Vec<String>,
     deliveries: Vec<Delivery>,
@@ -497,6 +526,11 @@ impl FakeGoogle {
             config,
             state: Mutex::new(state),
             notices: tx,
+            gate: Gate {
+                in_flight: watch::Sender::new(0),
+                max_in_flight: 0.into(),
+                held: watch::Sender::new(false),
+            },
         });
         let app = Router::new()
             .route("/calendar/v3/users/me/calendarList", get(calendar_list))
@@ -665,6 +699,32 @@ impl FakeGoogle {
         self.inner.lock().latency = latency;
     }
 
+    /// Makes every request wait before it is answered, counted in flight,
+    /// until [`FakeGoogle::release`].
+    pub fn hold(&self) {
+        self.inner.gate.held.send_replace(true);
+    }
+
+    /// Lets held requests go on.
+    pub fn release(&self) {
+        self.inner.gate.held.send_replace(false);
+    }
+
+    /// Waits until `n` requests are in flight (in the latency or held).
+    pub async fn reached(&self, n: usize) {
+        let mut rx = self.inner.gate.in_flight.subscribe();
+        // The sender lives in `inner`, which `self` keeps alive.
+        rx.wait_for(|c| *c >= n).await.expect("gate alive");
+    }
+
+    /// The most requests in flight at once so far.
+    pub fn max_in_flight(&self) -> usize {
+        self.inner
+            .gate
+            .max_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Revokes a refresh token: `/token` answers `invalid_grant`.
     pub fn revoke_refresh_token(&self, token: &str) {
         self.inner.lock().refresh_tokens.remove(token);
@@ -812,8 +872,14 @@ impl Inner {
             s.requests.push(req);
             s.latency
         };
-        if !latency.is_zero() {
-            tokio::time::sleep(latency).await;
+        {
+            let _counted = InFlight::enter(&self.gate);
+            if !latency.is_zero() {
+                tokio::time::sleep(latency).await;
+            }
+            let mut held = self.gate.held.subscribe();
+            // The sender lives in `self`.
+            held.wait_for(|h| !h).await.expect("gate alive");
         }
         let mut s = self.lock();
         if let Some(f) = s

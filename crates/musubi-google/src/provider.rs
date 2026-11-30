@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use jiff::Timestamp;
+use musubi_model::ProviderWrite;
 use musubi_model::capability::{
     ClientIdCharset, ClientIdRule, ConditionalWrite, DeltaSupport, Fidelity, InviteSuppression,
     KindCapabilities, Limits, ProviderId, PushSupport, RecurrenceSupport, ReminderCapabilities,
@@ -35,6 +36,8 @@ use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+
+use crate::write::PeopleLocks;
 
 /// Largest `events.list` page Google serves.
 pub(crate) const MAX_PAGE: u32 = 2500;
@@ -83,6 +86,8 @@ pub struct GoogleProvider {
     pub(crate) config: GoogleConfig,
     /// Used by [`PushSource::verify`], which has no [`AccountCx`].
     pub(crate) clock: Arc<dyn Clock>,
+    /// One People write or `locate` at a time per account (plan K5).
+    pub(crate) people_locks: PeopleLocks,
 }
 
 impl fmt::Debug for GoogleProvider {
@@ -115,6 +120,7 @@ impl GoogleProvider {
             http,
             config,
             clock,
+            people_locks: PeopleLocks::default(),
         })
     }
 
@@ -130,14 +136,23 @@ impl GoogleProvider {
         cx: &AccountCx,
         req: RequestBuilder,
     ) -> Result<Response, SyncError> {
+        self.dispatch(cx, req)
+            .await?
+            .map_err(|e| SyncError::Transient(e.into()))
+    }
+
+    /// [`Self::send`] that leaves the transport failure to the caller: a
+    /// write reads one after the request left as a lost answer.
+    pub(crate) async fn dispatch(
+        &self,
+        cx: &AccountCx,
+        req: RequestBuilder,
+    ) -> Result<Result<Response, reqwest::Error>, SyncError> {
         let Credential::Bearer(token) = &cx.credential else {
             return Err(permanent("Google needs an OAuth bearer token"));
         };
         cx.limiter.acquire().await;
-        req.bearer_auth(token.expose_secret())
-            .send()
-            .await
-            .map_err(|e| SyncError::Transient(e.into()))
+        Ok(req.bearer_auth(token.expose_secret()).send().await)
     }
 
     /// [`Self::send`], then the body of a 2xx response or the mapped error
@@ -257,18 +272,28 @@ pub(crate) async fn error_for(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| retry_after(v, now));
     let body = resp.bytes().await.unwrap_or_default();
+    classify(status, retry_after, &body, scope)
+}
+
+/// [`error_for`] over a response already read.
+pub(crate) fn classify(
+    status: StatusCode,
+    retry_after: Option<Duration>,
+    body: &[u8],
+    scope: Option<EntityKind>,
+) -> SyncError {
     match (status.as_u16(), scope) {
         (401, _) => SyncError::Unauthorized,
         (429, _) => SyncError::RateLimited { retry_after },
-        (403, _) if is_rate_limit(&body) => SyncError::RateLimited { retry_after },
+        (403, _) if is_rate_limit(body) => SyncError::RateLimited { retry_after },
         // A disabled API needs the same outside fix as a missing grant.
-        (403, Some(kind)) if is_missing_scope(&body) || is_api_disabled(&body) => {
+        (403, Some(kind)) if is_missing_scope(body) || is_api_disabled(body) => {
             SyncError::MissingScope { kind }
         }
         _ => {
             let err = HttpStatus {
                 status,
-                body: excerpt(&body),
+                body: excerpt(body),
             };
             // Logged by the caller, which knows the job and the collection.
             if status.is_server_error() {
@@ -515,14 +540,14 @@ where
 /// Which API a collection belongs to. Task lists are `tasks/<tasklist id>`,
 /// the contacts are [`crate::people::COLLECTION`]; everything else is a
 /// calendar id, as in phase 1 (calendar ids are e-mail-like or `primary`).
-enum Target<'a> {
+pub(crate) enum Target<'a> {
     Calendar,
     Tasks(&'a str),
     People,
 }
 
 impl<'a> Target<'a> {
-    fn of(col: &'a CollectionRef) -> Self {
+    pub(crate) fn of(col: &'a CollectionRef) -> Self {
         if col.0 == crate::people::COLLECTION {
             Target::People
         } else if let Some(list) = col.0.strip_prefix(crate::tasks::PREFIX) {
@@ -667,21 +692,32 @@ impl Provider for GoogleProvider {
             DeltaSupport::SyncToken,
             PushSupport::Webhook,
         );
-        // Phase 1 is read-only.
+        // Writes after T13 (docs/research/phase3/live-t13.md 8): `If-Match`
+        // answers `412` for both; event ids are client-chosen base32hex
+        // (`crate::write::event_id` derives them from the client key).
+        events.write = true;
         events.conditional_update = ConditionalWrite::StrongValidator;
-        events.conditional_delete = ConditionalWrite::Unproven;
+        events.conditional_delete = ConditionalWrite::StrongValidator;
         events.client_id = Some(ClientIdRule::new(ClientIdCharset::Base32HexLower, 5, 1024));
-        // Read-only scopes (plan 6.1); no push for either (plan 6.2, 6.3).
-        let tasks = KindCapabilities::new(
+        // No push for either (plan 6.2, 6.3). Tasks ignores a client id
+        // (T10); People keeps the client key in `clientData` and its
+        // `deleteContact` takes no etag (T13).
+        let mut tasks = KindCapabilities::new(
             EntityKind::Task,
             DeltaSupport::WindowedDelta,
             PushSupport::None,
         );
-        let contacts = KindCapabilities::new(
+        tasks.write = true;
+        tasks.conditional_update = ConditionalWrite::StrongValidator;
+        tasks.conditional_delete = ConditionalWrite::StrongValidator;
+        let mut contacts = KindCapabilities::new(
             EntityKind::Contact,
             DeltaSupport::SyncToken,
             PushSupport::None,
         );
+        contacts.write = true;
+        contacts.conditional_update = ConditionalWrite::StrongValidator;
+        contacts.conditional_delete = ConditionalWrite::None;
         let mut limits = Limits::new(MAX_PAGE);
         limits.requests_per_minute = Some(600);
         limits.max_batch = Some(1000);
@@ -865,6 +901,10 @@ impl Provider for GoogleProvider {
     }
 
     fn push(&self) -> Option<&dyn PushSource> {
+        Some(self)
+    }
+
+    fn writer(&self) -> Option<&dyn ProviderWrite> {
         Some(self)
     }
 }

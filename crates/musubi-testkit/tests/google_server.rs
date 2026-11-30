@@ -1547,3 +1547,26 @@ async fn write_errors_match_recorded_t13_bodies() {
         (status, &live["error"]["status"])
     );
 }
+
+#[tokio::test]
+async fn silent_writes_of_events_with_attendees_are_refused() {
+    let g = start(Seed::default()).await;
+    let t = g.access_token();
+    let events = format!("{}/calendars/primary/events", g.calendar_api());
+    let event = |id: &str| json!({ "id": id, "start": { "date": "2026-12-01" }, "end": { "date": "2026-12-02" }, "attendees": [{ "email": "c@example.com" }] });
+    let none = format!("{events}?sendUpdates=none");
+    assert_eq!(post_json(&none, &t, &event("abcde12345")).await.status, 400);
+    assert_eq!(
+        post_json(&events, &t, &event("abcde12345")).await.status,
+        200
+    );
+    let one = format!("{events}/abcde12345?sendUpdates=none");
+    let r = write("PATCH", &one, &t, "*", Some(&json!({ "summary": "S" }))).await;
+    assert_eq!(r.status, 400);
+    assert_eq!(write("DELETE", &one, &t, "*", None).await.status, 400);
+    // Without attendees `none` is accepted.
+    let plain = json!({ "id": "abcde67890", "start": { "date": "2026-12-01" }, "end": { "date": "2026-12-02" } });
+    assert_eq!(post_json(&none, &t, &plain).await.status, 200);
+    // The refused delete left the event live.
+    assert_ne!(g.snapshot("primary")["abcde12345"]["status"], "cancelled");
+}
