@@ -1075,7 +1075,9 @@ impl<S: Storage + 'static> Engine<S> {
         })
     }
 
-    /// The object has the content we sent (projections without `updated`).
+    /// The object has the content we sent (projections without `updated`,
+    /// and without `created` when we sent none: the provider stamps it on
+    /// create, as Google does).
     fn matches(
         &self,
         wf: &WriteFn,
@@ -1086,8 +1088,12 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(target), Some(doc)) = (target, decode(cx, o, self.index())) else {
             return false;
         };
+        let stamped = !target.contains_key("created");
         let strip = |mut m: patch::Map| {
             m.remove("updated");
+            if stamped {
+                m.remove("created");
+            }
             m
         };
         projected(wf, &doc).map(strip) == Some(strip(target.clone()))

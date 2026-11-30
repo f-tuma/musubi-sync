@@ -1497,7 +1497,11 @@ impl TenantStore for SqliteTenant {
             .ok_or_else(|| {
                 StoreError::Backend("projection step 1 without the outbox writer".into())
             })?;
-        w(self.tenant, recomputed, d, stale)
+        w(self.tenant, recomputed, d, stale)?;
+        // Step 1 is committed in `outbox.db`, step 2 has not started.
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("deliveries-committed", true);
+        Ok(())
     }
 
     fn project(&mut self, w: &ProjectionWrite) -> Result<Seq, StoreError> {
@@ -1636,6 +1640,43 @@ fn conflict_row(
     Ok(())
 }
 
+/// The provider's object at `key` is the one the delivery of `item` wrote
+/// (its answer, or `locate` with our content). An ingest that saw it first
+/// made another item and entity of it: that entity goes, and its item takes
+/// the reserved key `item` frees, so `key` moves to `item` and the provider
+/// keeps one object behind one placement (docs/plan/phase3.md 5.2, K10).
+// shortcut: a mutation a client made of the echo entity in that window is dropped with it; merge it into ours if that window ever matters.
+fn absorb_echo(
+    c: &Connection,
+    j: &mut Journal,
+    item: [u8; 16],
+    key: &RemoteKey,
+    now: Timestamp,
+) -> Result<()> {
+    let echo: Option<([u8; 16], [u8; 16], bool, String)> = c
+        .prepare_cached(
+            "SELECT e.id, e.entity, e.tombstone = 0, o.key FROM items o
+             JOIN items e ON e.collection = o.collection AND e.key = ?2 AND e.id <> o.id
+             WHERE o.id = ?1",
+        )?
+        .query_row(params![item, key.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((echo, entity, live, freed)) = echo else {
+        return Ok(());
+    };
+    if live {
+        tombstone(c, j, echo, entity, now)?;
+    }
+    // Swapped through a key no other item has; the caller then sets `key` on `item`.
+    c.prepare_cached("UPDATE items SET key = ?2 WHERE id = ?1")?
+        .execute(params![item, format!("{freed}~")])?;
+    c.prepare_cached("UPDATE items SET key = ?2 WHERE id = ?1")?
+        .execute(params![echo, freed])?;
+    Ok(())
+}
+
 /// One [`PlacementWrite`] of the delivery worker.
 fn placement_write(
     c: &Connection,
@@ -1656,6 +1697,7 @@ fn placement_write(
         let hash = o.raw.hash();
         c.prepare_cached("INSERT OR IGNORE INTO raw(hash, media_type, body) VALUES (?1, ?2, ?3)")?
             .execute(params![hash.0, enum_text(&o.raw.media_type)?, o.raw.body])?;
+        absorb_echo(c, j, item, &o.key, now)?;
         c.prepare_cached(
             "UPDATE items SET validator = ?2, raw_hash = ?3, schema_version = ?4,
                mapping_version = ?5, provisional = 0, key = ?6

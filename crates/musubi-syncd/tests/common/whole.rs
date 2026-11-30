@@ -73,6 +73,8 @@ impl World {
     /// (Re)starts the node; a running one is killed first.
     pub fn serve(&mut self, env: &[(&str, String)]) {
         self.kill();
+        // A new client: a pooled connection to the killed node would be reset.
+        self.api = Api::new(self.addr);
         self.mark = self.fake.requests().len();
         self.started = jiff::Timestamp::now().as_microsecond();
         let config = self.config.clone();
