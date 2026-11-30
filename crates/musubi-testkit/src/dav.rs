@@ -90,6 +90,9 @@ pub struct Config {
     pub split: bool,
     /// Delay before every response (benchmark D1 uses 50 ms).
     pub latency: Duration,
+    /// Spread of the delay: each response waits `latency ± jitter`, drawn
+    /// uniformly and deterministically (benchmark Z2 uses 150 ± 50 ms).
+    pub jitter: Duration,
 }
 
 impl Default for Config {
@@ -100,6 +103,7 @@ impl Default for Config {
             profile: Profile::Generic,
             split: false,
             latency: Duration::ZERO,
+            jitter: Duration::ZERO,
         }
     }
 }
@@ -311,6 +315,9 @@ struct State {
     version: u64,
     password: String,
     latency: Duration,
+    jitter: Duration,
+    /// Delays drawn so far, the input of `google::jittered`.
+    draws: u64,
     collections: BTreeMap<String, Collection>,
     faults: Vec<(Req, Fault, u32)>,
     requests: Vec<Request>,
@@ -374,6 +381,7 @@ impl FakeDav {
         let mut state = State {
             password: config.password.clone(),
             latency: config.latency,
+            jitter: config.jitter,
             ..State::default()
         };
         let cal_home = format!("/calendars/{}/", config.user);
@@ -802,7 +810,9 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
             if_match: header_str(&headers, header::IF_MATCH).map(str::to_owned),
             if_none_match: header_str(&headers, header::IF_NONE_MATCH).map(str::to_owned),
         });
-        (s.latency, s.fault(&method, &path, report.as_deref()))
+        s.draws += 1;
+        let latency = crate::google::jittered(s.latency, s.jitter, s.draws);
+        (latency, s.fault(&method, &path, report.as_deref()))
     };
     tokio::time::sleep(latency).await;
     let mut truncate = None;

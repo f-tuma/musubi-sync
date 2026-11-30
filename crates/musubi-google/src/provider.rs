@@ -63,6 +63,9 @@ pub struct GoogleConfig {
     /// Discovery also lists task lists and the contacts collection (plan 6.1).
     /// Off until the engine syncs those kinds (K8); off, discovery is phase 1's.
     pub discover_tasks_people: bool,
+    /// Requests per minute an account's lane is paced to; Google documents
+    /// 600. `None` or 0 sends unpaced: only for benchmarks against a fake.
+    pub requests_per_minute: Option<u32>,
 }
 
 impl GoogleConfig {
@@ -76,6 +79,7 @@ impl GoogleConfig {
             people_base: Url::parse("https://people.googleapis.com/v1").expect("constant URL"),
             token_url: Url::parse("https://oauth2.googleapis.com/token").expect("constant URL"),
             discover_tasks_people: false,
+            requests_per_minute: Some(600),
         }
     }
 }
@@ -694,7 +698,7 @@ impl Provider for GoogleProvider {
         );
         // Writes after T13 (docs/research/phase3/live-t13.md 8): `If-Match`
         // answers `412` for both; event ids are client-chosen base32hex
-        // (`crate::write::event_id` derives them from the client key).
+        // (`crate::write::event_id`: the reserved key).
         events.write = true;
         events.conditional_update = ConditionalWrite::StrongValidator;
         events.conditional_delete = ConditionalWrite::StrongValidator;
@@ -719,7 +723,7 @@ impl Provider for GoogleProvider {
         contacts.conditional_update = ConditionalWrite::StrongValidator;
         contacts.conditional_delete = ConditionalWrite::None;
         let mut limits = Limits::new(MAX_PAGE);
-        limits.requests_per_minute = Some(600);
+        limits.requests_per_minute = self.config.requests_per_minute;
         limits.max_batch = Some(1000);
         let mut d = ProviderDescriptor::new(
             ProviderId("google".into()),

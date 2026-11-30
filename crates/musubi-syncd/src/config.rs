@@ -177,6 +177,10 @@ pub struct GoogleSettings {
     /// People API root.
     #[serde(default = "default_people_api_base")]
     pub people_api_base: String,
+    /// Requests per minute per account (Google's documented 600). 0 turns
+    /// pacing off: only for benchmarks against a fake (K10 Z7).
+    #[serde(default = "default_requests_per_minute")]
+    pub requests_per_minute: u32,
 }
 
 fn default_auth_url() -> String {
@@ -193,6 +197,9 @@ fn default_tasks_api_base() -> String {
 }
 fn default_people_api_base() -> String {
     "https://people.googleapis.com/v1".into()
+}
+fn default_requests_per_minute() -> u32 {
+    600
 }
 
 const REDACTED: &str = "[redacted]";
@@ -223,6 +230,7 @@ impl fmt::Debug for GoogleSettings {
             .field("api_base", &self.api_base)
             .field("tasks_api_base", &self.tasks_api_base)
             .field("people_api_base", &self.people_api_base)
+            .field("requests_per_minute", &self.requests_per_minute)
             .finish()
     }
 }
@@ -301,6 +309,7 @@ mod tests {
                 api_base: default_api_base(),
                 tasks_api_base: default_tasks_api_base(),
                 people_api_base: default_people_api_base(),
+                requests_per_minute: default_requests_per_minute(),
             },
             dav: DavSettings::default(),
             sync: SyncSettings::default(),

@@ -118,7 +118,7 @@ jobs:
       - run: cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches
         env:
           MUSUBI_BENCH_SMOKE: "1"
-      # K0: Z1 and Z4 over the accept path, small scale; report only.
+      # K0, K10: Z1, Z4, Z5 and the Z6 start over the accept path, small scale; report only.
       - run: cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog
         env:
           MUSUBI_BENCH_SMOKE: "1"
@@ -160,10 +160,14 @@ jobs:
         run: target/release/bench
       - if: ${{ !cancelled() }}
         run: cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches
+      # K10: the accept path at full scale (Z1, Z4, Z5, Z6 start); report only.
+      - if: ${{ !cancelled() }}
+        run: cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog
       # The recurrence fuzz harness (K2) is the `fuzz-recurrence` job.
 
   # K2 (plan 9): power loss on LazyFS (FUSE; the hosted runner mounts it without
-  # root, docs/research/phase3/powerloss.md). 200 rounds nightly, 30 otherwise.
+  # root, docs/research/phase3/powerloss.md): the accept log, then the whole
+  # node over the fake Google (K10). 200 rounds each nightly, 30 otherwise.
   powerloss:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -186,10 +190,10 @@ jobs:
         with:
           name: powerloss-node
           path: |
-            /tmp/musubi-powerloss.*/lazyfs.log
-            /tmp/musubi-powerloss.*/lazyfs.out
-            /tmp/musubi-powerloss.*/root/node
-            /tmp/musubi-powerloss.*.log
+            /tmp/musubi-powerloss-*/lazyfs.log
+            /tmp/musubi-powerloss-*/lazyfs.out
+            /tmp/musubi-powerloss-*/root/node
+            /tmp/musubi-powerloss-*.log
 
   fuzz-recurrence:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

@@ -27,8 +27,6 @@
 
 #![cfg(feature = "crash-points")]
 
-#[path = "powerloss/lazy.rs"]
-mod lazy;
 #[path = "powerloss/verify.rs"]
 mod verify;
 
@@ -53,7 +51,7 @@ use musubi_store_sqlite::acceptlog::{
 use musubi_store_sqlite::outbox::Outbox;
 use musubi_store_sqlite::{SqliteControl, SqliteStorage, SqliteTenant};
 
-use lazy::Lazy;
+use musubi_testkit::lazyfs::Lazy;
 use verify::{check_markers, verify};
 
 const TENANTS: u128 = 16;

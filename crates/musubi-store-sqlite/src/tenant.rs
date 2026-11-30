@@ -1238,7 +1238,11 @@ impl TenantStore for SqliteTenant {
     }
 
     fn apply_discovery(&mut self, d: &DiscoveryWrite) -> Result<(), StoreError> {
-        Ok(self.shared.write(|c| {
+        // Durable: a collection's id is made up here and handed to clients,
+        // whose acknowledged creates name it; a power loss taking the
+        // collection back would orphan them (K2, tests/powerloss.rs of
+        // musubi-syncd).
+        Ok(self.shared.write_durable(|c| {
             let account = d.account.to_bytes();
             let mut stored: HashMap<String, ([u8; 16], String, bool)> = c
                 .prepare_cached("SELECT remote, id, meta, gone FROM collections WHERE account = ?1")?

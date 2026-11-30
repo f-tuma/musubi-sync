@@ -8,11 +8,12 @@ use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, Task
 use musubi_model::capability::ConditionalWrite;
 use musubi_model::provider::{Clock, Credential};
 use musubi_model::remote::RemoteRef;
+use musubi_model::store::reserved_key;
 use musubi_model::write::{
     CodecWrite, ContactPatch, EventPatch, SendUpdates, TaskPatch, WriteBase,
 };
 use musubi_model::{
-    AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, Provider,
+    AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId, Provider,
     ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SyncError, WriteOp, WriteRequest,
 };
 use musubi_testkit::account_cx;
@@ -97,10 +98,17 @@ fn new_contact(given: &str) -> Raw {
     PeopleCodec::encode(None, &ContactPatch(map(patch))).unwrap()
 }
 
-fn create(kind: EntityKind, col: CollectionRef, key: &str, body: Raw) -> WriteRequest {
+/// The reserved key the engine gives the create named `name` (plan 4.1).
+fn key(name: &str) -> RemoteKey {
+    let mut b = [0; 16];
+    b[..name.len()].copy_from_slice(name.as_bytes());
+    reserved_key(PlacementId::from_bytes(b))
+}
+
+fn create(kind: EntityKind, col: CollectionRef, name: &str, body: Raw) -> WriteRequest {
     WriteRequest::new(
         kind,
-        WriteOp::create(col, RemoteKey(key.into()), body),
+        WriteOp::create(col, key(name), body),
         Timestamp::now(),
     )
 }
@@ -178,14 +186,8 @@ async fn calendar_insert_patch_delete() {
     let e = env().await;
     let req = create(EntityKind::Event, cal(), "k1", new_event("Standup"));
     let o = applied(e.apply(&req).await);
-    // The id is derived: base32hex, the same for the same delivery.
-    assert_eq!(o.key.0.len(), 52);
-    assert!(
-        o.key
-            .0
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'v').contains(&b))
-    );
+    // The id is the reserved key, the same for the same delivery.
+    assert_eq!(o.key, key("k1"));
     assert!(e.g.snapshot("primary").contains_key(&o.key.0));
     assert_eq!(body(&o)["summary"], "Standup");
     assert_eq!(body(&o)["start"]["timeZone"], "Europe/Prague");
@@ -249,7 +251,7 @@ async fn calendar_collisions() {
     // Someone else's event under a derived id: `KeyTaken` with its content,
     // which the engine compares (and fails as `remote_id_collision`).
     let other = create(EntityKind::Event, cal(), "k2", new_event("Mine"));
-    let other_id = musubi_google::event_id(&cal(), &RemoteKey("k2".into()));
+    let other_id = musubi_google::event_id(&key("k2")).unwrap();
     e.g.put_event(
         "primary",
         json!({ "id": other_id, "summary": "Theirs", "start": { "date": "2026-12-01" }, "end": { "date": "2026-12-02" } }),
@@ -389,7 +391,7 @@ async fn people_create_update_delete() {
     let b = body(&o);
     assert_eq!(
         b["clientData"],
-        json!([{ "key": musubi_google::PEOPLE_MARKER, "value": "k1" }])
+        json!([{ "key": musubi_google::PEOPLE_MARKER, "value": key("k1").0 }])
     );
     assert_eq!(b["names"][0]["givenName"], "Ada");
     assert_eq!(b["emailAddresses"][0]["type"], "home");
@@ -493,6 +495,44 @@ async fn people_writes_run_one_at_a_time_per_account() {
     applied(x.unwrap());
     applied(y.unwrap());
     assert_eq!(e.g.max_in_flight(), 2);
+}
+
+/// The fake's power-loss controls (`musubi-syncd/tests/powerloss.rs`): a
+/// dropped request writes nothing; a held answer comes after the write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_request_writes_nothing_and_a_held_answer_follows_the_write() {
+    let e = env().await;
+    let events = || e.g.snapshot("primary").len();
+    let before = events();
+    e.g.hold();
+    let a = create(EntityKind::Event, cal(), "a", new_event("A"));
+    let drop = async {
+        e.g.reached(1).await;
+        e.g.drop_held().await;
+    };
+    let (x, ()) = tokio::join!(e.p.apply(&e.cx, &a), drop);
+    // A 503 after the request went out: the provider cannot tell.
+    assert!(matches!(x, Ok(ApplyOutcome::Uncertain)), "{x:?}");
+    assert_eq!(events(), before, "nothing written");
+
+    e.g.hold_answers();
+    let b = create(EntityKind::Event, cal(), "b", new_event("B"));
+    let answered = std::cell::Cell::new(false);
+    let apply = async {
+        let r = e.p.apply(&e.cx, &b).await;
+        answered.set(true);
+        r
+    };
+    let check = async {
+        while events() == before {
+            tokio::task::yield_now().await;
+        }
+        assert!(!answered.get(), "the answer waits");
+        e.g.release_answers();
+    };
+    let (y, ()) = tokio::join!(apply, check);
+    applied(y.unwrap());
+    assert_eq!(events(), before + 1);
 }
 
 // ----------------------------------------------------------------- errors
@@ -619,6 +659,21 @@ async fn dot_segment_and_slash_keys_are_refused_before_sending() {
         }
     }
     assert_eq!(e.g.requests().len(), before);
+}
+
+#[tokio::test]
+async fn a_create_key_that_is_no_reserved_key_is_refused_before_sending() {
+    let e = env().await;
+    let req = WriteRequest::new(
+        EntityKind::Event,
+        WriteOp::create(cal(), RemoteKey("k1".into()), new_event("E")),
+        Timestamp::now(),
+    );
+    let err = e.p.apply(&e.cx, &req).await.unwrap_err();
+    assert!(matches!(err, SyncError::Permanent(_)), "{err:?}");
+    let err = e.p.locate(&e.cx, &req).await.unwrap_err();
+    assert!(matches!(err, SyncError::Permanent(_)), "{err:?}");
+    assert!(e.g.requests().is_empty());
 }
 
 #[tokio::test]

@@ -710,3 +710,32 @@ async fn an_edit_waiting_for_consent_survives_an_incoming_change() {
     assert_eq!(doc["start"], theirs["start"], "theirs merged in");
     assert!(h.store().conflicts(e).unwrap().is_empty());
 }
+
+/// Z6 (plan 12.2): opening a tenant replays its outbox. A full overlay
+/// (`OVERLAY_CAP` applied but unprojected updates of one event), then a
+/// restart: the time of the first read, which replays and projects them.
+/// Prints it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark Z6: run on demand, prints the time"]
+async fn z6_replay_of_a_full_overlay() {
+    let (mut h, e, rev) = synced().await;
+    let log = Log::default();
+    let n = musubi_engine::OVERLAY_CAP as u64;
+    for i in 0..n {
+        let p = retitle(e, rev + i, &format!("t{i}"));
+        h.engine.accept(TENANT, p, log.submit()).await.unwrap();
+    }
+    log.apply(&h);
+    h.engine = h.restart();
+    let before = h.store().projection().unwrap().projected;
+    let t0 = std::time::Instant::now();
+    let got = h.engine.entity(TENANT, e).await.unwrap().unwrap();
+    let took = t0.elapsed();
+    assert_eq!(title(&got), format!("t{}", n - 1));
+    assert_eq!(before, Pos(0), "nothing projected before the restart");
+    assert_eq!(h.store().projection().unwrap().projected, Pos(n), "the read projected all");
+    println!(
+        "Z6 first read after a restart over {n} unprojected mutations: {:.0} ms",
+        took.as_secs_f64() * 1e3
+    );
+}

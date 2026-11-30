@@ -85,6 +85,9 @@ pub struct Config {
     pub epoch: Timestamp,
     /// Delay before every response (benchmarks B1/B2 use 150 ms).
     pub latency: Duration,
+    /// Spread of the delay: each response waits `latency ± jitter`, drawn
+    /// uniformly and deterministically (benchmark Z2 uses 150 ± 50 ms).
+    pub jitter: Duration,
     /// Server-side page cap below `maxResults` (Google may return fewer).
     pub max_page_size: u32,
     /// The first response of every `events.list` pass is an empty page with
@@ -112,6 +115,7 @@ impl Default for Config {
             seed: Seed::default(),
             epoch: "2026-11-11T00:00:00Z".parse().expect("valid constant"),
             latency: Duration::ZERO,
+            jitter: Duration::ZERO,
             max_page_size: MAX_EVENTS_PAGE,
             empty_first_page: false,
             empty_page_every: 0,
@@ -134,6 +138,20 @@ pub struct Seed {
     /// Top-level events per calendar. Every tenth is a weekly series with one
     /// moved and one cancelled instance (two extra exception events).
     pub events: u32,
+}
+
+/// `latency ± jitter` for the `n`-th draw: uniform over the range and the
+/// same for the same `n` (a splitmix64 step), so a run is reproducible.
+pub(crate) fn jittered(latency: Duration, jitter: Duration, n: u64) -> Duration {
+    if jitter.is_zero() {
+        return latency;
+    }
+    let mut z = n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let span = jitter.as_micros() as u64 * 2 + 1;
+    (latency + Duration::from_micros(z % span)).saturating_sub(jitter)
 }
 
 /// Request class, for [`FakeGoogle::fail`].
@@ -426,6 +444,10 @@ struct Gate {
     in_flight: watch::Sender<usize>,
     max_in_flight: std::sync::atomic::AtomicUsize,
     held: watch::Sender<bool>,
+    /// Held requests end unanswered on release ([`FakeGoogle::drop_held`]).
+    dropping: std::sync::atomic::AtomicBool,
+    /// Answers wait after their handler ran ([`FakeGoogle::hold_answers`]).
+    answers: watch::Sender<bool>,
 }
 
 /// Counts one request in flight until dropped (a cancelled handler included).
@@ -463,6 +485,9 @@ struct State {
     /// Writes whose answer is dropped or garbled after the commit.
     lost: Vec<(Endpoint, write::Spoil, u32)>,
     latency: Duration,
+    jitter: Duration,
+    /// Delays drawn so far, the input of [`jittered`].
+    draws: u64,
     requests: Vec<String>,
     deliveries: Vec<Delivery>,
     task_lists: BTreeMap<String, tasks::TaskList>,
@@ -518,6 +543,7 @@ impl FakeGoogle {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut state = State {
             latency: config.latency,
+            jitter: config.jitter,
             refresh_tokens: BTreeSet::from([config.refresh_token.clone()]),
             ..State::default()
         };
@@ -530,6 +556,8 @@ impl FakeGoogle {
                 in_flight: watch::Sender::new(0),
                 max_in_flight: 0.into(),
                 held: watch::Sender::new(false),
+                dropping: false.into(),
+                answers: watch::Sender::new(false),
             },
         });
         let app = Router::new()
@@ -572,6 +600,10 @@ impl FakeGoogle {
             .route("/token", post(token))
             .fallback(fallback)
             .method_not_allowed_fallback(fallback)
+            .layer(axum::middleware::from_fn_with_state(
+                inner.clone(),
+                hold_answer,
+            ))
             .with_state(inner.clone());
         let server = tokio::spawn(async move {
             // shortcut: serve errors end the task silently; tests then see connection errors.
@@ -713,6 +745,33 @@ impl FakeGoogle {
     /// Lets held requests go on.
     pub fn release(&self) {
         self.inner.gate.held.send_replace(false);
+    }
+
+    /// Ends the held requests without doing them, as if they never arrived
+    /// (they answer `503` to a client that is gone, in a power-loss test),
+    /// and stops holding. Returns once none is in flight.
+    pub async fn drop_held(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.inner.gate.dropping.store(true, SeqCst);
+        self.release();
+        self.reached_zero().await;
+        self.inner.gate.dropping.store(false, SeqCst);
+    }
+
+    async fn reached_zero(&self) {
+        let mut rx = self.inner.gate.in_flight.subscribe();
+        rx.wait_for(|c| *c == 0).await.expect("gate alive");
+    }
+
+    /// Makes every answer wait after its request was done (a write is in
+    /// the fake, its answer not yet sent), until [`FakeGoogle::release_answers`].
+    pub fn hold_answers(&self) {
+        self.inner.gate.answers.send_replace(true);
+    }
+
+    /// Sends the held answers.
+    pub fn release_answers(&self) {
+        self.inner.gate.answers.send_replace(false);
     }
 
     /// Waits until `n` requests are in flight (in the latency or held).
@@ -875,9 +934,10 @@ impl Inner {
         let latency = {
             let mut s = self.lock();
             s.requests.push(req);
-            s.latency
+            s.draws += 1;
+            jittered(s.latency, s.jitter, s.draws)
         };
-        {
+        let dropped = {
             let _counted = InFlight::enter(&self.gate);
             if !latency.is_zero() {
                 tokio::time::sleep(latency).await;
@@ -885,6 +945,16 @@ impl Inner {
             let mut held = self.gate.held.subscribe();
             // The sender lives in `self`.
             held.wait_for(|h| !h).await.expect("gate alive");
+            // Read while counted: `drop_held` waits for the count to reach 0.
+            self.gate.dropping.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        if dropped {
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "global",
+                "backendError",
+                "dropped while held",
+            ));
         }
         let mut s = self.lock();
         if let Some(f) = s
@@ -929,6 +999,20 @@ impl Inner {
             )),
         }
     }
+}
+
+/// Holds an answer while [`FakeGoogle::hold_answers`] is on, after its
+/// handler ran.
+async fn hold_answer(
+    AxState(g): AxState<Arc<Inner>>,
+    req: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let resp = next.run(req).await;
+    let mut held = g.gate.answers.subscribe();
+    // The sender lives in `g`.
+    held.wait_for(|h| !h).await.expect("gate alive");
+    resp
 }
 
 impl State {
@@ -2047,4 +2131,20 @@ https://www.googleapis.com/auth/contacts";
 
 fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_stays_in_range_and_spreads() {
+        let (l, j) = (Duration::from_millis(150), Duration::from_millis(50));
+        let d: Vec<Duration> = (1..=2000).map(|n| jittered(l, j, n)).collect();
+        assert!(d.iter().all(|&d| d >= l - j && d <= l + j));
+        assert!(d.iter().any(|&d| d < Duration::from_millis(110)));
+        assert!(d.iter().any(|&d| d > Duration::from_millis(190)));
+        assert_eq!(jittered(l, j, 7), jittered(l, j, 7));
+        assert_eq!(jittered(l, Duration::ZERO, 7), l);
+    }
 }

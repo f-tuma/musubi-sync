@@ -108,19 +108,26 @@ impl Daemon {
     /// Waits for a stderr line containing `needle` (from the start of the
     /// log); `None` on timeout or when the process closed stderr.
     pub fn wait_line(&self, needle: &str, timeout: Duration) -> Option<String> {
-        let deadline = Instant::now() + timeout;
-        let (m, cv) = &*self.log;
-        let mut log = m.lock().expect("log");
-        loop {
-            if let Some(l) = log.lines.iter().find(|l| l.contains(needle)) {
-                return Some(l.clone());
-            }
-            let left = deadline.checked_duration_since(Instant::now())?;
-            if log.closed {
-                return None;
-            }
-            log = cv.wait_timeout(log, left).expect("log").0;
-        }
+        self.wait_any(&[needle], timeout)
+    }
+
+    /// Waits for the first stderr line containing any of `needles` (from the
+    /// start of the log); `None` on timeout or when the process closed stderr.
+    pub fn wait_any(&self, needles: &[&str], timeout: Duration) -> Option<String> {
+        wait_any(&self.log, needles, timeout)
+    }
+
+    /// [`Self::wait_any`] on a blocking thread, so a test can race it
+    /// against a request (`tokio::select!`).
+    pub async fn wait_any_async(&self, needles: &[&str], timeout: Duration) -> Option<String> {
+        let log = self.log.clone();
+        let needles: Vec<String> = needles.iter().map(|n| (*n).to_owned()).collect();
+        tokio::task::spawn_blocking(move || {
+            let needles: Vec<&str> = needles.iter().map(String::as_str).collect();
+            wait_any(&log, &needles, timeout)
+        })
+        .await
+        .expect("log waiter")
     }
 
     /// The last `n` stderr lines.
@@ -150,6 +157,25 @@ impl Daemon {
     /// Waits for the process to exit by itself.
     pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.child.wait()
+    }
+}
+
+/// The first line of `log` containing any of `needles`; `None` on timeout or
+/// when the process closed stderr.
+fn wait_any(log: &(Mutex<Log>, Condvar), needles: &[&str], timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    let (m, cv) = log;
+    let mut log = m.lock().expect("log");
+    loop {
+        let hit = |l: &&String| needles.iter().any(|n| l.contains(n));
+        if let Some(l) = log.lines.iter().find(hit) {
+            return Some(l.clone());
+        }
+        let left = deadline.checked_duration_since(Instant::now())?;
+        if log.closed {
+            return None;
+        }
+        log = cv.wait_timeout(log, left).expect("log").0;
     }
 }
 

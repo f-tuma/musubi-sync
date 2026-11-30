@@ -21,6 +21,8 @@ mod format;
 mod recover;
 mod restore;
 #[cfg(test)]
+mod tail_scan;
+#[cfg(test)]
 mod tests;
 mod writer;
 

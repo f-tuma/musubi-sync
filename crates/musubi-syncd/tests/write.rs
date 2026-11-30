@@ -195,6 +195,59 @@ async fn a_write_reaches_google_and_its_delivery_shows_pending_then_synced() {
     }
 }
 
+/// A create done at Google whose answer the node never got: a poll meanwhile
+/// takes the event as the echo of the provisional item, not a new entity,
+/// and after a restart `locate` finds it, though Google added its `created`
+/// (K10: both failed, the event became a second entity and then the
+/// delivery `remote_id_collision`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_done_before_a_kill_is_located_after_the_restart() {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    let (api, admin, read) = (w.api.clone(), w.admin.clone(), w.read.clone());
+    let col = collection(&api, &read, "event").await;
+    w.fake.hold_answers();
+    let (s, v) = post(&api, &admin, Some("held-1"), "", &event(&col, "held")).await;
+    assert_eq!(s, 202, "{v}");
+    let pos = v["position"].as_str().expect("position").to_owned();
+    let on_google = |w: &World| {
+        w.fake
+            .snapshot(&w.fake.primary())
+            .values()
+            .filter(|e| e["summary"] == "held")
+            .count()
+    };
+    until("the create done at Google", async || {
+        (on_google(&w) == 1).then_some(())
+    })
+    .await;
+    w.kill();
+    w.fake.release_answers();
+    w.serve(&[]);
+    let (api, read) = (w.api.clone(), w.read.clone());
+    // The `Sent` is resumed by the delivery's recovery pass, 15 s after the start.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let v = loop {
+        let (_, v) = get(&api, &read, &format!("/v1/mutations/{pos}")).await;
+        if !["pending", "sent"].contains(&v["state"].as_str().unwrap_or("pending")) {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "not settled: {v}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(v["state"], "synced", "{v}");
+    assert_eq!(on_google(&w), 1);
+    let items: i64 = w
+        .main_db()
+        .query_row(
+            "SELECT count(*) FROM entities e WHERE tombstone = 0
+               AND EXISTS (SELECT 1 FROM items WHERE entity = e.id AND observed LIKE '%held@musubi%')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("items");
+    assert_eq!(items, 1, "one entity of the create");
+}
+
 /// A node in process with the engine and its deliveries running.
 async fn node() -> (Node, Api, impl Drop, impl Drop) {
     let n = Node::start().await;
