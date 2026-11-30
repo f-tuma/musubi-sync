@@ -448,6 +448,11 @@ pub struct Remote {
     /// Texts none of them contains.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lacks: Vec<String>,
+    /// Check the exception of the ref's occurrence on this day (an event
+    /// ref, `Write::occurrence`) instead of the object itself: it must be
+    /// there ([`Target::occurrence`]), and `contains` and `lacks` hold for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<i64>,
 }
 
 fn one_usize() -> usize {
@@ -642,6 +647,27 @@ pub trait Target: Send {
             "{} cannot read {handle} directly",
             self.name()
         )))
+    }
+
+    /// A changed occurrence becomes an event of its own at the provider
+    /// (Google's instance), which the node shows as its own entity; on
+    /// iCalendar it stays in the series' resource.
+    fn exceptions_apart(&self) -> bool {
+        false
+    }
+
+    /// The provider's body of the exception of the series `handle` (from
+    /// [`Target::find`]) whose original start is `start` (UTC,
+    /// `YYYYMMDDTHHMMSSZ`), read without the node; `None` when there is no
+    /// such exception. By default the series' own body when it has a
+    /// `RECURRENCE-ID` at `start` (iCalendar keeps exceptions in the series'
+    /// resource).
+    async fn occurrence(&mut self, handle: &str, start: &str) -> Result<Option<String>, Skip> {
+        let at = &start[..start.len().min(15)];
+        Ok(self.remote(handle).await?.filter(|b| {
+            b.lines()
+                .any(|l| l.starts_with("RECURRENCE-ID") && l.contains(at))
+        }))
     }
 
     /// Handles of the provider's live objects of `kind` labelled `label`

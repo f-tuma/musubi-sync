@@ -84,7 +84,7 @@ const TABLE: &[(&str, &str)] = &[
     ("write_uncertain_create", "yyys"),
     ("write_uncertain_tasks_ambiguous", "ysss"),
     ("write_uncertain_update", "yyys"),
-    ("write_update_occurrence", "syyy"),
+    ("write_update_occurrence", "yyyy"),
     ("write_update_series", "yyyy"),
 ];
 
@@ -1194,6 +1194,36 @@ impl Target for GoogleTarget {
 
     async fn remote(&mut self, handle: &str) -> Result<Option<String>, Skip> {
         Ok(self.remote_body(handle))
+    }
+
+    fn exceptions_apart(&self) -> bool {
+        true
+    }
+
+    /// Google keeps an exception as the instance `{series id}_{start}`;
+    /// the series itself then has no other exception and no `EXDATE`/`RDATE`.
+    async fn occurrence(&mut self, handle: &str, start: &str) -> Result<Option<String>, Skip> {
+        let Some(("e", rest)) = handle.split_once('\n') else {
+            return Ok(None);
+        };
+        let Some((cal, series)) = rest.split_once('\n') else {
+            return Ok(None);
+        };
+        let events = self.g.snapshot(cal);
+        let id = format!("{series}_{start}");
+        let others = events
+            .iter()
+            .any(|(k, e)| *k != id && e["recurringEventId"] == series);
+        let dates = events.get(series).is_some_and(|e| {
+            let lines = e["recurrence"].as_array().into_iter().flatten();
+            lines
+                .filter_map(Value::as_str)
+                .any(|l| !l.starts_with("RRULE"))
+        });
+        Ok(events
+            .get(&id)
+            .filter(|e| e["recurringEventId"] == series && !others && !dates)
+            .map(Value::to_string))
     }
 
     async fn find(&mut self, kind: Kind, label: &str) -> Result<Vec<String>, Skip> {

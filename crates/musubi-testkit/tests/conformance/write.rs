@@ -134,7 +134,15 @@ impl Run<'_> {
                     self.relabel(r, &label);
                 }
             }
-            Action::Update => {}
+            Action::Update => {
+                if let (Some(d), Some(label)) = (w.occurrence, label_of(&patch))
+                    && self.target.exceptions_apart()
+                    && let Some(mut o) = self.live.get(r).cloned()
+                {
+                    *o.label_mut() = label;
+                    self.live.insert(format!("{r}@{d}"), o);
+                }
+            }
             Action::Delete => {
                 self.live.remove(r);
             }
@@ -227,13 +235,30 @@ impl Run<'_> {
                     rc.count
                 ));
             }
+            let start = match rc.occurrence {
+                Some(d) => match self.live.get(r) {
+                    Some(Object::Event { hour, .. }) => {
+                        Some(format!("{}T{hour:02}0000Z", day(d).strftime("%Y%m%d")))
+                    }
+                    _ => return Err(format!("{r} is no live event")),
+                },
+                None => None,
+            };
             for h in &handles {
-                let body = self
-                    .target
-                    .remote(h)
-                    .await
-                    .map_err(|s| s.0)?
-                    .ok_or_else(|| format!("{h} vanished"))?;
+                let body = match &start {
+                    Some(at) => self
+                        .target
+                        .occurrence(h, at)
+                        .await
+                        .map_err(|s| s.0)?
+                        .ok_or_else(|| format!("{h} has no exception at {at} alone"))?,
+                    None => self
+                        .target
+                        .remote(h)
+                        .await
+                        .map_err(|s| s.0)?
+                        .ok_or_else(|| format!("{h} vanished"))?,
+                };
                 if let Some(t) = rc.contains.iter().find(|t| !body.contains(t.as_str())) {
                     return Err(format!("{h} lacks {t:?}: {body}"));
                 }
