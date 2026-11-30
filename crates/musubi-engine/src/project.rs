@@ -551,7 +551,7 @@ mod tests {
             .unwrap();
             let collection = t.collections().unwrap()[0].id;
             let at = Timestamp::UNIX_EPOCH;
-            let body = |op, base_rev, patch: serde_json::Value| Cmd {
+            let body = |op, base_rev, patch: serde_json::Value, placements| Cmd {
                 tenant: TENANT,
                 kind: CmdKind::Accept {
                     idem_key: format!("{op:?}"),
@@ -563,7 +563,7 @@ mod tests {
                     op,
                     base_rev,
                     patch: serde_json::value::to_raw_value(&patch).unwrap(),
-                    placements: Vec::new(),
+                    placements,
                     at,
                 }
                 .encode()
@@ -573,8 +573,15 @@ mod tests {
                 MutationOp::Create { collection },
                 None,
                 json!({"uid": "u1", "start": "2026-12-01T09:00:00", "timeZone": "Etc/UTC", "duration": "PT1H"}),
+                Vec::new(),
             );
-            let update = body(MutationOp::Update, Some(1), json!({"title": "renamed"}));
+            // As `accept::prepare` lists them: the update goes to the created placement.
+            let update = body(
+                MutationOp::Update,
+                Some(1),
+                json!({"title": "renamed"}),
+                vec![created_placement(TENANT, Pos(1), collection)],
+            );
             outbox
                 .lock()
                 .unwrap()

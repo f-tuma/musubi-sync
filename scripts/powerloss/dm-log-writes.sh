@@ -57,7 +57,7 @@ dev=/dev/mapper/musubi-log
 dmsetup message musubi-log 0 mark mkfs
 mount "${mount_opts[@]}" "$dev" "$mnt"
 
-MUSUBI_PL_SETUP=$mnt/node "$exe" powerloss_step --exact --test-threads=1 >/dev/null
+MUSUBI_PL_SETUP=$mnt/node "$exe" powerloss_step --ignored --exact --test-threads=1 >/dev/null
 sync
 # One child up to its crash point: stderr goes through a fifo so the kill
 # waits for the point itself, not for a time.
@@ -65,7 +65,7 @@ child() {
   local round=$1 at=$2
   mkfifo "$work/err$round"
   MUSUBI_PL_DIR=$mnt/node MUSUBI_PL_ROUND=$round MUSUBI_CRASH_AT=acceptlog-after-sync:$at \
-    "$exe" powerloss_child --exact --nocapture --test-threads=1 \
+    "$exe" powerloss_child --ignored --exact --nocapture --test-threads=1 \
     >"$work/acked$round" 2>"$work/err$round" &
   local pid=$!
   grep -m1 -q '^musubi-crashpoint: ' "$work/err$round"
@@ -92,7 +92,7 @@ while next=$("$replay" --log "$log" --find --next-fua --start-entry "$((cur + 1)
   cdev=$(losetup -f --show "$work/check.img")
   mount "${mount_opts[@]}" "$cdev" "$mnt"
   MUSUBI_PL_CHECK=$mnt/node MUSUBI_PL_FOUND=$work/found \
-    "$exe" powerloss_step --exact --nocapture --test-threads=1 | grep '^powerloss-step:' |
+    "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep '^powerloss-step:' |
     sed "s/^/entry $next: /" | tee -a "$work/tails"
   umount "$mnt"
   losetup -d "$cdev"
@@ -103,7 +103,7 @@ done
 "$replay" --log "$log" --replay "$rdev" --limit "$((end + 1))"
 mount "${mount_opts[@]}" "$rdev" "$mnt"
 MUSUBI_PL_CHECK=$mnt/node MUSUBI_PL_FOUND=$work/found MUSUBI_PL_ACKED=$work/acked \
-  "$exe" powerloss_step --exact --nocapture --test-threads=1 | grep '^powerloss-step:'
+  "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep '^powerloss-step:'
 umount "$mnt"
 [ "$points" -gt 0 ] || { echo "dm-log-writes: no FUA point replayed" >&2; exit 1; }
 echo "dm-log-writes: ok fs=$fs points=$points acked=$(grep -c '^acked' "$work/acked")"

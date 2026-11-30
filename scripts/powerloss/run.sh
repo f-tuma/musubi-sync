@@ -23,7 +23,7 @@ if [ "$status" -ne 0 ]; then
   echo "powerloss: FAILED (exit $status); node left in $work, LazyFS log $work/lazyfs.log" >&2
   exit 1
 fi
-if ! grep -qx "powerloss: ok rounds=$rounds .*" "$log"; then
+if ! grep -qxE "powerloss: ok rounds=$rounds hung=[0-9]+ .*" "$log"; then
   echo "powerloss: FAILED: no report of $rounds rounds in $log" >&2
   exit 1
 fi

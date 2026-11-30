@@ -283,12 +283,14 @@ pub enum Event {
     /// go out.
     Acked(usize),
     /// What recovery found at the end of the log, before it cut anything.
+    #[cfg(feature = "crash-points")]
     Tail(TailState),
 }
 
 /// The end of the log as recovery finds it: the rows of the table in
 /// docs/plan/phase3.md 3.2 that keep the log. Those that stop the start are
 /// errors. The power-loss test counts them (feature `crash-points`).
+#[cfg(feature = "crash-points")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TailState {
     /// No segment, or the last batch with its commit record and nothing behind.

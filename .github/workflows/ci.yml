@@ -170,6 +170,16 @@ jobs:
           ROUNDS: >-
             ${{ (github.event_name == 'schedule'
             || github.event_name == 'workflow_dispatch') && '200' || '30' }}
+      # run.sh keeps the work dir (the node under root/, lazyfs.log) and the test log on failure.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: powerloss-node
+          path: |
+            /tmp/musubi-powerloss.*/lazyfs.log
+            /tmp/musubi-powerloss.*/lazyfs.out
+            /tmp/musubi-powerloss.*/root/node
+            /tmp/musubi-powerloss.*.log
 
   fuzz-recurrence:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

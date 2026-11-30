@@ -13,7 +13,7 @@ Plán, kapitola 9 a K2: přežije accept log s outboxem a promítnutím skutečn
 
 ## 3. FUSE na hostovaném runneru
 
-První krok K2 (commit `dcfc6c6`, běh 46307877533, job 141487297774): **FUSE na `ubuntu-24.04` funguje bez roota.**
+První krok K2 (commit `b267b0a`, běh 46307877533, job 141487297774): **FUSE na `ubuntu-24.04` funguje bez roota.**
 
 - `/dev/fuse` je `crw-rw-rw- root root 10, 229`; uživatel `runner` (uid 1001) ve skupinách `adm`, `users`, `docker`, `systemd-journal`; jádro `7.0.0-1018-aws`.
 - `apt-get install libfuse3-dev fuse3`, build LazyFS a mount s `-o modules=subdir` prošly bez `sudo` (jen `apt-get` ho potřebuje).
@@ -45,7 +45,7 @@ Ověření po každém kole (`verify`):
 - **obnova** (kolo `restore`): po výpadku je značka každého kroku, který vrátil úspěch, rovna `R`; značka nedokončeného kroku je buď původní, nebo `R` (nikdy rozepsaná); start pak projde i s napůl označenými outboxy;
 - řádek tabulky 3.2: recovery hlásí stav konce logu sondou `Event::Tail(TailState)` (jen s `crash-points`, mimo zmrazené kontraktní moduly); test ho počítá po režimech.
 
-Gate je fail-closed: `powerloss` je `#[ignore]` a bez proměnných prostředí selže; `run.sh` vyžaduje nulový exit i řádek `powerloss: ok rounds=<N>`.
+Gate je fail-closed: `powerloss` je `#[ignore]` a bez proměnných prostředí selže; `run.sh` vyžaduje nulový exit i řádek `powerloss: ok rounds=<N> hung=<H>`. Test selže, když se zasekla víc než 10 % kol (`MAX_HUNG_PERCENT`) nebo když žádné kolo nedošlo ke svému bodu pádu: běh, který nic necvičil, neprojde.
 
 ## 5. Výsledek
 
@@ -80,7 +80,7 @@ Výslovně podle K2:
 
 ### Nález mimo fázi 3: odvozená doručení (R10)
 
-S `MUSUBI_PL_DERIVED=1` promítnutí krok 1 přidá doručení k umístění, které `Accept` neměl (jako budoucí pravidla fáze 5), a `Sent`/`Outcome` jdou na něj. **Hned v prvním kole `clear` v bodě `project-committed` se start zastaví:** `store corrupt: position 8: no delivery of mutation 4 to …` (reprodukováno dvakrát). Odvozené doručení zapsané se `synchronous=NORMAL` se ztratilo, `Sent` v logu ho přežil a aplikátor odmítne `Sent` k neznámému doručení jako poškození. Riziko R10 je tedy horší, než plán uvádí: nejde jen o ztracené doručení, ale o zastavený start. Ve fázi 3 odvozená doručení nevznikají (každá mutace má jedno umístění, známé při přijetí), proto výchozí běh i CI jedou bez `MUSUBI_PL_DERIVED`. Fáze 5 musí odvozená doručení poslat přes log nebo bariérou dřív, než pro ně kdokoli zapíše `Sent`; varianta testu tu podmínku ověří.
+Varianta testu, v níž promítnutí krok 1 přidalo doručení k umístění, které `Accept` neměl (jako budoucí pravidla fáze 5), a `Sent`/`Outcome` šly na něj, **se hned v prvním kole `clear` v bodě `project-committed` zastavila při startu:** `store corrupt: position 8: no delivery of mutation 4 to …` (reprodukováno dvakrát). Odvozené doručení zapsané se `synchronous=NORMAL` se ztratilo, `Sent` v logu ho přežil a aplikátor odmítne `Sent` k neznámému doručení jako poškození. Riziko R10 je tedy horší, než plán uvádí: nejde jen o ztracené doručení, ale o zastavený start. Ve fázi 3 odvozená doručení nevznikají (každá mutace má jedno umístění, známé při přijetí), a proto to teď vynucuje kód: `Outbox::insert_deliveries` odmítne doručení, které apply nevytvořilo, jako `Corrupt`, takže chyba se ukáže při promítnutí, ne až po výpadku. Varianta testu (`MUSUBI_PL_DERIVED`) tím ztratila smysl a je odstraněná. Fáze 5 musí odvozená doručení poslat přes log nebo bariérou dřív, než pro ně kdokoli zapíše `Sent`, teprve pak tu kontrolu uvolní a variantu vrátí.
 
 ### LazyFS se zasekne
 

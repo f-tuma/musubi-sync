@@ -2,10 +2,8 @@
 //!
 //! A child runs the accept workload on a LazyFS mount: 16 tenants, `Accept`,
 //! the applier, projection steps 1 and 2, `Sent` and `Outcome` of the
-//! delivery, with rotation. With `MUSUBI_PL_DERIVED` set, step 1 also adds a
-//! delivery the `Accept` did not have and `Sent`/`Outcome` go to that one:
-//! phase 5's derived deliveries (risk R10), which phase 3 never creates. Each
-//! round stops the child at a protocol point and then:
+//! delivery, with rotation. Each round stops the child at a protocol point
+//! and then:
 //!
 //! - `clear`: `kill -9` at a crash point, then `lazyfs::clear-cache` (every
 //!   byte without `fsync` is gone: the power loss);
@@ -19,7 +17,9 @@
 //! Then the node starts on the remains, which must never stop, and every
 //! acknowledged `Accept`, `Sent` and `Outcome` is in the outboxes, once, and
 //! projects. The report counts the rows of the recovery table (plan 3.2) the
-//! starts found.
+//! starts found. A hung round (LazyFS stopped answering) checks only the
+//! restart; more than [`MAX_HUNG_PERCENT`] of them, or no crash point reached,
+//! fails the run.
 //!
 //! Run by `scripts/powerloss/run.sh`, which builds LazyFS. `powerloss` is
 //! ignored and fails without its environment: a run that did not happen
@@ -27,11 +27,15 @@
 
 #![cfg(feature = "crash-points")]
 
+#[path = "powerloss/lazy.rs"]
+mod lazy;
+#[path = "powerloss/verify.rs"]
+mod verify;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -44,29 +48,23 @@ use musubi_model::{
     ControlStore, EntityId, EntityKind, PlacementId, Storage, TenantId, TenantStore,
 };
 use musubi_store_sqlite::acceptlog::{
-    AcceptLogError, Accepted, Acceptor, AcceptorOptions, Event, Restore, TailState, restore_log,
+    AcceptLogError, Accepted, Acceptor, AcceptorOptions, Event, Restore, restore_log,
 };
 use musubi_store_sqlite::outbox::Outbox;
 use musubi_store_sqlite::{SqliteControl, SqliteStorage, SqliteTenant};
+
+use lazy::Lazy;
+use verify::{check_markers, verify};
 
 const TENANTS: u128 = 16;
 const THREADS: u128 = 4;
 /// Accepts per child thread; a child that gets this far was never stopped.
 const PER_THREAD: u64 = 5000;
-/// Every mutation's placement in its `Accept`.
+/// Every mutation's placement in its `Accept`, and the only delivery.
 const PL1: PlacementId = PlacementId::from_u128(1);
-/// A placement only projection step 1 adds: its delivery is not in the log.
-const PL2: PlacementId = PlacementId::from_u128(2);
-
-/// `MUSUBI_PL_DERIVED`: step 1 derives deliveries to `PL2` (risk R10).
-fn derived() -> bool {
-    std::env::var_os("MUSUBI_PL_DERIVED").is_some()
-}
-
-/// The placement of the deliveries `Sent` and `Outcome` move.
-fn sent_to() -> PlacementId {
-    if derived() { PL2 } else { PL1 }
-}
+/// LazyFS hung about once in 600 rounds; far more means the rounds no longer
+/// reach their crash points and the run proves nothing.
+const MAX_HUNG_PERCENT: u64 = 10;
 const SEGMENT: u64 = 32 << 10;
 const NOW: &str = "2026-11-29T12:00:00Z";
 
@@ -138,8 +136,8 @@ fn submit(a: &Acceptor, tenant: TenantId, kind: CmdKind, body: Vec<u8>) {
 }
 
 /// Projects everything above the watermark, as the tenant writer does: step 1
-/// through the applier (to `PL1`, and `PL2` if [`derived`]), then step 2. Returns
-/// the positions projected.
+/// through the applier (to `PL1`), then step 2. Returns the positions
+/// projected.
 fn project_all(tn: &mut SqliteTenant) -> Vec<Pos> {
     let from = tn.projection().unwrap().projected;
     let ms = tn.unprojected(from, 1000).unwrap();
@@ -149,13 +147,10 @@ fn project_all(tn: &mut SqliteTenant) -> Vec<Pos> {
     };
     let d: Vec<DeliveryWrite> = pos
         .iter()
-        .flat_map(|&mutation| {
-            let pl: &[PlacementId] = if derived() { &[PL1, PL2] } else { &[PL1] };
-            pl.iter().map(move |&placement| DeliveryWrite {
-                mutation,
-                placement,
-                remote_key: None,
-            })
+        .map(|&mutation| DeliveryWrite {
+            mutation,
+            placement: PL1,
+            remote_key: None,
         })
         .collect();
     tn.insert_deliveries(&pos, &d, &[]).unwrap();
@@ -220,6 +215,7 @@ fn outbox(node: &Path, t: TenantId) -> rusqlite::Connection {
 /// then rewritten with this point's). With `MUSUBI_PL_ACKED=<file>` (the
 /// child's output, at the last point) every acknowledged accept must be in.
 #[test]
+#[ignore = "a step of scripts/powerloss/dm-log-writes.sh"]
 fn powerloss_step() {
     if let Ok(node) = std::env::var("MUSUBI_PL_SETUP") {
         setup(Path::new(&node));
@@ -276,6 +272,7 @@ fn powerloss_step() {
 /// The workload; a no-op unless `MUSUBI_PL_DIR` is set (`powerloss` runs it).
 /// Prints a line for every acknowledged command.
 #[test]
+#[ignore = "the child of powerloss"]
 fn powerloss_child() {
     let Ok(dir) = std::env::var("MUSUBI_PL_DIR") else {
         return;
@@ -305,7 +302,7 @@ fn powerloss_child() {
                     for p in project_all(&mut tns[i]) {
                         let sent = SentBody {
                             mutation: p,
-                            placement: sent_to(),
+                            placement: PL1,
                             at,
                             write: None,
                         };
@@ -314,7 +311,7 @@ fn powerloss_child() {
                         if p.0 % 2 == 0 {
                             let o = OutcomeBody {
                                 mutation: p,
-                                placement: sent_to(),
+                                placement: PL1,
                                 state: DeliveryState::Synced,
                                 outcome: None,
                             };
@@ -334,6 +331,7 @@ fn powerloss_child() {
 /// `restored` as each step returns.
 // shortcut: marks the outboxes in place, without copying a backup over them; the copy is musubi-syncd's (K7 crash test).
 #[test]
+#[ignore = "the child of powerloss"]
 fn powerloss_restore_child() {
     let Ok(node) = std::env::var("MUSUBI_PL_RESTORE") else {
         return;
@@ -369,171 +367,6 @@ fn powerloss_restore_child() {
         .set_restore_marker(m.r.0, m.log_id)
         .unwrap();
     println!("restored");
-}
-
-/// A LazyFS mount of `<work>/root` at `<work>/mnt`, driven through its fifos.
-struct Lazy {
-    bin: PathBuf,
-    work: PathBuf,
-    faults: File,
-    done: mpsc::Receiver<String>,
-    proc: Option<Child>,
-}
-
-impl Lazy {
-    fn new(bin: PathBuf, work: PathBuf) -> Lazy {
-        for d in ["root", "mnt"] {
-            std::fs::create_dir(work.join(d)).unwrap();
-        }
-        for f in ["faults", "done"] {
-            let st = Command::new("mkfifo").arg(work.join(f)).status().unwrap();
-            assert!(st.success(), "mkfifo");
-        }
-        // Read-write, so neither side blocks in open and no reader sees EOF.
-        let rw = |f: &str| {
-            File::options()
-                .read(true)
-                .write(true)
-                .open(work.join(f))
-                .unwrap()
-        };
-        let (faults, done_f) = (rw("faults"), rw("done"));
-        let (tx, done) = mpsc::channel();
-        std::thread::spawn(move || {
-            for l in BufReader::new(done_f).lines() {
-                if tx.send(l.unwrap()).is_err() {
-                    break;
-                }
-            }
-        });
-        Lazy {
-            bin,
-            work,
-            faults,
-            done,
-            proc: None,
-        }
-    }
-
-    fn root(&self) -> PathBuf {
-        self.work.join("root")
-    }
-
-    fn mnt(&self) -> PathBuf {
-        self.work.join("mnt")
-    }
-
-    /// Mounts, with an optional `[[injection]]` table; returns once the fault
-    /// worker answered (it starts in the FUSE `init`: the mount is up).
-    fn mount(&mut self, injection: &str) {
-        let w = &self.work;
-        let cfg = format!(
-            "[faults]\nfifo_path=\"{}\"\nfifo_path_completed=\"{}\"\n\
-             [cache]\napply_eviction=false\n[cache.simple]\ncustom_size=\"128mb\"\nblocks_per_page=1\n\
-             [filesystem]\nlog_all_operations=false\nlogfile=\"{}\"\n{injection}",
-            w.join("faults").display(),
-            w.join("done").display(),
-            w.join("lazyfs.log").display()
-        );
-        std::fs::write(w.join("lazyfs.toml"), cfg).unwrap();
-        let out = File::options()
-            .create(true)
-            .append(true)
-            .open(w.join("lazyfs.out"))
-            .unwrap();
-        let p = Command::new(&self.bin)
-            .arg(self.mnt())
-            .arg("--config-path")
-            .arg(w.join("lazyfs.toml"))
-            .args(["-o", "modules=subdir", "-o"])
-            .arg(format!("subdir={}", self.root().display()))
-            .arg("-f")
-            .stdout(out.try_clone().unwrap())
-            .stderr(out)
-            .spawn()
-            .unwrap();
-        self.proc = Some(p);
-        self.clear_cache();
-    }
-
-    /// `lazyfs::clear-cache`: everything not synced is gone once it returns.
-    fn clear_cache(&mut self) {
-        self.faults.write_all(b"lazyfs::clear-cache\n").unwrap();
-        loop {
-            // The timeout only notices a LazyFS that died instead of answering.
-            match self.done.recv_timeout(Duration::from_millis(200)) {
-                Ok(l) => {
-                    assert_eq!(l, "finished::clear-cache");
-                    return;
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(st) = self.proc.as_mut().unwrap().try_wait().unwrap() {
-                        panic!("lazyfs exited ({st}), see {}", self.work.display());
-                    }
-                }
-                Err(e) => panic!("{e}"),
-            }
-        }
-    }
-
-    fn unmount(&mut self, lazy: bool) {
-        let st = Command::new("fusermount3")
-            .arg(if lazy { "-uz" } else { "-u" })
-            .arg(self.mnt())
-            .status()
-            .unwrap();
-        assert!(st.success(), "fusermount3");
-        self.proc.take().unwrap().wait().unwrap();
-    }
-
-    /// Whether LazyFS stopped answering: a `stat` on the mount does not return
-    /// within 10 s. A child that stalls on its own leaves `stat` working.
-    // shortcut: a timeout detects LazyFS hanging (seen once in 600 rounds, every thread in futex_wait during a burst of sparse writes); a fixed LazyFS replaces it.
-    fn hung(&self) -> bool {
-        let (tx, rx) = mpsc::channel();
-        let p = self.mnt().join("node");
-        std::thread::spawn(move || {
-            let _ = std::fs::metadata(p);
-            let _ = tx.send(());
-        });
-        rx.recv_timeout(Duration::from_secs(10)).is_err()
-    }
-
-    /// Kills a hung LazyFS: its cache is gone, as in a power loss.
-    fn kill(&mut self) {
-        let mut p = self.proc.take().unwrap();
-        p.kill().unwrap();
-        p.wait().unwrap();
-        let st = Command::new("fusermount3")
-            .arg("-uz")
-            .arg(self.mnt())
-            .status()
-            .unwrap();
-        assert!(st.success(), "fusermount3");
-    }
-
-    /// LazyFS died (a `torn-op` fault fired): the mount answers ENOTCONN.
-    fn crashed(&self) -> bool {
-        matches!(
-            std::fs::metadata(self.mnt()),
-            Err(e) if matches!(e.kind(), ErrorKind::NotConnected | ErrorKind::ConnectionAborted)
-        )
-    }
-}
-
-impl Drop for Lazy {
-    fn drop(&mut self) {
-        if self.proc.is_some() {
-            let _ = Command::new("fusermount3")
-                .arg("-uz")
-                .arg(self.mnt())
-                .status();
-            if let Some(mut p) = self.proc.take() {
-                let _ = p.kill();
-                let _ = p.wait();
-            }
-        }
-    }
 }
 
 /// A line of the child: an acknowledged command, its crash point, or the end.
@@ -614,6 +447,7 @@ fn powerloss() {
     // The restore markers: control.db's, then every outbox's.
     let mut markers = vec![0; TENANTS as usize + 1];
     let mut h1 = 0u64;
+    let mut hung_rounds = 0u64;
     for round in 0..rounds {
         let (n, k) = POINTS[rand(POINTS.len() as u64) as usize];
         let k = 1 + rand(k);
@@ -654,6 +488,7 @@ fn powerloss() {
         if let Mode::Restore(_) = mode {
             c.args([
                 "powerloss_restore_child",
+                "--ignored",
                 "--exact",
                 "--nocapture",
                 "--test-threads=1",
@@ -662,6 +497,7 @@ fn powerloss() {
         } else {
             c.args([
                 "powerloss_child",
+                "--ignored",
                 "--exact",
                 "--nocapture",
                 "--test-threads=1",
@@ -797,6 +633,7 @@ fn powerloss() {
         }
         let name = match mode {
             _ if hung => {
+                hung_rounds += 1;
                 lazy.mount("");
                 "hung"
             }
@@ -865,143 +702,22 @@ fn powerloss() {
         );
     }
     drop(lazy);
+    println!("powerloss: modes {modes:?}");
+    println!("powerloss: points {points:?}");
+    assert!(
+        hung_rounds * 100 <= rounds * MAX_HUNG_PERCENT,
+        "powerloss: {hung_rounds} of {rounds} rounds hung"
+    );
+    assert!(
+        points.values().sum::<u64>() > 0,
+        "powerloss: no round reached its crash point"
+    );
     println!(
-        "powerloss: ok rounds={rounds} accepts={} sent={} synced={}",
+        "powerloss: ok rounds={rounds} hung={hung_rounds} accepts={} sent={} synced={}",
         acked.accepts.len(),
         acked.sent.len(),
         acked.synced.len()
     );
-    println!("powerloss: modes {modes:?}");
     println!("powerloss: tails {tails:?}");
-    println!("powerloss: points {points:?}");
     println!("powerloss: h1 repeats={h1} restore markers {markers:?}");
-}
-
-/// After a restore and the power loss: every marker a step reported done is
-/// `R`, every other one `R` or what it was (a marker is never torn). Returns
-/// the markers now.
-fn check_markers(
-    node: &Path,
-    what: &str,
-    before: &[u64],
-    r: Option<u64>,
-    marked: &HashSet<TenantId>,
-    restored: bool,
-) -> Vec<u64> {
-    let control = SqliteControl::open(&node.join("control.db")).unwrap();
-    let mut now = vec![control.accept_log().unwrap().1];
-    drop(control);
-    for i in 0..TENANTS {
-        let p = node
-            .join("tenants")
-            .join(tenant(i).to_string())
-            .join("outbox.db");
-        now.push(Outbox::read_meta(&p).unwrap().restored_at_pos);
-    }
-    let done = |i: usize| i == 0 && restored || i > 0 && marked.contains(&tenant(i as u128 - 1));
-    for (i, (&b, &n)) in before.iter().zip(&now).enumerate() {
-        if done(i) {
-            assert_eq!(Some(n), r, "{what}: marker {i} of a finished step");
-        } else {
-            assert!(
-                n == b || Some(n) == r,
-                "{what}: marker {i} is {n}, was {b}, R {r:?}"
-            );
-        }
-    }
-    now
-}
-
-/// Starts the node on what the power loss left and checks it: the start does
-/// not stop, every acknowledged command is in, once, and everything projects.
-/// Returns the log head and the tail recovery found.
-fn verify(
-    node: &Path,
-    what: &str,
-    new: &[(TenantId, String, u64)],
-    retry: &[(TenantId, String)],
-    acked: &Acked,
-) -> (u64, TailState, Vec<(TenantId, String, u64)>) {
-    let a = open(node).unwrap_or_else(|e| panic!("{what}: the start stopped: {e}"));
-    let ev = a.log().unwrap().events();
-    let tail = ev
-        .iter()
-        .find_map(|e| match e {
-            Event::Tail(t) => Some(*t),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("{what}: no tail event in {ev:?}"));
-    let head = a.log().unwrap().acked().0;
-    for (t, key, pos) in new {
-        let got = put(&a, *t, key).unwrap_or_else(|e| panic!("{what}: {t} {key}: {e}"));
-        assert_eq!(got, (Pos(*pos), false), "{what}: {t} {key}");
-    }
-    let repeated: Vec<(TenantId, String, u64)> = retry
-        .iter()
-        .map(|(t, key)| {
-            let (p, _) = put(&a, *t, key).unwrap_or_else(|e| panic!("{what}: {t} {key}: {e}"));
-            (*t, key.clone(), p.0)
-        })
-        .collect();
-    let s = SqliteStorage::new(node, TENANTS as usize).unwrap();
-    s.set_outbox_writer(a.outbox_writer());
-    for i in 0..TENANTS {
-        let mut tn = s.open(tenant(i)).unwrap();
-        let st = tn.projection().unwrap();
-        assert!(st.projected <= st.applied, "{what}: {}: {st:?}", tenant(i));
-        project_all(&mut tn);
-        let st = tn.projection().unwrap();
-        let rest = tn.unprojected(st.projected, 1).unwrap();
-        assert!(rest.is_empty(), "{what}: {} not projected", tenant(i));
-    }
-    drop(s);
-    a.close().unwrap();
-
-    let keys = mutations(node, what);
-    for i in 0..TENANTS {
-        let t = tenant(i);
-        let c = outbox(node, t);
-        let unmatched: i64 = c
-            .query_row(
-                "SELECT count(*) FROM mutations m WHERE (SELECT count(*) FROM deliveries d
-                   WHERE d.mutation = m.pos) <> ?1",
-                [if derived() { 2 } else { 1 }],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            unmatched, 0,
-            "{what}: {t}: a mutation without its deliveries"
-        );
-        let states: HashMap<i64, String> = c
-            .prepare("SELECT mutation, state FROM deliveries WHERE placement = ?1")
-            .unwrap()
-            .query_map([sent_to().to_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        for &(st, p) in &acked.sent {
-            if st != t {
-                continue;
-            }
-            let s = states.get(&(p as i64)).map(String::as_str);
-            let want: &[&str] = if acked.synced.contains(&(t, p)) {
-                &["synced"]
-            } else {
-                &["sent", "synced"]
-            };
-            assert!(
-                want.contains(&s.unwrap_or("none")),
-                "{what}: {t} delivery of {p}: {s:?}"
-            );
-        }
-    }
-    for (t, key, pos) in &acked.accepts {
-        assert_eq!(
-            keys.get(t).and_then(|k| k.get(key)),
-            Some(pos),
-            "{what}: acknowledged {t} {key} at {pos}"
-        );
-    }
-    (head, tail, repeated)
 }
