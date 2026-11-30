@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use super::people::{self, masked, person_fields};
 use super::tasks;
 use super::{
-    Endpoint, FakeGoogle, Params, St, State, bad_request, error, is_cancelled, not_found, ok,
-    params, req_line, when,
+    Endpoint, FakeGoogle, Params, St, State, bad_request, error, event_or_instance, is_cancelled,
+    not_found, ok, params, req_line, when,
 };
 
 impl FakeGoogle {
@@ -254,13 +254,13 @@ pub(super) async fn events_patch(
         Err(r) => return r,
     };
     let mut s = g.lock();
-    let Some(ev) = s.calendar(&cal).and_then(|c| c.events.get(&id)) else {
+    // An unchanged instance of a series becomes an event of its own.
+    let Some(mut event) = s.calendar(&cal).and_then(|c| event_or_instance(c, &id)) else {
         return not_found();
     };
-    if !matches(&h, &ev.body["etag"]) {
+    if !matches(&h, &event["etag"]) {
         return stale_patch();
     }
-    let mut event = ev.body.clone();
     merge(&mut event, &patch);
     event["id"] = json!(id);
     if !is_cancelled(&event) && when(&event["start"]).is_none() {

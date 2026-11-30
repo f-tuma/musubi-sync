@@ -15,6 +15,7 @@
 //! | event | `start`, `timeZone`, `duration`, `showWithoutTime` | `start`, `end` (`date` or `dateTime` with `timeZone`) |
 //! | event | `status`, `freeBusyStatus`, `privacy` | `status`, `transparency`, `visibility` |
 //! | event | `recurrenceRules`, `excludedRecurrenceRules`, `recurrenceOverrides` (excluded or added dates) | `recurrence` |
+//! | event | `recurrenceOverrides` (changed occurrences, update only) | the instance events, see [`INSTANCES`] |
 //! | event | `participants` (attendees) | `attendees` (`email`, `displayName`, `responseStatus`, `optional`) |
 //! | event | `alerts` (popup or e-mail before the start, whole minutes), `useDefaultAlerts` | `reminders` |
 //! | event | `uid` (create only) | `iCalUID` |
@@ -31,7 +32,7 @@
 
 use std::collections::BTreeSet;
 
-use jiff::civil::Time;
+use jiff::civil::{DateTime, Time};
 use jiff::tz::TimeZone;
 use jiff::{Span, Unit, Zoned};
 use musubi_model::contact::{AnniversaryKind, NameComponentKind};
@@ -70,8 +71,15 @@ struct Spec<T> {
     write: fn(&mut Map, &T, &BTreeSet<&str>, bool) -> Res<()>,
 }
 
+/// Member of an update body with the series' changed occurrences: a list of
+/// `{id, recurrenceId, override, patch}`, where `id` is the suffix of the
+/// instance event id (`<series id>_<id>`) and `patch` its `events.patch`
+/// body. Never sent to Google: the writer patches each instance after the
+/// series.
+pub(crate) const INSTANCES: &str = "musubi.instances";
+
 const EVENT: Spec<CalendarEvent> = Spec {
-    decode: crate::codec::decode,
+    decode: decode_event,
     project: project_event,
     server: &["created", "updated", "sequence"],
     assigned: Some("id"),
@@ -407,11 +415,12 @@ fn write_event(
     if times {
         bad.extend(write_times(raw, e));
     }
-    if recurrence {
-        bad.extend(write_recurrence(raw, e));
-    }
     if reminders {
         bad.extend(write_reminders(raw, e));
+    }
+    // Last: a changed occurrence starts from the rest of the series as written.
+    if recurrence {
+        bad.extend(write_recurrence(raw, e, create));
     }
     done(bad, "Google Calendar")
 }
@@ -455,10 +464,13 @@ fn write_times(raw: &mut Map, e: &CalendarEvent) -> Vec<String> {
 }
 
 /// `recurrence`: the rules, an `EXDATE` per excluded and an `RDATE` per added
-/// occurrence. A changed occurrence is a separate Google event.
-fn write_recurrence(raw: &mut Map, e: &CalendarEvent) -> Vec<String> {
+/// occurrence. A changed occurrence is a separate Google event, the series'
+/// instance: it goes to [`INSTANCES`] (an update only; a create has no
+/// series to take the instance of yet).
+fn write_recurrence(raw: &mut Map, e: &CalendarEvent, create: bool) -> Vec<String> {
     let mut bad = Vec::new();
     let mut lines: Vec<Value> = Vec::new();
+    let mut instances: Vec<Value> = Vec::new();
     for r in &e.recurrence_rules {
         lines.push(format!("RRULE:{}", r.0).into());
     }
@@ -472,7 +484,10 @@ fn write_recurrence(raw: &mut Map, e: &CalendarEvent) -> Vec<String> {
         } else if o.len() == 1 && o.get("excluded") == Some(&Value::Bool(true)) {
             "EXDATE"
         } else {
-            bad.push(format!("recurrenceOverrides/{at}"));
+            match instance(raw, e, *at, o).filter(|_| !create) {
+                Some(i) => instances.push(i),
+                None => bad.push(format!("recurrenceOverrides/{at}")),
+            }
             continue;
         };
         let line = if e.show_without_time {
@@ -487,7 +502,81 @@ fn write_recurrence(raw: &mut Map, e: &CalendarEvent) -> Vec<String> {
     } else {
         raw.insert("recurrence".into(), lines.into());
     }
+    if instances.is_empty() {
+        raw.remove(INSTANCES);
+    } else {
+        raw.insert(INSTANCES.into(), instances.into());
+    }
     bad
+}
+
+/// The occurrence of the series `e` (written as `series`) at `at`, changed
+/// by `o`, as an [`INSTANCES`] entry: the id suffix of the instance event,
+/// the override, and the `events.patch` body from the unchanged occurrence
+/// to the changed one. `None` when the change cannot be written.
+///
+/// The instance body is checked like any event body ([`encode`]): it decodes
+/// to the occurrence with `o` applied.
+fn instance(series: &Map, e: &CalendarEvent, at: DateTime, o: &PatchObject) -> Option<Value> {
+    // An instance has no rules of its own; `excluded` is a cancellation.
+    if o.keys()
+        .any(|k| k.starts_with("recurrence") || k.starts_with("excluded"))
+    {
+        return None;
+    }
+    let mut occurrence = e.clone();
+    occurrence.recurrence_rules.clear();
+    occurrence.excluded_recurrence_rules.clear();
+    occurrence.recurrence_overrides.clear();
+    occurrence.start = at;
+    let mut template = series.clone();
+    template.remove("recurrence");
+    template.remove(INSTANCES);
+    if !write_times(&mut template, &occurrence).is_empty() {
+        return None;
+    }
+    let original = template.get("start")?.clone();
+    let suffix = if e.show_without_time {
+        at.strftime("%Y%m%d").to_string()
+    } else {
+        let tz = TimeZone::get(e.time_zone.as_deref().unwrap_or(UTC_NAME)).ok()?;
+        let utc = at.to_zoned(tz).ok()?.timestamp();
+        utc.strftime("%Y%m%dT%H%M%SZ").to_string()
+    };
+    if let Some(id) = series.get("id").and_then(Value::as_str) {
+        template.insert("id".into(), format!("{id}_{suffix}").into());
+        template.insert("recurringEventId".into(), id.into());
+    }
+    template.insert("originalStartTime".into(), original);
+    let changed = encode(&EVENT, Some(&to_raw(&template)), o).ok()?;
+    let patch = crate::write::changes(&template, &json_object(&changed).ok()?);
+    Some(json!({ "id": suffix, "recurrenceId": at, "override": o, "patch": patch }))
+}
+
+/// The changed occurrences of [`INSTANCES`] put back as overrides of the
+/// series `e`: what the body writes, once the instances are patched.
+fn with_instances(raw: &Raw, mut e: CalendarEvent) -> Result<CalendarEvent, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        recurrence_id: DateTime,
+        #[serde(rename = "override")]
+        changed: PatchObject,
+    }
+    let Some(list) = json_object(raw).ok().and_then(|mut m| m.remove(INSTANCES)) else {
+        return Ok(e);
+    };
+    let list: Vec<Entry> = serde_json::from_value(list).map_err(|e| format!("{INSTANCES}: {e}"))?;
+    for i in list {
+        e.recurrence_overrides.insert(i.recurrence_id, i.changed);
+    }
+    Ok(e)
+}
+
+/// An event body as `encode` reads it: Google's event, plus the changed
+/// occurrences an update body carries in [`INSTANCES`].
+fn decode_event(raw: &Raw) -> Result<CalendarEvent, String> {
+    with_instances(raw, crate::codec::decode(raw)?)
 }
 
 /// `reminders`: Google keeps up to five popup or e-mail reminders before

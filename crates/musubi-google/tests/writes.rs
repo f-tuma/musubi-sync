@@ -295,6 +295,95 @@ async fn send_updates_is_never_none() {
     assert!(lines.iter().all(|l| !l.contains("sendUpdates=none")));
 }
 
+/// A daily series of five from 2026-12-07 09:00 Prague, and the update that
+/// retitles its second occurrence.
+async fn series_and_moved(e: &Env, key: &str) -> (RemoteObject, WriteRequest) {
+    let mut patch = event_patch("Daily");
+    patch["recurrenceRules"] = json!(["FREQ=DAILY;COUNT=5"]);
+    let raw = GoogleCodec::encode(None, &EventPatch(map(patch))).unwrap();
+    let s = applied(e.apply(&create(EntityKind::Event, cal(), key, raw)).await);
+    let over = json!({ "recurrenceOverrides": { "2026-12-08T09:00:00": { "title": "Moved occurrence" } } });
+    let next = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(over))).unwrap();
+    let req = update(EntityKind::Event, &s, cal(), next);
+    (s, req)
+}
+
+#[tokio::test]
+async fn calendar_changed_occurrence_is_its_instance() {
+    let e = env().await;
+    let (s, req) = series_and_moved(&e, "k1").await;
+    let o = applied(e.apply(&req).await);
+    // The series itself is untouched; the instance is its own event.
+    assert_eq!(o, s);
+    let id = format!("{}_20261208T080000Z", s.key.0);
+    let patches = writes(&e.g, "PATCH");
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert!(patches[0].contains(&id), "{patches:?}");
+    let inst = &e.g.snapshot("primary")[&id];
+    assert_eq!(inst["summary"], "Moved occurrence");
+    assert_eq!(inst["recurringEventId"], s.key.0.as_str());
+    assert_eq!(
+        inst["originalStartTime"]["dateTime"],
+        "2026-12-08T09:00:00+01:00"
+    );
+    assert_eq!(inst["start"]["dateTime"], "2026-12-08T09:00:00+01:00");
+    // Only the change went to the instance.
+    assert!(!patches[0].contains("recurrence"), "{patches:?}");
+    // A create has no instances to write yet.
+    let mut patch = event_patch("Daily");
+    patch["recurrenceRules"] = json!(["FREQ=DAILY;COUNT=5"]);
+    patch["recurrenceOverrides"] = json!({ "2026-12-08T09:00:00": { "title": "x" } });
+    assert!(GoogleCodec::encode(None, &EventPatch(map(patch))).is_err());
+}
+
+#[tokio::test]
+async fn calendar_instance_with_series_change_and_conflicts() {
+    let e = env().await;
+    let (s, _) = series_and_moved(&e, "k1").await;
+    // A title change of the series goes out first, then the instance.
+    let mut both = json!({ "title": "Daily 2" });
+    both["recurrenceOverrides"] = json!({ "2026-12-08T09:00:00": { "title": "Moved occurrence" } });
+    let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both))).unwrap();
+    let o = applied(e.apply(&update(EntityKind::Event, &s, cal(), raw)).await);
+    assert_eq!(body(&o)["summary"], "Daily 2");
+    let id = format!("{}_20261208T080000Z", s.key.0);
+    assert_eq!(e.g.snapshot("primary")[&id]["summary"], "Moved occurrence");
+    assert_eq!(writes(&e.g, "PATCH").len(), 2);
+
+    // The occurrence was cancelled meanwhile: a conflict, nothing written.
+    e.g.delete_event("primary", &id);
+    let over = json!({ "recurrenceOverrides": { "2026-12-08T09:00:00": { "title": "Again" } } });
+    let raw = GoogleCodec::encode(Some(&o.raw), &EventPatch(map(over))).unwrap();
+    let out = e.apply(&update(EntityKind::Event, &o, cal(), raw)).await;
+    assert!(
+        matches!(out, ApplyOutcome::Conflict { .. }),
+        "{out:?} {:?}",
+        e.g.requests()
+    );
+    assert_eq!(writes(&e.g, "PATCH").len(), 2);
+}
+
+#[tokio::test]
+async fn calendar_lost_instance_answer_is_uncertain() {
+    let e = env().await;
+    let (_, req) = series_and_moved(&e, "k1").await;
+    e.g.lose_answers(Endpoint::EventsPatch, 1);
+    assert_eq!(e.apply(&req).await, ApplyOutcome::Uncertain);
+    // A stale series etag stops the delivery before any instance.
+    let (s, _) = series_and_moved(&e, "k2").await;
+    let mut retitle = Map::new();
+    retitle.insert("title".into(), json!("Other"));
+    let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(retitle)).unwrap();
+    applied(e.apply(&update(EntityKind::Event, &s, cal(), raw)).await);
+    let mut both = json!({ "title": "Mine" });
+    both["recurrenceOverrides"] = json!({ "2026-12-08T09:00:00": { "title": "x" } });
+    let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both))).unwrap();
+    let before = writes(&e.g, "PATCH").len();
+    let out = e.apply(&update(EntityKind::Event, &s, cal(), raw)).await;
+    assert!(matches!(out, ApplyOutcome::Conflict { .. }), "{out:?}");
+    assert_eq!(writes(&e.g, "PATCH").len(), before + 1);
+}
+
 // ------------------------------------------------------------------ Tasks
 
 #[tokio::test]

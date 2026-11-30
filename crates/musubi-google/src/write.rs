@@ -5,7 +5,12 @@
 //! - **Calendar:** `events.insert` with an id derived from the client key
 //!   ([`event_id`]), `events.patch` and `events.delete` with `If-Match`.
 //!   `sendUpdates` is always the request's `all` or `externalOnly`, never
-//!   `none` (5.5): without attendees it notifies nobody anyway.
+//!   `none` (5.5): without attendees it notifies nobody anyway. A changed
+//!   occurrence of a series is its own Google event (the instance
+//!   `<series id>_<original start>`): an update `patch`es the series, then
+//!   each changed instance with `If-Match` of its etag from `events.get`;
+//!   `412` or a gone instance is a `Conflict` like the series' own, and a
+//!   lost answer after the first write is `Uncertain`.
 //! - **Tasks:** `tasks.insert` without an id (Google assigns it), `patch`
 //!   and `delete` with `If-Match`. `locate` of a create searches by content
 //!   from `sent_at` on.
@@ -49,7 +54,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
-use crate::encode::same_task;
+use crate::encode::{INSTANCES, same_task};
 use crate::people::PERSON_FIELDS;
 use crate::provider::{GoogleProvider, Target, classify, join, permanent, raw_object, retry_after};
 
@@ -179,7 +184,7 @@ fn object(raw: &Raw) -> Result<Map<String, Value>, SyncError> {
 /// The JSON Merge Patch (RFC 7386, Google's `patch` semantics) from `old`
 /// to `new`: changed fields, nested objects as their own patch, `null` for a
 /// removed field (an all-day `start` that becomes timed loses its `date`).
-fn changes(old: &Map<String, Value>, new: &Map<String, Value>) -> Map<String, Value> {
+pub(crate) fn changes(old: &Map<String, Value>, new: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in new {
         match (old.get(k), v) {
@@ -196,6 +201,14 @@ fn changes(old: &Map<String, Value>, new: &Map<String, Value>) -> Map<String, Va
         out.insert(k.clone(), Value::Null);
     }
     out
+}
+
+/// One changed occurrence of an event body ([`INSTANCES`]).
+#[derive(Deserialize)]
+struct Instance {
+    /// Suffix of the instance event id.
+    id: String,
+    patch: Map<String, Value>,
 }
 
 /// The stored object from a write response, keyed by `id` or `resourceName`.
@@ -431,13 +444,38 @@ impl GoogleProvider {
             WriteOp::Update {
                 target, base, body, ..
             } => {
-                let patch = changes(&object(&base.raw)?, &object(body)?);
-                let mut url = self.url(&["calendars", &col.0, "events", &target.key.0]);
-                url.query_pairs_mut().append_pair("sendUpdates", notify);
-                let req = self
-                    .request(Method::PATCH, url, Some(&patch))
-                    .header(IF_MATCH, &base.validator.0);
-                self.finish_update(cx, req, kind, "events.patch").await
+                let mut new = object(body)?;
+                let instances: Vec<Instance> = match new.remove(INSTANCES) {
+                    Some(v) => serde_json::from_value(v)
+                        .map_err(|e| permanent(format!("{INSTANCES}: {e}")))?,
+                    None => Vec::new(),
+                };
+                let patch = changes(&object(&base.raw)?, &new);
+                let (series, wrote) = if patch.is_empty() && !instances.is_empty() {
+                    // Only occurrences changed: the series stays as it is.
+                    let o = RemoteObject::new(
+                        target.key.clone(),
+                        kind,
+                        base.validator.clone(),
+                        base.raw.clone(),
+                    );
+                    (o, false)
+                } else {
+                    let mut url = self.url(&["calendars", &col.0, "events", &target.key.0]);
+                    url.query_pairs_mut().append_pair("sendUpdates", notify);
+                    let req = self
+                        .request(Method::PATCH, url, Some(&patch))
+                        .header(IF_MATCH, &base.validator.0);
+                    match self.finish_update(cx, req, kind, "events.patch").await? {
+                        ApplyOutcome::Applied {
+                            object: Some(o), ..
+                        } if !instances.is_empty() => (o, true),
+                        out => return Ok(out),
+                    }
+                };
+                self.patch_instances(cx, req, col, &target.key, &instances, wrote)
+                    .await
+                    .map(|out| out.unwrap_or_else(|| ApplyOutcome::applied(series)))
             }
             WriteOp::Delete {
                 target, validator, ..
@@ -605,6 +643,59 @@ impl GoogleProvider {
             }
             _ => Err(permanent("unknown write operation")),
         }
+    }
+
+    /// `events.patch` of each changed occurrence of the series `series`,
+    /// with `If-Match` of the instance as `events.get` gives it (Google has
+    /// one for every occurrence, changed or not). `None` once all are
+    /// applied; else the outcome of the delivery. After a write of this
+    /// delivery (`wrote`), an error is [`ApplyOutcome::Uncertain`]: `Err`
+    /// would claim nothing was applied.
+    async fn patch_instances(
+        &self,
+        cx: &AccountCx,
+        req: &WriteRequest,
+        col: &CollectionRef,
+        series: &RemoteKey,
+        instances: &[Instance],
+        mut wrote: bool,
+    ) -> Result<Option<ApplyOutcome>, SyncError> {
+        let kind = EntityKind::Event;
+        let lost = |e: SyncError, wrote: bool| {
+            if wrote {
+                tracing::warn!(error = %e, "Google instance write failed after a write");
+                Ok(Some(ApplyOutcome::Uncertain))
+            } else {
+                Err(e)
+            }
+        };
+        for i in instances.iter().filter(|i| !i.patch.is_empty()) {
+            let key = RemoteKey(format!("{}_{}", series.0, i.id));
+            let at = RemoteRef {
+                collection: col.clone(),
+                key: key.clone(),
+            };
+            // A cancelled or unknown occurrence: the series changed meanwhile.
+            let now = match self.current(cx, at).await {
+                Ok(Some(now)) if object(&now.raw)?.get("status") != Some(&"cancelled".into()) => {
+                    now
+                }
+                Ok(_) => return Ok(Some(ApplyOutcome::conflict(None))),
+                Err(e) => return lost(e, wrote),
+            };
+            let mut url = self.url(&["calendars", &col.0, "events", &key.0]);
+            url.query_pairs_mut()
+                .append_pair("sendUpdates", send_updates(req));
+            let rb = self
+                .request(Method::PATCH, url, Some(&i.patch))
+                .header(IF_MATCH, &now.validator.0);
+            match self.finish_update(cx, rb, kind, "events.patch").await {
+                Ok(ApplyOutcome::Applied { .. }) => wrote = true,
+                Ok(out) => return Ok(Some(out)),
+                Err(e) => return lost(e, wrote),
+            }
+        }
+        Ok(None)
     }
 
     /// Calendar and Tasks `patch` with `If-Match`.
