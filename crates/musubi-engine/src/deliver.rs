@@ -33,7 +33,8 @@ use musubi_model::placement::Delivery;
 use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::store::{
     CanonicalJson, CollectionState, DeliveryState, DueDelivery, EntityView, Include, ItemView,
-    OutcomeBody, PageWrite, PlacementWrite, Pos, ProjectionWrite, SentBody, StoredObject,
+    MAX_CMD_BODY, OutcomeBody, PageWrite, PlacementWrite, Pos, ProjectionWrite, SentBody,
+    StoredObject,
 };
 use musubi_model::store::{Cmd, CmdKind};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
@@ -110,6 +111,23 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Forgets what `tenant`'s outbox shows now (`listed`: its due and revivable
+/// deliveries): an outcome it has applied, a delivery it no longer lists
+/// (settled). A `Sent` stays while the delivery is listed. Other tenants'
+/// entries stay: their outbox was not read.
+fn forget_shown(
+    seen: &mut HashMap<(TenantId, Pos, PlacementId), Seen>,
+    tenant: TenantId,
+    listed: &[DueDelivery],
+) {
+    seen.retain(|(t, m, p), seen| {
+        *t != tenant
+            || listed
+                .iter()
+                .any(|r| (r.mutation, r.placement) == (*m, *p) && *seen != Seen::Done(r.state))
+    });
+}
+
 /// What one attempt at a placement left.
 enum Step {
     /// Delivered or settled; more may be due.
@@ -140,6 +158,27 @@ impl Target {
     }
 }
 
+/// One attempt at a placement whose account and provider are ready.
+struct Ready<'a> {
+    tenant: TenantId,
+    p: PlacementId,
+    t: &'a Target,
+    item: &'a ItemView,
+    col: &'a CollectionState,
+    rec: AccountRecord,
+    /// The account's reconnect revision, taken before the provider calls.
+    rev: u64,
+    provider: Arc<dyn musubi_model::Provider>,
+    codecs: crate::Codecs,
+    wf: WriteFn,
+}
+
+impl Ready<'_> {
+    fn writer(&self) -> &dyn musubi_model::write::ProviderWrite {
+        self.provider.writer().expect("checked by `attempt`")
+    }
+}
+
 /// [`SentBody::write`]: what `locate` needs of a write after a restart.
 #[derive(Serialize, Deserialize)]
 struct SentWrite {
@@ -156,7 +195,8 @@ struct SentWrite {
 }
 
 impl SentWrite {
-    /// `None` for a body that is not UTF-8 (every codec writes text).
+    /// `None` for a write it cannot keep: a body that is not UTF-8 (every
+    /// codec writes text), an operation it does not know.
     fn of(s: &Sent) -> Option<SentWrite> {
         let (op, target, validator, body) = match &s.req.op {
             WriteOp::Create {
@@ -290,22 +330,17 @@ impl<S: Storage + 'static> Engine<S> {
         &self,
         tenant: TenantId,
     ) -> Result<Vec<tokio::task::JoinHandle<bool>>, EngineError> {
-        let (due, revivable) = self
-            .read(tenant, |s| Ok((s.due_deliveries(BATCH)?, s.revivable()?)))
+        let listed = self
+            .read(tenant, |s| {
+                let mut v = s.due_deliveries(BATCH)?;
+                v.extend(s.revivable()?);
+                Ok(v)
+            })
             .await?;
         let d = &self.inner.delivery;
-        // Forget what the outbox shows now: an outcome it has applied, a
-        // delivery it no longer lists (settled). A `Sent` stays while the
-        // delivery is listed, revivable ones included.
-        lock(&d.seen).retain(|(t, m, p), seen| {
-            *t != tenant
-                || due
-                    .iter()
-                    .chain(&revivable)
-                    .any(|r| (r.mutation, r.placement) == (*m, *p) && *seen != Seen::Done(r.state))
-        });
+        forget_shown(&mut lock(&d.seen), tenant, &listed);
         let mut placements: Vec<PlacementId> = Vec::new();
-        for r in due.iter().chain(&revivable) {
+        for r in &listed {
             if !placements.contains(&r.placement) {
                 placements.push(r.placement);
             }
@@ -466,7 +501,6 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(wf), true) = (codecs.writer(kind), provider.writer().is_some()) else {
             return Ok(Step::Wait);
         };
-        let writer = || provider.writer().expect("checked");
 
         // Account-wide limits, held across the provider calls.
         let _slot = match self.rt(&rec).running {
@@ -484,125 +518,132 @@ impl<S: Storage + 'static> Engine<S> {
             None => None,
         };
 
-        let rev = self.revision(rec.id);
-        let mut cx = match self.cx(&rec, rev, false).await {
-            Ok(cx) => cx,
-            Err(e) => return self.provider_error(tenant, p, t, &rec, rev, e, false).await,
+        let r = Ready {
+            tenant,
+            p,
+            t,
+            item,
+            col,
+            rev: self.revision(rec.id),
+            rec,
+            provider,
+            codecs,
+            wf,
         };
-
+        let mut cx = match self.cx(&r.rec, r.rev, false).await {
+            Ok(cx) => cx,
+            Err(e) => {
+                return self
+                    .provider_error(tenant, p, t, &r.rec, r.rev, e, false)
+                    .await;
+            }
+        };
         // What may have reached the provider is resolved first, by `locate`
         // of the write that was sent; only then is the entity diffed again.
+        if let Some(step) = self.resolve_unsure(&r, &mut cx).await? {
+            return Ok(step);
+        }
+        self.send(&r, cx).await
+    }
+
+    /// Resolves the rows that may have reached the provider by `locate` of
+    /// the write last sent; `None` if no row may have, or none is left of it.
+    async fn resolve_unsure(
+        &self,
+        r: &Ready<'_>,
+        cx: &mut Cx,
+    ) -> Result<Option<Step>, EngineError> {
+        let (tenant, p, t) = (r.tenant, r.p, r.t);
         let unsure: Vec<DueDelivery> = t
             .rows
             .iter()
-            .filter(|r| self.unsure(tenant, p, r))
+            .filter(|row| self.unsure(tenant, p, row))
             .cloned()
             .collect();
-        if !unsure.is_empty() {
-            let sent = match self.sent_write(tenant, p, &unsure, t, item) {
-                Some(s) => s,
-                // shortcut: a `Sent` without its write (a body that is not
-                // UTF-8) is located as the current state would be sent;
-                // persist the bytes if a codec ever writes binary.
-                None => match self.request(&wf, &codecs, t, item, col) {
-                    Ok(Some((mut req, target))) => {
-                        let at = unsure.iter().filter_map(|r| r.sent_at).max();
-                        req.sent_at = at.unwrap_or(req.sent_at);
-                        Sent { req, target }
-                    }
-                    Ok(None) => {
-                        let gone = t.entity.tombstone;
-                        return self.delivered(tenant, p, t, None, gone, None, &rec).await;
-                    }
-                    Err(why) => {
-                        return self.fail(tenant, p, t, "unsupported", Some(why)).await;
-                    }
-                },
-            };
-            let found = self.locate(&mut cx, &rec, rev, writer(), &sent, &wf).await;
-            let (applied, object) = match found {
-                Ok(Resume::Applied(o)) => (true, o),
-                Ok(Resume::Deleted) => (true, None),
-                Ok(Resume::Send) => (false, None),
-                Ok(Resume::Collision) => {
-                    let sub = t.with(unsure);
-                    return self
-                        .fail(tenant, p, &sub, "remote_id_collision", None)
-                        .await;
-                }
-                Ok(Resume::Ambiguous(c)) => {
-                    let cands: Vec<String> = c.iter().map(|r| r.key.0.clone()).collect();
-                    let o = json!({ "reason": "ambiguous", "candidates": cands });
-                    self.settle(tenant, p, &unsure, DeliveryState::Uncertain, Some(o))
-                        .await?;
-                    self.mark(tenant, p, Delivery::Uncertain).await?;
-                    return Ok(Step::Wait);
-                }
-                Ok(Resume::Later) => return Ok(Step::Wait),
-                // An error of `locate` never fails a delivery (plan 5.2).
-                Err(e) => {
-                    let sub = t.with(unsure);
-                    return self
-                        .provider_error(tenant, p, &sub, &rec, rev, e, true)
-                        .await;
-                }
-            };
-            let (stale, live): (Vec<DueDelivery>, Vec<DueDelivery>) =
-                unsure.into_iter().partition(|r| r.stale);
-            if !applied {
-                if stale.is_empty() {
-                    // Not applied: the current state goes out below, under a new `Sent`.
-                    self.forget(tenant, p, &live);
-                } else {
-                    let o = json!({ "reason": "merge" });
-                    self.settle(tenant, p, &stale, DeliveryState::Conflict, Some(o))
-                        .await?;
-                    return Ok(Step::Done);
-                }
-            } else {
-                let gone = matches!(sent.req.op, WriteOp::Delete { .. });
-                if !live.is_empty() {
-                    let sub = t.with(live);
-                    let target = sent.target.as_ref();
-                    self.delivered(tenant, p, &sub, object, gone, target, &rec)
-                        .await?;
-                } else if let Some(o) = object {
-                    // Applied after the entity moved on: the provider's state comes in.
-                    self.incoming(tenant, &cx, col, o).await?;
-                }
-                if !stale.is_empty() {
-                    let o = json!({ "reason": "merge" });
-                    self.settle(tenant, p, &stale, DeliveryState::Conflict, Some(o))
-                        .await?;
-                }
-                // The rest (a revert, a delete after our create) is diffed anew.
-                return Ok(Step::Done);
-            }
+        if unsure.is_empty() {
+            return Ok(None);
         }
+        let sent = self.sent_write(tenant, p, &unsure, t, r.item)?;
+        let found = self
+            .locate(cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
+            .await;
+        let (applied, object) = match found {
+            Ok(Resume::Applied(o)) => (true, o),
+            Ok(Resume::Deleted) => (true, None),
+            Ok(Resume::Send) => (false, None),
+            Ok(Resume::Collision) => {
+                let sub = t.with(unsure);
+                let step = self.fail(tenant, p, &sub, "remote_id_collision", None);
+                return step.await.map(Some);
+            }
+            Ok(Resume::Ambiguous(c)) => {
+                let cands: Vec<String> = c.iter().map(|c| c.key.0.clone()).collect();
+                let o = json!({ "reason": "ambiguous", "candidates": cands });
+                return self.uncertain(tenant, p, &unsure, o).await.map(Some);
+            }
+            Ok(Resume::Later) => return Ok(Some(Step::Wait)),
+            Err(e) => return self.locate_error(r, &t.with(unsure), e).await.map(Some),
+        };
+        let (stale, live): (Vec<DueDelivery>, Vec<DueDelivery>) =
+            unsure.into_iter().partition(|row| row.stale);
+        if !applied {
+            if stale.is_empty() {
+                // Not applied: the current state goes out next, under a new `Sent`.
+                self.forget(tenant, p, &live);
+                return Ok(None);
+            }
+            let o = json!({ "reason": "merge" });
+            self.settle(tenant, p, &stale, DeliveryState::Conflict, Some(o))
+                .await?;
+            return Ok(Some(Step::Done));
+        }
+        let gone = matches!(sent.req.op, WriteOp::Delete { .. });
+        if !live.is_empty() {
+            let sub = t.with(live);
+            let target = sent.target.as_ref();
+            self.delivered(tenant, p, &sub, object, gone, target, &r.rec)
+                .await?;
+        } else if let Some(o) = object {
+            // Applied after the entity moved on: the provider's state comes in.
+            self.incoming(tenant, cx, r.col, o).await?;
+        }
+        if !stale.is_empty() {
+            let o = json!({ "reason": "merge" });
+            self.settle(tenant, p, &stale, DeliveryState::Conflict, Some(o))
+                .await?;
+        }
+        // The rest (a revert, a delete after our create) is diffed anew.
+        Ok(Some(Step::Done))
+    }
 
-        let req = match self.request(&wf, &codecs, t, item, col) {
-            Ok(r) => r,
+    /// Sends the write that brings the provider to the projection of the
+    /// entity and records what came of it.
+    async fn send(&self, r: &Ready<'_>, mut cx: Cx) -> Result<Step, EngineError> {
+        let (tenant, p, t) = (r.tenant, r.p, r.t);
+        let req = match self.request(&r.wf, &r.codecs, t, r.item, r.col) {
+            Ok(req) => req,
             Err(why) => return self.fail(tenant, p, t, "unsupported", Some(why)).await,
         };
         let Some((req, target)) = req else {
             // Nothing the provider does not have: settled without a write.
             let gone = t.entity.tombstone;
-            return self.delivered(tenant, p, t, None, gone, None, &rec).await;
+            return self.delivered(tenant, p, t, None, gone, None, &r.rec).await;
         };
-        let sent = Arc::new(Sent {
-            req: req.clone(),
-            target: target.clone(),
-        });
-        self.sent(tenant, p, &t.rows, Some(sent.clone())).await?;
+        let sent = Arc::new(Sent { req, target });
+        if let Err(why) = self.sent(tenant, p, &t.rows, Some(sent.clone())).await? {
+            return self.fail(tenant, p, t, "unsupported", Some(why)).await;
+        }
         let mut refreshed = false;
         let outcome = loop {
-            match writer().apply(&cx, &req).await {
+            match r.writer().apply(&cx, &sent.req).await {
                 Err(SyncError::Unauthorized) if !refreshed && cx.provider.oauth().is_some() => {
                     refreshed = true;
-                    cx = match self.cx(&rec, rev, true).await {
+                    cx = match self.cx(&r.rec, r.rev, true).await {
                         Ok(cx) => cx,
                         Err(e) => {
-                            return self.provider_error(tenant, p, t, &rec, rev, e, true).await;
+                            return self
+                                .provider_error(tenant, p, t, &r.rec, r.rev, e, true)
+                                .await;
                         }
                     };
                 }
@@ -614,12 +655,13 @@ impl<S: Storage + 'static> Engine<S> {
                         self.forget(tenant, p, &t.rows);
                     }
                     return self
-                        .provider_error(tenant, p, t, &rec, rev, e.into(), refreshed)
+                        .provider_error(tenant, p, t, &r.rec, r.rev, e.into(), refreshed)
                         .await;
                 }
                 Ok(o) => break o,
             }
         };
+        let target = sent.target.as_ref();
         match outcome {
             ApplyOutcome::Applied {
                 object,
@@ -627,85 +669,25 @@ impl<S: Storage + 'static> Engine<S> {
                 refetch,
                 ..
             } => {
-                if matches!(req.op, WriteOp::Delete { .. }) {
-                    return self.delivered(tenant, p, t, None, true, None, &rec).await;
-                }
-                let object = match object {
-                    Some(o) if !refetch => o,
-                    _ => {
-                        let key = object.map(|o| o.key).unwrap_or_else(|| item.key.clone());
-                        let r = RemoteRef {
-                            collection: col.remote.remote.clone(),
-                            key,
-                        };
-                        // Applied but not read back: stays `sent`, resumed by `locate`.
-                        let Ok(Some(o)) = self.fetch(&cx, vec![r]).await.map(|mut v| v.pop())
-                        else {
-                            return Ok(Step::Wait);
-                        };
-                        // Changed by someone else since our write: an incoming change.
-                        if validator.is_some_and(|v| o.validator != v) {
-                            self.incoming(tenant, &cx, col, o).await?;
-                            return self
-                                .delivered(tenant, p, t, None, false, target.as_ref(), &rec)
-                                .await;
-                        }
-                        o
-                    }
-                };
-                self.delivered(tenant, p, t, Some(object), false, target.as_ref(), &rec)
+                self.on_applied(r, &cx, &sent, object, validator, refetch)
                     .await
             }
             ApplyOutcome::Conflict { current, .. } => {
-                let current = match current {
-                    Some(o) => Some(o),
-                    None => {
-                        let r = RemoteRef {
-                            collection: col.remote.remote.clone(),
-                            key: item.key.clone(),
-                        };
-                        match self.fetch(&cx, vec![r]).await {
-                            Ok(mut v) => v.pop(),
-                            // Not applied, the provider's state unknown: the next round.
-                            Err(_) => {
-                                self.forget(tenant, p, &t.rows);
-                                return Ok(Step::Wait);
-                            }
-                        }
-                    }
-                };
-                let stale = match current {
-                    Some(o) => self.incoming(tenant, &cx, col, o).await?,
-                    None => self.removed(tenant, &cx, col, item).await?,
-                };
-                // Lost whole to the provider's state (a delete against an
-                // update): nothing left to send, the conflict rows have it.
-                let lost: Vec<DueDelivery> = t
-                    .rows
-                    .iter()
-                    .filter(|r| stale.contains(&r.mutation))
-                    .cloned()
-                    .collect();
-                if !lost.is_empty() {
-                    let o = json!({ "reason": "merge" });
-                    self.settle(tenant, p, &lost, DeliveryState::Conflict, Some(o))
-                        .await?;
-                    return Ok(Step::Done);
-                }
-                // Known not applied: the next round writes a new `Sent`.
-                self.forget(tenant, p, &t.rows);
-                Ok(Step::Again)
+                self.on_conflict(r, &cx, current, refreshed).await
             }
             ApplyOutcome::KeyTaken { .. } => {
-                match self.locate(&mut cx, &rec, rev, writer(), &sent, &wf).await {
+                match self
+                    .locate(&mut cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
+                    .await
+                {
                     Ok(Resume::Applied(object)) => {
-                        self.delivered(tenant, p, t, object, false, target.as_ref(), &rec)
+                        self.delivered(tenant, p, t, object, false, target, &r.rec)
                             .await
                     }
                     Ok(Resume::Collision | Resume::Send) => {
                         self.fail(tenant, p, t, "remote_id_collision", None).await
                     }
-                    Err(e) => self.provider_error(tenant, p, t, &rec, rev, e, true).await,
+                    Err(e) => self.locate_error(r, t, e).await,
                     Ok(_) => Ok(Step::Wait),
                 }
             }
@@ -719,35 +701,165 @@ impl<S: Storage + 'static> Engine<S> {
             }
             // The write may have gone through: find out, never apply again.
             ApplyOutcome::Uncertain | _ => {
-                match self.locate(&mut cx, &rec, rev, writer(), &sent, &wf).await {
+                match self
+                    .locate(&mut cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
+                    .await
+                {
                     Ok(Resume::Applied(obj)) => {
-                        self.delivered(tenant, p, t, obj, false, target.as_ref(), &rec)
+                        self.delivered(tenant, p, t, obj, false, target, &r.rec)
                             .await
                     }
                     Ok(Resume::Deleted) => {
-                        self.delivered(tenant, p, t, None, true, None, &rec).await
+                        self.delivered(tenant, p, t, None, true, None, &r.rec).await
                     }
                     Ok(Resume::Collision) => {
                         self.fail(tenant, p, t, "remote_id_collision", None).await
                     }
-                    Err(e) => self.provider_error(tenant, p, t, &rec, rev, e, true).await,
+                    Err(e) => self.locate_error(r, t, e).await,
                     _ => Ok(Step::Wait),
                 }
             }
         }
     }
 
-    /// `r` may have reached the provider: `Sent` recorded and not known clean.
+    /// `apply` took `sent`: records the provider's state of the item, read
+    /// back when the answer has none.
+    async fn on_applied(
+        &self,
+        r: &Ready<'_>,
+        cx: &Cx,
+        sent: &Sent,
+        object: Option<RemoteObject>,
+        validator: Option<Validator>,
+        refetch: bool,
+    ) -> Result<Step, EngineError> {
+        let (tenant, p, t) = (r.tenant, r.p, r.t);
+        let target = sent.target.as_ref();
+        if matches!(sent.req.op, WriteOp::Delete { .. }) {
+            return self.delivered(tenant, p, t, None, true, None, &r.rec).await;
+        }
+        let object = match object {
+            Some(o) if !refetch => o,
+            _ => {
+                let key = object.map(|o| o.key).unwrap_or_else(|| r.item.key.clone());
+                let at = RemoteRef {
+                    collection: r.col.remote.remote.clone(),
+                    key,
+                };
+                // Applied but not read back: stays `sent`, resumed by `locate`.
+                let Ok(Some(o)) = self.fetch(cx, vec![at]).await.map(|mut v| v.pop()) else {
+                    return Ok(Step::Wait);
+                };
+                // Changed by someone else since our write: an incoming change.
+                if validator.is_some_and(|v| o.validator != v) {
+                    self.incoming(tenant, cx, r.col, o).await?;
+                    return self
+                        .delivered(tenant, p, t, None, false, target, &r.rec)
+                        .await;
+                }
+                o
+            }
+        };
+        self.delivered(tenant, p, t, Some(object), false, target, &r.rec)
+            .await
+    }
+
+    /// `apply` met a newer state (`current`, read back when the answer has
+    /// none): it comes in as an incoming change, merged with ours.
+    async fn on_conflict(
+        &self,
+        r: &Ready<'_>,
+        cx: &Cx,
+        current: Option<RemoteObject>,
+        refreshed: bool,
+    ) -> Result<Step, EngineError> {
+        let (tenant, p, t) = (r.tenant, r.p, r.t);
+        let current = match current {
+            Some(o) => Some(o),
+            None => match self.fetch(cx, vec![remote(r.col, r.item)]).await {
+                Ok(mut v) => v.pop(),
+                // Not applied, the provider's state unknown: the next round,
+                // once the error allows (a rate limit blocks the account).
+                // Handled while the rows are still unsure, so it only waits:
+                // the provider never refused our write.
+                Err(e) => {
+                    let step = self
+                        .provider_error(tenant, p, t, &r.rec, r.rev, e, refreshed)
+                        .await;
+                    self.forget(tenant, p, &t.rows);
+                    return step;
+                }
+            },
+        };
+        let stale = match current {
+            Some(o) => self.incoming(tenant, cx, r.col, o).await?,
+            None => self.removed(tenant, cx, r.col, r.item).await?,
+        };
+        // Lost whole to the provider's state (a delete against an
+        // update): nothing left to send, the conflict rows have it.
+        let lost: Vec<DueDelivery> = t
+            .rows
+            .iter()
+            .filter(|row| stale.contains(&row.mutation))
+            .cloned()
+            .collect();
+        if !lost.is_empty() {
+            let o = json!({ "reason": "merge" });
+            self.settle(tenant, p, &lost, DeliveryState::Conflict, Some(o))
+                .await?;
+            return Ok(Step::Done);
+        }
+        // Known not applied: the next round writes a new `Sent`.
+        self.forget(tenant, p, &t.rows);
+        Ok(Step::Again)
+    }
+
+    /// An error of `locate`, which never fails a delivery (plan 5.2). One
+    /// that will not pass (`Permanent`) leaves the rows to the application
+    /// as `uncertain`, with the error; the rest waits like any provider error.
+    async fn locate_error(
+        &self,
+        r: &Ready<'_>,
+        t: &Target,
+        e: EngineError,
+    ) -> Result<Step, EngineError> {
+        if let EngineError::Sync(SyncError::Permanent(m)) = &e {
+            let o = json!({ "reason": "locate_failed", "message": m.to_string() });
+            return self.uncertain(r.tenant, r.p, &t.rows, o).await;
+        }
+        self.provider_error(r.tenant, r.p, t, &r.rec, r.rev, e, true)
+            .await
+    }
+
+    /// `locate` cannot tell whether `rows` went through: the application
+    /// decides (K9); nothing of the placement is sent meanwhile.
+    async fn uncertain(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        rows: &[DueDelivery],
+        outcome: Value,
+    ) -> Result<Step, EngineError> {
+        self.settle(tenant, p, rows, DeliveryState::Uncertain, Some(outcome))
+            .await?;
+        self.mark(tenant, p, Delivery::Uncertain).await?;
+        Ok(Step::Wait)
+    }
+
+    /// `r` may have reached the provider: `Sent` of a write recorded and not
+    /// known clean. A durable `Sent` without a write (`settle`'s, before an
+    /// outcome a crash kept from the log) sent nothing.
     fn unsure(&self, tenant: TenantId, p: PlacementId, r: &DueDelivery) -> bool {
         match lock(&self.inner.delivery.seen).get(&(tenant, r.mutation, p)) {
             Some(Seen::Sent { clean, .. }) => !clean,
             Some(Seen::Done(_)) => false,
-            None => r.state == DeliveryState::Sent,
+            None => r.state == DeliveryState::Sent && r.sent.is_some(),
         }
     }
 
     /// The write last sent for `rows`: as this process sent it, or as the
     /// accept log keeps it (`DueDelivery::sent`, at the durable `sent_at`).
+    /// `rows` are [`Self::unsure`]: each has one or the other.
     fn sent_write(
         &self,
         tenant: TenantId,
@@ -755,7 +867,7 @@ impl<S: Storage + 'static> Engine<S> {
         rows: &[DueDelivery],
         t: &Target,
         item: &ItemView,
-    ) -> Option<Sent> {
+    ) -> Result<Sent, EngineError> {
         {
             let seen = lock(&self.inner.delivery.seen);
             let mine = rows
@@ -765,12 +877,17 @@ impl<S: Storage + 'static> Engine<S> {
                     _ => None,
                 });
             if let Some(w) = mine {
-                return Some((*w).clone());
+                return Ok((*w).clone());
             }
         }
-        let last = rows.iter().max_by_key(|r| r.sent_at)?;
-        let w: SentWrite = serde_json::from_str(last.sent.as_deref()?).ok()?;
-        let at = last.sent_at?;
+        let bad = |why: String| StoreError::Corrupt(format!("the `Sent` to placement {p}: {why}"));
+        let last = rows
+            .iter()
+            .max_by_key(|r| r.sent_at)
+            .ok_or_else(|| bad("no delivery".into()))?;
+        let json = last.sent.as_deref().ok_or_else(|| bad("no write".into()))?;
+        let w: SentWrite = serde_json::from_str(json).map_err(|e| bad(e.to_string()))?;
+        let at = last.sent_at.ok_or_else(|| bad("no time".into()))?;
         let body = |w: &SentWrite| Raw {
             media_type: w.media_type.unwrap_or(MediaType::Json),
             body: w.body.clone().unwrap_or_default().into_bytes(),
@@ -793,7 +910,7 @@ impl<S: Storage + 'static> Engine<S> {
                 body(&w),
             ),
         };
-        Some(Sent {
+        Ok(Sent {
             req: WriteRequest::new(t.entity.kind, op, at),
             target: w.target,
         })
@@ -1130,20 +1247,26 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// Records `Sent` of `write` for `rows`, durably, before it goes out.
+    /// `Err` with why nothing was recorded: `locate` could not ask about the
+    /// write after a restart ([`SentWrite::of`]), or the accept log refuses a
+    /// record that large. A `Sent` without a write (`settle`'s, before an
+    /// outcome) hands nothing over: its rows are clean.
     async fn sent(
         &self,
         tenant: TenantId,
         p: PlacementId,
         rows: &[DueDelivery],
         write: Option<Arc<Sent>>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Result<(), String>, EngineError> {
         let at = write.as_ref().map_or_else(|| self.now(), |w| w.req.sent_at);
-        let json = write
-            .as_deref()
-            .and_then(SentWrite::of)
-            .map(|w| serde_json::to_string(&w))
-            .transpose()
-            .map_err(|e| StoreError::Backend(e.into()))?;
+        let json = match write.as_deref().map(SentWrite::of) {
+            None => None,
+            Some(Some(w)) => {
+                Some(serde_json::to_string(&w).map_err(|e| StoreError::Backend(e.into()))?)
+            }
+            Some(None) => return Ok(Err("the write cannot be kept for `locate`".into())),
+        };
+        let mut bodies = Vec::with_capacity(rows.len());
         for r in rows {
             let body = SentBody {
                 mutation: r.mutation,
@@ -1152,6 +1275,15 @@ impl<S: Storage + 'static> Engine<S> {
                 write: json.clone(),
             }
             .encode()?;
+            if body.len() > MAX_CMD_BODY {
+                let n = body.len();
+                return Ok(Err(format!(
+                    "the write is too large to record ({n} bytes, at most {MAX_CMD_BODY})"
+                )));
+            }
+            bodies.push(body);
+        }
+        for body in bodies {
             self.record(Cmd {
                 tenant,
                 kind: CmdKind::Sent,
@@ -1162,12 +1294,12 @@ impl<S: Storage + 'static> Engine<S> {
         let mut seen = lock(&self.inner.delivery.seen);
         for r in rows {
             let s = Seen::Sent {
-                clean: false,
+                clean: write.is_none(),
                 write: write.clone(),
             };
             seen.insert((tenant, r.mutation, p), s);
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// The provider is known not to have `rows` (refused, a `Conflict`, or
@@ -1201,7 +1333,9 @@ impl<S: Storage + 'static> Engine<S> {
                 Some(Seen::Sent { .. })
             );
             if !recorded && r.state != DeliveryState::Sent && state != DeliveryState::Failed {
-                self.sent(tenant, p, std::slice::from_ref(r), None).await?;
+                self.sent(tenant, p, std::slice::from_ref(r), None)
+                    .await?
+                    .map_err(|why| StoreError::Backend(why.into()))?;
             }
             let body = OutcomeBody {
                 mutation: r.mutation,
@@ -1306,5 +1440,45 @@ fn page(
         removals,
         conflicts: Vec::new(),
         merged: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use musubi_model::EntityId;
+
+    fn row(m: u64, p: PlacementId, state: DeliveryState) -> DueDelivery {
+        DueDelivery {
+            id: m,
+            mutation: Pos(m),
+            placement: p,
+            remote_key: None,
+            state,
+            sent: None,
+            stale: false,
+            attempts: 0,
+            sent_at: None,
+            entity: EntityId::from_u128(1),
+            kind: EntityKind::Event,
+        }
+    }
+
+    /// The applier is held: tenant `a`'s outbox still lists a delivery as
+    /// `pending` that this process settled, and only `seen` knows. A pass of
+    /// tenant `b` must keep that, or `a`'s next pass sends it again.
+    #[test]
+    fn a_pass_keeps_the_seen_of_other_tenants() {
+        let (a, b) = (TenantId::from_u128(1), TenantId::from_u128(2));
+        let p = PlacementId::from_u128(3);
+        let key = (a, Pos(1), p);
+        let mut seen = HashMap::from([(key, Seen::Done(DeliveryState::Synced))]);
+        forget_shown(&mut seen, b, &[]);
+        assert!(seen.contains_key(&key), "b's pass dropped a's entry");
+        forget_shown(&mut seen, a, &[row(1, p, DeliveryState::Pending)]);
+        assert!(seen.contains_key(&key), "the outcome is not applied yet");
+        // Applied: the outbox no longer lists it.
+        forget_shown(&mut seen, a, &[]);
+        assert!(seen.is_empty());
     }
 }

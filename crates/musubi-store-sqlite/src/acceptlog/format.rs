@@ -19,7 +19,7 @@
 //! CRC (same seed) of every byte of batch N's records in the file.
 
 use musubi_model::TenantId;
-use musubi_model::store::{Cmd, CmdKind};
+use musubi_model::store::{Cmd, CmdKind, MAX_CMD_BODY};
 
 pub(super) const MAGIC: [u8; 8] = *b"MUSUBIAL";
 pub(super) const VERSION: u32 = 1;
@@ -37,6 +37,9 @@ pub(super) const MAX_BATCH: usize = 256;
 /// Most bytes of a batch's records. A record that would exceed it opens a new
 /// batch; a single larger record is refused.
 pub(super) const MAX_BATCH_BYTES: usize = 4 << 20;
+// Every body up to `MAX_CMD_BODY` fits one record, whatever its kind and key.
+const _: () =
+    assert!(REC_HDR + MIN_DATA + 32 + u16::MAX as usize + MAX_CMD_BODY <= MAX_BATCH_BYTES);
 /// Largest single write: a commit record and one full batch.
 pub(super) const MAX_WRITE: usize = C_LEN + MAX_BATCH_BYTES;
 /// Most bytes recovery accepts after the cut point (plan 3.2, step 4): one

@@ -192,29 +192,140 @@ async fn a_sent_delivery_after_a_restart_is_located_first() {
     // The write went through, the process died before the answer.
     let (mut h, e, rev, log) = delivering().await;
     let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
-    log.sent(&h);
-    log.apply(&h);
-    change_remote(&h, "a", "v9", |d| d["title"] = json!("renamed"));
+    sent_and_unresolved(&h).await;
     h.engine = h.restart();
     h.engine.record_log(records(&log, &h));
     h.engine.deliver(TENANT).await.unwrap();
     let calls = h.fake.calls();
-    assert_eq!((calls.apply, calls.locate), (0, 1), "found, not applied");
+    assert_eq!((calls.apply, calls.locate), (1, 2), "found, not applied again");
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
-    assert_eq!(h.item("cal1", "a").validator.0, "v9");
+    let on_provider = h.fake.object(&cal("cal1"), &RemoteKey("a".into())).unwrap();
+    assert_eq!(h.item("cal1", "a").validator, on_provider.validator);
 
     // It did not go through: `locate` finds the old state, then `apply`.
     let rev = stored(&h, e).rev;
     let m = projected(&h, &log, retitle(e, rev, "again")).await;
+    h.fake.script_apply(ApplyOutcome::Uncertain);
+    h.fake.fail(Op::Locate, SyncError::Transient("down".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    h.engine = h.restart();
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (3, 4));
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "again");
+}
+
+/// A durable `Sent` without a write (`settle`'s, before its outcome) handed
+/// nothing to the provider: after a restart there is nothing to locate.
+#[tokio::test]
+async fn a_sent_without_a_write_is_not_located() {
+    let (mut h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
     log.sent(&h);
     log.apply(&h);
     h.engine = h.restart();
     h.engine.record_log(records(&log, &h));
     h.engine.deliver(TENANT).await.unwrap();
     let calls = h.fake.calls();
-    assert_eq!((calls.apply, calls.locate), (1, 2));
+    assert_eq!((calls.apply, calls.locate), (1, 0));
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
-    assert_eq!(remote(&h, "a")["title"], "again");
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+}
+
+/// The process dies between `settle`'s `Sent` and its outcome: the delivery
+/// is `sent` without a write, and is settled after the restart without
+/// `locate` or a write.
+#[tokio::test]
+async fn a_crash_between_a_synthetic_sent_and_its_outcome() {
+    let (mut h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    // The provider has our title already: nothing to send, settled at once.
+    change_remote(&h, "a", "v2", |d| d["title"] = json!("renamed"));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let inner = records(&log, &h);
+    h.engine.record_log(Arc::new(move |cmd: Cmd| match cmd.kind {
+        CmdKind::Outcome => Err(EngineError::Stopped),
+        _ => inner(cmd),
+    }));
+    h.engine.deliver(TENANT).await.unwrap();
+    let row = h.store().deliveries_of(m).unwrap().remove(0);
+    assert_eq!((row.state, row.sent), (DeliveryState::Sent, None), "no outcome");
+
+    h.engine = h.restart();
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (0, 0));
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+}
+
+/// The `reason` of the last outcome recorded for `m`.
+fn reason(log: &Log, m: Pos) -> Option<String> {
+    let l = log.0.lock().unwrap();
+    let o = l
+        .iter()
+        .rev()
+        .filter(|(_, c)| c.kind == CmdKind::Outcome)
+        .map(|(_, c)| OutcomeBody::decode(&c.body).unwrap())
+        .find(|o| o.mutation == m)?;
+    let v: serde_json::Value = serde_json::from_str(o.outcome?.get()).unwrap();
+    v["reason"].as_str().map(str::to_owned)
+}
+
+fn sents(log: &Log) -> usize {
+    log.0.lock().unwrap().iter().filter(|(_, c)| c.kind == CmdKind::Sent).count()
+}
+
+/// A write whose body `locate` could not be asked about after a restart
+/// fails before anything is recorded or sent.
+#[tokio::test]
+async fn a_write_that_cannot_be_kept_fails_unsupported() {
+    let (mut h, e, rev, log) = delivering().await;
+    let canonical = musubi_engine::WriteFn::of::<Event, CanonicalCodec>();
+    let binary = musubi_engine::WriteFn {
+        encode: |_, _| {
+            Ok(Raw {
+                media_type: musubi_model::remote::MediaType::Json,
+                body: vec![0xff, 0xfe],
+            })
+        },
+        project: canonical.project,
+    };
+    let codecs = Codecs {
+        event: Some(DecodeFn::of::<CanonicalCodec>()),
+        event_write: Some(binary),
+        ..Codecs::default()
+    };
+    h.engine = h.engine_codecs(h.vault.clone(), codecs);
+    h.engine.record_log(records(&log, &h));
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    assert_eq!(reason(&log, m).as_deref(), Some("unsupported"));
+    assert_eq!(sents(&log), 0, "nothing recorded");
+    assert_eq!(h.fake.calls().apply, 0, "nothing sent");
+}
+
+/// A write the accept log would refuse as a `Sent` fails visibly instead of
+/// waiting forever.
+#[tokio::test]
+async fn a_write_too_large_to_record_fails_unsupported() {
+    let (h, e, _, log) = delivering().await;
+    // A large provider object (an inline attachment, say): our small edit
+    // goes out as its whole body.
+    let big = "x".repeat(musubi_model::store::MAX_CMD_BODY);
+    change_remote(&h, "a", "v2", |d| d["description"] = json!(big));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let m = projected(&h, &log, retitle(e, stored(&h, e).rev, "renamed")).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    assert_eq!(reason(&log, m).as_deref(), Some("unsupported"));
+    assert_eq!(sents(&log), 0, "nothing recorded");
+    assert_eq!(h.fake.calls().apply, 0, "nothing sent");
 }
 
 #[tokio::test]
@@ -424,6 +535,56 @@ async fn an_applied_write_not_read_back_stays_sent() {
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(states(&h, m), vec![DeliveryState::Sent], "not settled blind");
     // `locate` finds the old state: sent again.
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+}
+
+/// `locate` failing for good never fails the delivery, and does not hide it
+/// either: it is left to the application as `uncertain`, with the error.
+#[tokio::test]
+async fn a_permanent_locate_error_leaves_the_delivery_uncertain() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.lose_apply_reply();
+    h.fake.fail(Op::Locate, SyncError::Permanent("no".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Uncertain]);
+    assert_eq!(reason(&log, m).as_deref(), Some("locate_failed"));
+    assert_eq!(delivery(&h, e), Delivery::Uncertain);
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 1));
+}
+
+/// A rate limit on the read back after a `Conflict` blocks the account like
+/// one from any other call.
+#[tokio::test]
+async fn a_rate_limited_read_back_after_a_conflict_blocks_the_account() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.script_apply(ApplyOutcome::conflict(None));
+    let retry_after = Some(Duration::from_secs(60));
+    h.fake.fail(Op::Fetch, SyncError::RateLimited { retry_after });
+    h.engine.deliver(TENANT).await.unwrap();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 1, "blocked until the limit passes");
+    h.advance(Duration::from_secs(61));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+}
+
+/// A read back after a `Conflict` that fails for good is not a refusal of
+/// our write: the edit is kept and the delivery waits, never compensated.
+#[tokio::test]
+async fn a_permanent_read_back_after_a_conflict_keeps_the_edit() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.script_apply(ApplyOutcome::conflict(None));
+    h.fake.fail(Op::Fetch, SyncError::Permanent("no".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent], "not failed");
+    assert_eq!(title(&stored(&h, e)), "renamed", "not compensated");
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
     assert_eq!(remote(&h, "a")["title"], "renamed");

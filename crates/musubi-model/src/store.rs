@@ -1054,6 +1054,11 @@ pub struct BackupInfo {
     pub head: Seq,
 }
 
+/// Largest [`Cmd::body`] every accept log takes, of any kind (an
+/// [`CmdKind::Accept`] with any key it allows). A writer that must not be
+/// refused checks it first: the delivery worker before a `Sent`.
+pub const MAX_CMD_BODY: usize = (4 << 20) - (128 << 10);
+
 /// One command of the accept log. The body is [`AcceptBody`], [`SentBody`]
 /// or [`OutcomeBody`] by kind; the log itself treats it as opaque bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
