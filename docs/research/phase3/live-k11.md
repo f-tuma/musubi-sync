@@ -84,7 +84,7 @@ Všech 58 entit, které K11 založila, smazal syncd. Zbytky skript hledal podle 
 
 ## 8. Odchylky (nové úkoly)
 
-### 8.1 Vytvoření události Googlu vždy selže — **vysoká**
+### 8.1 Vytvoření události Googlu vždy selže — **vysoká**, opraveno v #86 (ověřeno živě, 10.2)
 
 `events.insert` od syncd nese klientské `id` (base32hex) **a zároveň** `iCalUID` (z `uid`, `crates/musubi-google/src/encode.rs`, tabulka: „`uid` (create only) → `iCalUID`“). Google odpoví `400`, `reason: invalid`, „Invalid resource id value.“, a mutace skončí `failed rejected`. Zkouška skriptem v kalendáři K11:
 
@@ -98,7 +98,7 @@ T13 zkoušela `id` bez `iCalUID`, proto to neodhalila. Falešný Google kombinac
 
 **Rozhodnutí (PR #86):** vytvoření posílá jen `id`. `uid` entity zůstává hodnota klienta, uložená v soukromé vlastnosti `extendedProperties.private["musubi.uid"]`, kterou kodek čte před `iCalUID`. Skutečné `iCalUID` u Googlu (pozvánky, export ICS, kopie účastníků) je `<id>@google.com`.
 
-### 8.2 Pořadí složek jména se u kodeků liší — **střední**
+### 8.2 Pořadí složek jména se u kodeků liší — **střední**, opraveno v #87 (ověřeno živě, 10.5)
 
 Kontakt s `name.components` v pořadí `given`, `surname` (přirozené pořadí JSContact) vytvoří People, ale CardDAV ho odmítne: `failed unsupported`, „the patched body does not decode to the patched card“ (`musubi-ical/src/vcard/write.rs`; `N` se dekóduje od příjmení, `vcard.rs`). Pořadí `surname`, `given` projde na CardDAV, ale People ho odmítne: „the body does not decode to the patched item“ (`musubi-google/src/encode.rs`; People dekóduje od křestního, `people.rs`). Jedno tělo tedy nejde zapsat k oběma poskytovatelům. **Úkol:** porovnání po zakódování nemá záviset na pořadí složek, které formát neumí uložit (nebo kodek pořadí normalizuje při `project`). Plus test se strukturovaným jménem v obou pořadích proti oběma kodekům.
 
@@ -121,13 +121,133 @@ Kalendář svátků odmítá push (`400 pushNotSupportedForRequestedResource`) a
 ## 9. Živě neověřeno
 
 - RSVP a změna času organizátorem: vynecháno, čeká na K8 (druhý účet).
-- Vytvoření události Googlu přes syncd, a tím i nejisté vytvoření události Googlu (8.1).
+- ~~Vytvoření události Googlu přes syncd a nejisté vytvoření události Googlu (8.1)~~: ověřeno v 10.2 a 10.4.
 - Cesta `Conflict` přímo z `apply` (8.3).
 - Nejisté **smazání** a nejistá **úprava** (zkoušelo se jen vytvoření); `uncertain` s kandidáty a `POST /v1/mutations/{id}/resolve`.
 - `429`/`503`/`Retry-After` při zápisu (nenastaly).
-- Latence bez pacingu 1 req/s u Googlu (výchozích 600/min).
-- Opakující se události, výjimky a `EXDATE` přes syncd (T14 je ověřila jen kodekem), skupiny kontaktů.
+- ~~Latence bez pacingu 1 req/s u Googlu~~: změřeno v 10.6.
+- Opakující se události přes syncd: u Googlu ověřena série a jedna upravená instance (10.3); `EXDATE`, přesun instance a iCloud zůstávají neověřené. Skupiny kontaktů.
 
-## 10. Dopad
+## 10. Opakovaná kontrola (po #86, #87)
 
-Zápisová cesta (přijetí, promítnutí, doručení, konflikt, `locate` po ztracené odpovědi i po pádu) funguje živě u Tasks, People, CalDAV i CardDAV. Kopie ani ztracený zápis nevznikly. Před K12 je nutné opravit 8.1 (vytvoření události Googlu) a rozhodnout 8.2 (pořadí jména). Z2 je živě nad cílem; plán 12.2 má poznámku „neověřeno, jaká odezva je realistická“ nahradit čísly z kapitoly 6.
+### 10.1 Metoda
+
+- 2026-12-11 večer, `musubi-syncd` z `main` (`6facc81`, obsahuje #86 a #87), sestavení `--release`, nový prázdný datový adresář, nový tenant, Funnel jako předtím.
+- `google.requests_per_minute` tentokrát **výchozí** (bez testovacího limitu 60/min z kapitol 3–6). Ostatní konfigurace i pravidla stejná: zápisy jen do objektů `musubi-k11-<tag>-…` v kolekcích, které kontrola založila; vlastní požadavky skriptu nejvýš 1/s.
+- Token skriptu z první části šel obnovit, druhý souhlas nebyl potřeba. Google účet byl po souhlasu `active` za necelé 4 minuty od zápisu odkazu.
+- Pro rozpad latence byla loopback proxy upravena: drží spojení ke Googlu otevřené (jako pool klienta syncd) a u každého požadavku loguje čas od odeslání po přečtení odpovědi bez TLS handshaku (`up`).
+
+### 10.2 Vytvoření události Googlu přes syncd (8.1)
+
+| krok | výsledek |
+| --- | --- |
+| vytvoření | `synced`, 289 ms, žádné `400` |
+| u Googlu | událost existuje, název sedí, `extendedProperties.private["musubi.uid"]` = požadované `uid`, `iCalUID` = `<id>@google.com` |
+| entita | `canonical.uid` = požadované `uid` |
+| opětovné načtení | skript změnil `description` u Googlu; syncd změnu načetl za 54 s (rev se zvýšila), `uid` entity se nezměnilo |
+| úprava | `synced` 588 ms, `musubi.uid` u Googlu zůstalo |
+| smazání | `synced` 351 ms, u Googlu `cancelled` |
+
+**8.1 je opravené.**
+
+### 10.3 Série a upravená instance (otevřená otázka z 8.1)
+
+Série `FREQ=WEEKLY;COUNT=3` vytvořená přes syncd (`synced` 390 ms, u Googlu `RRULE` a `musubi.uid`), pak `recurrenceOverrides` s novým názvem pro druhý výskyt přes syncd (`synced` 837 ms).
+
+- Google **zkopíroval** `extendedProperties.private` na všechny tři instance, i na tu upravenou. `musubi.uid` na nich je `uid` série a `iCalUID` instancí je stejné jako u série. Upravená instance má nový název a ostatní dvě jsou beze změny.
+- V syncd je upravený výskyt samostatná entita (výjimka; `/v1/entities` vrací tři výskyty, prostřední s jinou entitou a s `recurrence_id`) a `canonical` série `recurrenceOverrides` nenese. To odpovídá testu `write.rs` proti falešnému Googlu („the exception's own entity; the series no longer carries the override“). `uid` série zůstalo stabilní i po opětovném načtení (rev 3 → 4).
+- Smazání série přes syncd: `synced`, u Googlu jsou všechny tři instance `cancelled` a entita výjimky zmizela z výpisu.
+
+Kód tedy nemusí počítat s instancí bez `musubi.uid` (komentář v `encode.rs` „an instance may lack the series' private `musubi.uid`“ je na živém Googlu zbytečně opatrný). Neškodí to, protože porovnání výskytů `uid` ignoruje. Zkoušela se jen změna názvu, ne přesun času.
+
+### 10.4 Nejisté vytvoření události Googlu
+
+Proxy zahodila odpověď na `events.insert` (Google odpověděl `200`). Syncd zalogoval `Google write answer lost` a hned zkusil `GET events/{id}` s rezervovaným `id` (`200`). Mutace skončila `synced` za 776 ms na první pokus, s jedním objektem u Googlu (hledáno přes `privateExtendedProperty=musubi.uid=…`).
+
+### 10.5 Smoke ostatních cílů a pořadí jména (8.2)
+
+Kontakty tentokrát u **obou** poskytovatelů v pořadí `[given, surname]` (dřív by CardDAV odmítl).
+
+| cíl | vytvoření | úprava | smazání |
+| --- | --- | --- | --- |
+| Google úkol | `synced` 276 ms | `synced` 369 ms | `synced` 315 ms |
+| Google kontakt | `synced` 1 790 ms | `synced` 1 773 ms | `synced` 362 ms |
+| iCloud událost | `synced` 804 ms | `synced` 667 ms | `synced` 530 ms |
+| iCloud úkol | `synced` 667 ms | `synced` 664 ms | `synced` 418 ms |
+| iCloud kontakt | `synced` 638 ms | `synced` 549 ms | `synced` 520 ms |
+
+Po každém kroku skript přečetl objekt u poskytovatele a název seděl. **8.2 je opravené.**
+
+### 10.6 Latence: poskytovatel a jádro
+
+Tři měření, všechna se stejnými pravidly jako kapitola 6: 51 zápisů na poskytovatele, jeden zápis za 3 s na poskytovatele, střídavě, `wait=primary`. Google tentokrát s událostmi, úkoly i kontakty po třetinách.
+
+1. **Přímo** (syncd ke Googlu i iCloudu bez proxy): hlavní čísla.
+2. **Přes proxy** (jen Google): stejný běh, proxy u každého požadavku změřila čas u Googlu. Jádro = celkový čas − součet `up` požadavků zápisu, které proběhly uvnitř okna zápisu (dotazování seznamů se nepočítá).
+3. **Surově ze skriptu** (bez syncd): stejné tvary požadavků jako syncd na teplém spojení, 6× pro každý cíl a operaci. U iCloudu `PUT` a `GET` pro vytvoření a úpravu, `DELETE` pro smazání (tvar ze T14). Jádro iCloudu = syncd − surový čas, protože proxy před DAV klienta nejde (kapitola 2).
+
+Všech 204 zápisů přes syncd skončilo `synced`, 108 surových požadavků `2xx`. Žádné `429` ani `503`. p95 je podle nejbližšího pořadí.
+
+| | vzorků | medián | p95 | max |
+| --- | --- | --- | --- | --- |
+| **Google přes syncd (přímo)** | 51 | **365 ms** | **1 719 ms** | 1 789 |
+| Google události | 18 | 358 | 830 | |
+| Google úkoly | 18 | 311 | 793 | |
+| Google kontakty | 15 | 1 610 | 1 789 | |
+| **iCloud přes syncd** | 51 | **560 ms** | **774 ms** | 784 |
+| iCloud události | 18 | 688 | 761 | |
+| iCloud úkoly | 18 | 686 | 784 | |
+| iCloud kontakty | 15 | 516 | 586 | |
+
+Rozpad Googlu (běh přes proxy: celkem medián 437 ms, p95 1 681 ms):
+
+| Google | celkem medián / p95 | u Googlu medián / p95 | jádro medián / p95 |
+| --- | --- | --- | --- |
+| vše | 437 / 1 681 | 389 / 1 661 | **14 / 139** |
+| události | 438 / 819 | 390 / 805 | 12 / 162 |
+| úkoly | 292 / 1 635 | 261 / 771 | 20 / 864 |
+| kontakty | 1 649 / 1 691 | 1 607 / 1 677 | 42 / 81 |
+
+Tvary požadavků podle proxy: událost `POST events`, `PATCH events/{id}`, `DELETE events/{id}`; kontakt `POST people:createContact`, `PATCH …:updateContact`, `GET` + `DELETE`; úkol `POST tasks`, `DELETE tasks/{id}` a úprava jako `PATCH` + `GET` + `PATCH` (5 ze 6). Vysoké p95 jádra u úkolů (864 ms) dělá jediný vzorek: úprava úkolu se třemi požadavky a jeden zápis souběžný s `rediscover`.
+
+Surový čas poskytovatele ze skriptu (medián, ms):
+
+| | vytvoření | úprava | smazání |
+| --- | --- | --- | --- |
+| Google událost | 363 | 655 | 356 |
+| Google úkol | 205 | 292 | 237 |
+| Google kontakt | 1 669 | 1 655 | 269 |
+| iCloud událost (`PUT` + `GET`) | 673 | 682 | 427 |
+| iCloud úkol | 724 | 667 | 452 |
+| iCloud kontakt | 469 | 501 | 284 |
+
+U iCloudu je `PUT` kolem 435 ms a `GET` kolem 225 ms (medián). Syncd proti surovému času u iCloudu: vytvoření 705 proti 673, úprava 685 proti 663, smazání 467 proti 418, tedy **jádro asi 20–50 ms** na zápis.
+
+Shrnutí:
+
+- Čas zápisu skoro celý tvoří poskytovatel. Jádro přidá medián kolem 15 ms (Google, změřeno) až 50 ms (iCloud, rozdílem). Kontakt People trvá u Googlu sám 1,6–1,7 s, a proto se p95 Googlu drží kolem 1,7 s bez ohledu na syncd.
+- Bez testovacího limitu 60/min klesl medián Googlu z 1 283 ms (kapitola 6) na 365 ms. p95 z 2 389 na 1 719 ms. Část rozdílu je i jiný mix (kapitola 6 neměla události).
+- Brána Z2 (medián pod 400 ms, p95 pod 1 s) živě: Google medián **splňuje**, p95 **ne** (kvůli People). iCloud **nesplňuje** ani medián, protože jeden zápis jsou dva požadavky po 200–450 ms. Ani nulové jádro by Z2 živě nesplnilo.
+
+### 10.7 Návrh nového znění Z2 (`docs/plan/phase3.md`, kapitola 12.2)
+
+Jen návrh, rozhodne vlastník. Z2 dnes měří celkový čas proti falešným serverům s odezvou 150 ± 50 ms na požadavek. Živě je ale celkový čas věcí poskytovatele: jeden zápis do iCloudu jsou dva požadavky po 200–450 ms a zápis People trvá 1,6–1,7 s. Brána by proto měla měřit to, co ovlivní jádro:
+
+> | Z2 | režie jádra u zápisu potvrzeného poskytovatelem: od `POST` po `synced` minus čas, který požadavky zápisu strávily u (falešného) poskytovatele. Falešný Google a falešný DAV s odezvou podle K11 (Calendar 350 ms, Tasks 250 ms, People zápis 1 600 ms, DAV `PUT` 450 ms a `GET` 220 ms, vše ± 20 %), počet požadavků na zápis se hlásí zvlášť | **režie p95 pod 150 ms, medián pod 50 ms; nejvýš 2 požadavky na vytvoření nebo úpravu a 1 (Google) nebo 2 (People) na smazání** (brána fáze 3) |
+
+> Doplňkové, ne brána: živý celkový čas z K-kontroly (K11 10.6: Google medián 365 ms a p95 1,7 s, iCloud medián 560 ms a p95 0,8 s) se hlásí u každé živé kontroly a sleduje proti předchozí.
+
+Důvody: (1) Režie jádra je jediná část, kterou může změnit kód; K11 ji naměřila na 14 / 139 ms (Google) a asi 20–50 ms (iCloud). (2) Počet požadavků je druhá věc, kterou jádro ovládá. Úprava úkolu dnes posílá tři požadavky (`PATCH` + `GET` + `PATCH`) a hlídání počtu by to zachytilo. (3) Odezvy falešných serverů podle živých čísel nahradí poznámku „neověřeno, jaká odezva je realistická“.
+
+### 10.8 Úklid
+
+Syncd smazal všech 77 entit z této kontroly, surové objekty skriptu se mazaly hned (všechny `2xx`). Kalendáře iCloudu `-ev` a `-td` byly prázdné a smazané (`204`), seznam úkolů Googlu je `404`. Kalendář Googlu vracel po `204` ještě přes dvě minuty `200`. Opakované `DELETE` dalo `400`, pak `GET` `404` (stejně jako v kapitole 7). Konečné ověření u poskytovatelů: žádný kalendář, seznam úkolů ani kontakt Googlu s `musubi-k11`; v calendar home iCloudu ani v `card/` nic s `musubi-k11`. Tenant smazaný (`204`), syncd i proxy zastavené, Funnel vypnutý (tailnet služby `:4100` a `:8443` beze změny).
+
+### 10.9 Nové poznatky
+
+- **Úprava úkolu Googlu posílá tři požadavky** (`PATCH` + `GET` + `PATCH`, 5 z 6 vzorků přes proxy) — **nízká**. Zápis je správný, ale stojí dvojnásobek času. **Úkol:** zjistit, proč druhý `PATCH` (pravděpodobně `status`/`completed` nebo dočtení po zápisu) a jestli jde sloučit.
+- Komentář v `encode.rs` o instanci bez `musubi.uid` (10.3) živě neplatí; jen informace, bez úkolu.
+
+## 11. Dopad
+
+Zápisová cesta (přijetí, promítnutí, doručení, konflikt, `locate` po ztracené odpovědi i po pádu) funguje živě u Tasks, People, CalDAV i CardDAV. Kopie ani ztracený zápis nevznikly. 8.1 a 8.2 jsou opravené a živě ověřené (kapitola 10), takže K12 už neblokují. Z2 je živě nad cílem, ale skoro celý čas tvoří poskytovatel; návrh nového znění je v 10.7.
