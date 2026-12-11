@@ -10,13 +10,42 @@
 //!   "token_key": "<base64 of 32 random bytes>",
 //!   "google": { "client_id": "...", "client_secret": "..." },
 //!   "dav": { "allow_private": false },
-//!   "sync": { "active": { "min": 15, "max": 60 }, "rediscover_every": 21600 }
+//!   "sync": { "active": { "min": 15, "max": 60 }, "rediscover_every": 21600 },
+//!   "sentry": { "dsn": "https://<key>@<host>/<project>", "environment": "production" }
 //! }
 //! ```
 //!
 //! `head -c 32 /dev/urandom | base64` makes a key (also a good `admin_key`,
 //! which needs at least 32 characters). The file holds secrets: readable by the
-//! service user only; `load` warns otherwise. `Debug` omits the secrets.
+//! service user only; `main` warns otherwise. `Debug` omits the secrets.
+//!
+//! # Error reporting (`sentry`, optional)
+//!
+//! Reports to Sentry or a Sentry-compatible backend. Without a DSN it is off:
+//! no client, no tracing layer, nothing sent.
+//!
+//! - `dsn`: the project DSN, a secret. The environment variable `SENTRY_DSN`
+//!   overrides it; an empty `SENTRY_DSN` counts as unset.
+//! - `environment`: default `SENTRY_ENVIRONMENT`, else `production`
+//!   (`development` in debug builds).
+//! - `release`: default `musubi-syncd@<version>`.
+//!
+//! Sent: an event per `error!` log and per panic, with the last `warn!` and
+//! `info!` logs as breadcrumbs (all subject to `MUSUBI_LOG`); the tenant,
+//! account and provider fields of a log as tags; release, environment, the
+//! log's module, file and line, and the panic's location and stack trace.
+//!
+//! Scrubbed before sending (`report.rs`), with `send_default_pii` off:
+//!
+//! - dropped: user, request and `extra` data; every log field outside a fixed
+//!   list of ids, counts and states (item keys and hrefs, URLs and paths
+//!   included); the text of every exception: a panic's message becomes
+//!   `panic at <file>:<line>`, an error's source chain keeps only its types;
+//! - redacted in what is left as free text (log messages, breadcrumb
+//!   messages and `error` fields, which carry provider errors): any word
+//!   holding `@` (emails, userinfo), URL query strings, the word after
+//!   `Bearer`/`Basic` and values of words naming a token, password, secret,
+//!   cookie or authorization. Other words of that text are sent as they are.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -57,6 +86,21 @@ pub struct Config {
     /// Adaptive polling, rediscovery and page size; optional.
     #[serde(default)]
     pub sync: SyncSettings,
+    /// Error reporting; optional, off without a DSN.
+    #[serde(default)]
+    pub sentry: SentrySettings,
+}
+
+/// Error reporting to a Sentry-compatible backend (see the module docs).
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SentrySettings {
+    /// Project DSN, a secret; `SENTRY_DSN` overrides it.
+    pub dsn: Option<String>,
+    /// Environment name; default `SENTRY_ENVIRONMENT`, else Sentry's.
+    pub environment: Option<String>,
+    /// Release name; default `musubi-syncd@<version>`.
+    pub release: Option<String>,
 }
 
 /// Adaptive polling bounds per interest level (plan 7.2) and the
@@ -216,6 +260,17 @@ impl fmt::Debug for Config {
             .field("google", &self.google)
             .field("dav", &self.dav)
             .field("sync", &self.sync)
+            .field("sentry", &self.sentry)
+            .finish()
+    }
+}
+
+impl fmt::Debug for SentrySettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SentrySettings")
+            .field("dsn", &self.dsn.as_ref().map(|_| REDACTED))
+            .field("environment", &self.environment)
+            .field("release", &self.release)
             .finish()
     }
 }
@@ -246,6 +301,12 @@ impl Config {
     /// Reads and parses `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Warns when the file at `path` is readable by group or others. Separate
+    /// from `load`: logging starts only once the configuration is read.
+    pub fn warn_if_shared(path: &Path) {
         #[cfg(unix)]
         if let Ok(m) = std::fs::metadata(path) {
             use std::os::unix::fs::PermissionsExt as _;
@@ -256,7 +317,6 @@ impl Config {
                 );
             }
         }
-        serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Rejects values that would weaken the node.
@@ -313,6 +373,10 @@ mod tests {
             },
             dav: DavSettings::default(),
             sync: SyncSettings::default(),
+            sentry: SentrySettings {
+                dsn: Some("https://dsn-secret@o1.example/2".into()),
+                ..SentrySettings::default()
+            },
         };
         let long = "a".repeat(32);
         assert!(c(&long).check().is_ok());
@@ -335,9 +399,45 @@ mod tests {
             "signing-secret",
             "token-secret",
             "client-secret",
+            "dsn-secret",
         ] {
             assert!(!debug.contains(secret), "{debug}");
         }
+    }
+
+    #[test]
+    fn sentry_section_is_optional_and_parsed() {
+        let base = serde_json::json!({
+            "listen": "127.0.0.1:1", "data_dir": "/d", "public_url": "http://x/",
+            "admin_key": "a", "signing_key": "s", "token_key": "t",
+            "google": { "client_id": "id", "client_secret": "cs" }
+        });
+        let parse = |sentry: Option<serde_json::Value>| {
+            let mut v = base.clone();
+            if let Some(s) = sentry {
+                v["sentry"] = s;
+            }
+            serde_json::from_value::<Config>(v).map(|c| c.sentry)
+        };
+        let off = parse(None).expect("without the section");
+        assert!(off.dsn.is_none() && off.environment.is_none() && off.release.is_none());
+        let on = parse(Some(serde_json::json!({
+            "dsn": "https://k@h/1", "environment": "staging",
+            "release": "r1"
+        })))
+        .expect("with the section");
+        assert_eq!(on.dsn.as_deref(), Some("https://k@h/1"));
+        assert_eq!(on.environment.as_deref(), Some("staging"));
+        assert_eq!(on.release.as_deref(), Some("r1"));
+        let debug = format!("{on:?}");
+        assert!(
+            !debug.contains("https://k@h/1") && debug.contains("staging"),
+            "{debug}"
+        );
+        assert!(
+            parse(Some(serde_json::json!({ "dns": "x" }))).is_err(),
+            "typo refused"
+        );
     }
 
     #[test]

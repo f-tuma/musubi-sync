@@ -66,6 +66,15 @@ ring = "0.17.14"
 rusqlite = { version = "0.42.0", default-features = false, features = ["bundled", "backup", "cache"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 secrecy = "0.10.3"
+# Error reporting of musubi-syncd: reqwest over rustls with the process
+# default provider (ring), never native-tls; the `tracing` feature brings
+# sentry-tracing.
+sentry = { version = "0.49.6", default-features = false, features = [
+    "reqwest",
+    "rustls-no-provider",
+    "panic",
+    "tracing",
+] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 sha2 = "0.10.9"

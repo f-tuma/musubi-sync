@@ -43,6 +43,7 @@ mod dav;
 mod oauth;
 mod push;
 mod read;
+pub mod report;
 mod write;
 
 // Linked so that the dependency graph matches docs/plan/phase1.md chapter 2.
@@ -721,6 +722,12 @@ async fn tokens(
             "expires": Timestamp::from_second(claims.exp).map_err(|e| ApiError::internal(&e))?,
         })),
     ))
+}
+
+/// Installs ring as the process's rustls provider: reqwest is built without
+/// one (`rustls-no-provider`). Err only means a provider is installed already.
+pub(crate) fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 #[cfg(test)]

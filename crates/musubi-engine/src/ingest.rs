@@ -203,7 +203,10 @@ fn decode<K: Kind>(codec: Option<DecodeFn<K>>, obj: &RemoteObject) -> Option<K::
         Decoded::Unsupported { reason } => reason,
         _ => "unsupported decode result".to_owned(),
     };
-    tracing::warn!(key = %obj.key.0, %reason, "item not decodable");
+    // The reason can quote the item (serde_json and calcard errors do), so it
+    // stays at debug, below what leaves the node as a breadcrumb.
+    tracing::warn!(key = %obj.key.0, kind = %obj.kind, "item not decodable");
+    tracing::debug!(key = %obj.key.0, %reason, "item not decodable: reason");
     None
 }
 

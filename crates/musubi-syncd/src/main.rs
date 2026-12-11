@@ -7,6 +7,7 @@
 //! ```
 //!
 //! `MUSUBI_LOG` sets the log level (`error` … `trace`, default `info`).
+//! `SENTRY_DSN` turns on error reporting (config section `sentry`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,6 +15,9 @@ use std::time::Duration;
 
 use musubi_syncd::App;
 use musubi_syncd::config::Config;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 const USAGE: &str = "usage: musubi-syncd serve --config <file>
        musubi-syncd backup --config <file> --to <dir>
@@ -23,14 +27,6 @@ const USAGE: &str = "usage: musubi-syncd serve --config <file>
 const GRACE: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
-    let level = std::env::var("MUSUBI_LOG")
-        .ok()
-        .and_then(|l| l.parse::<tracing_subscriber::filter::LevelFilter>().ok())
-        .unwrap_or(tracing_subscriber::filter::LevelFilter::INFO);
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_max_level(level)
-        .init();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -56,7 +52,20 @@ fn run() -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let config = Config::load(&config.ok_or(USAGE)?)?;
+    let path = config.ok_or(USAGE)?;
+    let config = Config::load(&path)?;
+    // Lives until `run` returns, so queued events are flushed then.
+    let sentry = musubi_syncd::report::init(&config.sentry)?;
+    let level = std::env::var("MUSUBI_LOG")
+        .ok()
+        .and_then(|l| l.parse::<LevelFilter>().ok())
+        .unwrap_or(LevelFilter::INFO);
+    tracing_subscriber::registry()
+        .with(level)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(sentry.is_some().then(musubi_syncd::report::layer))
+        .init();
+    Config::warn_if_shared(&path);
     let rt = || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()

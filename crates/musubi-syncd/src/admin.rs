@@ -280,8 +280,7 @@ pub async fn backup(c: &Config, to: &Path) -> Result<(), String> {
             std::net::Ipv6Addr::LOCALHOST.into()
         });
     }
-    // reqwest is built without a default TLS provider (as in musubi-google).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::install_tls_provider();
     let resp = reqwest::Client::new()
         .post(format!("http://{addr}/v1/admin/backup"))
         .bearer_auth(&c.admin_key)
