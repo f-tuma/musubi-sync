@@ -157,3 +157,21 @@ fn recorded_deleted_person() {
         json!({ "uid": "people/c1975428914001392424", "kind": "individual", "updated": "1970-01-01T00:00:00Z" })
     );
 }
+
+/// `project` keeps a decoded person's name as it is: People decodes the
+/// components in the order `project` sorts into. (It drops `uid`, `updated`
+/// and `pref`, which the server sets.)
+#[test]
+fn project_keeps_a_decoded_name() {
+    use musubi_model::write::CodecWrite;
+    for name in [
+        "full",
+        "email_only",
+        "birthday_without_year",
+        "unknown_field",
+    ] {
+        let c = decode::<Contact, PeopleCodec>("people", name);
+        let p = <PeopleCodec as CodecWrite<Contact>>::project(&c);
+        assert_eq!(p.name, c.name, "{name}");
+    }
+}

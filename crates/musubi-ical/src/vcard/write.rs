@@ -37,8 +37,12 @@ impl CodecWrite<Contact> for VCardCodec {
     fn project(canonical: &ContactCard) -> ContactCard {
         let mut c = canonical.clone();
         if let Some(n) = &mut c.name {
-            n.components
-                .sort_by_key(|p| super::N_ORDER.iter().position(|k| *k == p.kind));
+            n.components.sort_by_key(|p| {
+                super::N_ORDER
+                    .iter()
+                    .position(|k| *k == p.kind)
+                    .unwrap_or(super::N_ORDER.len())
+            });
         }
         c
     }
