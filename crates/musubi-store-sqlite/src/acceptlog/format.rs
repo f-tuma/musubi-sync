@@ -166,15 +166,14 @@ impl<'a> CrcIndex<'a> {
         #[cfg(test)]
         count_crc_bytes(b.len());
         let step = |c: u32, x: u8| (c >> 8) ^ TABLES[0][((c ^ u32::from(x)) & 0xFF) as usize];
-        let prefix = std::iter::once(0)
-            .chain(b.iter().scan(0, |c, &x| {
-                *c = step(*c, x);
-                Some(*c)
-            }))
-            .collect();
-        let shift = std::iter::successors(Some(1 << 31), |&c| Some(step(c, 0)))
-            .take(b.len() + 1)
-            .collect();
+        // Exact capacity: `collect` from these adapters would double up to 2x.
+        let mut prefix = Vec::with_capacity(b.len() + 1);
+        prefix.extend(std::iter::once(0).chain(b.iter().scan(0, |c, &x| {
+            *c = step(*c, x);
+            Some(*c)
+        })));
+        let mut shift = Vec::with_capacity(b.len() + 1);
+        shift.extend(std::iter::successors(Some(1 << 31), |&c| Some(step(c, 0))).take(b.len() + 1));
         CrcIndex {
             b,
             seed,
