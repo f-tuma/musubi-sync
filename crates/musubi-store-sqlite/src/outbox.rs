@@ -618,6 +618,12 @@ impl Outbox {
     /// (risk R10). Phase 5 must make derived deliveries durable before
     /// lifting this.
     ///
+    /// A step that changes a delivery (a stale mark or a cancel) commits with
+    /// `synchronous=FULL`: `main.db` (also `FULL`) then never keeps the
+    /// watermark or the conflict rows of these mutations without it. Lost
+    /// alone, a stale mark leaves its delivery `pending` with nothing to send,
+    /// and the worker settles it `synced`.
+    ///
     /// [`TenantStore::insert_deliveries`]: musubi_model::store::TenantStore::insert_deliveries
     pub fn insert_deliveries(
         &mut self,
@@ -626,65 +632,90 @@ impl Outbox {
         stale: &[Pos],
     ) -> Result<(), StoreError> {
         let r = (|| -> Result<()> {
-            let tx = self
-                .c
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // The `pending` deliveries of `recomputed` that `d` no longer
+            // lists; those of `stale` become `conflict` instead. Read before
+            // the transaction, whose `synchronous` they decide: this
+            // connection is the outbox's one writer.
+            let mut cancel = Vec::new();
             {
-                let mut derived = tx.prepare_cached(
-                    "SELECT EXISTS (SELECT 1 FROM mutations WHERE pos = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM deliveries WHERE mutation = ?1 AND placement = ?2)",
-                )?;
-                for w in d {
-                    let m = pos_sql(w.mutation.0)?;
-                    if derived.query_row(params![m, w.placement.to_bytes()], |r| r.get(0))? {
-                        return Err(corrupt(format!(
-                            "projection derives a delivery of mutation {} to {} that apply did not create",
-                            w.mutation.0, w.placement
-                        )));
-                    }
-                }
-                // Nothing of these reached the provider: lost now.
-                let mut conflict = tx.prepare_cached(&format!(
-                    "UPDATE deliveries AS d SET state = 'conflict'
-                     WHERE d.mutation = ?1 AND (d.state = 'pending' OR {})",
-                    revived(2)
-                ))?;
-                // These may have: the worker settles them once resolved.
-                let mut flag = tx.prepare_cached(
-                    "UPDATE deliveries SET outcome = CAST(json_set(
-                       COALESCE(CAST(outcome AS TEXT), '{}'), '$.stale', json('true')) AS BLOB)
-                     WHERE mutation = ?1 AND state IN ('sent', 'uncertain')",
-                )?;
-                let revivable = revivable_json()?;
-                for &m in stale {
-                    conflict.execute(params![pos_sql(m.0)?, revivable])?;
-                    flag.execute([pos_sql(m.0)?])?;
-                }
-                let mut pending = tx.prepare_cached(
+                let mut pending = self.c.prepare_cached(
                     "SELECT placement FROM deliveries WHERE mutation = ?1 AND state = 'pending'",
                 )?;
-                let mut cancel = tx.prepare_cached(
-                    "UPDATE deliveries SET state = 'cancelled' WHERE mutation = ?1 AND placement = ?2",
-                )?;
-                for &m in recomputed {
-                    let placements = pending
-                        .query_map([pos_sql(m.0)?], |r| r.get::<_, [u8; 16]>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    for pl in placements {
-                        let pl = PlacementId::from_bytes(pl);
+                for &m in recomputed.iter().filter(|m| !stale.contains(m)) {
+                    for pl in pending.query_map([pos_sql(m.0)?], |r| r.get::<_, [u8; 16]>(0))? {
+                        let pl = PlacementId::from_bytes(pl?);
                         if !d.iter().any(|w| w.mutation == m && w.placement == pl) {
-                            cancel.execute(params![pos_sql(m.0)?, pl.to_bytes()])?;
+                            cancel.push((m, pl));
                         }
                     }
                 }
             }
-            // Step 1 is written but not committed.
-            #[cfg(feature = "crash-points")]
-            crate::crash::point("insert-deliveries", true);
-            tx.commit()?;
-            Ok(())
+            let full = !stale.is_empty() || !cancel.is_empty();
+            self.with_synchronous(full, |c| {
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                {
+                    let mut derived = tx.prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM mutations WHERE pos = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM deliveries WHERE mutation = ?1 AND placement = ?2)",
+                    )?;
+                    for w in d {
+                        let m = pos_sql(w.mutation.0)?;
+                        if derived.query_row(params![m, w.placement.to_bytes()], |r| r.get(0))? {
+                            return Err(corrupt(format!(
+                                "projection derives a delivery of mutation {} to {} that apply did not create",
+                                w.mutation.0, w.placement
+                            )));
+                        }
+                    }
+                    // Nothing of these reached the provider: lost now.
+                    let mut conflict = tx.prepare_cached(&format!(
+                        "UPDATE deliveries AS d SET state = 'conflict'
+                         WHERE d.mutation = ?1 AND (d.state = 'pending' OR {})",
+                        revived(2)
+                    ))?;
+                    // These may have: the worker settles them once resolved.
+                    let mut flag = tx.prepare_cached(
+                        "UPDATE deliveries SET outcome = CAST(json_set(
+                           COALESCE(CAST(outcome AS TEXT), '{}'), '$.stale', json('true')) AS BLOB)
+                         WHERE mutation = ?1 AND state IN ('sent', 'uncertain')",
+                    )?;
+                    let revivable = revivable_json()?;
+                    for &m in stale {
+                        conflict.execute(params![pos_sql(m.0)?, revivable])?;
+                        flag.execute([pos_sql(m.0)?])?;
+                    }
+                    let mut cancelled = tx.prepare_cached(
+                        "UPDATE deliveries SET state = 'cancelled' WHERE mutation = ?1 AND placement = ?2",
+                    )?;
+                    for (m, pl) in &cancel {
+                        cancelled.execute(params![pos_sql(m.0)?, pl.to_bytes()])?;
+                    }
+                }
+                // Step 1 is written but not committed.
+                #[cfg(feature = "crash-points")]
+                crate::crash::point("insert-deliveries", true);
+                tx.commit()?;
+                Ok(())
+            })
         })();
         Ok(r?)
+    }
+
+    /// Runs `f` on the connection with `synchronous=FULL` when `full`, then
+    /// back on `NORMAL`.
+    fn with_synchronous<T>(
+        &mut self,
+        full: bool,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        if !full {
+            return f(&mut self.c);
+        }
+        self.c.pragma_update(None, "synchronous", "FULL")?;
+        let r = f(&mut self.c);
+        // Staying on FULL after a failure here is safe: it only syncs more.
+        self.c.pragma_update(None, "synchronous", "NORMAL")?;
+        r
     }
 
     /// The durability barrier (plan 3.3): one transaction with
@@ -693,23 +724,14 @@ impl Outbox {
     /// `NORMAL` commit. The applier passes the last position it was fed: every
     /// record of the tenant up to there is applied. Returns `meta.durable`.
     pub fn durability_barrier(&mut self, through: u64) -> Result<u64, StoreError> {
-        self.c
-            .pragma_update(None, "synchronous", "FULL")
-            .map_err(crate::Error::from)?;
-        let r = (|| -> Result<u64> {
-            let tx = self
-                .c
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let r = self.with_synchronous(true, |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let applied = meta_of(&tx)?.applied.max(through);
             set(&tx, "applied", applied)?;
             set(&tx, "durable", applied)?;
             tx.commit()?;
             Ok(applied)
-        })();
-        // Staying on FULL after a failure here is safe: it only syncs more.
-        self.c
-            .pragma_update(None, "synchronous", "NORMAL")
-            .map_err(crate::Error::from)?;
+        });
         Ok(r?)
     }
 

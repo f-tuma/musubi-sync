@@ -55,12 +55,9 @@ pub(crate) fn project<T: TenantStore>(
         };
         let b = fold(store, tenant, &muts, index, keys)?;
         let recomputed: Vec<Pos> = muts.iter().map(|m| m.pos).collect();
-        // shortcut: step 1 commits to outbox.db with synchronous=NORMAL, so a
-        // power loss can drop its stale marks while the durable main.db keeps
-        // the watermark and the conflict rows; the delivery then finds nothing
-        // to send and settles `synced`, not `conflict` (as after a crash in
-        // `recompute`). Commit step 1 with FULL when `b.stale` is not empty
-        // once a mutation's state must name every conflict.
+        // Step 1 commits before the watermark passes these mutations, durably
+        // when it changes a delivery (`Outbox::insert_deliveries`): no crash or
+        // power loss keeps `main.db`'s conflict rows without the stale marks.
         store.insert_deliveries(&recomputed, &b.deliveries, &b.stale)?;
         for p in b.due {
             if !due.contains(&p) {
@@ -191,8 +188,14 @@ fn recompute<T: TenantStore>(
     store.project(&w)?;
     st.rebase(entity, doc, rev);
     drop(st);
-    // After `main.db`: a crash between leaves them pending, and their
-    // delivery finds nothing of them to send.
+    // After `main.db`, durably (`Outbox::insert_deliveries`).
+    // shortcut: a crash between the two commits leaves these deliveries
+    // `pending` with nothing to send, so the worker settles them `synced`
+    // although the conflict rows hold their values. The stale marks cannot
+    // simply go first: a `conflict` delivery is no longer outstanding, so a
+    // crash before `main.db` would lose the conflict rows for good. Fix with
+    // a mutation position on the conflict rows that settles such a delivery
+    // (risk R10, docs/plan/phase3.md).
     if !stale.is_empty() {
         store.insert_deliveries(&[], &[], &stale)?;
     }

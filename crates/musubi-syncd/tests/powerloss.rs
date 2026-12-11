@@ -4,7 +4,8 @@
 //! `musubi-syncd` runs over the fake Google with its data directory on a
 //! LazyFS mount and creates events. Each round cuts the power — `kill -9`,
 //! then `lazyfs::clear-cache` (every byte without `fsync` is gone) — in one
-//! of three moments, and the node starts on the remains:
+//! of four moments, and the node starts on the remains (round 0 is always
+//! `seen`, the others drawn):
 //!
 //! - `held`: the create reached Google and was done there, its answer held:
 //!   the delivery is `Sent` without an `Outcome`. The restart must resolve
@@ -529,7 +530,9 @@ async fn powerloss() {
 
     let mut rep = Report::default();
     for r in 0..rounds {
+        // Round 0 is `seen`: no run passes without checking what a client saw.
         let mode = match rng.below(12) {
+            _ if r == 0 => Mode::Seen,
             0..3 => Mode::Held,
             3..6 => Mode::Lost,
             6 => Mode::Acks(None, 1 + rng.below(12)),
