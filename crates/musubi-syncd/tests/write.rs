@@ -580,11 +580,12 @@ async fn a_write_without_its_scope_is_delivered_once_the_scope_is_granted() {
     assert_eq!(tasks[0]["title"], "buy milk", "{tasks:?}");
 }
 
-/// A task update is one `tasks.patch`. A task inserted after the updated
-/// one moved it down and changed its etag (K11 10.6), so its `patch` answers
-/// `412` and the update reads the task and sends again.
+/// A task update or delete is one request. A task inserted after the
+/// written one moved it down and changed its etag (K11 10.6), so the write
+/// answers `412` and is sent again after a read: three requests, by the
+/// owner's decision.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_task_update_is_one_patch_unless_an_insert_moved_the_task() {
+async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
     let (n, api, _engine, _delivery) = node().await;
     let list = n.google.put_task_list("todo");
     let t = n.tenant().await;
@@ -628,6 +629,31 @@ async fn a_task_update_is_one_patch_unless_an_insert_moved_the_task() {
         .collect();
     titles.sort_by_key(Value::to_string);
     assert_eq!(titles, [json!("newer 2"), json!("older 2")]);
+
+    // Deletes: `newer` is as its update left it; a foreign insert moves `older`.
+    for (entity, foreign, sent) in [
+        (&entities[1], false, vec!["DELETE"]),
+        (&entities[0], true, vec!["DELETE", "GET", "DELETE"]),
+    ] {
+        if foreign {
+            n.google.put_task(&list, json!({ "title": "foreign" }));
+        }
+        let (_, e) = get(&api, &read, &format!("/v1/entities/{entity}")).await;
+        let body =
+            json!({ "op": "delete", "kind": "task", "entity": entity, "base_rev": e["rev"] });
+        let from = n.google.requests().len();
+        let (s, v) = post(&api, &admin, Some(&format!("d-{entity}")), wait, &body).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        assert_eq!(task_writes(from), sent, "delete, foreign insert: {foreign}");
+    }
+    let live: Vec<Value> = n
+        .google
+        .tasks(&list)
+        .into_iter()
+        .filter(|t| t["deleted"] != true)
+        .map(|t| t["title"].clone())
+        .collect();
+    assert_eq!(live, [json!("foreign")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

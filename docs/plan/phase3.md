@@ -748,6 +748,8 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | Z7 | režie jádra na doručení bez času u poskytovatele (falešný server s nulovou odezvou) | p99 pod 20 ms (kapitola 5.1: vlastní režie pod 20 ms) |
 | Z8 | konflikt: `412` → načtení → sloučení → zopakování | měří se; očekávají se tři požadavky a režie jádra jako Z7 |
 
+Úprava nebo smazání úkolu Googlu, který od posledního čtení posunulo vložení jiného úkolu, stojí záměrně tři požadavky (`412` → `GET` → zápis; rozhodnutí vlastníka, K11 10.9).
+
 Měří binárka `crates/musubi-testkit/src/bin/bench.rs` (nové podpříkazy `z1`…`z8`) nad `musubi-syncd` jako procesem; Z1, Z4 a Z5 i přímo nad `acceptlog` bez HTTP, aby šla čísla porovnat se spikem.
 
 ### 12.3 Rizika

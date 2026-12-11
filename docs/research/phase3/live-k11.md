@@ -246,6 +246,8 @@ Syncd smazal všech 77 entit z této kontroly, surové objekty skriptu se mazaly
 ### 10.9 Nové poznatky
 
 - **Úprava úkolu Googlu posílá tři požadavky** (`PATCH` + `GET` + `PATCH`, 5 z 6 vzorků přes proxy) — **nízká**. Zápis je správný, ale stojí dvojnásobek času. **Úkol:** zjistit, proč druhý `PATCH` (pravděpodobně `status`/`completed` nebo dočtení po zápisu) a jestli jde sloučit.
+
+  **Příčina (dohledáno po kontrole):** první `PATCH` dostal `412` (log proxy: u všech pěti úkolů se třemi požadavky `PATCH 412`, `GET 200`, `PATCH 200`). Kontrola nejdřív vytvořila šest úkolů a pak je ve stejném pořadí upravila. Google vkládá nový úkol nahoru a všem sourozencům na nejvyšší úrovni přečísluje `position`, čímž se jim změní etag, ale ne `updated` (Google issue [132432317](https://issuetracker.google.com/issues/132432317)), takže je čtení s `updatedMin` nevrátí a syncd drží zastaralý etag až do vlastního zápisu nebo úplného čtení. Uspěl napoprvé jen poslední vytvořený úkol, pod který už nic nepřibylo. Smazání šla od nejstaršího (spodního) úkolu, nikoho neposunula a prošla napoprvé. Doručení tedy jen správně zpracovalo konflikt (`412` → načtení → sloučení → nový `PATCH`). **Rozhodnutí vlastníka:** chování zůstává; jeden požadavek bez `If-Match` by riskoval přepsání cizí změny, `GET` před každým zápisem by stál dva požadavky vždy. Falešný Google teď přečíslování napodobuje a test `a_task_write_is_one_request_unless_an_insert_moved_the_task` (`crates/musubi-syncd/tests/write.rs`) hlídá oba tvary úpravy i smazání: jeden požadavek, nebo tři po vložení jiného úkolu.
 - Komentář v `encode.rs` o instanci bez `musubi.uid` (10.3) živě neplatí; jen informace, bez úkolu.
 
 ## 11. Dopad
