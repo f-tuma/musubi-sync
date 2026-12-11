@@ -1,4 +1,5 @@
-//! Write benchmarks Z1–Z4, Z7 and Z8 of docs/plan/phase3.md 12.2 over the
+//! Write benchmarks Z1, Z3, Z4, Z7 and Z8 of docs/plan/phase3.md 12.2 (Z2
+//! is `z2.rs`) over the
 //! release `musubi-syncd` binary, measured from the client side (HTTP over
 //! loopback included). Z1, Z4 and Z5 over the accept log without HTTP are the
 //! crate bench `musubi-store-sqlite/benches/acceptlog.rs`; Z6's replay of a
@@ -9,20 +10,20 @@ use super::*;
 
 /// A tenant with a connected account and the id of its first collection
 /// of events.
-struct Writer {
-    t: Tenant,
-    col: String,
+pub(super) struct Writer {
+    pub(super) t: Tenant,
+    pub(super) col: String,
 }
 
 /// Unique uids and idempotency keys across the whole run.
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-fn next() -> u64 {
+pub(super) fn next() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A one-hour event create in `col`.
-fn create(col: &str, uid: &str) -> Value {
+pub(super) fn create(col: &str, uid: &str) -> Value {
     json!({
         "op": "create", "kind": "event", "collection": col,
         "patch": {
@@ -61,14 +62,14 @@ async fn accept(n: &Node, w: &Writer) -> (String, Duration) {
 
 /// A new event create through to the provider (`?wait=primary`): the time
 /// from the request to `synced`, and the answer.
-async fn synced(n: &Node, w: &Writer, body: &Value) -> (Duration, Value) {
+pub(super) async fn synced(n: &Node, w: &Writer, body: &Value) -> (Duration, Value) {
     let (s, v, d) = post(n, w, "?wait=primary&timeout_ms=30000", body).await;
     assert_eq!((s, &v["state"]), (200, &json!("synced")), "write: {v}");
     (d, v)
 }
 
 /// The id of the tenant's first collection of `kind`, once discovered.
-async fn collection(n: &Node, t: &Tenant, kind: &str) -> String {
+pub(super) async fn collection(n: &Node, t: &Tenant, kind: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let v = n.get("/v1/collections", &t.read).await;
@@ -214,10 +215,9 @@ pub(super) async fn z1(o: &Opts) -> Vec<Row> {
     rows
 }
 
-/// Between two writes of Z2 and Z7: past the coalesced delta of the
-/// previous write's echo (`COALESCE`, 150 ms) and, in Z2, the account's
-/// request spacing (Google: 600 a minute, 100 ms), so a write does not queue
-/// behind them and the sample is one user's write, not a burst.
+/// Between two writes of Z7: past the coalesced delta of the previous
+/// write's echo (`COALESCE`, 150 ms), so a write does not queue behind it
+/// and the sample is one user's write, not a burst.
 const QUIET: Duration = Duration::from_millis(500);
 
 /// The time from `POST` to `synced` of `samples` event creates, one at a
@@ -233,76 +233,6 @@ async fn to_synced(n: &Node, w: &Writer, samples: usize) -> Vec<Duration> {
         );
     }
     v
-}
-
-/// The p95 and median rows of a Z2 or Z7 sample.
-fn gated(
-    o: &Opts,
-    id: &'static str,
-    what: &str,
-    v: &[Duration],
-    p95: Duration,
-    p50: Duration,
-) -> Vec<Row> {
-    vec![
-        timed(
-            o,
-            id,
-            format!("{what}, p95 of {}", v.len()),
-            pct(v, 0.95),
-            p95,
-        ),
-        timed(
-            o,
-            id,
-            format!("{what}, median of {}", v.len()),
-            pct(v, 0.5),
-            p50,
-        ),
-    ]
-}
-
-/// Z2: a write confirmed by the provider, from `POST` to `synced`, at
-/// 150 ± 50 ms per request of the fake Google and of the fake DAV server.
-pub(super) async fn z2(o: &Opts) -> Vec<Row> {
-    let (latency, jitter) = (Duration::from_millis(150), Duration::from_millis(50));
-    let samples = if o.smoke { 10 } else { 100 };
-    let (p95, p50) = (Duration::from_secs(1), Duration::from_millis(400));
-    let n = google_node(o, 5, latency, jitter).await;
-    let w = google_writer(&n).await;
-    n.full(&w.t, Duration::from_secs(120)).await;
-    let mut rows = gated(
-        o,
-        "Z2",
-        "POST → synced, fake Google 150 ± 50 ms",
-        &to_synced(&n, &w, samples).await,
-        p95,
-        p50,
-    );
-    drop(n);
-
-    let dav = FakeDav::start(DavConfig {
-        latency,
-        jitter,
-        ..DavConfig::default()
-    })
-    .await
-    .expect("fake dav");
-    dav.add_collection(Kind::Calendar(&["VEVENT"]), "work", "Work");
-    let (n, t) = dav_node(o, json!({})).await;
-    connect_dav(&n, &t, &dav).await;
-    let col = collection(&n, &t, "event").await;
-    n.full(&t, Duration::from_secs(120)).await;
-    let w = Writer { t, col };
-    rows.extend(gated(
-        o,
-        "Z2",
-        "POST → synced, fake DAV 150 ± 50 ms",
-        &to_synced(&n, &w, samples).await,
-        p95,
-        p50,
-    ));
-    rows
 }
 
 /// Positions made visible, from `202` to the answer of a listing that waits

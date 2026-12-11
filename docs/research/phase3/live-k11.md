@@ -231,7 +231,7 @@ Shrnutí:
 
 ### 10.7 Návrh nového znění Z2 (`docs/plan/phase3.md`, kapitola 12.2)
 
-Jen návrh, rozhodne vlastník. Z2 dnes měří celkový čas proti falešným serverům s odezvou 150 ± 50 ms na požadavek. Živě je ale celkový čas věcí poskytovatele: jeden zápis do iCloudu jsou dva požadavky po 200–450 ms a zápis People trvá 1,6–1,7 s. Brána by proto měla měřit to, co ovlivní jádro:
+Vlastník návrh přijal; znění je v plánu 12.2 a benchmark `z2.rs` ho měří. Z2 dřív měřilo celkový čas proti falešným serverům s odezvou 150 ± 50 ms na požadavek. Živě je ale celkový čas věcí poskytovatele: jeden zápis do iCloudu jsou dva požadavky po 200–450 ms a zápis People trvá 1,6–1,7 s. Brána by proto měla měřit to, co ovlivní jádro:
 
 > | Z2 | režie jádra u zápisu potvrzeného poskytovatelem: od `POST` po `synced` minus čas, který požadavky zápisu strávily u (falešného) poskytovatele. Falešný Google a falešný DAV s odezvou podle K11 (Calendar 350 ms, Tasks 250 ms, People zápis 1 600 ms, DAV `PUT` 450 ms a `GET` 220 ms, vše ± 20 %), počet požadavků na zápis se hlásí zvlášť | **režie p95 pod 150 ms, medián pod 50 ms; nejvýš 2 požadavky na vytvoření nebo úpravu a 1 (Google) nebo 2 (People) na smazání** (brána fáze 3) |
 

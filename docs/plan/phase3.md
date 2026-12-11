@@ -24,7 +24,7 @@ Vstupní podmínka z kapitoly 11.1 návrhu (změřené přijetí pod souběhem) 
 | konflikt (`412`, u People `400 failedPrecondition`): třícestné sloučení po polích, záznam o konfliktu | scénáře `write_conflict_*`, K7 a K10 |
 | nejisté vytvoření a nejistá úprava pro Google i DAV a pro všechny tři druhy: pozorování, žádné slepé opakování | scénáře `write_uncertain_*` s chybou „timeout po commitu" ve falešných serverech, K5, K6, K10 |
 | RSVP a změny organizátora (Google, CalDAV) | scénáře `rsvp_*` a `organizer_*`, K8; zpráva T9 |
-| zápis potvrzený poskytovatelem p95 pod 1 s proti falešnému serveru s realistickou odezvou | benchmark Z2, K10 |
+| režie jádra u zápisu potvrzeného poskytovatelem p95 pod 150 ms a medián pod 50 ms, nejvýš 2 požadavky na zápis, proti falešným serverům s odezvou podle K11 | benchmark Z2, K10; živý celkový čas hlásí každá živá kontrola (K11), není brána |
 | žádná duplicita při pádu: `kill -9` celé binárky během zápisové zátěže | crash test `crash_write` (`musubi-syncd`), K10 |
 | crash test replaye: mezi krokem 1 promítnutí a replayem přijde stránka příjmu měnící entitu; u poskytovatele nevznikne kopie bez umístění ani duplicita | crash test `crash_replay`, K10. Varianta „úprava pravidla" čeká na fázi 5 (pravidla), kapitola 11.3 |
 | živý test T9 před RSVP a změnami organizátora | zpráva `docs/research/phase3/live-t9.md`, před přijetím K8 |
@@ -443,7 +443,7 @@ Scénáře přibudou jako JSON do `crates/musubi-testkit/conformance/` (vedle dn
 | `rsvp_*`, `organizer_*` | kapitola 5.5 | ✔ | ✔ | ✔ (bez rozesílání) |
 | `write_missing_scope` | účet bez zápisových scope → `failed missing_scope` | ✔ | — | — |
 
-Falešné servery dostanou chyby: `TimeoutAfterCommit` (zápis provede, spojení zavře bez odpovědi), `StaleValidator` (vynutí `412`), `Rewrite` (iCloud: změní tělo a etag po `PUT`), `PreconditionFailed400` (People), `IgnoreClientId` (Tasks), `Latency(ms, jitter)` pro Z2. Každá chyba má test tvaru odpovědi jako dnešní `google_server.rs` a `dav_server.rs`.
+Falešné servery dostanou chyby: `TimeoutAfterCommit` (zápis provede, spojení zavře bez odpovědi), `StaleValidator` (vynutí `412`), `Rewrite` (iCloud: změní tělo a etag po `PUT`), `PreconditionFailed400` (People), `IgnoreClientId` (Tasks), `Latency(ms, jitter)` pro Z2, i zvlášť pro koncový bod Googlu (`FakeGoogle::set_endpoint_latency`) nebo druh požadavku DAV (`FakeDav::set_latency_for`). Oba falešné servery zaznamenají, jak dlouho u nich každý požadavek byl (`served()`), a Z2 to odečte. Každá chyba má test tvaru odpovědi jako dnešní `google_server.rs` a `dav_server.rs`.
 
 ## 9. Test výpadku napájení
 
@@ -681,7 +681,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
 ### K11. Živá kontrola fáze 3 (spouští koordinátor)
 
 - **Cíl:** celý `musubi-syncd` proti testovacímu účtu Google (Calendar, Tasks, People) a iCloudu (CalDAV, CardDAV). Zápisy dělá **Musubi**, a to jen do kalendáře, seznamu úkolů a kontaktů, které kontrola sama založí; po kontrole je smaže. Účastníci jen adresy, které vlastní uživatel (jako T9).
-- **Kroky:** vytvoření, úprava a smazání pro každý druh; konflikt vyvolaný změnou v UI poskytovatele mezi přijetím a doručením (pozdržené doručení přes ladicí přepínač); nejisté vytvoření vyvolané odpojením sítě po odeslání (`iptables` na loopback proxy, nebo proxy, která zahodí odpověď); RSVP a změna času organizátorem; měření „zápis potvrzený poskytovatelem" (medián a p95 z aspoň 50 zápisů na poskytovatele).
+- **Kroky:** vytvoření, úprava a smazání pro každý druh; konflikt vyvolaný změnou v UI poskytovatele mezi přijetím a doručením (pozdržené doručení přes ladicí přepínač); nejisté vytvoření vyvolané odpojením sítě po odeslání (`iptables` na loopback proxy, nebo proxy, která zahodí odpověď); RSVP a změna času organizátorem; měření „zápis potvrzený poskytovatelem" (medián a p95 z aspoň 50 zápisů na poskytovatele; celkový čas se hlásí a sleduje proti předchozí kontrole, brána je režie jádra Z2).
 - **Výstup:** `docs/research/phase3/live-k11.md`; odchylky jako nové úkoly. Odchylka, která mění kontrakt, se opraví před K12.
 - **Závisí na:** K10.
 
@@ -729,7 +729,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | fmt, clippy, deny | beze změny |
 | test | `acceptlog_*` (včetně `acceptlog_flush_after_recovery`, `acceptlog_outbox_ahead`, `acceptlog_segments`, `acceptlog_tombstone`, `acceptlog_idem_handoff`), `accept_crash` (200 kol), `read_your_writes`, migrace `MAIN_V4`/`OUTBOX_V1`/`CONTROL_V3`, `acceptlog_restore`, `acceptlog_one_sync_per_batch`, `contract_freeze` s `write.rs`, `contract_additive` |
 | conformance | zápisové scénáře z kapitoly 8 proti falešnému Googlu, falešnému DAV a Radicale |
-| bench-smoke | Z1, Z2, Z4, Z7 v malém měřítku; B3, B3t a D2 dál |
+| bench-smoke | Z1, Z2, Z4, Z7 v malém měřítku (časy se strážcem ×10, počty požadavků Z2 bez úlevy); B3, B3t a D2 dál |
 | nightly | `accept_crash` 1 000 kol, `crash_write` 1 000 kol, `crash_replay`, plné Z1–Z8 |
 | powerloss (nový) | nightly a `workflow_dispatch`; LazyFS, 200 kol (kapitola 9); podmíněný výsledkem K2 |
 
@@ -740,7 +740,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | Benchmark | Co měří | Rozpočet |
 | --- | --- | --- |
 | Z1 | latence přijetí v produkčním kódu: 1 a 16 tenantů, se `Sent` a `Outcome`, a během importu téhož tenanta; p50, p99, p99,9, příkazů na `fdatasync` | **jen měří a hlásí** (rozhodnutí vlastníka); kritérium vydání 1.0: s PLP p99 pod 10 ms, během importu pod 20 ms. Hrubá regrese proti spiku (16 tenantů p99 10,6–13,4 ms) nad 2× na stejném stroji je chyba k prošetření, ne brána |
-| Z2 | zápis potvrzený poskytovatelem: od `POST` po `synced`, falešný Google a falešný DAV s odezvou 150 ms ± 50 ms na požadavek **(neověřeno, jaká odezva je realistická; K11 ji změří)** | **p95 pod 1 s, medián pod 400 ms** (brána fáze 3, kapitola 11.1 a 5.1 návrhu) |
+| Z2 | režie jádra u zápisu potvrzeného poskytovatelem: od `POST` po `synced` minus čas, který požadavky zápisu strávily u (falešného) poskytovatele. Falešný Google a falešný DAV s odezvou podle K11 (Calendar 350 ms, Tasks 250 ms, People zápis 1 600 ms, DAV `PUT` 450 ms a `GET` 220 ms, vše ± 20 %), počet požadavků na zápis se hlásí zvlášť | **režie p95 pod 150 ms, medián pod 50 ms; nejvýš 2 požadavky na vytvoření nebo úpravu a 1 (Google) nebo 2 (People) na smazání** (brána fáze 3) |
 | Z3 | viditelnost: od `202` po promítnutí (`meta.projected` ≥ pozice), v klidu a během importu | v klidu měří se (kapitola 5.1: „typicky hned"); během importu **(neměřeno)**, zveřejní se rozdělení |
 | Z4 | cena záznamu o potvrzení: Z1 se záznamem v zápisu další dávky a bez něj (ladicí přepínač); `fdatasync` na dávku pod souvislou zátěží; řídký provoz (příchod po 1–20 ms), kde požadavek může čekat na `fdatasync` nečinného vyprázdnění; podle toho se nastaví `commit_idle` | pod zátěží jeden `fdatasync` na dávku (hlídá test `acceptlog_one_sync_per_batch`); přírůstek p99 v souvislé zátěži nejvýš 0,5 ms **(neověřeno)**, řídký provoz se měří a hlásí |
 | Z5 | rotace: p99 přijetí během rotace, bariéry a mazání segmentu proti běhu bez rotace; cena `idem_lookup` | přírůstek p99 nejvýš 2 ms **(neověřeno)** |
@@ -749,6 +749,9 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | Z8 | konflikt: `412` → načtení → sloučení → zopakování | měří se; očekávají se tři požadavky a režie jádra jako Z7 |
 
 Úprava nebo smazání úkolu Googlu, který od posledního čtení posunulo vložení jiného úkolu, stojí záměrně tři požadavky (`412` → `GET` → zápis; rozhodnutí vlastníka, K11 10.9).
+Z2 podrobněji (návrh `docs/research/phase3/live-k11.md` 10.7, rozhodnutí vlastníka): čas u poskytovatele měří falešný server sám u každého požadavku; počítají se požadavky, které začaly i skončily mezi `POST` a `synced`, a jejich překryvy jednou. Dotazování na pozadí je po dobu měření vypnuté, aby se do okna zápisu nepřimíchalo. Cíle: Google Calendar, Tasks a People, CalDAV a CardDAV, u každého vytvoření, úprava a smazání. Odezvy, které K11 nejmenuje: ostatní požadavky Googlu jako Calendar (350 ms), ostatní požadavky DAV jako `GET` (220 ms), DAV `DELETE` jako `PUT` (450 ms; K11 10.6: surové smazání v iCloudu 418–452 ms). Smazání v DAV (obecný profil, podmíněný `DELETE`) má mez 1 jako Google.
+
+Doplňkové, ne brána: živý celkový čas z K-kontroly (K11 10.6: Google medián 365 ms a p95 1,7 s, iCloud medián 560 ms a p95 0,8 s) se hlásí u každé živé kontroly a sleduje proti předchozí.
 
 Měří binárka `crates/musubi-testkit/src/bin/bench.rs` (nové podpříkazy `z1`…`z8`) nad `musubi-syncd` jako procesem; Z1, Z4 a Z5 i přímo nad `acceptlog` bez HTTP, aby šla čísla porovnat se spikem.
 

@@ -31,6 +31,7 @@ pub mod google;
 pub mod harness;
 pub mod lazyfs;
 pub mod radicale;
+pub mod served;
 pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
