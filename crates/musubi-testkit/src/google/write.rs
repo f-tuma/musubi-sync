@@ -281,7 +281,8 @@ pub(super) async fn events_insert(
             && id
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'v').contains(&b));
-        if !valid {
+        // Live Google refuses a client id next to any `iCalUID` (K11 8.1).
+        if !valid || event.get("iCalUID").is_some() {
             return error(
                 StatusCode::BAD_REQUEST,
                 "global",

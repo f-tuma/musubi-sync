@@ -16,7 +16,11 @@ expression: json(&raw)
     "dateTime": "2026-12-07T09:30:00+01:00",
     "timeZone": "Europe/Prague"
   },
-  "iCalUID": "u1@musubi",
+  "extendedProperties": {
+    "private": {
+      "musubi.uid": "u1@musubi"
+    }
+  },
   "location": "Room 1",
   "recurrence": [
     "RRULE:FREQ=WEEKLY;BYDAY=MO"

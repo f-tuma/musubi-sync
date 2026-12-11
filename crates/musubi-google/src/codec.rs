@@ -75,6 +75,13 @@ struct GEvent {
     created: Option<String>,
     updated: Option<String>,
     sequence: Option<u32>,
+    extended_properties: Option<GExtended>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GExtended {
+    private: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -110,6 +117,11 @@ struct GOverride {
 }
 
 pub(crate) const UTC_NAME: &str = "Etc/UTC";
+
+/// Private extended property with the `uid` of an event syncd created: a
+/// create carries a client `id`, and Google refuses an `iCalUID` next to it
+/// (K11 8.1), so it sets `<id>@google.com` instead.
+pub(crate) const UID_PROPERTY: &str = "musubi.uid";
 
 pub(crate) fn decode(raw: &Raw) -> Res<CalendarEvent> {
     if raw.media_type != MediaType::Json {
@@ -198,15 +210,19 @@ pub(crate) fn decode(raw: &Raw) -> Res<CalendarEvent> {
     Ok(event)
 }
 
-/// `iCalUID`, or for an object without one (a cancelled exception guarantees
-/// only `id`, `recurringEventId` and `originalStartTime`) the iCalUID Google
-/// gives events created through its API: `<master id>@google.com`.
+/// [`UID_PROPERTY`], else `iCalUID`, or for an object without one (a
+/// cancelled exception guarantees only `id`, `recurringEventId` and
+/// `originalStartTime`) the iCalUID Google gives events created through its
+/// API: `<master id>@google.com`.
 ///
 /// Wrong for imported series whose iCalUID is not `<id>@google.com`; the
 /// engine never joins exceptions by `uid`, it joins them by
 /// `RemoteObject::master` (`recurringEventId`), so this only labels the event.
 fn uid(ev: &GEvent) -> Res<String> {
-    if let Some(uid) = ev.ical_uid.as_ref().filter(|u| !u.is_empty()) {
+    let ours = (ev.extended_properties.as_ref())
+        .and_then(|x| x.private.as_ref())
+        .and_then(|p| p.get(UID_PROPERTY));
+    if let Some(uid) = ours.or(ev.ical_uid.as_ref()).filter(|u| !u.is_empty()) {
         return Ok(uid.clone());
     }
     ev.recurring_event_id

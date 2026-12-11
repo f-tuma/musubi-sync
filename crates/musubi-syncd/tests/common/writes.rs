@@ -200,7 +200,11 @@ impl Writes {
             }
             let s = |k: &str| e[k].as_str().map(str::to_owned);
             let o = Object {
-                uid: s("iCalUID").expect("iCalUID"),
+                // A create keeps its `uid` beside Google's `iCalUID` (K11 8.1).
+                uid: (e["extendedProperties"]["private"]["musubi.uid"].as_str())
+                    .or(e["iCalUID"].as_str())
+                    .expect("iCalUID")
+                    .to_owned(),
                 title: s("summary").unwrap_or_default(),
                 location: s("location"),
             };

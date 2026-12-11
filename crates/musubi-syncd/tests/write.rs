@@ -248,6 +248,60 @@ async fn a_create_done_before_a_kill_is_located_after_the_restart() {
     assert_eq!(items, 1, "one entity of the create");
 }
 
+/// A created event comes back from Google with its own `iCalUID`
+/// (`<id>@google.com`: Google refuses one next to the client id, K11 8.1);
+/// its ingest keeps the entity's `uid` and revision, with no conflict.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_created_event_keeps_its_uid_when_ingested_again() {
+    let w = World::start(google::Config::default(), &[]).await;
+    let col = collection(&w.api, &w.read, "event").await;
+    let wait = "?wait=primary&timeout_ms=20000";
+    let (s, v) = post(&w.api, &w.admin, Some("echo"), wait, &event(&col, "echo")).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let entity = v["entity"].as_str().expect("entity").to_owned();
+    let path = format!("/v1/entities/{entity}");
+    let (_, before) = get(&w.api, &w.read, &path).await;
+    assert_eq!(before["canonical"]["uid"], "echo@musubi.test", "{before}");
+
+    let cal = w.fake.primary();
+    let snap = w.fake.snapshot(&cal);
+    let (id, ev) = snap
+        .iter()
+        .find(|(_, e)| e["summary"] == "echo")
+        .expect("the event");
+    assert_eq!(ev["iCalUID"], format!("{id}@google.com"), "{ev}");
+    // A later delta pass has read the create's echo once it lists this.
+    w.fake.put_event(
+        &cal,
+        json!({ "summary": "later", "start": { "dateTime": "2026-12-02T10:00:00Z" },
+                "end": { "dateTime": "2026-12-02T11:00:00Z" } }),
+    );
+    let range = "/v1/entities?kind=event&from=2026-12-01T00:00:00Z&to=2026-12-03T00:00:00Z";
+    until("the later event ingested", async || {
+        let (_, v) = get(&w.api, &w.read, range).await;
+        let occ = v["occurrences"].as_array()?;
+        occ.iter()
+            .any(|o| o["canonical"]["title"] == "later")
+            .then_some(())
+    })
+    .await;
+    let (_, after) = get(&w.api, &w.read, &path).await;
+    assert_eq!(
+        (&after["rev"], &after["canonical"]),
+        (&before["rev"], &before["canonical"]),
+        "{after}"
+    );
+    let (_, v) = get(&w.api, &w.read, &format!("/v1/conflicts?entity={entity}")).await;
+    assert_eq!(v["conflicts"], json!([]), "{v}");
+    let echoes = w
+        .fake
+        .snapshot(&cal)
+        .values()
+        .filter(|e| e["summary"] == "echo")
+        .count();
+    assert_eq!(echoes, 1);
+}
+
 /// `patch` of `entity` at its current revision, waited for until synced.
 async fn synced_update(w: &World, entity: &str, key: &str, patch: Value) {
     let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{entity}")).await;
