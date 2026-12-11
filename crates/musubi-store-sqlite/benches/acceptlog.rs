@@ -11,9 +11,9 @@
 //!   deletes segments, against the 64 MiB default; then a retry of every
 //!   key, answered from the outbox (`idem_lookup`).
 //! - Z6: the node's start (recovery and replay) over a nearly full 64 MiB
-//!   segment. The replay at tenant open and the torn tail scan are the
-//!   ignored tests `z6_replay_of_a_full_overlay` (`musubi-engine`) and
-//!   `z6_worst_tail_scan` (this crate).
+//!   segment. The replay at tenant open is the ignored test
+//!   `z6_replay_of_a_full_overlay` (`musubi-engine`), the torn tail scan the
+//!   test `z6_worst_tail_scan` (this crate).
 //!
 //! Z1 with the deliveries' `Sent`/`Outcome` and during an import is the
 //! `bench` binary's (`musubi-testkit`), over HTTP.

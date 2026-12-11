@@ -18,7 +18,7 @@ cargo build --release --locked -p musubi-syncd -p musubi-testkit --bins
 TMPDIR=<adresář na disku> target/release/bench --only Z1,Z2,Z3,Z4,Z7,Z8   # --smoke: malé, Z3 a Z8 vynechá
 cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog   # MUSUBI_BENCH_SMOKE=1: desetina
 cargo test -p musubi-engine --release --locked --test read_path z6 -- --ignored --nocapture
-cargo test -p musubi-store-sqlite --release --locked --lib z6_worst_tail_scan -- --ignored --nocapture
+cargo test -p musubi-store-sqlite --release --locked --lib z6_worst_tail_scan -- --nocapture
 ```
 
 Kód: `crates/musubi-testkit/src/bin/bench/writes.rs` (Z1–Z4, Z7, Z8 přes HTTP proti `musubi-syncd`), `crates/musubi-store-sqlite/benches/acceptlog.rs` (Z1, Z4, Z5, start Z6 přímo nad accept logem), `crates/musubi-engine/tests/cases/k3.rs` (`z6_replay_of_a_full_overlay`), `crates/musubi-store-sqlite/src/acceptlog/tail_scan.rs` (`z6_worst_tail_scan`). Falešné servery mají deterministický rozptyl odezvy (`google::Config::jitter`, `DavConfig::jitter`). Mezi vzorky Z2 a Z7 je 500 ms klidu, aby zápis nestál ve frontě za ozvěnou předchozího.
@@ -65,7 +65,7 @@ Z5: rotace přidala k p99 0,5 ms (10,38 proti 9,88 ms), rozpočet 2 ms **splněn
 ### Z6
 
 - **Replay při otevření tenanta**: 10 000 nepromítnutých mutací (plný překryv, `OVERLAY_CAP`) se přehraje a promítne za **50 ms** (rozpočet 2 s **splněno**). První čtení po restartu promítá, test proto měří replay i promítnutí.
-- **Nejhorší sken utrženého konce: rozpočet 5 s nesplněn.** Konec `TAIL_MAX` − 64 B (≈ 4 MiB) plný platných kandidátů záznamů: kandidáti délky 64 KiB → otevření **61,6 s** (CRC 1,10 GB/s), kandidáti 512 KiB nad koncem 1 MiB → **32,7 s** (2,10 GB/s). Sken v bodě 3 kapitoly 3.2 počítá CRC kandidáta na každém bajtovém posunu, tedy O(délka konce × délka kandidáta). Nejhorší případ (kandidát přes polovinu konce, ≈ 1 TiB CRC) je **extrapolovaný, ne změřený**: řádově 15 minut. Takový konec výpadek napájení sám nevytvoří (smetí s platnými CRC a pozicemi navazujícími na log); vznikne jen záměrně. Start uzlu se tím ale na minuty zdrží. Nález pro vlastníka: omezit počet nebo délku kandidátů ve skenu, nebo rozpočet Z6 pro tento případ přiznat (**neopraveno v K10**).
+- **Nejhorší sken utrženého konce: rozpočet 5 s splněno** (opraveno po K10). Konec `TAIL_MAX` − 64 B (≈ 4 MiB) plný platných kandidátů záznamů. Před opravou sken v bodě 3 kapitoly 3.2 počítal CRC kandidáta na každém bajtovém posunu, tedy O(délka konce × délka kandidáta): kandidáti 64 KiB → otevření **61,6 s**, kandidáti 512 KiB nad koncem 1 MiB → **32,7 s**, nejhorší případ (kandidát přes polovinu konce, ≈ 1 TiB CRC) extrapolovaný na řádově 15 minut. Teď sken spočítá CRC každého prefixu konce jednou (`CrcIndex` ve `format.rs`) a CRC kandidáta na libovolném posunu složí ze dvou prefixů (CRC je lineární), takže práce roste s délkou konce, ne s délkou kandidáta. Rozhodnutí skenu i formát se nemění. Release: kandidáti 64 KiB nad 4 MiB → **0,125 s** (12 MiB CRC), 512 KiB nad 1 MiB → **0,014 s** (2 MiB CRC), nejhorší případ, kandidáti 2 MiB nad 4 MiB → **0,052 s** (8 MiB CRC; dřív extrapolace ≈ 15 min). Test `z6_worst_tail_scan` běží v každém `cargo test` a hlídá počet bajtů prošlých CRC (nejvýš 5 × délka konce + jeden kandidát + 64 KiB), ne čas.
 
 ## 4. Rozbor nesplněných a podezřelých čísel
 
