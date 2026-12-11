@@ -1009,3 +1009,45 @@ where
     let patch: K::Patch = serde_json::from_value(Value::Object(m)).expect("a patch");
     Some(C::encode(None, &patch).map(|_| ()))
 }
+
+fn name(order: &[(&str, &str)]) -> Value {
+    let components: Vec<Value> = order
+        .iter()
+        .map(|(kind, value)| json!({ "kind": kind, "value": value }))
+        .collect();
+    json!({ "components": components, "full": "Ada Lovelace" })
+}
+
+/// `N` keeps no order of the components: a name in any order is written
+/// and decodes in `N`'s (surname, given).
+#[test]
+fn name_components_round_trip_in_either_order() {
+    let given_first = [("given", "Ada"), ("surname", "Lovelace")];
+    let surname_first = [("surname", "Lovelace"), ("given", "Ada")];
+    for (create, update) in [(given_first, surname_first), (surname_first, given_first)] {
+        let card = object(json!({ "uid": "n-1", "name": name(&create) }));
+        let raw = <VCardCodec as CodecWrite<Contact>>::encode(None, &ContactPatch(card))
+            .unwrap_or_else(|e| panic!("create {create:?}: {e}"));
+        let mut changed = update;
+        changed[0].1 = if changed[0].0 == "given" {
+            "Augusta"
+        } else {
+            "Byron"
+        };
+        let patch = object(json!({ "name": name(&changed) }));
+        let raw = <VCardCodec as CodecWrite<Contact>>::encode(Some(&raw), &ContactPatch(patch))
+            .unwrap_or_else(|e| panic!("update {changed:?}: {e}"));
+        let decoded = match <VCardCodec as musubi_model::provider::Codec<Contact>>::decode(&raw) {
+            musubi_model::provider::Decoded::Canonical(c) => c,
+            _ => panic!("decodes"),
+        };
+        let kinds: Vec<Value> = serde_json::to_value(&decoded.name.expect("name").components)
+            .expect("json")
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|c| c["kind"].clone())
+            .collect();
+        assert_eq!(kinds, [json!("surname"), json!("given")]);
+    }
+}

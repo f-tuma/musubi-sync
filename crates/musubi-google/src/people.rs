@@ -419,12 +419,20 @@ struct FieldMetadata {
 struct GName {
     metadata: FieldMetadata,
     display_name: Option<String>,
-    family_name: Option<String>,
-    given_name: Option<String>,
-    middle_name: Option<String>,
-    honorific_prefix: Option<String>,
-    honorific_suffix: Option<String>,
+    /// The other fields, among them those of [`NAME_FIELDS`].
+    #[serde(flatten)]
+    parts: std::collections::BTreeMap<String, serde_json::Value>,
 }
+
+/// The name components People stores, each in its own field: it keeps no
+/// order of them, so a name decodes in this one.
+pub(crate) const NAME_FIELDS: [(NameComponentKind, &str); 5] = [
+    (NameComponentKind::Title, "honorificPrefix"),
+    (NameComponentKind::Given, "givenName"),
+    (NameComponentKind::Given2, "middleName"),
+    (NameComponentKind::Surname, "familyName"),
+    (NameComponentKind::Credential, "honorificSuffix"),
+];
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -539,14 +547,9 @@ pub(crate) fn decode(raw: &Raw) -> Result<ContactCard, String> {
     if at < names.len() {
         let n = names.swap_remove(at);
         let mut name = Name::default();
-        for (kind, v) in [
-            (NameComponentKind::Title, n.honorific_prefix),
-            (NameComponentKind::Given, n.given_name),
-            (NameComponentKind::Given2, n.middle_name),
-            (NameComponentKind::Surname, n.family_name),
-            (NameComponentKind::Credential, n.honorific_suffix),
-        ] {
-            if let Some(v) = text(v) {
+        for (kind, field) in NAME_FIELDS {
+            let v = n.parts.get(field).and_then(serde_json::Value::as_str);
+            if let Some(v) = text(v.map(str::to_owned)) {
                 name.components.push(NameComponent::new(kind, v));
             }
         }

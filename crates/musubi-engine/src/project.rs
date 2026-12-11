@@ -356,7 +356,13 @@ pub(crate) fn rebase_page<T: TenantStore>(
             Some(i) => ingest::provider_state(&i, codecs, index),
             None => None,
         };
-        let (doc, lost) = merge::merge3(f.kind, base.as_ref(), f.canonical.as_ref(), theirs);
+        let (doc, lost) = rebase(
+            f.kind,
+            codecs.writer(f.kind),
+            base.as_ref(),
+            f.canonical.as_ref(),
+            theirs,
+        );
         if lost.iter().any(|l| l.field.is_empty()) {
             out.stale.extend(outs.iter().map(|m| m.pos));
         }
@@ -375,6 +381,63 @@ pub(crate) fn rebase_page<T: TenantStore>(
         }
     }
     Ok(out)
+}
+
+/// The three-way merge of an incoming page ([`merge::merge3`]) over the base
+/// [`uncarried`] adjusts with the page's writer `wf`.
+fn rebase(
+    kind: EntityKind,
+    wf: Option<crate::WriteFn>,
+    base: Option<&CanonicalJson>,
+    ours: Option<&CanonicalJson>,
+    theirs: Option<&CanonicalJson>,
+) -> (Option<CanonicalJson>, Vec<merge::Lost>) {
+    let adjusted = match (wf, base, ours, theirs) {
+        (Some(wf), Some(b), Some(o), Some(t)) => uncarried(&wf, b, o, t),
+        _ => None,
+    };
+    merge::merge3(kind, adjusted.as_ref().or(base), ours, theirs)
+}
+
+/// A top-level member where ours differs from `base` only in what the
+/// provider cannot carry (`project` maps both to the same value: a pref,
+/// the order of name components) is not an edit of ours. Where theirs
+/// changed such a member, it is set to ours' value in the returned base, so
+/// theirs wins it without a conflict, as on a plain incoming page
+/// (docs/plan/phase3.md 5.2). `None` when no member qualifies.
+///
+/// shortcut: the page's codec alone decides what is uncarried; with several
+/// placements (phase 4), use the union of what they carry, so a value only
+/// another placement carries is not dropped.
+fn uncarried(
+    wf: &crate::WriteFn,
+    base: &CanonicalJson,
+    ours: &CanonicalJson,
+    theirs: &CanonicalJson,
+) -> Option<CanonicalJson> {
+    use serde_json::Value;
+    let val = |d: &CanonicalJson| serde_json::from_str::<Value>(d.get()).ok();
+    let (b, o, t) = (val(base)?, val(ours)?, val(theirs)?);
+    let (Value::Object(pb), Value::Object(po)) = ((wf.project)(&b)?, (wf.project)(&o)?) else {
+        return None;
+    };
+    let (Value::Object(mut b), Value::Object(o), Value::Object(t)) = (b, o, t) else {
+        return None;
+    };
+    let keys: Vec<String> = o
+        .iter()
+        .filter(|(k, v)| {
+            b.get(*k) != Some(*v) && t.get(*k) != b.get(*k) && pb.get(*k) == po.get(*k)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    for k in keys {
+        b.insert(k.clone(), o[&k].clone());
+    }
+    serde_json::value::to_raw_value(&b).ok()
 }
 
 /// What [`rebase_page`] decided.
@@ -663,6 +726,110 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A writer that carries neither phone `pref` nor the order of name
+    /// components (as People): its projection drops the one and sorts the
+    /// other, surname first.
+    fn writer() -> crate::WriteFn {
+        crate::WriteFn {
+            encode: |_, _| Err(musubi_model::write::Unsupported::new("not used")),
+            project: |doc| {
+                let mut d = doc.clone();
+                for p in d["phones"].as_array_mut().into_iter().flatten() {
+                    p.as_object_mut()?.remove("pref");
+                }
+                if let Some(c) = d
+                    .pointer_mut("/name/components")
+                    .and_then(|c| c.as_array_mut())
+                {
+                    c.sort_by_key(|p| p["kind"] != "surname");
+                }
+                Some(d)
+            },
+        }
+    }
+
+    fn doc(v: serde_json::Value) -> CanonicalJson {
+        serde_json::value::to_raw_value(&v).unwrap()
+    }
+
+    fn name(full: &str, given: &str, surname_first: bool) -> serde_json::Value {
+        let mut c = vec![
+            json!({"kind": "given", "value": given}),
+            json!({"kind": "surname", "value": "Lovelace"}),
+        ];
+        if surname_first {
+            c.reverse();
+        }
+        json!({"full": full, "components": c})
+    }
+
+    /// `rebase` of a contact: (merged, conflicting fields).
+    fn rebase_contact(
+        base: serde_json::Value,
+        ours: serde_json::Value,
+        theirs: serde_json::Value,
+    ) -> (serde_json::Value, Vec<String>) {
+        let (b, o, t) = (doc(base), doc(ours), doc(theirs));
+        let (merged, lost) = rebase(
+            EntityKind::Contact,
+            Some(writer()),
+            Some(&b),
+            Some(&o),
+            Some(&t),
+        );
+        let merged = serde_json::from_str(merged.unwrap().get()).unwrap();
+        (merged, lost.into_iter().map(|l| l.field).collect())
+    }
+
+    #[test]
+    fn a_carried_name_edit_still_conflicts() {
+        let base = json!({"uid": "c", "name": name("Ada Lovelace", "Ada", true)});
+        let ours = json!({"uid": "c", "name": name("Ada K. Lovelace", "Ada", false)});
+        let theirs = json!({"uid": "c", "name": name("Augusta Lovelace", "Augusta", true)});
+        let (merged, lost) = rebase_contact(base, ours, theirs.clone());
+        assert_eq!(merged, theirs);
+        assert_eq!(lost, ["name"]);
+    }
+
+    #[test]
+    fn a_name_in_another_order_loses_to_theirs_without_a_conflict() {
+        let base = json!({"uid": "c", "name": name("Ada Lovelace", "Ada", true)});
+        let ours = json!({"uid": "c", "name": name("Ada Lovelace", "Ada", false), "nicknames": ["Countess"]});
+        let theirs = json!({"uid": "c", "name": name("Augusta Lovelace", "Augusta", true)});
+        let (merged, lost) = rebase_contact(base, ours, theirs);
+        assert_eq!(merged["name"], name("Augusta Lovelace", "Augusta", true));
+        assert_eq!(
+            merged["nicknames"],
+            json!(["Countess"]),
+            "the carried edit stays"
+        );
+        assert!(lost.is_empty(), "{lost:?}");
+    }
+
+    #[test]
+    fn an_uncarried_pref_loses_to_theirs_without_a_conflict() {
+        let phone = |n: &str, pref: bool| {
+            let mut p = json!({"number": n});
+            if pref {
+                p["pref"] = json!(1);
+            }
+            p
+        };
+        let base = json!({"uid": "c", "phones": [phone("1", false), phone("2", false)]});
+        let ours = json!({"uid": "c", "phones": [phone("1", true), phone("2", false)]});
+        let theirs = json!({"uid": "c", "phones": [phone("1", false), phone("3", false)]});
+        let (merged, lost) = rebase_contact(base, ours, theirs.clone());
+        assert_eq!(merged, theirs);
+        assert!(lost.is_empty(), "{lost:?}");
+        // Where theirs left the member alone, ours stays.
+        let base = json!({"uid": "c", "phones": [phone("1", false)], "notes": ["a"]});
+        let ours = json!({"uid": "c", "phones": [phone("1", true)], "notes": ["a"]});
+        let theirs = json!({"uid": "c", "phones": [phone("1", false)], "notes": ["b"]});
+        let (merged, lost) = rebase_contact(base, ours, theirs);
+        assert_eq!(merged["phones"], json!([phone("1", true)]));
+        assert!(lost.is_empty(), "{lost:?}");
+    }
 
     const TENANT: TenantId = TenantId::from_u128(0x7e);
     const ENTITY: EntityId = EntityId::from_u128(0xe1);

@@ -16,6 +16,7 @@
 //! members are [`Unsupported`].
 
 use calcard::vcard::{VCard, VCardEntry};
+use musubi_model::contact::NameComponentKind;
 use musubi_model::event::PatchObject;
 use musubi_model::write::{CodecWrite, ContactPatch, Unsupported};
 use serde_json::Value;
@@ -31,8 +32,19 @@ impl CodecWrite<Contact> for VCardCodec {
         encode(base, &patch.0).map_err(|e| naming(e, || members(&patch.0)))
     }
 
+    /// `N` keeps components by kind, not in order: they are put in the
+    /// order they decode in (stable, so repeated kinds keep theirs).
     fn project(canonical: &ContactCard) -> ContactCard {
-        canonical.clone()
+        let mut c = canonical.clone();
+        if let Some(n) = &mut c.name {
+            n.components.sort_by_key(|p| {
+                super::N_ORDER
+                    .iter()
+                    .position(|k| *k == p.kind)
+                    .unwrap_or(super::N_ORDER.len())
+            });
+        }
+        c
     }
 
     fn lift(base: &ContactCard, current: &Raw) -> Result<ContactPatch, Unsupported> {
@@ -69,7 +81,7 @@ fn encode(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     patch::apply(&mut new_json, patch)?;
     let expected: ContactCard = serde_json::from_value(new_json)
         .map_err(|e| Unsupported::new(format!("patched card is invalid: {e}")))?;
-    let new_json = obj(&expected)?;
+    let new_json = obj(&<VCardCodec as CodecWrite<Contact>>::project(&expected))?;
     let raw = |body: Vec<u8>| Raw {
         media_type: MediaType::VCard,
         body,
@@ -207,18 +219,8 @@ fn edit(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new: &Map) -> Res<()> {
     Ok(())
 }
 
-/// `FN` from `full`, `N` from the components (RFC 6350 order, RFC 9554
-/// surname2 and generation).
+/// `FN` from `full`, `N` from the components (in [`super::N_ORDER`]).
 fn name(b: &mut Block<VCardEntry>, old: Option<&Value>, new: Option<&Value>) -> Res<()> {
-    const SLOTS: [&str; 7] = [
-        "surname",
-        "given",
-        "given2",
-        "title",
-        "credential",
-        "surname2",
-        "generation",
-    ];
     let part = |v: Option<&Value>, k: &str| v.and_then(|n| n.get(k)).cloned();
     if part(old, "full") != part(new, "full") {
         let full = new
@@ -229,14 +231,18 @@ fn name(b: &mut Block<VCardEntry>, old: Option<&Value>, new: Option<&Value>) -> 
         b.put("FN", Some(&escape(full)))?;
     }
     if part(old, "components") != part(new, "components") {
-        let mut slots: Vec<Vec<String>> = vec![Vec::new(); SLOTS.len()];
+        let mut slots: Vec<Vec<String>> = vec![Vec::new(); super::N_ORDER.len()];
         for c in new
             .and_then(|n| n.get("components"))
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
         {
-            let Some(slot) = SLOTS.iter().position(|s| *s == str_of(c.get("kind"))) else {
+            let kind = c.get("kind").cloned().map(serde_json::from_value);
+            let Some(slot) = kind
+                .and_then(Result::ok)
+                .and_then(|k: NameComponentKind| super::N_ORDER.iter().position(|s| *s == k))
+            else {
                 return refuse_fields(vec!["name/components".into()], "unknown name component");
             };
             slots[slot].push(escape(str_of(c.get("value"))));

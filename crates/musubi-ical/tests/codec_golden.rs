@@ -337,3 +337,18 @@ fn floating_master_lists_an_exceptions_custom_zone() {
         Some("MFT-5:30")
     );
 }
+
+/// `project` changes nothing a decoded card carries: `N` decodes in the
+/// order `project` sorts into.
+#[test]
+fn project_of_a_decoded_card_is_the_card() {
+    use musubi_model::write::CodecWrite;
+    for name in ["org", "vcard3_apple", "vcard4"] {
+        let c = contact(name);
+        assert_eq!(
+            <VCardCodec as CodecWrite<Contact>>::project(&c),
+            c,
+            "{name}"
+        );
+    }
+}
