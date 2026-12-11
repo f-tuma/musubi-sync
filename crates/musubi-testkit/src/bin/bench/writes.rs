@@ -322,9 +322,11 @@ pub(super) async fn z4(o: &Opts) -> Vec<Row> {
 }
 
 /// Z7: the node's own cost of a delivery, from `POST` to `synced` against a
-/// fake Google that answers at once.
+/// fake Google that answers at once. Smoke takes the full run's 200
+/// samples too: a nearest-rank p99 of fewer than 100 is their maximum, so
+/// one stalled `fdatasync` of a shared runner disk would decide it.
 pub(super) async fn z7(o: &Opts) -> Vec<Row> {
-    let samples = if o.smoke { 20 } else { 200 };
+    let samples = 200;
     let n = unpaced_node(o).await;
     let w = google_writer(&n).await;
     n.full(&w.t, Duration::from_secs(120)).await;

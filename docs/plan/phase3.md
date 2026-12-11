@@ -729,7 +729,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | fmt, clippy, deny | beze změny |
 | test | `acceptlog_*` (včetně `acceptlog_flush_after_recovery`, `acceptlog_outbox_ahead`, `acceptlog_segments`, `acceptlog_tombstone`, `acceptlog_idem_handoff`), `accept_crash` (200 kol), `read_your_writes`, migrace `MAIN_V4`/`OUTBOX_V1`/`CONTROL_V3`, `acceptlog_restore`, `acceptlog_one_sync_per_batch`, `contract_freeze` s `write.rs`, `contract_additive` |
 | conformance | zápisové scénáře z kapitoly 8 proti falešnému Googlu, falešnému DAV a Radicale |
-| bench-smoke | Z1, Z2, Z4, Z7 v malém měřítku (časy se strážcem ×10, počty požadavků Z2 bez úlevy); B3, B3t a D2 dál |
+| bench-smoke | Z1, Z2, Z4, Z7 v malém měřítku (časy se strážcem ×10, počty požadavků Z2 bez úlevy; Z7 i v malém z 200 vzorků, aby p99 nebylo maximum a jedno zaseknutí sdíleného disku runneru o výsledku nerozhodlo); B3, B3t a D2 dál |
 | nightly | `accept_crash` 1 000 kol, `crash_write` 1 000 kol, `crash_replay`, plné Z1–Z8 |
 | powerloss (nový) | nightly a `workflow_dispatch`; LazyFS, 200 kol (kapitola 9); podmíněný výsledkem K2 |
 
@@ -745,7 +745,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | Z4 | cena záznamu o potvrzení: Z1 se záznamem v zápisu další dávky a bez něj (ladicí přepínač); `fdatasync` na dávku pod souvislou zátěží; řídký provoz (příchod po 1–20 ms), kde požadavek může čekat na `fdatasync` nečinného vyprázdnění; podle toho se nastaví `commit_idle` | pod zátěží jeden `fdatasync` na dávku (hlídá test `acceptlog_one_sync_per_batch`); přírůstek p99 v souvislé zátěži nejvýš 0,5 ms **(neověřeno)**, řídký provoz se měří a hlásí |
 | Z5 | rotace: p99 přijetí během rotace, bariéry a mazání segmentu proti běhu bez rotace; cena `idem_lookup` | přírůstek p99 nejvýš 2 ms **(neověřeno)** |
 | Z6 | replay při otevření tenanta s 10 000 nepromítnutými mutacemi; obnova logu se 64 MiB segmentem; nejhorší sken utrženého konce (`max_write` smetí s platnými CRC kandidáty po bajtech) | otevření tenanta pod 2 s, obnova uzlu pod 5 s **(neověřeno)** |
-| Z7 | režie jádra na doručení bez času u poskytovatele (falešný server s nulovou odezvou) | p99 pod 20 ms (kapitola 5.1: vlastní režie pod 20 ms) |
+| Z7 | režie jádra na doručení bez času u poskytovatele (falešný server s nulovou odezvou) | p99 pod 20 ms (kapitola 5.1: vlastní režie pod 20 ms), z 200 vzorků i v bench-smoke |
 | Z8 | konflikt: `412` → načtení → sloučení → zopakování | měří se; očekávají se tři požadavky a režie jádra jako Z7 |
 
 Úprava nebo smazání úkolu Googlu, který od posledního čtení posunulo vložení jiného úkolu, stojí záměrně tři požadavky (`412` → `GET` → zápis; rozhodnutí vlastníka, K11 10.9).
