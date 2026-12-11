@@ -461,7 +461,7 @@ Ověření po každém kole (stejné pro obě varianty):
 - **varianta „kill, restart, opakování, výpadek" (H1):** `kill -9` po `write` a před `fdatasync`, restart, klient zopakuje požadavky se stejnými klíči a dostane potvrzení, potom `clear-cache` (LazyFS) nebo stav bez posledního flushe (`dm-log-writes`). Každé takto potvrzené přijetí musí přežít;
 - obnova ze zálohy po výpadku (kapitola 3.5): po úspěšném `restore` se značka `meta.restored_at_pos` najít musí, a když `restore` nedoběhl, nesmí zbýt částečně zapsaná značka;
 - `Sent` bez `Outcome` vede po restartu na `uncertain`, nikdy na nové odeslání (proti falešnému Googlu počítadlo vytvoření);
-- `main.db` a `outbox.db` se `synchronous=NORMAL`: ztracené transakce dorovná replay; `meta.projected` nikdy není nad `meta.applied` po replayi.
+- `main.db` se `synchronous=FULL`: co klient viděl (id entity, pořadové číslo žurnálu, entita potvrzeného zápisu), výpadek napájení nevezme zpět; `outbox.db` se `synchronous=NORMAL`: ztracené transakce dorovná replay; `meta.projected` nikdy není nad `meta.applied` po replayi.
 
 Výsledek se zapíše do `docs/research/phase3/powerloss.md` s výslovným rozsahem: který nástroj, která FS, kolik stavů. **Rozhodnuto 29. 11. 2026:** když LazyFS na hostovaném runneru nepoběží, stačí ruční běh `dm-log-writes` ve VM s výsledkem zapsaným v `powerloss.md`. Nightly job se pak vypne a kritérium K2 stojí na ručním běhu. Vlastní runner s rootem je odložený (kapitola 11.2).
 

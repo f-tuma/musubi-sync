@@ -55,6 +55,12 @@ pub(crate) fn project<T: TenantStore>(
         };
         let b = fold(store, tenant, &muts, index, keys)?;
         let recomputed: Vec<Pos> = muts.iter().map(|m| m.pos).collect();
+        // shortcut: step 1 commits to outbox.db with synchronous=NORMAL, so a
+        // power loss can drop its stale marks while the durable main.db keeps
+        // the watermark and the conflict rows; the delivery then finds nothing
+        // to send and settles `synced`, not `conflict` (as after a crash in
+        // `recompute`). Commit step 1 with FULL when `b.stale` is not empty
+        // once a mutation's state must name every conflict.
         store.insert_deliveries(&recomputed, &b.deliveries, &b.stale)?;
         for p in b.due {
             if !due.contains(&p) {

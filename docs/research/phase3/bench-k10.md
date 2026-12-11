@@ -88,6 +88,26 @@ Po změně, `bench --smoke --only Z7`, 6 běhů na stroji se zátěží ~70 (20 
 
 Tři požadavky na událost (`PATCH` s `412`, `GET`, `PATCH`), jak plán čeká. S Pacerem určoval čas on (100 ms na požadavek, plus požadavky ozvěny a push před nimi), ne sloučení: bez limitu medián 10 ms, p99 56 ms. Proto teď Z8 běží bez Paceru (viz 4.1). Push změny u falešného Googlu závodí s aktualizací. Když delta dorazí první, uzel sloučí bez `412` (ve dvou bězích 1 a 3 z 50 vzorků). Takový vzorek se teď počítá zvlášť a do latence nejde. Běh selže, pokud bez `412` skončí víc než polovina vzorků (pak konflikt nic nezměřil).
 
+### 4.3 `main.db` se `synchronous=FULL` (11. 12. 2026)
+
+`main.db` teď commituje se `synchronous=FULL`, aby výpadek napájení nevzal zpět nic, co klient viděl (id entit, `seq` žurnálu, entitu, na kterou míří potvrzený zápis; `crates/musubi-syncd/tests/powerloss.rs`, režim `seen`). Cena je jeden `fdatasync` WAL na commit `main.db`. Měřeno na stejném stroji (btrfs, `TMPDIR=target/bench-tmp`), `bench --only Z1,Z3,Z4` a `acceptlog`, každé 3× před změnou (59b6052) a po ní, střídavě v jednom sledu. Load average (1 min) při bězích: před 3,9–10,3; po 1,1–2,7 (běh 1), 2,7–26,3 (běh 2), 4,5–26,3 (běh 3, začal na 26). Hodnoty jsou p50 / p99 / p99,9 v ms, běhy 1, 2, 3:
+
+| # | Co | před (NORMAL) | po (FULL) |
+| --- | --- | --- | --- |
+| Z1 | 1 tenant | 1,5/4,1/11,9 · 1,5/4,4/11,4 · 1,5/4,0/11,7 | 2,4/10,4/13,3 · 2,4/42,3/69,8 · 5,3/21,0/31,3 |
+| Z1 | 16 tenantů | 3,9/6,3/7,5 · 3,6/13,1/15,0 · 3,5/13,4/14,0 | 3,8/12,7/13,3 · 4,0/13,6/14,3 · 12,2/47,5/66,8 |
+| Z1 | během importu | 2,5/11,6/28,1 · 2,1/16,7/43,1 · 2,1/11,8/15,5 | 3,4/12,5/19,9 · 3,5/14,5/20,0 · 7,4/33,3/79,9 |
+| Z3 | v klidu | 0,5/2,5/6,9 · 0,4/1,8/8,6 · 0,4/2,5/15,5 | 1,9/10,8/11,8 · 1,8/10,6/15,2 · 1,9/11,3/13,5 |
+| Z3 | během importu | 0,7/9,5/16,1 · 0,4/5,5/14,1 · 0,4/2,9/43,0 | 2,0/11,2/11,7 · 1,9/9,8/15,0 · 2,0/8,5/15,7 |
+| Z4 | řídký provoz | 1,8/7,5/11,1 · 1,8/7,7/11,4 · 1,5/3,1/11,2 | 1,5/10,4/63,4 · 1,7/8,3/11,6 · 1,7/8,7/12,7 |
+| `acceptlog` Z1 | 1 tenant | 1,01/1,88/10,31 · 1,00/4,47/17,73 · 1,00/5,16/11,02 | 0,96/1,89/10,20 · 1,31/9,45/16,23 · 1,00/3,24/10,25 |
+| `acceptlog` Z1 | 16 tenantů | 2,16/3,98/12,50 · 1,98/3,93/12,84 · 2,16/13,30/18,90 | 2,13/4,13/12,84 · 3,53/12,92/19,38 · 2,06/4,04/13,02 |
+| `acceptlog` Z4 | řídký provoz | 1,42/3,77/11,08 · 1,34/10,25/10,66 · 1,53/7,60/8,20 | 1,37/10,37/13,73 · 1,47/9,82/10,69 · 1,32/3,19/11,03 |
+
+- **Z3 (`202` → promítnuto)** nese celý `fdatasync` promítnutí: p50 z 0,4–0,7 na 1,8–2,0 ms, p99 z 1,8–9,5 na 8,5–11,3 ms. To je cena holého `fdatasync` tohoto disku (bez PLP).
+- **Z1 1 tenant** (`202` čeká na zámek překryvu, který drží commit promítnutí, a sdílí disk): p50 z 1,5 na 2,4 ms v bězích 1 a 2, p99 z 4,0–4,4 na 10,4 ms v klidném běhu 1. Ocasy běhů 2 a 3 (42,3 a 47,5 ms) padly do zátěže stroje 10–26 a nejsou k porovnání. Z1 16 tenantů a během importu se v klidných bězích 1–2 posunuly o 0–1 ms p50.
+- **`acceptlog`** `main.db` nepíše; rozdíly jsou šum stroje.
+
 ## 5. Co chybí
 
 - **Z4, varianta se záznamem o potvrzení v zápisu další dávky a bez něj** (ladicí přepínač z 12.2): přepínač v `acceptlog` není, změřený je jen řídký provoz a počet příkazů na `fdatasync`. `shortcut:` v hlavičce `benches/acceptlog.rs`.
