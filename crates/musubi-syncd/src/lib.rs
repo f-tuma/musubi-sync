@@ -43,6 +43,7 @@ mod dav;
 mod oauth;
 mod push;
 mod read;
+pub mod report;
 mod write;
 
 // Linked so that the dependency graph matches docs/plan/phase1.md chapter 2.

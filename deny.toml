@@ -66,6 +66,10 @@ skip = [
     # are on getrandom 0.4. Drop when ahash moves on.
     { crate = "getrandom@0.3", reason = "ahash 0.8 (calcard) still uses getrandom 0.3" },
     { crate = "r-efi@5", reason = "getrandom 0.3 (ahash, calcard) still uses r-efi 5" },
+    # sha2 0.10 (musubi-model) uses cpufeatures 0.2; rand 0.10 (sentry-core, the
+    # error reporting of musubi-syncd) reaches 0.3 through chacha20. Drop when
+    # the workspace moves to sha2 0.11.
+    { crate = "cpufeatures@0.2", reason = "sha2 0.10 still uses cpufeatures 0.2" },
 ]
 
 [sources]
