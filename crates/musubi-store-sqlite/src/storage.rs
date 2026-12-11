@@ -490,7 +490,10 @@ impl Shared {
             }
             .into());
         }
-        let mut conn = connect(&main, "NORMAL", TENANT_AUTOCHECKPOINT)?;
+        // FULL: SQLite syncs the WAL before readers see a commit, so nothing a
+        // client saw (ids, journal seqs, entities its writes name) is lost to
+        // a power loss.
+        let mut conn = connect(&main, "FULL", TENANT_AUTOCHECKPOINT)?;
         migrate(&mut conn, MAIN_MIGRATIONS)?;
         let wal = dir.join("main.db-wal");
         Ok(Self {
@@ -560,32 +563,10 @@ impl Shared {
     }
 
     /// Runs `f` in one `BEGIN IMMEDIATE` transaction on the writer connection
-    /// (`synchronous=NORMAL`), then resets the WAL if it grew past the hard
-    /// limit.
+    /// (`synchronous=FULL`: durable, with every transaction before it, once it
+    /// returns), then resets the WAL if it grew past the hard limit.
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        self.write_as(false, f)
-    }
-
-    /// [`Self::write`] committed with `synchronous=FULL`: durable, with every
-    /// transaction before it, once it returns. For what an acknowledged
-    /// mutation may name, such as an id the node made up: a power loss must
-    /// not take it back while the accept log refers to it.
-    pub(crate) fn write_durable<T>(
-        &self,
-        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
-        self.write_as(true, f)
-    }
-
-    fn write_as<T>(
-        &self,
-        durable: bool,
-        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
         let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
-        if durable {
-            w.conn.pragma_update(None, "synchronous", "FULL")?;
-        }
         let r = (|| -> Result<T> {
             let tx = w
                 .conn
@@ -593,14 +574,7 @@ impl Shared {
             let r = f(&tx)?;
             tx.commit()?;
             Ok(r)
-        })();
-        if durable {
-            // Left on FULL, later commits only cost more: not an error of this write.
-            if let Err(e) = w.conn.pragma_update(None, "synchronous", "NORMAL") {
-                tracing::warn!(error = %e, dir = %self.dir.display(), "restoring synchronous=NORMAL failed");
-            }
-        }
-        let r = r?;
+        })()?;
         let size = self.wal_size();
         if size >= wal_hard() && (Instant::now() >= w.next_reset.0 || size >= w.next_reset.1) {
             // The page is committed; a failed reset only delays the next one.

@@ -4,7 +4,8 @@
 //! `musubi-syncd` runs over the fake Google with its data directory on a
 //! LazyFS mount and creates events. Each round cuts the power — `kill -9`,
 //! then `lazyfs::clear-cache` (every byte without `fsync` is gone) — in one
-//! of three moments, and the node starts on the remains:
+//! of four moments, and the node starts on the remains (round 0 is always
+//! `seen`, the others drawn):
 //!
 //! - `held`: the create reached Google and was done there, its answer held:
 //!   the delivery is `Sent` without an `Outcome`. The restart must resolve
@@ -18,14 +19,20 @@
 //!   acknowledgements). A create without an answer is repeated with its
 //!   key after the restart, as a client would. Every acknowledged create is
 //!   there after the restart and reaches Google once.
+//! - `seen`: an event put on Google is ingested; a client reads it in the
+//!   journal, reads the entity and has an update of it acknowledged, and the
+//!   power goes right after. What the client saw survives: the entity is
+//!   still there under its id, the journal up to the client's cursor is
+//!   unchanged, the update reaches Google, and the event has no second
+//!   entity.
 //!
-//! Every create ends `synced`, never `uncertain`: an event's id is its
+//! Every mutation ends `synced`, never `uncertain`: an event's id is its
 //! reserved key, so `locate` always decides.
 //!
 //! After every start and once the round settled, `meta.projected` of
 //! `main.db` is never above `meta.applied` of `outbox.db` (chapter 9: the
-//! replay makes up transactions `synchronous=NORMAL` lost). No event is ever
-//! twice at Google. A round that stalls fails.
+//! replay makes up projections lost with the `synchronous=NORMAL` outbox).
+//! No event is ever twice at Google. A round that stalls fails.
 //!
 //! Run by `scripts/powerloss/run.sh` (`powerloss` is ignored and fails
 //! without its environment: a run that did not happen never passes).
@@ -40,6 +47,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::whole::{BIN, World, open};
+use jiff::SignedDuration;
+use musubi_model::journal::{ChangeOp, ChangeTarget, ChangesPage};
+use musubi_model::{Change, EntityId};
 use musubi_store_sqlite::outbox::Outbox;
 use musubi_testkit::google::{self, Seed};
 use musubi_testkit::harness::{CRASH_MARK, Daemon, Rng};
@@ -213,6 +223,29 @@ fn inserts(w: &World) -> usize {
         .count()
 }
 
+/// The journal after `since`, read to its end through `/v1/changes`.
+async fn changes(w: &World, mut since: u64) -> Vec<Change> {
+    let mut out = Vec::new();
+    loop {
+        let (s, v) = w.api.changes(&w.read, since, 1000).await.expect("changes");
+        assert_eq!(s, 200, "changes since {since}: {v}");
+        let page: ChangesPage = serde_json::from_value(v).expect("changes page");
+        since = page.next.0;
+        out.extend(page.changes);
+        if !page.more {
+            return out;
+        }
+    }
+}
+
+async fn entity(w: &World, id: EntityId) -> (u16, Value) {
+    let path = format!("/v1/entities/{id}");
+    w.api
+        .call("GET", &path, Some(&w.read), None)
+        .await
+        .expect("entity")
+}
+
 /// `meta.projected` (main.db) is not above `meta.applied` (outbox.db).
 fn check_meta(w: &World, what: &str) -> (u64, u64) {
     let t = w.data().join("tenants").join(&w.tenant);
@@ -237,6 +270,7 @@ enum Mode {
     Lost,
     /// Creates until a crash point `name:k`, or until this many acks.
     Acks(Option<(&'static str, u64)>, u64),
+    Seen,
 }
 
 /// What the rounds saw.
@@ -357,6 +391,90 @@ async fn round(w: &mut World, lazy: &mut Lazy, col: &str, r: u64, mode: Mode, re
                 assert_eq!(n, 1, "{what}: {uid} synced with {n} events");
             }
         }
+        Mode::Seen => {
+            let cal = w.fake.primary();
+            let head = changes(w, 0).await.last().map_or(0, |c| c.seq.0);
+            let at = google::Config::default().epoch + SignedDuration::from_hours(5 + r as i64);
+            let event = w.fake.put_event(
+                &cal,
+                json!({
+                    "summary": uid,
+                    "start": {"dateTime": at.to_string(), "timeZone": "UTC"},
+                    "end": {"dateTime": (at + SignedDuration::from_mins(30)).to_string(), "timeZone": "UTC"},
+                }),
+            );
+            // The client follows the journal until the ingest shows up.
+            let (id, cursor) = until(w, "the ingest of the event", async || {
+                let seen = changes(w, head).await;
+                for c in &seen {
+                    if let (&ChangeTarget::Entity(id), ChangeOp::Created) = (&c.target, &c.op) {
+                        let (s, e) = entity(w, id).await;
+                        if s == 200 && e["canonical"]["title"] == uid {
+                            return Some((id, seen.last().expect("seen").seq.0));
+                        }
+                    }
+                }
+                None
+            })
+            .await;
+            let (s, e) = entity(w, id).await;
+            assert_eq!(s, 200, "{what}: {e}");
+            let edited = format!("{uid} edited");
+            let r = w
+                .api
+                .http
+                .post(format!("{}/v1/mutations", w.api.base))
+                .bearer_auth(&w.admin)
+                .header("Idempotency-Key", &uid)
+                .timeout(STALL)
+                .json(&json!({
+                    "op": "update", "kind": "event", "entity": id.to_string(),
+                    "base_rev": e["rev"], "patch": {"title": edited},
+                }))
+                .send()
+                .await
+                .expect("update");
+            assert_eq!(r.status(), reqwest::StatusCode::ACCEPTED, "{what}: update");
+            let v: Value = r.json().await.expect("update answer");
+            let pos = v["position"].as_str().expect("position").to_owned();
+            let read: Vec<Change> = changes(w, 0)
+                .await
+                .into_iter()
+                .filter(|c| c.seq.0 <= cursor)
+                .collect();
+            power_off(w, lazy);
+            start(w, None);
+            check_meta(w, &format!("{what} start"));
+            let (s, e) = entity(w, id).await;
+            assert_eq!(
+                s, 200,
+                "{what}: entity {id}, read before the power loss: {e}"
+            );
+            settled(w, &uid, &pos).await;
+            let at_google = w.fake.snapshot(&cal).remove(&event).expect("the event");
+            assert_eq!(at_google["summary"], edited.as_str(), "{what}: {at_google}");
+            let journal: Vec<Change> = changes(w, 0)
+                .await
+                .into_iter()
+                .filter(|c| c.seq.0 <= cursor)
+                .collect();
+            assert_eq!(
+                journal, read,
+                "{what}: the journal up to cursor {cursor} changed"
+            );
+            // Ingest caught up with Google: a lost item would be back by now.
+            w.converge(STALL, |_| true).await;
+            let held: Vec<[u8; 16]> = w
+                .main_db()
+                .prepare("SELECT entity FROM items WHERE key = ?1 AND tombstone = 0")
+                .expect("prepare")
+                .query_map([&event], |r| r.get(0))
+                .expect("items")
+                .collect::<Result<_, _>>()
+                .expect("items");
+            assert_eq!(held, [id.to_bytes()], "{what}: the event's entities");
+            rep.acked.insert(uid, pos);
+        }
     }
     check_meta(w, &format!("{what} settled"));
     // No event twice, of any round.
@@ -367,6 +485,7 @@ async fn round(w: &mut World, lazy: &mut Lazy, col: &str, r: u64, mode: Mode, re
         Mode::Held => "held",
         Mode::Lost => "lost",
         Mode::Acks(..) => "acks",
+        Mode::Seen => "seen",
     };
     *rep.modes.entry(name).or_default() += 1;
     println!(
@@ -411,14 +530,17 @@ async fn powerloss() {
 
     let mut rep = Report::default();
     for r in 0..rounds {
-        let mode = match rng.below(10) {
+        // Round 0 is `seen`: no run passes without checking what a client saw.
+        let mode = match rng.below(12) {
+            _ if r == 0 => Mode::Seen,
             0..3 => Mode::Held,
             3..6 => Mode::Lost,
             6 => Mode::Acks(None, 1 + rng.below(12)),
-            _ => {
+            7..10 => {
                 let (p, k) = POINTS[rng.below(POINTS.len() as u64) as usize];
                 Mode::Acks(Some((p, 1 + rng.below(k))), 0)
             }
+            _ => Mode::Seen,
         };
         round(&mut w, &mut lazy, &col, r, mode, &mut rep).await;
     }
