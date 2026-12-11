@@ -540,7 +540,7 @@ fn instance(
     let (now, _) = occurrence(series, e, at)?;
     let after = json_object(&encode(&EVENT, Some(&to_raw(&now)), o).ok()?).ok()?;
     let patch = crate::write::changes(&before, &after);
-    let (before, after) = (view(&EVENT, &before).ok()?, view(&EVENT, &after).ok()?);
+    let (before, after) = (event_view(&before)?, event_view(&after)?);
     Some(json!({
         "id": suffix, "recurrenceId": at, "override": o, "patch": patch,
         "before": before, "after": after,
@@ -579,9 +579,12 @@ fn occurrence(series: &Map, e: &CalendarEvent, at: DateTime) -> Option<(Map, Str
 }
 
 /// The comparable view of an instance event body ([`INSTANCES`]' `before`
-/// and `after`).
+/// and `after`), without `uid`: an occurrence never changes it (it is the
+/// series'), and an instance may lack the series' private `musubi.uid`.
 pub(crate) fn event_view(raw: &Map) -> Option<Map> {
-    view(&EVENT, raw).ok()
+    let mut v = view(&EVENT, raw).ok()?;
+    v.remove("uid");
+    Some(v)
 }
 
 /// The changed occurrences of [`INSTANCES`] put back as overrides of the

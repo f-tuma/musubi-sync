@@ -355,6 +355,28 @@ async fn calendar_changed_occurrence_is_its_instance() {
     assert!(GoogleCodec::encode(None, &EventPatch(map(patch))).is_err());
 }
 
+/// An instance without the series' private `musubi.uid` (decoded with
+/// Google's `iCalUID`) is still the unchanged occurrence: the edit applies.
+#[tokio::test]
+async fn calendar_instance_without_the_private_uid_is_written() {
+    let e = env().await;
+    let (s, req) = series_and_moved(&e, "k1").await;
+    let id = format!("{}_20261208T080000Z", s.key.0);
+    let mut inst = e.g.snapshot("primary")[&s.key.0].clone();
+    let o = inst.as_object_mut().unwrap();
+    assert!(o.remove("extendedProperties").is_some(), "{o:?}");
+    o.remove("recurrence");
+    let at = json!({ "dateTime": "2026-12-08T09:00:00+01:00", "timeZone": "Europe/Prague" });
+    inst["id"] = json!(id);
+    inst["recurringEventId"] = json!(s.key.0);
+    inst["originalStartTime"] = at.clone();
+    inst["start"] = at;
+    inst["end"] = json!({ "dateTime": "2026-12-08T09:30:00+01:00", "timeZone": "Europe/Prague" });
+    e.g.put_event("primary", inst);
+    applied(e.apply(&req).await);
+    assert_eq!(e.g.snapshot("primary")[&id]["summary"], "Moved occurrence");
+}
+
 #[tokio::test]
 async fn calendar_instance_ids_follow_the_original_start() {
     let e = env().await;

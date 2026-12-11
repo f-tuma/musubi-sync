@@ -203,7 +203,7 @@ impl Writes {
                 // A create keeps its `uid` beside Google's `iCalUID` (K11 8.1).
                 uid: (e["extendedProperties"]["private"]["musubi.uid"].as_str())
                     .or(e["iCalUID"].as_str())
-                    .expect("iCalUID")
+                    .expect("musubi.uid or iCalUID")
                     .to_owned(),
                 title: s("summary").unwrap_or_default(),
                 location: s("location"),

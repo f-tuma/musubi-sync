@@ -221,8 +221,9 @@ pub(crate) fn decode(raw: &Raw) -> Res<CalendarEvent> {
 fn uid(ev: &GEvent) -> Res<String> {
     let ours = (ev.extended_properties.as_ref())
         .and_then(|x| x.private.as_ref())
-        .and_then(|p| p.get(UID_PROPERTY));
-    if let Some(uid) = ours.or(ev.ical_uid.as_ref()).filter(|u| !u.is_empty()) {
+        .and_then(|p| p.get(UID_PROPERTY))
+        .filter(|u| !u.is_empty());
+    if let Some(uid) = ours.or(ev.ical_uid.as_ref().filter(|u| !u.is_empty())) {
         return Ok(uid.clone());
     }
     ev.recurring_event_id
@@ -552,6 +553,27 @@ mod tests {
             canonical(master("040000008200E00074C5B7101A82E008@outlook.com")).uid,
             shell.uid
         );
+    }
+
+    /// `musubi.uid` (our create's `uid`) beats `iCalUID`; an empty one does
+    /// not count, and neither does an empty `iCalUID`.
+    #[test]
+    fn uid_prefers_the_private_property_then_ical_uid_then_the_id() {
+        let ev = |ours: Option<&str>, ical: &str| {
+            let mut v = serde_json::json!({
+                "id": "e", "iCalUID": ical,
+                "start": {"dateTime": "2026-11-02T09:00:00Z"},
+                "end": {"dateTime": "2026-11-02T10:00:00Z"},
+            });
+            if let Some(u) = ours {
+                v["extendedProperties"] = serde_json::json!({ "private": { UID_PROPERTY: u } });
+            }
+            canonical(v).uid
+        };
+        assert_eq!(ev(Some("u@client"), "e@google.com"), "u@client");
+        assert_eq!(ev(Some(""), "e@google.com"), "e@google.com");
+        assert_eq!(ev(None, "x@outlook.com"), "x@outlook.com");
+        assert_eq!(ev(Some(""), ""), "e@google.com");
     }
 
     #[test]
