@@ -32,7 +32,7 @@ Každé kolo pustí potomka (stejná testovací binárka, `powerloss_child`) na 
 | `kill` | jako `clear`, polovina v `acceptlog-after-write` (po `write`, před `fdatasync`) | jen `kill -9`: page cache přežije, start obnovuje nesynchronizovaný konec; varianta H1, viz níže |
 | `torn` | LazyFS `torn-op` na k-tý zápis (1–24) do prvního segmentu potomka, rozdělený na 3 díly, trvalé jen některé (`[1]` … `[2,3]`); LazyFS při tom spadne | `fusermount3 -uz`, nový mount |
 | `hung` | není volený: LazyFS přestal odpovídat (kapitola 5) | LazyFS zabitý (jeho cache je pryč, tedy výpadek), `fusermount3 -uz`, nový mount |
-| `restore` | `powerloss_restore_child`: `restore_log`, značka do všech 16 outboxů (`mark_restored`), pak `control.db` (`set_restore_marker`); `kill -9` po náhodném počtu dokončených kroků, v polovině kol až po dokončení | `clear-cache` |
+| `restore` | `powerloss_restore_child`: uzel se přesune stranou jako záloha (log zůstane v uzlu) a `datadir::restore`, obnova `musubi-syncd restore`, ho z ní naplní (`restore-in-progress`, `restore_log`, tenanti přes `.restore.new` a přejmenování, `control.db` poslední); `kill -9` v bodě `restore-flagged`, `restore-marked`, `restore-tenant:<k>` nebo `restore-control` (režim `restore-interrupted`), v polovině kol až po dokončení | `clear-cache` |
 
 Ověření po každém kole (`verify`):
 
@@ -42,7 +42,7 @@ Ověření po každém kole (`verify`):
 - před promítnutím `meta.projected` ≤ `meta.applied` (`outbox.db` se `synchronous=NORMAL`; `main.db` byl při tomto běhu také `NORMAL`, od PR #81 commituje s `FULL`); po něm nic nepromítnutého nezbývá;
 - doručení s potvrzeným `Sent` je `sent` nebo `synced`, nikdy `pending` (tedy nikdy nové odeslání, `sent` se po restartu řeší přes `locate` jako nejisté); s potvrzeným `Outcome` je `synced`;
 - **H1** (každé kolo `kill`): po startu klient zopakuje přijetí, na která nedostal odpověď (`try` bez `acked`), a dostane potvrzení; potom `clear-cache` a nové ověření: každé takto potvrzené přijetí musí přežít;
-- **obnova** (kolo `restore`): po výpadku je značka každého kroku, který vrátil úspěch, rovna `R`; značka nedokončeného kroku je buď původní, nebo `R` (nikdy rozepsaná); start pak projde i s napůl označenými outboxy;
+- **obnova** (kolo `restore`): nedokončená obnova nechá `restore-in-progress` a start ji odmítne (`StartRefused::RestoreInterrupted`). Test pak jako provozovatel pustí obnovu znovu; ta rozepsanou obnovu smaže sama (log nechá) a doběhne, následuje další `clear-cache`. Po dokončené obnově je značka v `control.db` i ve všech outboxech rovna `R`;
 - řádek tabulky 3.2: recovery hlásí stav konce logu sondou `Event::Tail(TailState)` (jen s `crash-points`, mimo zmrazené kontraktní moduly); test ho počítá po režimech.
 
 Gate je fail-closed: `powerloss` je `#[ignore]` a bez proměnných prostředí selže; `run.sh` vyžaduje nulový exit i řádek `powerloss: ok rounds=<N> hung=<H>`. Test selže, když se zasekla víc než 10 % kol (`MAX_HUNG_PERCENT`) nebo když žádné kolo nedošlo ke svému bodu pádu: běh, který nic necvičil, neprojde.
@@ -134,6 +134,6 @@ Skript založí uzel na zařízení `log-writes`, potomek přijímá až do `acc
 
 - Chování konkrétního FS při výpadku (přeuspořádání zápisů v zařízení, metadata adresářů): LazyFS simuluje jen ztrátu nesynchronizovaných dat a utržené zápisy nad svou cache. To pokryje `dm-log-writes` (kapitola 6), zatím nespuštěné.
 - `torn-op` cílí jen na první segment potomka; utržené zápisy do WAL `outbox.db`/`main.db` test nevkládá (SQLite má vlastní kontrolní součty WAL).
-- Obnova označí outboxy na místě, bez kopie zálohy přes ně; kopie patří `musubi-syncd restore` (test K7).
+- Záloha je uzel přesunutý stranou, ne kopie běžícího uzlu (`admin::backup_into`); obnova z ní je ale kód `musubi-syncd restore` (`datadir::restore`).
 - Jen 4 vlákna a 16 tenantů na jednom uzlu, zátěž pod limity `max_write`.
 - Test celého uzlu (kapitola 5a): jen Google, jen vytváření událostí, jeden tenant; scénáře `rsvp_*` a `organizer_*` čekají na K8.

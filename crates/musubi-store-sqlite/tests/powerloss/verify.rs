@@ -1,6 +1,6 @@
 //! The checks after each power loss.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 use musubi_model::store::Pos;
@@ -11,17 +11,9 @@ use musubi_store_sqlite::{SqliteControl, SqliteStorage};
 
 use super::{Acked, PL1, TENANTS, mutations, open, outbox, project_all, put, tenant};
 
-/// After a restore and the power loss: every marker a step reported done is
-/// `R`, every other one `R` or what it was (a marker is never torn). Returns
-/// the markers now.
-pub fn check_markers(
-    node: &Path,
-    what: &str,
-    before: &[u64],
-    r: Option<u64>,
-    marked: &HashSet<TenantId>,
-    restored: bool,
-) -> Vec<u64> {
+/// After a finished restore and the power loss: control.db's marker and
+/// every outbox's is `r`. Returns them.
+pub fn check_markers(node: &Path, what: &str, r: u64) -> Vec<u64> {
     let control = SqliteControl::open(&node.join("control.db")).unwrap();
     let mut now = vec![control.accept_log().unwrap().1];
     drop(control);
@@ -32,17 +24,10 @@ pub fn check_markers(
             .join("outbox.db");
         now.push(Outbox::read_meta(&p).unwrap().restored_at_pos);
     }
-    let done = |i: usize| i == 0 && restored || i > 0 && marked.contains(&tenant(i as u128 - 1));
-    for (i, (&b, &n)) in before.iter().zip(&now).enumerate() {
-        if done(i) {
-            assert_eq!(Some(n), r, "{what}: marker {i} of a finished step");
-        } else {
-            assert!(
-                n == b || Some(n) == r,
-                "{what}: marker {i} is {n}, was {b}, R {r:?}"
-            );
-        }
-    }
+    assert!(
+        now.iter().all(|&m| m == r),
+        "{what}: markers {now:?}, R {r}"
+    );
     now
 }
 
