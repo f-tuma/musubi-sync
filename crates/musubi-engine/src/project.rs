@@ -356,6 +356,10 @@ pub(crate) fn rebase_page<T: TenantStore>(
             Some(i) => ingest::provider_state(&i, codecs, index),
             None => None,
         };
+        let base = match (codecs.writer(f.kind), &base, &f.canonical, theirs) {
+            (Some(wf), Some(b), Some(o), Some(t)) => uncarried(&wf, b, o, t).or(base),
+            _ => base,
+        };
         let (doc, lost) = merge::merge3(f.kind, base.as_ref(), f.canonical.as_ref(), theirs);
         if lost.iter().any(|l| l.field.is_empty()) {
             out.stale.extend(outs.iter().map(|m| m.pos));
@@ -375,6 +379,42 @@ pub(crate) fn rebase_page<T: TenantStore>(
         }
     }
     Ok(out)
+}
+
+/// `base` with the members theirs changed that ours holds otherwise only in
+/// what the provider cannot store (the codec's projections of `base` and
+/// `ours` agree on them, e.g. a contact's name components in another order)
+/// set to ours': that difference is no edit of ours to merge against theirs.
+/// `None` when there is no such member.
+fn uncarried(
+    wf: &crate::WriteFn,
+    base: &CanonicalJson,
+    ours: &CanonicalJson,
+    theirs: &CanonicalJson,
+) -> Option<CanonicalJson> {
+    use serde_json::Value;
+    let val = |d: &CanonicalJson| serde_json::from_str::<Value>(d.get()).ok();
+    let (b, o, t) = (val(base)?, val(ours)?, val(theirs)?);
+    let (Value::Object(pb), Value::Object(po)) = ((wf.project)(&b)?, (wf.project)(&o)?) else {
+        return None;
+    };
+    let (Value::Object(mut b), Value::Object(o), Value::Object(t)) = (b, o, t) else {
+        return None;
+    };
+    let keys: Vec<String> = o
+        .iter()
+        .filter(|(k, v)| {
+            b.get(*k) != Some(*v) && t.get(*k) != b.get(*k) && pb.get(*k) == po.get(*k)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    for k in keys {
+        b.insert(k.clone(), o[&k].clone());
+    }
+    serde_json::value::to_raw_value(&b).ok()
 }
 
 /// What [`rebase_page`] decided.

@@ -136,3 +136,52 @@ fn unwritable_members_are_refused_by_name() {
     let err = TasksCodec::encode(Some(&base), &TaskPatch(patch)).unwrap_err();
     assert_eq!(err.fields, ["progress"]);
 }
+
+fn name(order: &[(&str, &str)]) -> Value {
+    let components: Vec<Value> = order
+        .iter()
+        .map(|(kind, value)| json!({ "kind": kind, "value": value }))
+        .collect();
+    json!({ "components": components, "full": "Ada Lovelace" })
+}
+
+/// People keeps no order of the components: a name in any order is written
+/// and decodes in People's (given, surname).
+#[test]
+fn name_components_round_trip_in_either_order() {
+    let given_first = [("given", "Ada"), ("surname", "Lovelace")];
+    let surname_first = [("surname", "Lovelace"), ("given", "Ada")];
+    for (create, update) in [(given_first, surname_first), (surname_first, given_first)] {
+        let card = map(json!({ "uid": "c", "name": name(&create) }));
+        let raw = PeopleCodec::encode(None, &ContactPatch(card))
+            .unwrap_or_else(|e| panic!("create {create:?}: {e}"));
+        // As People answers the create.
+        let mut stored = json(&raw);
+        stored["resourceName"] = json!("people/c1");
+        let raw = Raw {
+            media_type: MediaType::Json,
+            body: serde_json::to_vec(&stored).unwrap(),
+        };
+        let mut changed = update;
+        changed[0].1 = if changed[0].0 == "given" {
+            "Augusta"
+        } else {
+            "Byron"
+        };
+        let patch = map(json!({ "name": name(&changed) }));
+        let raw = PeopleCodec::encode(Some(&raw), &ContactPatch(patch))
+            .unwrap_or_else(|e| panic!("update {changed:?}: {e}"));
+        let Decoded::Canonical(c) = <PeopleCodec as Codec<musubi_model::Contact>>::decode(&raw)
+        else {
+            panic!("decodes");
+        };
+        let kinds: Vec<Value> = serde_json::to_value(&c.name.expect("name").components)
+            .expect("json")
+            .as_array()
+            .expect("list")
+            .iter()
+            .map(|c| c["kind"].clone())
+            .collect();
+        assert_eq!(kinds, [json!("given"), json!("surname")]);
+    }
+}

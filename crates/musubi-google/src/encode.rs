@@ -50,6 +50,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::codec::UTC_NAME;
+use crate::people::NAME_FIELDS;
 use crate::{GoogleCodec, PeopleCodec, TasksCodec};
 
 type Res<T> = Result<T, Unsupported>;
@@ -774,6 +775,16 @@ fn project_contact(c: &ContactCard) -> ContactCard {
     c.phones.iter_mut().for_each(|p| p.pref = None);
     c.addresses.iter_mut().for_each(|a| a.pref = None);
     c.links.iter_mut().for_each(|l| l.pref = None);
+    // Each component has its own field, not a place in a list: they are put
+    // in the order they decode in (stable, so repeated kinds keep theirs).
+    if let Some(n) = &mut c.name {
+        n.components.sort_by_key(|p| {
+            NAME_FIELDS
+                .iter()
+                .position(|(k, _)| *k == p.kind)
+                .unwrap_or(NAME_FIELDS.len())
+        });
+    }
     c
 }
 
@@ -904,13 +915,7 @@ fn write_name(raw: &mut Map, c: &ContactCard) -> Vec<String> {
             bad.push(format!("name/components/{i}"));
         }
     }
-    for (kind, field) in [
-        (NameComponentKind::Title, "honorificPrefix"),
-        (NameComponentKind::Given, "givenName"),
-        (NameComponentKind::Given2, "middleName"),
-        (NameComponentKind::Surname, "familyName"),
-        (NameComponentKind::Credential, "honorificSuffix"),
-    ] {
+    for (kind, field) in NAME_FIELDS {
         let mut parts = name.components.iter().filter(|p| p.kind == kind);
         let first = parts.next().map(|p| Value::from(p.value.clone()));
         if parts.next().is_some() {

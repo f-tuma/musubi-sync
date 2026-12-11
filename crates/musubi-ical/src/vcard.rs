@@ -238,21 +238,23 @@ fn card(c: &VCard) -> Res<ContactCard> {
     Ok(card)
 }
 
-/// `N` components (RFC 6350 order, plus RFC 9554 surname2 and generation) and
-/// `FN`.
+/// The `N` components by position (RFC 6350, plus RFC 9554 surname2 and
+/// generation): `N` keeps no other order, so a name decodes in this one.
+const N_ORDER: [NameComponentKind; 7] = [
+    NameComponentKind::Surname,
+    NameComponentKind::Given,
+    NameComponentKind::Given2,
+    NameComponentKind::Title,
+    NameComponentKind::Credential,
+    NameComponentKind::Surname2,
+    NameComponentKind::Generation,
+];
+
+/// `N` components in [`N_ORDER`] and `FN`.
 fn name(c: &VCard) -> Option<Name> {
-    const KINDS: [NameComponentKind; 7] = [
-        NameComponentKind::Surname,
-        NameComponentKind::Given,
-        NameComponentKind::Given2,
-        NameComponentKind::Title,
-        NameComponentKind::Credential,
-        NameComponentKind::Surname2,
-        NameComponentKind::Generation,
-    ];
     let mut name = Name::default();
     if let Some(e) = entries(c, &["N"]).next() {
-        for (kind, v) in KINDS.iter().zip(&e.values) {
+        for (kind, v) in N_ORDER.iter().zip(&e.values) {
             let items = match v {
                 VCardValue::Component(items) => items.iter().map(String::as_str).collect(),
                 other => other.as_text().into_iter().collect::<Vec<_>>(),

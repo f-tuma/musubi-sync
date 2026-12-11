@@ -741,3 +741,106 @@ async fn conflict_round(
         .expect("call");
     assert_eq!((s, &v["error"]), (409, &json!("resolved")), "{v}");
 }
+
+/// A contact's name in `[given, surname]` order, which vCard `N` cannot keep,
+/// is delivered; the pull of the unchanged card changes nothing, and a rename
+/// at the server merged with our pending edit is no conflict on `name`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_in_any_component_order_is_delivered_and_pulled_back_unchanged() {
+    let d = FakeDav::start(DavConfig::default())
+        .await
+        .expect("fake dav");
+    let book = d.add_collection(Kind::AddressBook, "contacts", "Contacts");
+    let n = Node::start_with(|c| {
+        let fast = json!({ "min": 0.3, "max": 1 });
+        c["dav"] = json!({ "allow_private": true });
+        c["sync"] = json!({ "active": fast, "normal": fast, "sleeping": fast });
+    })
+    .await;
+    let _engine = n.app.engine().start();
+    let delivery = n.app.engine().start_delivery();
+    let api = Api {
+        base: n.base.clone(),
+        http: n.http.clone(),
+    };
+    let t = n.tenant().await;
+    let (admin, _) = n.key(t, "admin").await;
+    let (read, _) = n.key(t, "read").await;
+    let connect = json!({ "profile": "generic", "server_url": d.server_url(),
+                          "username": "alice", "password": "secret" });
+    let (s, v) = n
+        .call("POST", "/v1/accounts/dav", Some(&admin), Some(connect))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let col = collection(&api, &read, "contact").await;
+
+    let name = json!({
+        "full": "Ada Lovelace",
+        "components": [{ "kind": "given", "value": "Ada" }, { "kind": "surname", "value": "Lovelace" }],
+    });
+    let body = json!({
+        "op": "create", "kind": "contact", "collection": col,
+        "patch": { "uid": "lovelace-1@musubi.test", "name": name },
+    });
+    let (s, v) = post(
+        &api,
+        &admin,
+        Some("c"),
+        "?wait=primary&timeout_ms=20000",
+        &body,
+    )
+    .await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let id = v["entity"].as_str().expect("id").to_owned();
+    let entity = format!("/v1/entities/{id}");
+    let conflicts = format!("/v1/conflicts?entity={id}");
+    let (_, before) = get(&api, &read, &entity).await;
+    assert_eq!(before["canonical"]["name"], name, "{before}");
+
+    // Two more reads of the book: the second began after the write.
+    let reads = |d: &FakeDav| {
+        d.requests()
+            .iter()
+            .filter(|r| r.method == "REPORT" && r.path.starts_with(&book))
+            .count()
+    };
+    let pulled = async |d: &FakeDav| {
+        let after = reads(d);
+        until("two more reads", async || {
+            (reads(d) >= after + 2).then_some(())
+        })
+        .await;
+    };
+    pulled(&d).await;
+    let (_, now) = get(&api, &read, &entity).await;
+    assert_eq!(now["rev"], before["rev"], "the pull is no change: {now}");
+    assert_eq!(now["canonical"], before["canonical"], "{now}");
+    let (_, v) = get(&api, &read, &conflicts).await;
+    assert_eq!(v["conflicts"], json!([]), "{v}");
+
+    // Our edit waits while the server renames: the pull merges the two.
+    drop(delivery);
+    let update = json!({ "op": "update", "kind": "contact", "entity": id,
+                         "base_rev": now["rev"], "patch": { "nicknames": ["Countess"] } });
+    let (s, v) = post(&api, &admin, Some("u"), "", &update).await;
+    assert!(s == 200 || s == 202, "{s} {v}");
+    let m = format!(
+        "/v1/mutations/{}",
+        v["mutation"].as_str().expect("mutation")
+    );
+    let path = d.objects(&book).pop().expect("the card");
+    let card = d.body(&path).expect("body").replace("Ada", "Augusta");
+    d.put(&book, path.strip_prefix(&book).expect("in the book"), &card);
+    pulled(&d).await;
+    let _delivery = n.app.engine().start_delivery();
+    until("the edit synced", async || {
+        let (_, v) = get(&api, &read, &m).await;
+        (v["state"] == "synced").then_some(())
+    })
+    .await;
+    let (_, v) = get(&api, &read, &conflicts).await;
+    assert_eq!(v["conflicts"], json!([]), "{v}");
+    let (_, e) = get(&api, &read, &entity).await;
+    assert_eq!(e["canonical"]["name"]["full"], "Augusta Lovelace", "{e}");
+    assert_eq!(e["canonical"]["nicknames"], json!(["Countess"]), "{e}");
+}
