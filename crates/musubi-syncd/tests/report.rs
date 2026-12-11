@@ -50,16 +50,40 @@ fn an_error_log_becomes_one_scrubbed_event_with_breadcrumbs() {
 }
 
 #[test]
+fn a_panic_is_reported_with_its_location_but_without_its_message() {
+    let options =
+        musubi_syncd::report::options(&SentrySettings::default(), "http://key@127.0.0.1:9/1")
+            .unwrap();
+    let events = sentry::test::with_captured_events_options(
+        || {
+            let item = "BEGIN:VEVENT\nSUMMARY:Dentist with Ann\nEND:VEVENT";
+            let r = std::panic::catch_unwind(|| {
+                panic!("byte index 7 is not a char boundary in `{item}`");
+            });
+            assert!(r.is_err());
+        },
+        options,
+    );
+    assert_eq!(events.len(), 1, "{events:?}");
+    let json = serde_json::to_string(&events[0]).unwrap();
+    for gone in ["Dentist", "VEVENT", "char boundary"] {
+        assert!(!json.contains(gone), "{gone} in {json}");
+    }
+    let x = &events[0].exception.values[0];
+    let at = x.value.as_deref().unwrap_or_default();
+    assert!(
+        at.starts_with("panic at ") && at.contains("tests/report.rs:"),
+        "{at}"
+    );
+    assert!(x.stacktrace.is_some(), "stack trace kept");
+}
+
+#[test]
 fn bad_settings_are_refused_without_echoing_the_dsn() {
-    let rate = SentrySettings {
-        traces_sample_rate: 1.5,
-        ..SentrySettings::default()
-    };
-    assert!(musubi_syncd::report::options(&rate, "http://key@127.0.0.1:9/1").is_err());
     let e = musubi_syncd::report::options(&SentrySettings::default(), "not-a-dsn-key")
         .expect_err("invalid DSN refused");
     assert!(
-        e.starts_with("sentry.dsn") && !e.contains("not-a-dsn-key"),
+        e.starts_with("invalid DSN") && !e.contains("not-a-dsn-key"),
         "{e}"
     );
 }

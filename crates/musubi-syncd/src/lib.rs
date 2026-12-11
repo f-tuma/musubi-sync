@@ -724,6 +724,12 @@ async fn tokens(
     ))
 }
 
+/// Installs ring as the process's rustls provider: reqwest is built without
+/// one (`rustls-no-provider`). Err only means a provider is installed already.
+pub(crate) fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

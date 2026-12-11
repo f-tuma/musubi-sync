@@ -4,7 +4,9 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use sentry::integrations::panic::PanicIntegration;
 use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer};
 use sentry::protocol::{Breadcrumb, Context, Event, Value};
 use tracing::{Level, Subscriber};
@@ -19,27 +21,29 @@ use crate::config::SentrySettings;
 /// as long as the process.
 pub fn init(s: &SentrySettings) -> Result<Option<sentry::ClientInitGuard>, String> {
     let env = std::env::var("SENTRY_DSN").ok().filter(|d| !d.is_empty());
-    let Some(dsn) = env.or_else(|| s.dsn.clone()) else {
-        return Ok(None);
+    let (from, dsn) = match (env, &s.dsn) {
+        (Some(d), _) => ("SENTRY_DSN", d),
+        (None, Some(d)) => ("sentry.dsn", d.clone()),
+        (None, None) => return Ok(None),
     };
-    let options = options(s, &dsn)?;
-    // reqwest's `rustls-no-provider` takes the process default; Err means one is installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let options = options(s, &dsn).map_err(|e| format!("{from}: {e}"))?;
+    crate::install_tls_provider();
     Ok(Some(sentry::init(options)))
 }
 
-/// Client options for `dsn`: no default PII, every event and breadcrumb scrubbed.
+/// Client options for `dsn`: no default PII, every event and breadcrumb
+/// scrubbed, panics reported without their message.
 pub fn options(s: &SentrySettings, dsn: &str) -> Result<sentry::ClientOptions, String> {
     // The parse error never repeats the DSN, which holds the project key.
-    let dsn = dsn.parse().map_err(|e| format!("sentry.dsn: {e}"))?;
-    if !(0.0..=1.0).contains(&s.traces_sample_rate) {
-        return Err("sentry.traces_sample_rate must be between 0 and 1".into());
-    }
+    let dsn = dsn.parse().map_err(|e| format!("invalid DSN: {e}"))?;
     let mut o = sentry::ClientOptions::new()
-        .traces_sample_rate(s.traces_sample_rate)
         .send_default_pii(false)
+        .default_integrations(false)
         .before_send(|e| Some(scrub_event(e)))
         .before_breadcrumb(|b| Some(scrub_breadcrumb(b)));
+    // The only default integration of the enabled features, here with the
+    // panic's location recorded for `scrub_event`.
+    o.integrations = vec![Arc::new(PanicIntegration::new().add_extractor(panic_event))];
     o.dsn = Some(dsn);
     o.release = s
         .release
@@ -48,6 +52,23 @@ pub fn options(s: &SentrySettings, dsn: &str) -> Result<sentry::ClientOptions, S
         .or_else(|| sentry::release_name!());
     o.environment = s.environment.clone().map(Cow::Owned);
     Ok(o)
+}
+
+/// Where `panic_event` records a panic's location.
+const PANIC_CONTEXT: &str = "panic location";
+
+/// The default panic event, plus the panic's location.
+fn panic_event(info: &std::panic::PanicHookInfo<'_>) -> Option<Event<'static>> {
+    let mut e = PanicIntegration::new().event_from_panic_info(info);
+    if let Some(l) = info.location() {
+        let at = BTreeMap::from([
+            ("file".to_owned(), Value::from(l.file())),
+            ("line".to_owned(), Value::from(l.line())),
+        ]);
+        e.contexts
+            .insert(PANIC_CONTEXT.to_owned(), Context::Other(at));
+    }
+    Some(e)
 }
 
 /// `error!` as an event, `warn!` and `info!` as breadcrumbs.
@@ -66,8 +87,9 @@ const FIELDS_CONTEXT: &str = "Rust Tracing Fields";
 /// Contexts that may leave the process: the log's fields (scrubbed), its
 /// module, file and line, and the trace ids.
 const CONTEXTS: &[&str] = &[FIELDS_CONTEXT, "Rust Tracing Location", "trace"];
-/// Log fields that may leave the process: ids, states and errors. Anything
-/// else (item content, response bodies, decode reasons) is dropped.
+/// Log fields that may leave the process: ids, counts, states and errors.
+/// Anything else is dropped: item content, response bodies, decode reasons,
+/// and item keys, hrefs, URLs and paths, which can hold a DAV username.
 const FIELDS: &[&str] = &[
     "tenant",
     "account",
@@ -90,10 +112,6 @@ const FIELDS: &[&str] = &[
     "wait",
     "retry_in",
     "until",
-    "key",
-    "href",
-    "url",
-    "path",
     "dir",
     "error",
 ];
@@ -109,8 +127,18 @@ fn scrub_event(mut e: Event<'static>) -> Event<'static> {
         l.message = scrub_text(&l.message);
         l.params.clear();
     }
+    // Exception text (a panic's message, an error's source chain) can quote
+    // item content: only a panic's location and the types are sent.
+    let at = match e.contexts.get(PANIC_CONTEXT) {
+        Some(Context::Other(l)) => match (l.get("file"), l.get("line")) {
+            (Some(Value::String(f)), Some(Value::Number(n))) => format!("panic at {f}:{n}"),
+            _ => "panic".to_owned(),
+        },
+        _ => "panic".to_owned(),
+    };
     for x in &mut e.exception.values {
-        x.value = x.value.as_deref().map(scrub_text);
+        let panic = x.mechanism.as_ref().is_some_and(|m| m.ty == "panic");
+        x.value = panic.then(|| at.clone());
     }
     e.tags.retain(|k, _| TAGS.contains(&k.as_str()));
     e.contexts.retain(|k, _| CONTEXTS.contains(&k.as_str()));
@@ -258,6 +286,11 @@ mod tests {
             ]),
             ..Default::default()
         };
+        e.exception.values.push(sentry::protocol::Exception {
+            ty: "DecodeError".into(),
+            value: Some("SUMMARY:Lunch with Kim".into()),
+            ..Default::default()
+        });
         e.breadcrumbs.values.push(Breadcrumb {
             message: Some("ok for eve@example.com".into()),
             data: BTreeMap::from([("password".to_owned(), Value::from("p"))]),
@@ -279,6 +312,8 @@ mod tests {
             assert!(!json.contains(gone), "{gone} in {json}");
         }
         assert!(e.user.is_none());
+        assert_eq!(e.exception.values[0].ty, "DecodeError");
+        assert!(!json.contains("Lunch"), "{json}");
         assert_eq!(e.tags.get("tenant").map(String::as_str), Some("t1"));
         assert_eq!(e.tags.get("account").map(String::as_str), Some("7"));
         assert!(json.contains("HTTP 401 for [redacted]"), "{json}");

@@ -29,20 +29,23 @@
 //! - `environment`: default `SENTRY_ENVIRONMENT`, else `production`
 //!   (`development` in debug builds).
 //! - `release`: default `musubi-syncd@<version>`.
-//! - `traces_sample_rate`: 0 to 1, default 0. musubi-syncd opens no tracing
-//!   spans today, so no transactions are sent.
 //!
 //! Sent: an event per `error!` log and per panic, with the last `warn!` and
 //! `info!` logs as breadcrumbs (all subject to `MUSUBI_LOG`); the tenant,
 //! account and provider fields of a log as tags; release, environment, the
-//! log's module, file and line, and the panic's stack trace.
+//! log's module, file and line, and the panic's location and stack trace.
 //!
-//! Scrubbed before sending (`report.rs`): user, request and `extra` data;
-//! every log field outside a fixed list of ids and status fields (item content,
-//! response bodies and decode reasons never leave the node); in the remaining
-//! text, any word holding `@` (emails, userinfo), URL query strings, the word
-//! after `Bearer`/`Basic` and values of words naming a token, password,
-//! secret, cookie or authorization. `send_default_pii` is off.
+//! Scrubbed before sending (`report.rs`), with `send_default_pii` off:
+//!
+//! - dropped: user, request and `extra` data; every log field outside a fixed
+//!   list of ids, counts and states (item keys and hrefs, URLs and paths
+//!   included); the text of every exception: a panic's message becomes
+//!   `panic at <file>:<line>`, an error's source chain keeps only its types;
+//! - redacted in what is left as free text (log messages, breadcrumb
+//!   messages and `error` fields, which carry provider errors): any word
+//!   holding `@` (emails, userinfo), URL query strings, the word after
+//!   `Bearer`/`Basic` and values of words naming a token, password, secret,
+//!   cookie or authorization. Other words of that text are sent as they are.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -98,9 +101,6 @@ pub struct SentrySettings {
     pub environment: Option<String>,
     /// Release name; default `musubi-syncd@<version>`.
     pub release: Option<String>,
-    /// Share of transactions sent, 0 to 1.
-    #[serde(default)]
-    pub traces_sample_rate: f32,
 }
 
 /// Adaptive polling bounds per interest level (plan 7.2) and the
@@ -271,7 +271,6 @@ impl fmt::Debug for SentrySettings {
             .field("dsn", &self.dsn.as_ref().map(|_| REDACTED))
             .field("environment", &self.environment)
             .field("release", &self.release)
-            .field("traces_sample_rate", &self.traces_sample_rate)
             .finish()
     }
 }
@@ -422,16 +421,14 @@ mod tests {
         };
         let off = parse(None).expect("without the section");
         assert!(off.dsn.is_none() && off.environment.is_none() && off.release.is_none());
-        assert_eq!(off.traces_sample_rate, 0.0);
         let on = parse(Some(serde_json::json!({
             "dsn": "https://k@h/1", "environment": "staging",
-            "release": "r1", "traces_sample_rate": 0.25
+            "release": "r1"
         })))
         .expect("with the section");
         assert_eq!(on.dsn.as_deref(), Some("https://k@h/1"));
         assert_eq!(on.environment.as_deref(), Some("staging"));
         assert_eq!(on.release.as_deref(), Some("r1"));
-        assert_eq!(on.traces_sample_rate, 0.25);
         let debug = format!("{on:?}");
         assert!(
             !debug.contains("https://k@h/1") && debug.contains("staging"),
