@@ -18,7 +18,7 @@ use musubi_model::store::{Cmd, Pos};
 #[cfg(feature = "crash-points")]
 use super::TailState;
 use super::format::{
-    self, Body, Crc, F_WRITE_END, HEADER_LEN, Header, HeaderRead, MAX_BATCH, TAIL_MAX,
+    self, Body, Crc, CrcIndex, F_WRITE_END, HEADER_LEN, Header, HeaderRead, MAX_BATCH, TAIL_MAX,
 };
 use super::{
     AcceptLogError, Event, Probe, SyncKind, random_id, segment_path, sync, sync_dir, write_once,
@@ -310,16 +310,19 @@ fn scan(b: &[u8], seed: Crc, first_pos: u64) -> Result<Scan, (usize, String)> {
 }
 
 /// Offset of a valid record of a write later than `w_d` at or after `from`,
-/// with a position above `last_pos`.
+/// with a position above `last_pos`. Tries every byte offset; [`CrcIndex`]
+/// keeps each try O(1) in the claimed record length.
 fn later_write(b: &[u8], from: usize, seed: Crc, w_d: u32, last_pos: u64) -> Option<usize> {
-    (from..b.len()).find(|&at| {
-        format::decode(b, at, seed).is_some_and(|r| {
+    let tail = CrcIndex::new(&b[from..], seed);
+    (0..b.len() - from).find_map(|at| {
+        tail.decode(at).filter(|r| {
             r.w > w_d
                 && match r.body {
                     Body::Data { pos, .. } => pos > last_pos,
                     Body::Commit { last, .. } => last > last_pos,
                 }
-        })
+        })?;
+        Some(from + at)
     })
 }
 

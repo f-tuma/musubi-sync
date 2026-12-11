@@ -78,6 +78,20 @@ const fn tables() -> [[u32; 256]; 8] {
 
 static TABLES: [[u32; 256]; 8] = tables();
 
+/// The CRC-32 polynomial, reflected.
+const POLY: u32 = 0xEDB8_8320;
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes this thread fed through a CRC, for tests that bound recovery's work.
+    pub(super) static CRC_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_crc_bytes(n: usize) {
+    CRC_BYTES.with(|c| c.set(c.get() + n as u64));
+}
+
 /// CRC-32 (IEEE, the spike's polynomial), slice-by-8.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Crc(u32);
@@ -95,6 +109,8 @@ impl Crc {
     }
 
     pub(super) fn update(self, b: &[u8]) -> Self {
+        #[cfg(test)]
+        count_crc_bytes(b.len());
         let t = &TABLES;
         let mut c = self.0;
         let (chunks, rest) = b.as_chunks::<8>();
@@ -118,6 +134,63 @@ impl Crc {
 
     pub(super) fn finish(self) -> u32 {
         !self.0
+    }
+}
+
+/// `a·b` modulo [`POLY`], both reflected (x^0 is bit 31).
+fn mul_mod(a: u32, mut b: u32) -> u32 {
+    let mut p = 0;
+    for k in (0..32).rev() {
+        p ^= b & (a >> k & 1).wrapping_neg();
+        b = (b >> 1) ^ (POLY & (b & 1).wrapping_neg());
+    }
+    p
+}
+
+/// CRC states of every prefix of `b`, so the record CRC at any offset costs
+/// two products instead of a pass over the record (plan 3.2, step 3).
+///
+/// The CRC register is linear: feeding `d` to state `c` gives `c·x^(8|d|) ⊕ f(0, d)`,
+/// and `f(0, b[i..j])` is `prefix[j] ⊕ prefix[i]·x^(8(j-i))`.
+pub(super) struct CrcIndex<'a> {
+    b: &'a [u8],
+    seed: Crc,
+    /// `prefix[k]`: the register after feeding `b[..k]` to state 0.
+    prefix: Vec<u32>,
+    /// `shift[n]`: x^(8n) modulo [`POLY`].
+    shift: Vec<u32>,
+}
+
+impl<'a> CrcIndex<'a> {
+    pub(super) fn new(b: &'a [u8], seed: Crc) -> Self {
+        #[cfg(test)]
+        count_crc_bytes(b.len());
+        let step = |c: u32, x: u8| (c >> 8) ^ TABLES[0][((c ^ u32::from(x)) & 0xFF) as usize];
+        let prefix = std::iter::once(0)
+            .chain(b.iter().scan(0, |c, &x| {
+                *c = step(*c, x);
+                Some(*c)
+            }))
+            .collect();
+        let shift = std::iter::successors(Some(1 << 31), |&c| Some(step(c, 0)))
+            .take(b.len() + 1)
+            .collect();
+        CrcIndex {
+            b,
+            seed,
+            prefix,
+            shift,
+        }
+    }
+
+    /// [`decode`] of the record at `at` in `b`.
+    pub(super) fn decode(&self, at: usize) -> Option<Rec> {
+        decode_with(self.b, at, |len| {
+            let (i, j) = (at + 8, at + REC_HDR + len);
+            let head = self.seed.update(&self.b[at..at + 4]).0;
+            let rest = self.prefix[j] ^ mul_mod(self.shift[j - i], self.prefix[i]);
+            !(mul_mod(self.shift[j - i], head) ^ rest)
+        })
     }
 }
 
@@ -267,6 +340,18 @@ pub(super) enum Body {
 /// The record at byte offset `at`, if a whole one with a valid CRC under
 /// `seed`, a known type, known flags and a well-formed payload is there.
 pub(super) fn decode(b: &[u8], at: usize, seed: Crc) -> Option<Rec> {
+    decode_with(b, at, |len| {
+        let h = &b[at..at + REC_HDR];
+        seed.update(&h[..4])
+            .update(&h[8..])
+            .update(&b[at + REC_HDR..at + REC_HDR + len])
+            .finish()
+    })
+}
+
+/// [`decode`] with `crc_of(len)` the CRC of the record at `at` whose header
+/// claims payload length `len` (called only once all of it is in `b`).
+fn decode_with(b: &[u8], at: usize, crc_of: impl FnOnce(usize) -> u32) -> Option<Rec> {
     let h = b.get(at..at.checked_add(REC_HDR)?)?;
     let len = u32::from_le_bytes(h[..4].try_into().ok()?) as usize;
     let crc = u32::from_le_bytes(h[4..8].try_into().ok()?);
@@ -280,7 +365,7 @@ pub(super) fn decode(b: &[u8], at: usize, seed: Crc) -> Option<Rec> {
         return None;
     }
     let p = b.get(at + REC_HDR..at + REC_HDR + len)?;
-    if seed.update(&h[..4]).update(&h[8..]).update(p).finish() != crc {
+    if crc_of(len) != crc {
         return None;
     }
     let w = u32::from_le_bytes(h[10..14].try_into().ok()?);
@@ -415,5 +500,27 @@ mod tests {
         assert_eq!(decode_header(&encode_header(h)), HeaderRead::Valid(h));
         assert_eq!(decode_header(&[0; HEADER_LEN]), HeaderRead::Torn);
         assert_eq!(decode_header(&encode_header(h)[..39]), HeaderRead::Torn);
+    }
+
+    #[test]
+    fn the_crc_index_decodes_as_decode_at_every_offset() {
+        let seed = Crc::seeded(5, 6);
+        let cmd = |n: usize| Cmd {
+            tenant: TenantId::from_u128(1),
+            kind: CmdKind::Outcome,
+            body: vec![0xA5; n],
+        };
+        let mut b = vec![3, 1, 4];
+        for (i, n) in [0, 1, 7, 300].into_iter().enumerate() {
+            encode_data(&mut b, seed, i as u32, F_BATCH_END, 9, 9, &cmd(n));
+            encode_commit(&mut b, seed, i as u32, 0, 9, 9, 1);
+        }
+        b.extend((0..200u32).map(|i| (i * 31) as u8));
+        let idx = CrcIndex::new(&b, seed);
+        let found = (0..b.len()).filter(|&at| idx.decode(at).is_some()).count();
+        assert_eq!(found, 8);
+        for at in 0..b.len() {
+            assert_eq!(idx.decode(at), decode(&b, at, seed), "offset {at}");
+        }
     }
 }
