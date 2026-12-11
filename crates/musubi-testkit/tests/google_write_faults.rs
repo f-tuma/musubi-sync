@@ -87,6 +87,28 @@ async fn a_stale_contact_etag_is_400_failed_precondition() {
     assert_eq!(now["nicknames"][0]["value"], "Theirs");
 }
 
+/// Live Google (K11 8.1): `id` and `iCalUID` each alone, never together.
+#[tokio::test]
+async fn a_client_id_next_to_an_ical_uid_is_400_invalid() {
+    let g = start().await;
+    let t = g.access_token();
+    let events = format!("{}/calendars/primary/events", g.calendar_api());
+    let mut both = event("abcde12345");
+    both["iCalUID"] = json!("u@example.com");
+    let r = post_json(&events, &t, &both).await;
+    assert_eq!(r.status, 400);
+    assert_eq!(r.json["error"]["errors"][0]["reason"], "invalid");
+    assert_eq!(r.json["error"]["message"], "Invalid resource id value.");
+    assert!(g.snapshot("primary").is_empty());
+    let r = post_json(&events, &t, &event("abcde12345")).await;
+    assert_eq!(r.status, 200);
+    let mut only = event("abcde12345");
+    only.as_object_mut().unwrap().remove("id");
+    only["iCalUID"] = json!("u@example.com");
+    let r = post_json(&events, &t, &only).await;
+    assert_eq!(r.status, 200);
+}
+
 #[tokio::test]
 async fn an_occupied_id_answers_409_duplicate_with_other_content() {
     let g = start().await;

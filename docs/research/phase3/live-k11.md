@@ -96,6 +96,8 @@ Všech 58 entit, které K11 založila, smazal syncd. Zbytky skript hledal podle 
 
 T13 zkoušela `id` bez `iCalUID`, proto to neodhalila. Falešný Google kombinaci přijímá (`iCalUID` si nastaví sám, `crates/musubi-testkit/src/google.rs`). Bez `uid` mutace skončí `422 unsupported_field` se seznamem `duration, start, timeZone, title`, což je zavádějící hlášení (8.5). **Úkol:** při vytvoření s klientským `id` `iCalUID` neposílat. `uid` pak bude `<id>@google.com`, tedy jiné než požadované, a kontrakt musí říct, jestli je to v pořádku. Druhá možnost: bez `id` a `locate` přes `iCalUID`. Falešný Google má kombinaci odmítat `400`. Blokuje K12, protože jde o změnu chování zápisu.
 
+**Rozhodnutí (PR #86):** vytvoření posílá jen `id`. `uid` entity zůstává hodnota klienta, uložená v soukromé vlastnosti `extendedProperties.private["musubi.uid"]`, kterou kodek čte před `iCalUID`. Skutečné `iCalUID` u Googlu (pozvánky, export ICS, kopie účastníků) je `<id>@google.com`.
+
 ### 8.2 Pořadí složek jména se u kodeků liší — **střední**
 
 Kontakt s `name.components` v pořadí `given`, `surname` (přirozené pořadí JSContact) vytvoří People, ale CardDAV ho odmítne: `failed unsupported`, „the patched body does not decode to the patched card“ (`musubi-ical/src/vcard/write.rs`; `N` se dekóduje od příjmení, `vcard.rs`). Pořadí `surname`, `given` projde na CardDAV, ale People ho odmítne: „the body does not decode to the patched item“ (`musubi-google/src/encode.rs`; People dekóduje od křestního, `people.rs`). Jedno tělo tedy nejde zapsat k oběma poskytovatelům. **Úkol:** porovnání po zakódování nemá záviset na pořadí složek, které formát neumí uložit (nebo kodek pořadí normalizuje při `project`). Plus test se strukturovaným jménem v obou pořadích proti oběma kodekům.

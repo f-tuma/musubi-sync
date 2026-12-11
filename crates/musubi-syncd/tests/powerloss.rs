@@ -210,7 +210,9 @@ fn on_google(w: &World, uid: &str) -> usize {
     w.fake
         .snapshot(&w.fake.primary())
         .values()
-        .filter(|e| e["iCalUID"] == want && e["status"] != "cancelled")
+        .filter(|e| {
+            e["extendedProperties"]["private"]["musubi.uid"] == want && e["status"] != "cancelled"
+        })
         .count()
 }
 

@@ -18,7 +18,7 @@
 //! | event | `recurrenceOverrides` (changed occurrences, update only) | the instance events, see [`INSTANCES`] |
 //! | event | `participants` (attendees) | `attendees` (`email`, `displayName`, `responseStatus`, `optional`) |
 //! | event | `alerts` (popup or e-mail before the start, whole minutes), `useDefaultAlerts` | `reminders` |
-//! | event | `uid` (create only) | `iCalUID` |
+//! | event | `uid` (create only) | `extendedProperties.private["musubi.uid"]`; Google refuses `iCalUID` next to the client `id` and sets `<id>@google.com` |
 //! | task | `title`, `description`, `due` (a date), `progress`, `progressUpdated` | `title`, `notes`, `due`, `status`, `completed` |
 //! | contact | `name`, `nicknames`, `organizations`, `titles`, `emails`, `phones`, `addresses`, `links`, `notes`, birthdays | `names`, `nicknames`, `organizations`, `emailAddresses`, `phoneNumbers`, `addresses`, `urls`, `biographies`, `birthdays` |
 //!
@@ -49,7 +49,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::codec::UTC_NAME;
+use crate::codec::{UID_PROPERTY, UTC_NAME};
 use crate::people::NAME_FIELDS;
 use crate::{GoogleCodec, PeopleCodec, TasksCodec};
 
@@ -412,7 +412,8 @@ fn write_event(
             "alerts" | "useDefaultAlerts" => reminders = true,
             "participants" => bad.extend(write_attendees(raw, e)),
             "uid" if create => {
-                raw.insert("iCalUID".into(), e.uid.clone().into());
+                let ext = raw.entry("extendedProperties").or_insert_with(|| json!({}));
+                ext["private"][UID_PROPERTY] = e.uid.clone().into();
             }
             _ => bad.push(k.to_owned()),
         }
@@ -539,7 +540,7 @@ fn instance(
     let (now, _) = occurrence(series, e, at)?;
     let after = json_object(&encode(&EVENT, Some(&to_raw(&now)), o).ok()?).ok()?;
     let patch = crate::write::changes(&before, &after);
-    let (before, after) = (view(&EVENT, &before).ok()?, view(&EVENT, &after).ok()?);
+    let (before, after) = (event_view(&before)?, event_view(&after)?);
     Some(json!({
         "id": suffix, "recurrenceId": at, "override": o, "patch": patch,
         "before": before, "after": after,
@@ -578,9 +579,12 @@ fn occurrence(series: &Map, e: &CalendarEvent, at: DateTime) -> Option<(Map, Str
 }
 
 /// The comparable view of an instance event body ([`INSTANCES`]' `before`
-/// and `after`).
+/// and `after`), without `uid`: an occurrence never changes it (it is the
+/// series'), and an instance may lack the series' private `musubi.uid`.
 pub(crate) fn event_view(raw: &Map) -> Option<Map> {
-    view(&EVENT, raw).ok()
+    let mut v = view(&EVENT, raw).ok()?;
+    v.remove("uid");
+    Some(v)
 }
 
 /// The changed occurrences of [`INSTANCES`] put back as overrides of the
