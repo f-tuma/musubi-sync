@@ -580,6 +580,56 @@ async fn a_write_without_its_scope_is_delivered_once_the_scope_is_granted() {
     assert_eq!(tasks[0]["title"], "buy milk", "{tasks:?}");
 }
 
+/// A task update is one `tasks.patch`. A task inserted after the updated
+/// one moved it down and changed its etag (K11 10.6), so its `patch` answers
+/// `412` and the update reads the task and sends again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_update_is_one_patch_unless_an_insert_moved_the_task() {
+    let (n, api, _engine, _delivery) = node().await;
+    let list = n.google.put_task_list("todo");
+    let t = n.tenant().await;
+    let (admin, _) = n.key(t, "admin").await;
+    let (read, _) = n.key(t, "read").await;
+    api.connect(&admin).await;
+    let col = collection(&api, &read, "task").await;
+    let wait = "?wait=primary&timeout_ms=20000";
+    let mut entities = Vec::new();
+    for title in ["older", "newer"] {
+        let body = json!({ "op": "create", "kind": "task", "collection": col,
+                           "patch": { "uid": format!("{title}@musubi.test"), "title": title } });
+        let (s, v) = post(&api, &admin, Some(title), wait, &body).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        entities.push(v["entity"].as_str().expect("entity").to_owned());
+    }
+    let task_writes = |from: usize| -> Vec<String> {
+        n.google.requests()[from..]
+            .iter()
+            .filter(|r| r.contains("/tasks/T"))
+            .map(|r| r.split(' ').next().unwrap_or_default().to_owned())
+            .collect()
+    };
+    for (entity, title, sent) in [
+        (&entities[1], "newer 2", vec!["PATCH"]),
+        (&entities[0], "older 2", vec!["PATCH", "GET", "PATCH"]),
+    ] {
+        let (_, e) = get(&api, &read, &format!("/v1/entities/{entity}")).await;
+        let body = json!({ "op": "update", "kind": "task", "entity": entity,
+                           "base_rev": e["rev"], "patch": { "title": title } });
+        let from = n.google.requests().len();
+        let (s, v) = post(&api, &admin, Some(title), wait, &body).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        assert_eq!(task_writes(from), sent, "{title}");
+    }
+    let mut titles: Vec<Value> = n
+        .google
+        .tasks(&list)
+        .iter()
+        .map(|t| t["title"].clone())
+        .collect();
+    titles.sort_by_key(Value::to_string);
+    assert_eq!(titles, [json!("newer 2"), json!("older 2")]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn participation_status_is_refused_until_the_own_attendee_is_known() {
     let (n, api, _engine, _delivery) = node().await;

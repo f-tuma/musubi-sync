@@ -69,7 +69,8 @@ impl FakeGoogle {
     /// Inserts or replaces a task. An `id` of a task in the list replaces
     /// it; any other `id` is ignored, as live `tasks.insert` does (T10), and
     /// a new one is generated. The server sets `kind`, `etag`, `updated`,
-    /// `selfLink`, `webViewLink` and `position`, defaults `status` to
+    /// `selfLink`, `webViewLink` and `position` (a new task at the top, its
+    /// siblings moved down), defaults `status` to
     /// `needsAction` and `completed` of a completed task to `updated`, and
     /// keeps only the date of `due` (`2026-11-20T00:00:00.000Z`), as Google
     /// does. Returns the task id.
@@ -283,8 +284,17 @@ pub(super) fn put_task(s: &mut State, epoch: Timestamp, list: &str, mut task: Va
         None => {
             l.changed = v;
             let id = format!("T{}", b32hex(v.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
-            (id, json!(format!("{v:020}")))
+            (id, json!("00000000000000000000"))
         }
+    };
+    let shifted: Vec<String> = match old {
+        Some(_) => Vec::new(),
+        None => l
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.body["deleted"] != true && t.body.get("parent").is_none())
+            .map(|(k, _)| k.clone())
+            .collect(),
     };
     let updated = logical(epoch, v).to_string();
     if let Some(due) = task.get("due").and_then(Value::as_str) {
@@ -314,6 +324,22 @@ pub(super) fn put_task(s: &mut State, epoch: Timestamp, list: &str, mut task: Va
             version: v,
         },
     );
+    // A new task goes to the top: every top-level sibling moves down one
+    // `position` and gets a new etag, with `updated` unchanged, so no
+    // `updatedMin` read lists it (K11 10.6: `patch` of an older task after
+    // another insert answered `412`; Google issue 132432317).
+    for k in shifted {
+        s.version += 1;
+        let e = etag(s.version);
+        let l = s.task_lists.get_mut(list).expect("unknown task list");
+        let t = &mut l.tasks.get_mut(&k).expect("listed task").body;
+        let at: u64 = t["position"]
+            .as_str()
+            .and_then(|p| p.parse().ok())
+            .expect("a position the fake set");
+        t["position"] = json!(format!("{:020}", at + 1));
+        t["etag"] = json!(e);
+    }
     id
 }
 
