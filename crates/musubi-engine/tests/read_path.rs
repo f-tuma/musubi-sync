@@ -14,3 +14,4 @@ include!("cases/k12.rs");
 include!("cases/k3.rs");
 include!("cases/k7.rs");
 include!("cases/k9.rs");
+include!("cases/r10.rs");

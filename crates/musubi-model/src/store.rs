@@ -312,6 +312,11 @@ pub trait TenantStore: Send {
         stale: &[Pos],
     ) -> Result<(), StoreError>;
 
+    /// The stale marks of `stale` alone ([`TenantStore::insert_deliveries`]
+    /// without deliveries), after `main.db` has committed the conflict rows
+    /// that name these mutations ([`ConflictRow::mutations`]).
+    fn mark_stale(&mut self, stale: &[Pos]) -> Result<(), StoreError>;
+
     /// Projection step 2 into `main.db`, in one transaction: revisions,
     /// journal, placements with provisional items, and the watermark
     /// `meta.projected = w.through`. A write whose `through` is not above the

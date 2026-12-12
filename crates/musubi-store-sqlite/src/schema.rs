@@ -116,9 +116,11 @@ CREATE INDEX conflicts_open ON conflicts(entity) WHERE resolved IS NULL;
 /// recorded which mutations its rows settled, so those deliveries keep
 /// relying on their stale marks in `outbox.db`, as before.
 const MAIN_V5: &str = r#"
+-- `conflict` is the rowid (`id`) of a `conflicts` row.
 CREATE TABLE conflict_mutations(
-  pos INTEGER NOT NULL, conflict INTEGER NOT NULL REFERENCES conflicts(id),
+  pos INTEGER NOT NULL, conflict INTEGER NOT NULL,
   PRIMARY KEY(pos, conflict)) WITHOUT ROWID;
+CREATE INDEX conflict_mutations_conflict ON conflict_mutations(conflict);
 "#;
 
 /// Occurrences longer than this (7 days, µs) are found through `occurrences_long`

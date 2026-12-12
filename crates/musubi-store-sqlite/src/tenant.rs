@@ -1502,17 +1502,18 @@ impl TenantStore for SqliteTenant {
             .ok_or_else(|| {
                 StoreError::Backend("projection step 1 without the outbox writer".into())
             })?;
-        // Stale marks alone follow conflict rows `main.db` has committed
-        // (project.rs `recompute`, `commit_page`); the marks are not written yet.
-        #[cfg(feature = "crash-points")]
-        if recomputed.is_empty() {
-            crate::crash::point("stale-marks", true);
-        }
         w(self.tenant, recomputed, d, stale)?;
         // Step 1 is committed in `outbox.db`, step 2 has not started.
         #[cfg(feature = "crash-points")]
         crate::crash::point("deliveries-committed", true);
         Ok(())
+    }
+
+    fn mark_stale(&mut self, stale: &[Pos]) -> Result<(), StoreError> {
+        // `main.db` has the conflict rows; the marks are not written yet.
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("stale-marks", true);
+        self.insert_deliveries(&[], &[], stale)
     }
 
     fn project(&mut self, w: &ProjectionWrite) -> Result<Seq, StoreError> {
@@ -1786,8 +1787,7 @@ fn read_conflicts(
     p: impl rusqlite::ToSql,
 ) -> Result<Vec<(u64, ConflictRow, bool)>> {
     let mut st = c.prepare_cached(&format!(
-        "SELECT id, entity, placement, field, ours, theirs, base, at, resolved IS NOT NULL,
-           (SELECT group_concat(pos) FROM conflict_mutations WHERE conflict = conflicts.id)
+        "SELECT id, entity, placement, field, ours, theirs, base, at, resolved IS NOT NULL
          FROM conflicts
          WHERE {filter} ORDER BY id"
     ))?;
@@ -1803,19 +1803,23 @@ fn read_conflicts(
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, i64>(7)?,
                 r.get::<_, bool>(8)?,
-                r.get::<_, Option<String>>(9)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut settles =
+        c.prepare_cached("SELECT pos FROM conflict_mutations WHERE conflict = ?1 ORDER BY pos")?;
     rows.into_iter()
         .map(
-            |(id, entity, placement, field, ours, theirs, base, at, resolved, mutations)| {
-                let mutations = mutations
-                    .iter()
-                    .flat_map(|m| m.split(','))
-                    .map(|p| p.parse().map(Pos))
-                    .collect::<std::result::Result<_, _>>()
-                    .map_err(|e| corrupt(format!("conflict {id}: mutation position: {e}")))?;
+            |(id, entity, placement, field, ours, theirs, base, at, resolved)| {
+                let mutations = settles
+                    .query_map([id], |r| r.get::<_, i64>(0))?
+                    .map(|p| {
+                        let p = p?;
+                        u64::try_from(p)
+                            .map(Pos)
+                            .map_err(|_| corrupt(format!("conflict {id}: mutation position {p}")))
+                    })
+                    .collect::<Result<_>>()?;
                 let row = ConflictRow {
                     entity: EntityId::from_bytes(entity),
                     placement: Some(PlacementId::from_bytes(placement)),

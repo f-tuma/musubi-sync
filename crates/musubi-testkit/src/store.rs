@@ -9,7 +9,7 @@ use std::path::Path;
 ///
 /// # Panics
 /// If the file cannot be opened or changed.
-pub fn downgrade_to_main_v4(main_db: &Path) {
+fn downgrade_to_main_v4(main_db: &Path) {
     let c = rusqlite::Connection::open(main_db).expect("open main.db");
     c.execute_batch(
         "DROP TABLE conflict_mutations;

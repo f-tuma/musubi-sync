@@ -194,7 +194,7 @@ fn recompute<T: TenantStore>(
     // only the marks: the rows name their mutations, and the delivery worker
     // settles those deliveries `conflict` (`TenantStore::conflicted`, risk R10).
     if !stale.is_empty() {
-        store.insert_deliveries(&[], &[], &stale)?;
+        store.mark_stale(&stale)?;
     }
     Ok(true)
 }
@@ -219,7 +219,7 @@ pub(crate) fn commit_page<T: TenantStore>(
     drop(st);
     // After `main.db`, as in `compensate`.
     if !r.stale.is_empty() {
-        s.insert_deliveries(&[], &[], &r.stale)?;
+        s.mark_stale(&r.stale)?;
     }
     Ok((seq, r.stale))
 }
