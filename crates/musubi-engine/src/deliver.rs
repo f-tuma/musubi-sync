@@ -39,8 +39,8 @@ use musubi_model::store::{
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
 use musubi_model::{
-    AccountId, CollectionRef, EntityKind, PlacementId, Raw, RemoteKey, RemoteObject, Storage,
-    StoreError, SyncError, TenantId, TenantStore, Validator,
+    AccountId, CollectionRef, EntityKind, MutationError, PlacementId, Raw, RemoteKey, RemoteObject,
+    Storage, StoreError, SyncError, TenantId, TenantStore, Validator,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -795,9 +795,11 @@ impl<S: Storage + 'static> Engine<S> {
     /// their own at the provider ([`crate::Codecs::exceptions`]) come in as
     /// their own items, as an ingest makes them, and leave the series entity
     /// ([`project::hand_over`]) once every accepted mutation of it is
-    /// projected, so none escapes its check. `false` when an exception
-    /// cannot be read back, or the projection lags.
-    // shortcut: on `false` the delivery stays `sent` and its resend after `locate` no longer knows the hand-over (Google: the instance, ours now, is refused as someone's exception, so the write is reported rejected though it applied); keep the hand-over durable if a lagging projection or a failed read-back is ever seen in practice.
+    /// projected, so none escapes its check. `false`, storing neither the
+    /// exceptions nor the series' change, when an exception cannot be read
+    /// back, the projection lags, or an edit of the series is accepted
+    /// between the wait and the write on both attempts.
+    // shortcut: on `false` the delivery stays `sent` and its resend after `locate` no longer knows the hand-over (Google: the instance, ours now, is refused as someone's exception, so the write is reported rejected though it applied); and a normal sync before the next hand-over ingests the instance while our override stays in the series, so the occurrence shows twice until then. Keep the hand-over durable if any of the three causes is ever seen in practice.
     async fn hand_over(
         &self,
         r: &Ready<'_>,
@@ -836,18 +838,20 @@ impl<S: Storage + 'static> Engine<S> {
         // leaves the delivery `sent` for the next round.
         for _ in 0..2 {
             let last = ov.lock().last(e).map(|x| x.pos);
-            if let Some(pos) = last
-                && self.wait_projected(r.tenant, pos).await.is_err()
-            {
-                return Ok(false);
+            if let Some(pos) = last {
+                match self.wait_projected(r.tenant, pos).await {
+                    Ok(()) => {}
+                    Err(EngineError::Mutation(MutationError::ProjectionLagging { .. })) => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             let (mut w, ov, rids, ours) = (w.clone(), ov.clone(), rids.clone(), ours.clone());
             let tenant = r.tenant;
             let done = self
                 .write(tenant, move |s| {
-                    project::commit_page(s, &mut w, &codecs, &ov, now, index)?;
-                    let decode = |item| ingest::redecode_write(item, &codecs, index)?.canonical;
-                    project::hand_over(s, tenant, e, &rids, &ours, decode, &ov, index)
+                    project::hand_over(s, tenant, e, &rids, &ours, &mut w, &codecs, &ov, now, index)
                 })
                 .await?;
             if done {

@@ -102,7 +102,7 @@ pub(crate) fn compensate<T: TenantStore>(
     };
     let finish = |_: &overlay::State, _: &mut Option<CanonicalJson>| Ok(true);
     recompute(
-        store, tenant, entity, decode, overlay, index, replay, finish,
+        store, tenant, entity, decode, overlay, index, replay, finish, None,
     )
     .map(drop)
 }
@@ -119,9 +119,10 @@ enum Replay {
 /// `entity` from the last raw state of its primary item, decoded by
 /// `decode`, with its projected mutations still on their way applied again
 /// as `replay` says, then `finish`ed under the overlay's lock; `finish`
-/// returning `false` writes nothing (and so `false` is returned). A
-/// mutation that no longer applies, or `Stale`, is a conflict, as in
-/// `fold`. Moves no watermark.
+/// returning `false` writes nothing (and so `false` is returned). With
+/// `page` (a page and its [`rebase_page`]), the entity and its conflicts are
+/// written in the page's transaction. A mutation that no longer applies, or
+/// `Stale`, is a conflict, as in `fold`. Moves no watermark.
 #[allow(clippy::too_many_arguments)]
 fn recompute<T: TenantStore>(
     store: &mut T,
@@ -132,6 +133,7 @@ fn recompute<T: TenantStore>(
     index: Index,
     replay: impl Fn(&Mutation, &PatchObject) -> Replay,
     finish: impl FnOnce(&overlay::State, &mut Option<CanonicalJson>) -> Result<bool, StoreError>,
+    page: Option<(&mut PageWrite, Rebased)>,
 ) -> Result<bool, StoreError> {
     let Some(mut e) = load(store, entity)? else {
         return Err(StoreError::NotFound);
@@ -179,13 +181,26 @@ fn recompute<T: TenantStore>(
     }
     e.rev = rev + 1;
     let (doc, rev) = (e.canonical.clone(), e.rev);
-    let w = ProjectionWrite {
-        through: None,
-        entities: vec![e.into_projection(entity, index)?],
-        conflicts,
-        placements: Vec::new(),
-    };
-    store.project(&w)?;
+    let projection = e.into_projection(entity, index)?;
+    match page {
+        Some((w, rebased)) => {
+            w.merged.push(projection);
+            w.conflicts.extend(conflicts);
+            store.apply_page(w)?;
+            for (e, doc, rev) in rebased.merged {
+                st.rebase(e, doc, rev);
+            }
+            stale.extend(rebased.stale);
+        }
+        None => {
+            store.project(&ProjectionWrite {
+                through: None,
+                entities: vec![projection],
+                conflicts,
+                placements: Vec::new(),
+            })?;
+        }
+    }
     st.rebase(entity, doc, rev);
     drop(st);
     // After `main.db`, durably (`Outbox::insert_deliveries`).
@@ -233,9 +248,11 @@ pub(crate) fn commit_page<T: TenantStore>(
 /// so an occurrence has one representation and its edits go through its
 /// own item. Any other outstanding mutation of such a member never reaches
 /// the provider through the series: it is stale, a conflict, no change (as
-/// in `fold`), never reported delivered. `false`, writing nothing, while
-/// the overlay holds a mutation of the entity: every one must be projected
-/// to be checked. Moves no watermark.
+/// in `fold`), never reported delivered. The exceptions' page `w` is
+/// written with the series in one transaction, so an occurrence is never
+/// in both. `false`, writing nothing, while the overlay holds a mutation of
+/// the entity: every one must be projected to be checked. Moves no
+/// watermark.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hand_over<T: TenantStore>(
     store: &mut T,
@@ -243,10 +260,14 @@ pub(crate) fn hand_over<T: TenantStore>(
     entity: EntityId,
     handed: &[String],
     ours: &[Pos],
-    decode: impl FnOnce(ItemView) -> Option<CanonicalJson>,
+    w: &mut PageWrite,
+    codecs: &Codecs,
     overlay: &overlay::Tenant,
+    now: Timestamp,
     index: Index,
 ) -> Result<bool, StoreError> {
+    let rebased = rebase_page(store, w, codecs, now, index)?;
+    let decode = |item| ingest::redecode_write(item, codecs, index)?.canonical;
     let replay = |m: &Mutation, patch: &PatchObject| {
         let touches = patch.keys().any(|k| match merge::segments(k).as_slice() {
             [first] => first == OVERRIDES,
@@ -284,7 +305,15 @@ pub(crate) fn hand_over<T: TenantStore>(
         Ok(true)
     };
     recompute(
-        store, tenant, entity, decode, overlay, index, replay, finish,
+        store,
+        tenant,
+        entity,
+        decode,
+        overlay,
+        index,
+        replay,
+        finish,
+        Some((w, rebased)),
     )
 }
 
