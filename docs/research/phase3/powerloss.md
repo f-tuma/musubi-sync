@@ -7,7 +7,7 @@ Plán, kapitola 9 a K2: přežije accept log s outboxem a promítnutím skutečn
 ## 2. Rozsah
 
 - Nástroj: **LazyFS** (FUSE), commit `3edad01aa936b81fed9bd64e47e725fc5ef6c977` (main z 12. 11. 2026), tarball ověřený SHA-256 `9c5004c4f704f059120daa2934a38a45002bda67ebd9e2d16a066a3499f5959d`; závislosti libpcache stejně připnuté (toml11 v3.7.1, spdlog v1.10.0). Build: `scripts/powerloss/build-lazyfs.sh` do prázdného adresáře mimo repozitář, nic nestahuje bez kontroly hashe.
-- Souborový systém pod LazyFS: lokálně ext4 (`/tmp`), v CI ext4 hostovaného runneru. LazyFS drží vlastní page cache nad ním, takže výsledek nezávisí na FS pod ním; chování konkrétních FS (ext4, XFS, btrfs s `nodatacow`) ověří až `dm-log-writes` (kapitola 6).
+- Souborový systém pod LazyFS: lokálně ext4 (`/tmp`), v CI ext4 hostovaného runneru. LazyFS drží vlastní page cache nad ním, takže výsledek nezávisí na FS pod ním; chování konkrétních FS (ext4, XFS, btrfs s `nodatacow`) ověřil `dm-log-writes` (kapitola 6).
 - Zátěž: celý zapisovací řetězec fáze 3 (`Acceptor` s aplikátorem, `outbox.db`, promítnutí krok 1 a 2 do `main.db`, `Sent` a `Outcome` přes log), 16 tenantů, 4 vlákna, segmenty 32 KiB (časté rotace, bariéry a mazání segmentů), nečinné vyprázdnění po 1 ms.
 - Test: `crates/musubi-store-sqlite/tests/powerloss.rs` (plán K2 uvádí binárku v `musubi-testkit`, ten ale smí záviset jen na `musubi-model`, viz `dependency_direction.rs`; test proto stojí vedle `accept_crash.rs` a spouští sám sebe jako potomka) (feature `crash-points`), skript `scripts/powerloss/run.sh <lazyfs> <kola> [seed]`, job `powerloss` v `.github/workflows/ci.yml` (200 kol v nightly a `workflow_dispatch`, 30 kol na PR a push).
 
@@ -122,17 +122,64 @@ Omezení: jen Google (DAV a iCloud test nepokrývá), jen vytváření událost�
 
 ## 6. `dm-log-writes`
 
-`scripts/powerloss/dm-log-writes.sh <ext4|xfs|btrfs> <testovací binárka> <replay-log>` (**nespuštěno**; spouští koordinátor ručně podle kapitoly 9: při přijetí změn `acceptlog` a před K11). Postup ve VM (`virtme-ng` nebo libvirt, root):
+`scripts/powerloss/dm-log-writes.sh <ext4|xfs|btrfs> <testovací binárka> <replay-log>` spouští koordinátor ručně podle kapitoly 9: při přijetí změn `acceptlog` a před K11. Potřebuje root, loop zařízení a device-mapper, takže běží jen ve VM.
 
-1. Ve VM: `dmsetup`, `losetup`, `mkfs.ext4`/`mkfs.xfs`/`mkfs.btrfs` a `replay-log` z xfstests (`src/log-writes/`, `make`).
-2. Mimo VM nebo v ní: `cargo test --release -p musubi-store-sqlite --features crash-points --test powerloss --no-run`; binárka je `target/release/deps/powerloss-*`.
-3. `scripts/powerloss/dm-log-writes.sh ext4 <binárka> <replay-log>`, totéž pro `xfs` a `btrfs` (mount s `nodatacow`).
+Skript založí uzel na zařízení `log-writes`, `sync` a značku `setup`. Potomek pak přijímá až do `acceptlog-after-sync:$KILL_AT` a dostane `kill -9`. Druhý potomek nastartuje nad konec logu, který po `kill -9` zůstal v page cache, přijímá do `acceptlog-after-sync:$END_AT` a dostane `kill -9`. Pak skript přehraje log od značky `setup` ke každému FUA zápisu (každý `fdatasync` logu i WAL v nějakém skončí), připojí kopii a pustí `powerloss_step`. Start nesmí selhat, žádný klíč ani pozice nesmí být dvakrát, mutace nalezená v jednom bodě musí být ve všech pozdějších a v posledním stavu (konec logu) musí být každé potvrzené přijetí. Skript vypíše počet bodů a stavy konce logu (`TailState`).
 
-Skript založí uzel na zařízení `log-writes`, potomek přijímá až do `acceptlog-after-sync:$KILL_AT`, `kill -9`, druhý potomek (start obnoví konec z page cache, varianta „kill, restart, opakování") do `acceptlog-after-sync:$END_AT`, `kill -9`. Pak přehraje log ke každému FUA zápisu (každý `fdatasync` logu i WAL), připojí kopii a pustí `powerloss_step`: start nesmí selhat, žádný klíč ani pozice dvakrát, mutace nalezená v jednom bodě je ve všech pozdějších, v posledním bodě je každé potvrzené přijetí. Vypíše počet bodů a stavy konce logu (`TailState`) po řádcích.
+### Výsledek
+
+Běh z 12. 12. 2026, `main` na `9e53ca6` s opravami skriptu níže, výchozí `KILL_AT=60` a `END_AT=200`: **na všech třech FS bez nálezu.** Start se v žádném bodě nezastavil, žádná mutace nalezená v dřívějším bodě nezmizela a v posledním stavu bylo každé potvrzené přijetí.
+
+| FS | mount | FUA bodů | potvrzených přijetí | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | `TornHeader` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 904 | 156 | 753 | 106 | 39 | 4 | 2 | 107 s |
+| XFS | výchozí | 860 | 153 | 707 | 106 | 45 | 0 | 2 | 133 s |
+| btrfs | `nodatacow` | 468 | 174 | 362 | 79 | 27 | 0 | 0 | 57 s |
+
+Stav konce v posledním stavu byl na všech FS `NoCommit`. `TornAfterBatch`, `CommitThenTornWrite` ani řádek se zastavením nenastaly. Předchozí běh ext4 se stejnou kontrolou (jen se špatným souhrnem, viz níže) dal 890 bodů bez nálezu: `NoCommit` 734, `NoBatch` 108, `Sealed` 41, `CommitThenPartialBatch` 4, `TornAfterBatch` 3. Počty bodů a stavů se mezi běhy liší, protože se liší časování vláken potomka.
+
+Výslovně podle K2: **potvrzená dávka se neodřízla** (každý bod viděl všechno, co viděl bod před ním, a konec obsahoval každé potvrzené přijetí) a **start se po výpadku nezastavil** v žádném z 2232 bodů. `TornHeader` (hlavička nového segmentu ještě nebyla trvalá), který LazyFS nikdy nevyvolal, tu nastal na ext4 i XFS a start ho prošel.
+
+### VM a prostředí
+
+- Hostitel: CachyOS, jádro `7.3.8-1-cachyos`, QEMU 11.1.4 s KVM.
+- VM: virtme-ng 1.42 (`uv tool install virtme-ng`), `vng -r` (jádro hostitele, kořen hostitele jako overlay, root ve VM), 8 vCPU, 16 GiB RAM; `/tmp` ve VM je overlay s tmpfs (7,9 GiB), na něm obrazy skriptu. Jádro VM: `Linux virtme-ng 7.3.8-1-cachyos #1 SMP PREEMPT_DYNAMIC Mon, 07 Dec 2026 10:17:12 +0000 x86_64`, moduly `loop` a `dm-log-writes`.
+- Nástroje z hostitele: mke2fs 1.47.4, mkfs.xfs 7.2.1, btrfs-progs 7.3, dmsetup (knihovna 1.02.218).
+- `replay-log` z xfstests (`https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git`, commit `7164121`).
+- `vng` potřebuje pro initramfs statický busybox; busybox z `/usr/lib/initcpio` je dynamický a VM s ním spadla (`Failed to execute /init`). Použitý busybox 1.37.0 (SHA-256 tarballu `3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4`) sestavený s `CONFIG_STATIC=y`.
+
+### Příkazy
+
+```sh
+# hostitel, bez roota
+uv tool install virtme-ng
+git clone --depth 1 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git /tmp/xfstests
+gcc -O2 -Wall -o /tmp/dmlog-tools/replay-log /tmp/xfstests/src/log-writes/replay-log.c /tmp/xfstests/src/log-writes/log-writes.c
+# busybox 1.37.0: make defconfig, CONFIG_STATIC=y, bez CONFIG_TC a SHA*_HWACCEL, make
+cp busybox-1.37.0/busybox /tmp/dmlog-tools/busybox
+cargo test --release -p musubi-store-sqlite --features crash-points --test powerloss --no-run
+# pro každý FS (ext4, xfs, btrfs), výstup do sdíleného adresáře
+vng -r --busybox /tmp/dmlog-tools/busybox --user root -m 16G -p 8 --rwdir=/tmp/dmlog-out \
+  --exec "/tmp/dmlog-runner/guest.sh ext4"
+# guest.sh (ve VM, root): modprobe loop; modprobe dm-log-writes; pak
+scripts/powerloss/dm-log-writes.sh ext4 target/release/deps/powerloss-<hash> /tmp/dmlog-tools/replay-log
+```
+
+### Opravy skriptu
+
+Skript před tímto během nikdy neběžel a měl tři chyby; žádná nebyla v kódu uzlu:
+
+1. **Přehrávání začínalo u `mkfs`, ne po založení uzlu.** První FUA body ležely uprostřed `setup` (adresář `node` ještě neexistoval, `control.db` prázdný), start pak selhal (`accept log store: store backend error`, později `unable to open database file: …/outbox.db`). Založení uzlu v testu není odolné vůči pádu a test LazyFS ho dělá před každou chybou. Skript teď po `setup` a `sync` zapíše značku `setup` a přehrává od ní.
+2. **`grep '^powerloss-step:'` nikdy nic nenašel**: s `--nocapture` libtest tiskne `test powerloss_step ... ` na začátek téhož řádku. S `pipefail` by skript skončil chybou u prvního bodu. Teď `grep -o 'powerloss-step:.*'`.
+3. **Souhrn stavů** řadil celé řádky (`entry N: …`) a teprve pak ořezával, takže `uniq -c` nesčítal. Teď ořízne, seřadí a sečte.
 
 ## 7. Co test neověřuje
 
-- Chování konkrétního FS při výpadku (přeuspořádání zápisů v zařízení, metadata adresářů): LazyFS simuluje jen ztrátu nesynchronizovaných dat a utržené zápisy nad svou cache. To pokryje `dm-log-writes` (kapitola 6), zatím nespuštěné.
+- Chování konkrétního FS při výpadku testem LazyFS: ten simuluje jen ztrátu nesynchronizovaných dat a utržené zápisy nad svou cache. Ext4, XFS a btrfs s `nodatacow` pokryl `dm-log-writes` (kapitola 6), ale jen nad accept logem a outboxy:
+  - body jsou jen FUA zápisy, ne samotné flush bez FUA a ne stavy mezi nimi (stejně jako xfstests generic/482); přeuspořádání zápisů mezi dvěma FUA body nepřehrává;
+  - `powerloss_step` kontroluje přijetí (mutace v outboxech), ne `Sent`, `Outcome`, `main.db` ani `meta.projected`; ty kryje jen LazyFS;
+  - jedna zátěž (2 potomci, `KILL_AT=60`, `END_AT=200`), jeden běh na FS;
+  - varianta H1 (`kill -9` po `write` před `fdatasync`, opakování nepotvrzených se stejným klíčem, výpadek) v `dm-log-writes` není: první potomek končí v `acceptlog-after-sync` a druhý nic neopakuje. H1 kryje jen LazyFS (kapitola 5).
 - `torn-op` cílí jen na první segment potomka; utržené zápisy do WAL `outbox.db`/`main.db` test nevkládá (SQLite má vlastní kontrolní součty WAL).
 - Záloha je uzel přesunutý stranou, ne kopie běžícího uzlu (`admin::backup_into`); obnova z ní je ale kód `musubi-syncd restore` (`datadir::restore`).
 - Jen 4 vlákna a 16 tenantů na jednom uzlu, zátěž pod limity `max_write`.

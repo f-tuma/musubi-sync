@@ -54,11 +54,13 @@ esac
 dmsetup create musubi-log --table "0 $(blockdev --getsz "$data") log-writes $data $log"
 dev=/dev/mapper/musubi-log
 "mkfs.$fs" "${mkfs_opts[@]}" "$dev"
-dmsetup message musubi-log 0 mark mkfs
 mount "${mount_opts[@]}" "$dev" "$mnt"
 
 MUSUBI_PL_SETUP=$mnt/node "$exe" powerloss_step --ignored --exact --test-threads=1 >/dev/null
 sync
+# The node is set up before any fault, as in the LazyFS test: the replay
+# starts here, not at mkfs (the setup itself is not crash-safe).
+dmsetup message musubi-log 0 mark setup
 # One child up to its crash point: stderr goes through a fifo so the kill
 # waits for the point itself, not for a time.
 child() {
@@ -79,11 +81,11 @@ umount "$mnt"
 dmsetup message musubi-log 0 mark end
 dmsetup remove musubi-log
 
-# Replay to every FUA write after mkfs; check a copy, so the check's own
+# Replay to every FUA write after the setup; check a copy, so the check's own
 # writes never reach the next replay.
-"$replay" --log "$log" --replay "$rdev" --end-mark mkfs
+"$replay" --log "$log" --replay "$rdev" --end-mark setup
 end=$("$replay" --log "$log" --find --end-mark end | cut -d@ -f1)
-cur=$("$replay" --log "$log" --find --end-mark mkfs | cut -d@ -f1)
+cur=$("$replay" --log "$log" --find --end-mark setup | cut -d@ -f1)
 points=0
 while next=$("$replay" --log "$log" --find --next-fua --start-entry "$((cur + 1))" | cut -d@ -f1) &&
   [ -n "$next" ] && [ "$next" -lt "$end" ]; do
@@ -92,7 +94,7 @@ while next=$("$replay" --log "$log" --find --next-fua --start-entry "$((cur + 1)
   cdev=$(losetup -f --show "$work/check.img")
   mount "${mount_opts[@]}" "$cdev" "$mnt"
   MUSUBI_PL_CHECK=$mnt/node MUSUBI_PL_FOUND=$work/found \
-    "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep '^powerloss-step:' |
+    "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep -o 'powerloss-step:.*' |
     sed "s/^/entry $next: /" | tee -a "$work/tails"
   umount "$mnt"
   losetup -d "$cdev"
@@ -103,8 +105,8 @@ done
 "$replay" --log "$log" --replay "$rdev" --limit "$((end + 1))"
 mount "${mount_opts[@]}" "$rdev" "$mnt"
 MUSUBI_PL_CHECK=$mnt/node MUSUBI_PL_FOUND=$work/found MUSUBI_PL_ACKED=$work/acked \
-  "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep '^powerloss-step:'
+  "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep -o 'powerloss-step:.*'
 umount "$mnt"
 [ "$points" -gt 0 ] || { echo "dm-log-writes: no FUA point replayed" >&2; exit 1; }
 echo "dm-log-writes: ok fs=$fs points=$points acked=$(grep -c '^acked' "$work/acked")"
-sort "$work/tails" | cut -d' ' -f3- | uniq -c
+cut -d' ' -f3- "$work/tails" | sort | uniq -c
