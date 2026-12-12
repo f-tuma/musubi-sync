@@ -329,7 +329,10 @@ paths:
         `patch` is a JSON merge patch of top-level members: a member is
         replaced whole (lists and maps included), `null` removes it. A patch
         whose pointer needs a missing parent, or a field the provider cannot
-        hold, answers `422 unsupported_field` with `fields`.
+        hold, answers `422 unsupported_field` with `fields`. A patched entity
+        that is not a document of its kind (a create without `uid`, a value
+        of the wrong type) answers `422 invalid_document`; `message` names
+        the field.
 
         A change of any participant's `participationStatus` other than the
         account's own attendee's answers `422 not_own_attendee` with
@@ -350,6 +353,7 @@ paths:
         With `wait`, the answer comes once the deliveries (`primary`: the
         primary placement, `all`: every placement) ended, as `200` with the
         mutation's state, or after `timeout_ms` as `202` with the state so far.
+        A delivery has ended unless it is `pending` or `sent`.
       parameters:
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 255 } }
         - { name: wait, in: query, schema: { type: string, enum: [primary, all] } }
@@ -813,6 +817,10 @@ components:
     Delivery:
       type: string
       enum: [pending, synced, uncertain, conflict, failed, diverged, suspended]
+    DeliveryState:
+      description: "State of one delivery of a mutation: `sent` once the write left for the provider without a known outcome yet (after a restart `locate` settles it); `cancelled` when a later mutation made it unneeded"
+      type: string
+      enum: [pending, sent, synced, conflict, failed, uncertain, cancelled]
     Mutation:
       type: object
       properties:
@@ -822,16 +830,16 @@ components:
         kind: { type: string }
         op: { type: string, enum: [create, update, delete] }
         state:
-          description: "pending until projected; then the worst delivery state, synced without deliveries"
-          allOf: [{ $ref: "#/components/schemas/Delivery" }]
+          description: "pending until projected; then the worst delivery state (failed, conflict, uncertain, pending, sent, synced, then cancelled), synced without deliveries"
+          allOf: [{ $ref: "#/components/schemas/DeliveryState" }]
         deliveries:
           type: array
           items:
             type: object
             properties:
               placement: { $ref: "#/components/schemas/Id" }
-              state: { $ref: "#/components/schemas/Delivery" }
-              attempts: { type: integer }
+              state: { $ref: "#/components/schemas/DeliveryState" }
+              attempts: { type: integer, description: "Sends so far; a Conflict answered by the provider's write makes a second send" }
               reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported" }
               message: { type: [string, "null"] }
               candidates: { type: array, items: { type: string }, description: "Uncertain only: remote keys that may be the write" }

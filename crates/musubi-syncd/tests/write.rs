@@ -177,6 +177,19 @@ async fn a_write_reaches_google_and_its_delivery_shows_pending_then_synced() {
         (409, &json!("stale_revision"), &json!(rev)),
         "{v}"
     );
+    // A create without `uid` names it (K11 8.5).
+    let mut no_uid = event(&col, "no-uid");
+    no_uid["patch"]["uid"] = Value::Null;
+    let (s, v) = post(&api, &admin, Some("no-uid"), "", &no_uid).await;
+    assert_eq!(
+        (s, &v["error"], &v["message"]),
+        (
+            422,
+            &json!("invalid_document"),
+            &json!("invalid document: missing field `uid`")
+        ),
+        "{v}"
+    );
     // The read key writes nothing.
     let (s, v) = post(&api, &read, Some("read"), "", &update(rev, "x")).await;
     assert_eq!(s, 403, "{v}");
@@ -622,9 +635,11 @@ async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
             .map(|r| r.split(' ').next().unwrap_or_default().to_owned())
             .collect()
     };
-    for (entity, title, sent) in [
-        (&entities[1], "newer 2", vec!["PATCH"]),
-        (&entities[0], "older 2", vec!["PATCH", "GET", "PATCH"]),
+    // `attempts` tells a `Conflict` from the write (a second send) from one
+    // a read found first (K11 8.3).
+    for (entity, title, sent, attempts) in [
+        (&entities[1], "newer 2", vec!["PATCH"], 1),
+        (&entities[0], "older 2", vec!["PATCH", "GET", "PATCH"], 2),
     ] {
         let (_, e) = get(&api, &read, &format!("/v1/entities/{entity}")).await;
         let body = json!({ "op": "update", "kind": "task", "entity": entity,
@@ -633,6 +648,7 @@ async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
         let (s, v) = post(&api, &admin, Some(title), wait, &body).await;
         assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
         assert_eq!(task_writes(from), sent, "{title}");
+        assert_eq!(v["deliveries"][0]["attempts"], attempts, "{v}");
     }
     let mut titles: Vec<Value> = n
         .google
@@ -644,9 +660,9 @@ async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
     assert_eq!(titles, [json!("newer 2"), json!("older 2")]);
 
     // Deletes: `newer` is as its update left it; a foreign insert moves `older`.
-    for (entity, foreign, sent) in [
-        (&entities[1], false, vec!["DELETE"]),
-        (&entities[0], true, vec!["DELETE", "GET", "DELETE"]),
+    for (entity, foreign, sent, attempts) in [
+        (&entities[1], false, vec!["DELETE"], 1),
+        (&entities[0], true, vec!["DELETE", "GET", "DELETE"], 2),
     ] {
         if foreign {
             n.google.put_task(&list, json!({ "title": "foreign" }));
@@ -658,6 +674,7 @@ async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
         let (s, v) = post(&api, &admin, Some(&format!("d-{entity}")), wait, &body).await;
         assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
         assert_eq!(task_writes(from), sent, "delete, foreign insert: {foreign}");
+        assert_eq!(v["deliveries"][0]["attempts"], attempts, "{v}");
     }
     let live: Vec<Value> = n
         .google

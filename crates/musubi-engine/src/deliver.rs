@@ -689,6 +689,9 @@ impl<S: Storage + 'static> Engine<S> {
                 Ok(o) => break o,
             }
         };
+        // Names the path a live check cannot see otherwise: a `Conflict`
+        // from the write, not from a read before it (K11 8.3).
+        tracing::debug!(tenant = %tenant, placement = %p, outcome = outcome_name(&outcome), "write answered");
         let target = sent.target.as_ref();
         match outcome {
             ApplyOutcome::Applied {
@@ -1645,6 +1648,17 @@ fn rec_oauth<S: Storage + 'static>(e: &Engine<S>, rec: &AccountRecord) -> bool {
         .providers
         .get(&rec.provider)
         .is_some_and(|(p, _)| p.oauth().is_some())
+}
+
+/// The variant of `o`, for the log: never its object, which carries user data.
+fn outcome_name(o: &ApplyOutcome) -> &'static str {
+    match o {
+        ApplyOutcome::Applied { .. } => "applied",
+        ApplyOutcome::Conflict { .. } => "conflict",
+        ApplyOutcome::KeyTaken { .. } => "key_taken",
+        ApplyOutcome::Rejected { .. } => "rejected",
+        _ => "uncertain",
+    }
 }
 
 fn remote(col: &CollectionState, item: &ItemView) -> RemoteRef {
