@@ -102,27 +102,35 @@ T13 zkoušela `id` bez `iCalUID`, proto to neodhalila. Falešný Google kombinac
 
 Kontakt s `name.components` v pořadí `given`, `surname` (přirozené pořadí JSContact) vytvoří People, ale CardDAV ho odmítne: `failed unsupported`, „the patched body does not decode to the patched card“ (`musubi-ical/src/vcard/write.rs`; `N` se dekóduje od příjmení, `vcard.rs`). Pořadí `surname`, `given` projde na CardDAV, ale People ho odmítne: „the body does not decode to the patched item“ (`musubi-google/src/encode.rs`; People dekóduje od křestního, `people.rs`). Jedno tělo tedy nejde zapsat k oběma poskytovatelům. **Úkol:** porovnání po zakódování nemá záviset na pořadí složek, které formát neumí uložit (nebo kodek pořadí normalizuje při `project`). Plus test se strukturovaným jménem v obou pořadích proti oběma kodekům.
 
-### 8.3 Konflikt v pořádku, cesta neověřená — **nízká**
+### 8.3 Konflikt v pořádku, cesta neověřená — **nízká**, rozlišitelné po opravě
 
 Viz 4: výsledek je správný, ale nevíme, jestli doručení dostalo `412` / `400 FAILED_PRECONDITION`, nebo jestli dotaz po startu byl dřív. **Úkol:** při příští živé kontrole držet dotazování (nebo logovat výsledek `apply` na úrovni `debug`), aby se cesta „`Conflict` z `apply`“ ověřila živě.
 
-### 8.4 Stav mutace `sent` chybí v OpenAPI — **nízká**
+**Oprava:** cestu ukazují dvě věci. `deliveries[].attempts` je `2`, když `Conflict` vrátil zápis (po sloučení jde druhý `Sent`), a `1`, když konflikt našlo čtení dřív; test `a_task_write_is_one_request_unless_an_insert_moved_the_task` (`crates/musubi-syncd/tests/write.rs`) to hlídá u úpravy i smazání. Doručení navíc loguje na úrovni `debug` výsledek každého zápisu (`write answered`, `outcome = conflict`, bez obsahu objektu). Živé ověření zbývá na příští kontrolu (9).
+
+### 8.4 Stav mutace `sent` chybí v OpenAPI — **nízká**, opraveno
 
 `GET /v1/mutations/{id}` vrací `state: "sent"` (i v `deliveries[].state`), `openapi.yaml` (`Delivery`) ho nezná. **Úkol:** doplnit do schématu a do popisu `wait`, nebo stav zvenku mapovat na `pending`.
 
-### 8.5 Zavádějící `422` u vytvoření události bez `uid` — **nízká**
+**Oprava:** mutace má vlastní schéma `DeliveryState` se všemi stavy doručení (`pending`, `sent`, `synced`, `conflict`, `failed`, `uncertain`, `cancelled`; chybělo i `cancelled`). `Delivery` zůstává souhrnem umístění. Popis `wait` říká, že doručení skončilo, pokud není `pending` ani `sent`. Test `openapi_lists_every_delivery_state` (`crates/musubi-syncd/tests/api.rs`) porovná obě výčtová schémata s typy `musubi-model`.
+
+### 8.5 Zavádějící `422` u vytvoření události bez `uid` — **nízká**, opraveno
 
 Vytvoření události bez `uid` odpoví `422 unsupported_field` se všemi poli (`duration, start, timeZone, title`) místo hlášení, že chybí `uid`. **Úkol:** chybu přesně pojmenovat, nebo `uid` doplnit.
 
-### 8.6 Odmítnutý push se po restartu zkouší znovu — **nízká**
+**Oprava:** příčina byla v `musubi-engine` (`merge.rs`): dokument, který nešel přečíst jako entita svého druhu, hlásil totéž co pole, které by kanonická podoba zahodila. Teď odpoví `422 invalid_document` a `message` pole jmenuje (``invalid document: missing field `uid` ``, u špatného typu `title: invalid type: …`). `unsupported_field` zůstává pro pole, které cíl neuloží. `uid` se nedoplňuje: je to štítek klienta (kontrakt, kapitola 2). Testy `an_invalid_document_names_its_field` (`merge.rs`) a vytvoření bez `uid` v `crates/musubi-syncd/tests/write.rs`.
+
+### 8.6 Odmítnutý push se po restartu zkouší znovu — **nízká**, záměr, ne chyba
 
 Kalendář svátků odmítá push (`400 pushNotSupportedForRequestedResource`) a engine ho má zkusit znovu za 24 h. Každý restart (9 během K11) ho ale zkusil hned znovu, takže odklad žije jen v paměti. Neškodí, jen 1 požadavek navíc na restart.
+
+**Rozhodnutí:** chování zůstává a je popsané u `PUSH_RETRY` (`crates/musubi-engine/src/jobs.rs`). Všechny odklady za běhu (odmítnutý push, jen úplné čtení po `DELTA_RETRY`, odklad úloh) žijí v paměti. Uložit tento by chtělo nový sloupec nebo stav kanálu v úložišti a migraci kvůli jednomu požadavku na kolekci a start. Start se navíc hned dozví, že poskytovatel push už povolil.
 
 ## 9. Živě neověřeno
 
 - RSVP a změna času organizátorem: vynecháno, čeká na K8 (druhý účet).
 - ~~Vytvoření události Googlu přes syncd a nejisté vytvoření události Googlu (8.1)~~: ověřeno v 10.2 a 10.4.
-- Cesta `Conflict` přímo z `apply` (8.3).
+- Cesta `Conflict` přímo z `apply` (8.3); příští kontrola ji pozná podle `attempts` `2` u konfliktu nebo podle logu `debug` `write answered`.
 - Nejisté **smazání** a nejistá **úprava** (zkoušelo se jen vytvoření); `uncertain` s kandidáty a `POST /v1/mutations/{id}/resolve`.
 - `429`/`503`/`Retry-After` při zápisu (nenastaly).
 - ~~Latence bez pacingu 1 req/s u Googlu~~: změřeno v 10.6.

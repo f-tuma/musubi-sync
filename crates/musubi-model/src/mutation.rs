@@ -25,6 +25,13 @@ pub enum MutationError {
         /// JSON pointers of the refused fields.
         fields: Vec<String>,
     },
+    /// The patched entity is not a document of its kind: a required field is
+    /// missing or a value has the wrong type (`422`).
+    #[error("invalid document: {reason}")]
+    InvalidDocument {
+        /// What is wrong, with the field's path: ``missing field `uid` ``.
+        reason: String,
+    },
     /// The `Idempotency-Key` belongs to a mutation with a different request
     /// body (`422`).
     #[error("idempotency key reused with a different request")]
@@ -62,6 +69,7 @@ impl MutationError {
         match self {
             MutationError::StaleRevision { .. } => "stale_revision",
             MutationError::UnsupportedField { .. } => "unsupported_field",
+            MutationError::InvalidDocument { .. } => "invalid_document",
             MutationError::IdempotencyKeyReused => "idempotency_key_reused",
             MutationError::NotOwnAttendee { .. } => "not_own_attendee",
             MutationError::NoSchedulingChannel => "no_scheduling_channel",

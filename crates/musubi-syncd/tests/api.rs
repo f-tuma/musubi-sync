@@ -95,6 +95,60 @@ fn openapi_operations() -> BTreeSet<(String, String)> {
     out
 }
 
+/// The `enum` of the component schema `name` in openapi.yaml.
+fn openapi_enum(name: &str) -> BTreeSet<String> {
+    let spec = include_str!("../openapi.yaml");
+    let header = format!("    {name}:");
+    spec.lines()
+        .skip_while(|l| *l != header)
+        .skip(1)
+        .take_while(|l| l.starts_with("      "))
+        .find_map(|l| l.trim().strip_prefix("enum: [")?.strip_suffix(']'))
+        .unwrap_or_else(|| panic!("no enum of {name}"))
+        .split(", ")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every state the API shows is in its schema (K11 8.4: `sent` was not).
+#[test]
+fn openapi_lists_every_delivery_state() {
+    use musubi_model::placement::Delivery;
+    use musubi_model::store::DeliveryState as S;
+    let names = |v: Vec<Value>| -> BTreeSet<String> {
+        v.iter()
+            .map(|s| s.as_str().expect("a string").to_owned())
+            .collect()
+    };
+    // Every variant, walked through an exhaustive match: a new variant fails
+    // to compile until it has a place in the walk.
+    fn walk<T: Copy + serde::Serialize>(first: T, next: impl Fn(T) -> Option<T>) -> Vec<Value> {
+        std::iter::successors(Some(first), |s| next(*s))
+            .map(|s| json!(s))
+            .collect()
+    }
+    let rows = walk(S::Pending, |s| match s {
+        S::Pending => Some(S::Sent),
+        S::Sent => Some(S::Synced),
+        S::Synced => Some(S::Conflict),
+        S::Conflict => Some(S::Failed),
+        S::Failed => Some(S::Uncertain),
+        S::Uncertain => Some(S::Cancelled),
+        S::Cancelled => None,
+    });
+    assert_eq!(names(rows), openapi_enum("DeliveryState"));
+    let placements = walk(Delivery::Synced, |d| match d {
+        Delivery::Synced => Some(Delivery::Pending),
+        Delivery::Pending => Some(Delivery::Conflict),
+        Delivery::Conflict => Some(Delivery::Failed),
+        Delivery::Failed => Some(Delivery::Uncertain),
+        Delivery::Uncertain => Some(Delivery::Diverged),
+        Delivery::Diverged => Some(Delivery::Suspended),
+        Delivery::Suspended => None,
+    });
+    assert_eq!(names(placements), openapi_enum("Delivery"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_route_checks_credential_scope_and_tenant() {
     let n = Node::start_with(|c| c["dav"] = json!({ "allow_private": true })).await;

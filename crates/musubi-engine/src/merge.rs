@@ -44,9 +44,10 @@ pub(crate) fn apply_op(
 /// `patch` is a JSCalendar/JSContact `PatchObject` (RFC 8984 1.4.9): each key
 /// is a JSON pointer without its leading `/`, its value replaces the target
 /// and `null` removes it; the target's parent must be an object. A pointer
-/// that cannot be applied, a result that is not a document of `kind`, or a
-/// field the canonical form would drop is `UnsupportedField` with those
-/// pointers: no field is lost silently.
+/// that cannot be applied or a field the canonical form would drop is
+/// `UnsupportedField` with those pointers: no field is lost silently. A
+/// result that is not a document of `kind` is `InvalidDocument` naming the
+/// field.
 pub(crate) fn apply_patch(
     kind: EntityKind,
     doc: Option<&CanonicalJson>,
@@ -62,13 +63,12 @@ pub(crate) fn apply_patch(
     }
     let all = || patch.keys().cloned().collect();
     match kind {
-        EntityKind::Event => canonical::<CalendarEvent>(v),
-        EntityKind::Task => canonical::<CalendarTask>(v),
-        EntityKind::Contact => canonical::<ContactCard>(v),
+        EntityKind::Event => canonical::<CalendarEvent>(v, all),
+        EntityKind::Task => canonical::<CalendarTask>(v, all),
+        EntityKind::Contact => canonical::<ContactCard>(v, all),
         // Contact groups are not writable in phase 3 (plan 5.4).
-        _ => None,
+        _ => Err(unsupported(all())),
     }
-    .ok_or_else(|| unsupported(all()))
 }
 
 /// Sets (or with `null` removes) the target of `path` in `doc`; `None` if the
@@ -99,12 +99,23 @@ pub(crate) fn segments(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// `v` as canonical `T`; `None` if it is not one or if `T` drops a part of it.
-fn canonical<T: Serialize + DeserializeOwned>(v: Value) -> Option<CanonicalJson> {
-    let t: T = serde_json::from_value(v.clone()).ok()?;
-    let back = serde_json::to_value(&t).ok()?;
-    covers(&back, &v).then_some(())?;
-    serde_json::value::to_raw_value(&t).ok()
+/// `v` as canonical `T`. `InvalidDocument` naming the field if `v` is not
+/// one (a required field missing, a value of the wrong type);
+/// `UnsupportedField` with `all()` if `T` drops a part of it.
+fn canonical<T: Serialize + DeserializeOwned>(
+    v: Value,
+    all: impl Fn() -> Vec<String>,
+) -> Result<CanonicalJson, MutationError> {
+    let t: T =
+        serde_path_to_error::deserialize(&v).map_err(|e| MutationError::InvalidDocument {
+            reason: e.to_string(),
+        })?;
+    let unsupported = || MutationError::UnsupportedField { fields: all() };
+    let back = serde_json::to_value(&t).map_err(|_| unsupported())?;
+    if !covers(&back, &v) {
+        return Err(unsupported());
+    }
+    serde_json::value::to_raw_value(&t).map_err(|_| unsupported())
 }
 
 /// Every value of `part` is in `whole`, which may add defaults and leave out
@@ -329,6 +340,31 @@ mod tests {
             apply_patch(EntityKind::ContactGroup, None, &PatchObject::new()).is_err(),
             "contact groups are not writable"
         );
+    }
+
+    /// K11 8.5: a create without `uid` named every field as unsupported.
+    #[test]
+    fn an_invalid_document_names_its_field() {
+        let no_uid = json!({ "title": "Standup", "start": "2026-12-01T09:00:00",
+                             "duration": "PT30M", "timeZone": "Europe/Prague" });
+        for (kind, p, reason) in [
+            (EntityKind::Event, no_uid, "missing field `uid`"),
+            (
+                EntityKind::Task,
+                json!({ "title": "x" }),
+                "missing field `uid`",
+            ),
+            (
+                EntityKind::Event,
+                json!({ "uid": "u1", "title": 5 }),
+                "title: invalid type: integer `5`, expected a string",
+            ),
+        ] {
+            match apply_patch(kind, None, &patch(p)) {
+                Err(MutationError::InvalidDocument { reason: r }) => assert_eq!(r, reason),
+                other => panic!("{reason}: {other:?}"),
+            }
+        }
     }
 
     fn doc(kind: EntityKind, v: Value) -> CanonicalJson {

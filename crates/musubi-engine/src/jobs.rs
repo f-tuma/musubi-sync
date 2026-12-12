@@ -84,6 +84,9 @@ const BUSY_WAIT: Duration = Duration::from_secs(1);
 const BACKOFF_CAP: Duration = Duration::from_secs(3600);
 /// A collection whose push channel the provider refused is polled only and
 /// asked for a channel again after this long (Google channels live ~7 days).
+/// The refusal lives in memory like every runtime backoff here: a start asks
+/// once more, one request per refusing collection, and a provider that has
+/// begun to allow push is used at once (K11 8.6).
 const PUSH_RETRY: Duration = Duration::from_secs(86_400);
 /// How long a collection stays full-read-only before a delta is tried again.
 const DELTA_RETRY: Duration = Duration::from_secs(86_400);
