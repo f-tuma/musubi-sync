@@ -415,7 +415,7 @@ fn sync(f: &File, kind: SyncKind, probe: &Probe) -> io::Result<()> {
 }
 
 fn sync_dir(dir: &Path, probe: &Probe) -> io::Result<()> {
-    File::open(dir)?.sync_all()?;
+    crate::sync_dir(dir)?;
     probe.event(Event::DirSync);
     Ok(())
 }
@@ -684,7 +684,7 @@ fn lock_dir(dir: &Path) -> Result<File, AcceptLogError> {
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
         if let Some(parent) = dir.parent() {
-            File::open(parent)?.sync_all()?;
+            crate::sync_dir(parent)?;
         }
     }
     let path = dir.join(".lock");

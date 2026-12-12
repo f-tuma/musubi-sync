@@ -125,7 +125,7 @@ pub fn restore_log(o: &Restore) -> Result<RestoreMarker, AcceptLogError> {
         let aside = o.dir.with_file_name(name);
         std::fs::rename(&o.dir, &aside)?;
         if let Some(parent) = o.dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::File::open(parent)?.sync_all()?;
+            crate::sync_dir(parent)?;
         }
         discarded = Some(aside);
     }
