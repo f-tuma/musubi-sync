@@ -39,8 +39,8 @@ use musubi_model::store::{
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
 use musubi_model::{
-    AccountId, CollectionRef, EntityKind, PlacementId, Raw, RemoteKey, RemoteObject, Storage,
-    StoreError, SyncError, TenantId, TenantStore, Validator,
+    AccountId, CollectionRef, EntityKind, MutationError, PlacementId, Raw, RemoteKey, RemoteObject,
+    Storage, StoreError, SyncError, TenantId, TenantStore, Validator,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -836,18 +836,20 @@ impl<S: Storage + 'static> Engine<S> {
         // leaves the delivery `sent` for the next round.
         for _ in 0..2 {
             let last = ov.lock().last(e).map(|x| x.pos);
-            if let Some(pos) = last
-                && self.wait_projected(r.tenant, pos).await.is_err()
-            {
-                return Ok(false);
+            if let Some(pos) = last {
+                match self.wait_projected(r.tenant, pos).await {
+                    Ok(()) => {}
+                    Err(EngineError::Mutation(MutationError::ProjectionLagging { .. })) => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             let (mut w, ov, rids, ours) = (w.clone(), ov.clone(), rids.clone(), ours.clone());
             let tenant = r.tenant;
             let done = self
                 .write(tenant, move |s| {
-                    project::commit_page(s, &mut w, &codecs, &ov, now, index)?;
-                    let decode = |item| ingest::redecode_write(item, &codecs, index)?.canonical;
-                    project::hand_over(s, tenant, e, &rids, &ours, decode, &ov, index)
+                    project::hand_over(s, tenant, e, &rids, &ours, &mut w, &codecs, &ov, now, index)
                 })
                 .await?;
             if done {
