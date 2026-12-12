@@ -427,9 +427,11 @@ async fn an_occurrence_edited_again_before_its_hand_over_is_a_conflict() {
         assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
         let series = v["entity"].as_str().expect("entity").to_owned();
         let first = json!({ "recurrenceOverrides": { rid: { "title": "A" } } });
-        // The first edit is on its way while the second comes.
+        // The first edit is on its way while the second comes: accepted
+        // before its write reaches Google, the two would leave as one write.
         w.fake.hold();
         let first = queued_update(&w, &series, &format!("a{n}"), first).await;
+        w.fake.holding(1).await;
         let second = queued_update(&w, &series, &format!("b{n}"), second).await;
         w.fake.release();
         let state = |pos: String| {
