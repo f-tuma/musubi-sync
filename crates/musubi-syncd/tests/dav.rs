@@ -1403,7 +1403,6 @@ async fn a_reconnect_under_the_other_profile_is_not_found_and_changes_nothing() 
     let a = apple(DavConfig::default()).await;
     let g = dav(DavConfig::default()).await;
     let n = icloud_node(&a).await;
-    let _engine = n.app.engine().start();
     let t = tenant(&n).await;
     let mut ids = Vec::new();
     for body in [generic(&g, "secret"), icloud("secret")] {
@@ -1412,15 +1411,14 @@ async fn a_reconnect_under_the_other_profile_is_not_found_and_changes_nothing() 
         ids.push(v["id"].as_str().expect("id").to_owned());
     }
     let (dav_id, icloud_id) = (&ids[0], &ids[1]);
+    // Every job runs to the end: the collection reads after discovery are
+    // requests too, and none may run past the snapshot.
+    n.app.engine().run_until_idle().await.expect("jobs");
     let mut before = Vec::new();
     for id in &ids {
-        before.push(
-            until("active", async || {
-                let v = account(&n, &t, id).await;
-                (v["state"] == "active").then_some(v)
-            })
-            .await,
-        );
+        let v = account(&n, &t, id).await;
+        assert_eq!(v["state"], "active", "{v}");
+        before.push(v);
     }
     let cols = collections(&n, &t).await.len();
     let seen = (a.requests().len(), g.requests().len());

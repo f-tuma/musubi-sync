@@ -26,7 +26,7 @@ mod tail_scan;
 mod tests;
 mod writer;
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -37,6 +37,8 @@ use std::time::Duration;
 use musubi_model::TenantId;
 use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind, DeliveryWrite, Pos};
+
+use crate::LockFile;
 
 #[cfg(feature = "crash-points")]
 pub use accept::Hold;
@@ -425,7 +427,7 @@ fn sync_dir(dir: &Path, probe: &Probe) -> io::Result<()> {
 pub struct AcceptLog {
     shared: Arc<Shared>,
     writer: Option<JoinHandle<Result<(), AcceptLogError>>>,
-    _lock: File,
+    _lock: LockFile,
 }
 
 struct Shared {
@@ -525,7 +527,7 @@ impl AcceptLog {
 /// A log read by [`AcceptLog::read`], its directory locked, not yet touched.
 struct Opening {
     o: Options,
-    lock: File,
+    lock: LockFile,
     /// What recovery found.
     found: recover::Found,
 }
@@ -680,22 +682,17 @@ impl Drop for AcceptLog {
     }
 }
 
-fn lock_dir(dir: &Path) -> Result<File, AcceptLogError> {
+fn lock_dir(dir: &Path) -> Result<LockFile, AcceptLogError> {
     if !dir.exists() {
         std::fs::create_dir_all(dir)?;
         if let Some(parent) = dir.parent() {
             crate::sync_dir(parent)?;
         }
     }
-    let path = dir.join(".lock");
-    let f = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)?;
-    f.try_lock()
-        .map_err(|_| AcceptLogError::Locked(dir.to_owned()))?;
-    Ok(f)
+    LockFile::try_lock(&dir.join(".lock")).map_err(|e| match e {
+        TryLockError::WouldBlock => AcceptLogError::Locked(dir.to_owned()),
+        TryLockError::Error(e) => e.into(),
+    })
 }
 
 /// What recovery found, for the applier.

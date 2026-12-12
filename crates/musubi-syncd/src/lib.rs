@@ -50,7 +50,7 @@ mod write;
 use musubi_recurrence as _;
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,7 +72,7 @@ use musubi_model::provider::Clock;
 use musubi_model::{Contact, Event, Task};
 use musubi_model::{ControlStore, Seq, Storage, StoreError, TenantId};
 use musubi_store_sqlite::acceptlog::Acceptor;
-use musubi_store_sqlite::{SqliteControl, SqliteStorage};
+use musubi_store_sqlite::{LockFile, SqliteControl, SqliteStorage};
 use reqwest::Url;
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -120,7 +120,7 @@ pub struct App {
     /// Tenants being deleted: an OAuth callback does not add accounts to them.
     deleting: Mutex<HashSet<TenantId>>,
     data_dir: PathBuf,
-    _lock: File,
+    _lock: LockFile,
 }
 
 impl App {
@@ -391,23 +391,17 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Takes `<data>/musubi.lock` exclusively; held for the life of the returned file.
-pub(crate) fn lock_data_dir(dir: &Path) -> Result<File, String> {
+/// Takes `<data>/musubi.lock` exclusively; held for the life of the returned lock.
+pub(crate) fn lock_data_dir(dir: &Path) -> Result<LockFile, String> {
     let path = dir.join("musubi.lock");
-    let f = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.try_lock().map_err(|_| {
-        format!(
+    LockFile::try_lock(&path).map_err(|e| match e {
+        TryLockError::WouldBlock => format!(
             "{} is in use by a running node (lock {} held)",
             dir.display(),
             path.display()
-        )
-    })?;
-    Ok(f)
+        ),
+        TryLockError::Error(e) => format!("{}: {e}", path.display()),
+    })
 }
 
 struct SystemClock;
