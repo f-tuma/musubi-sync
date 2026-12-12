@@ -626,6 +626,11 @@ impl<S: Storage + 'static> Engine<S> {
         }
         let gone = matches!(sent.req.op, WriteOp::Delete { .. });
         if !live.is_empty() {
+            // The write's exceptions, rebuilt from it, are handed over
+            // first, as after `apply`.
+            if !self.hand_over(r, cx, &sent.req, &live).await? {
+                return Ok(Some(Step::Wait));
+            }
             let sub = t.with(live);
             let target = sent.target.as_ref();
             self.delivered(tenant, p, &sub, object, gone, target, &r.rec)
@@ -737,6 +742,9 @@ impl<S: Storage + 'static> Engine<S> {
                     .await
                 {
                     Ok(Resume::Applied(obj)) => {
+                        if !self.hand_over(r, &cx, &sent.req, &t.rows).await? {
+                            return Ok(Step::Wait);
+                        }
                         self.delivered(tenant, p, t, obj, false, target, &r.rec)
                             .await
                     }
@@ -798,7 +806,7 @@ impl<S: Storage + 'static> Engine<S> {
             }
         };
         // Exceptions not read back: stays `sent`, resumed by `locate`.
-        if !self.hand_over(r, cx, &sent.req).await? {
+        if !self.hand_over(r, cx, &sent.req, &t.rows).await? {
             return Ok(Step::Wait);
         }
         // The update changed more than we sent (Google asks every attendee
@@ -819,16 +827,20 @@ impl<S: Storage + 'static> Engine<S> {
     /// their own at the provider ([`crate::Codecs::exceptions`]) come in as
     /// their own items, as an ingest makes them, and leave the series entity
     /// ([`project::hand_over`]) once every accepted mutation of it is
-    /// projected, so none escapes its check. `false`, storing neither the
-    /// exceptions nor the series' change, when an exception cannot be read
-    /// back, the projection lags, or an edit of the series is accepted
-    /// between the wait and the write on both attempts.
-    // shortcut: on `false` the delivery stays `sent` and its resend after `locate` no longer knows the hand-over (Google: the instance, ours now, is refused as someone's exception, so the write is reported rejected though it applied); and a normal sync before the next hand-over ingests the instance while our override stays in the series, so the occurrence shows twice until then. Keep the hand-over durable if any of the three causes is ever seen in practice.
+    /// projected, so none escapes its check; `rows` are the deliveries `req`
+    /// carried. `false`, storing neither the exceptions nor the series'
+    /// change, when an exception cannot be read back, the projection lags,
+    /// or an edit of the series is accepted between the wait and the write
+    /// on both attempts: the rows stay `sent`, and `resolve_unsure` hands the
+    /// exceptions of the sent write (kept in the accept log) over again once
+    /// `locate` finds it applied.
+    // shortcut: until that retry, a sync ingests the exceptions as items while our overrides stay in the series, so such an occurrence shows twice; and where `locate` finds no match (Google reads the series without its instances) the write is resent, which Google refuses if an instance changed since (`patch_instances`). Record the pending hand-over in `main.db` for ingest to apply if either is seen in practice.
     async fn hand_over(
         &self,
         r: &Ready<'_>,
         cx: &Cx,
         req: &WriteRequest,
+        rows: &[DueDelivery],
     ) -> Result<bool, EngineError> {
         let handed = cx.codecs.exceptions.map(|f| f(req)).unwrap_or_default();
         if handed.is_empty() {
@@ -857,7 +869,7 @@ impl<S: Storage + 'static> Engine<S> {
         self.recording(id);
         let ov = self.inner.overlays.of(r.tenant);
         let e = r.t.entity.id;
-        let ours: Vec<Pos> = r.t.rows.iter().map(|x| x.mutation).collect();
+        let ours: Vec<Pos> = rows.iter().map(|x| x.mutation).collect();
         let rids: Vec<String> = handed.into_iter().map(|(_, rid)| rid).collect();
         // Twice at most: an edit accepted between the wait and the write
         // leaves the delivery `sent` for the next round.
