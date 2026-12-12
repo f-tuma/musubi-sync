@@ -1222,7 +1222,9 @@ impl Target for GoogleTarget {
         });
         Ok(events
             .get(&id)
-            .filter(|e| e["recurringEventId"] == series && !others && !dates)
+            .filter(|e| {
+                e["recurringEventId"] == series && events.contains_key(series) && !others && !dates
+            })
             .map(Value::to_string))
     }
 

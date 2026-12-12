@@ -771,3 +771,58 @@ async fn an_unprojected_edit_of_a_handed_over_occurrence_is_a_conflict() {
     assert!(doc.get("recurrenceOverrides").is_none(), "{doc}");
     assert_eq!(remote(&h, "a_x")["title"], "A", "the provider keeps it");
 }
+
+/// A hand-over that cannot finish (an edit of the series accepted between
+/// the wait and the write, held here at an already projected position so
+/// every attempt meets it) writes nothing: the occurrence stays in the
+/// series alone, never also as the exception's own item.
+#[tokio::test]
+async fn a_hand_over_that_cannot_finish_writes_no_exception() {
+    let (mut h, e, rev, log) = delivering().await;
+    h.engine = h.engine_codecs(
+        h.vault.clone(),
+        Codecs {
+            event: Some(DecodeFn::of::<CanonicalCodec>()),
+            event_write: Some(musubi_engine::WriteFn::of::<Event, CanonicalCodec>()),
+            exceptions: Some(handed),
+            ..Codecs::default()
+        },
+    );
+    h.engine.record_log(records(&log, &h));
+    let a = remote(&h, "a");
+    let rid = a["start"].as_str().unwrap().to_owned();
+    let first = Proposal {
+        entity: e,
+        kind: EntityKind::Event,
+        op: MutationOp::Update,
+        base_rev: Some(rev),
+        patch: patch(json!({
+            "recurrenceRules": ["FREQ=DAILY;COUNT=3"],
+            "recurrenceOverrides": { &rid: { "title": "A" } },
+        })),
+    };
+    let first = projected(&h, &log, first).await;
+    let mut x = a.clone();
+    x["recurrenceId"] = json!(rid);
+    x["title"] = json!("A");
+    h.put("cal1", "a_x", "x1", &ev(x), Some("a"));
+    let edit = retitle(e, rev + 1, "B");
+    let held = move |body: musubi_engine::Body<'_>| {
+        body()?;
+        Ok::<_, EngineError>(Submitted::New {
+            pos: first,
+            wait: Box::new(|| Ok(())),
+        })
+    };
+    h.engine.accept(TENANT, edit, held).await.unwrap();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, first), vec![DeliveryState::Sent]);
+    let items = h
+        .store()
+        .items_by_remote(h.col("cal1"), &[RemoteKey("a_x".into())])
+        .unwrap();
+    assert!(items.is_empty(), "the exception is no item of its own yet");
+    let doc: serde_json::Value =
+        serde_json::from_str(stored(&h, e).canonical.unwrap().get()).unwrap();
+    assert_eq!(doc["recurrenceOverrides"][&rid]["title"], "A", "{doc}");
+}
