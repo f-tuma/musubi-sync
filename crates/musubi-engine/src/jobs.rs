@@ -567,6 +567,13 @@ impl<S: Storage + 'static> Engine<S> {
         f(map.entry(id).or_default())
     }
 
+    /// Counts a provider state of an item of `col` the delivery worker is
+    /// about to record: a full read that listed `col` before it then
+    /// verifies what it did not see ([`Engine::finish`]).
+    pub(crate) fn recording(&self, col: CollectionId) {
+        self.with_col(col, |rt| rt.recorded += 1);
+    }
+
     /// The account's in-memory state, made with its provider's limits.
     pub(crate) fn with_rt<R>(&self, rec: &AccountRecord, f: impl FnOnce(&mut AccountRt) -> R) -> R {
         let mut map = self
@@ -908,9 +915,11 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(());
         }
         let background = lane == Lane::Background;
+        let recorded = Some(self.with_col(id, |rt| rt.recorded));
         if let Some(r) = col.active_read {
+            // Started by an earlier pass: what was recorded since is unknown.
             if col.read_complete {
-                return self.finish(rec, cx, &col, r, true).await;
+                return self.finish(rec, cx, &col, r, true, None).await;
             }
             if !background {
                 return self.ensure_full(tenant, rec.id, id).await;
@@ -924,12 +933,12 @@ impl<S: Storage + 'static> Engine<S> {
                 }
                 res => res.map(|_| r)?,
             };
-            return self.finish(rec, cx, &col, r, true).await;
+            return self.finish(rec, cx, &col, r, true, None).await;
         }
         let wants_full = col.cursor.is_none() || col.status.coverage != Coverage::Full;
         if background && wants_full {
             let r = self.full_read(tenant, cx, &col).await?;
-            return self.finish(rec, cx, &col, r, true).await;
+            return self.finish(rec, cx, &col, r, true, recorded).await;
         }
         // A background job with no full read left is one whose finish
         // committed before a crash took its `synced`: the delta below
@@ -978,11 +987,11 @@ impl<S: Storage + 'static> Engine<S> {
                     }
                 }
                 let r = self.full_read(tenant, cx, &col).await?;
-                self.finish(rec, cx, &col, r, true).await
+                self.finish(rec, cx, &col, r, true, recorded).await
             }
             // The delta listed the whole collection (`Pass::Full`, a ctag
             // change): what it did not list is gone, as after a full read.
-            Ok(Some(r)) => self.finish(rec, cx, &col, r, false).await,
+            Ok(Some(r)) => self.finish(rec, cx, &col, r, false, recorded).await,
             Ok(None) => self.synced(rec, cx, &col, false).await,
             Err(e) => Err(e),
         }
@@ -1135,6 +1144,13 @@ impl<S: Storage + 'static> Engine<S> {
     /// Ends a completed full read: deletes what it did not see. Above the
     /// guard threshold every missing item is first fetched again; those that
     /// still exist are marked seen and survive.
+    ///
+    /// So is every missing item when the delivery worker recorded a provider
+    /// state in the collection since `recorded`, taken before the read's
+    /// listing (`None`: unknown, a read an earlier pass started): such an
+    /// item may be newer than the listing. The store marks the states
+    /// recorded once the read is active as seen by it; this covers those
+    /// recorded before its first page.
     async fn finish(
         &self,
         rec: &AccountRecord,
@@ -1142,6 +1158,7 @@ impl<S: Storage + 'static> Engine<S> {
         col: &CollectionState,
         r: ReadId,
         full: bool,
+        recorded: Option<u64>,
     ) -> Result<(), EngineError> {
         let (tenant, id) = (rec.tenant, col.id);
         let missing = self.read(tenant, move |s| s.unseen_count(id, r)).await?;
@@ -1149,7 +1166,8 @@ impl<S: Storage + 'static> Engine<S> {
             self.with_col(id, |rt| rt.changed = true);
         }
         let batch = self.inner.config.guard_batch.max(1);
-        if missing > self.inner.config.guard_threshold {
+        let raced = recorded != Some(self.with_col(id, |rt| rt.recorded));
+        if missing > self.inner.config.guard_threshold || (missing > 0 && raced) {
             tracing::info!(collection = %id, missing, "verifying missing items before deletion");
             let mut from: Option<RemoteKey> = None;
             loop {

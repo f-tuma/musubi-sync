@@ -1735,9 +1735,12 @@ fn placement_write(
         c.prepare_cached("INSERT OR IGNORE INTO raw(hash, media_type, body) VALUES (?1, ?2, ?3)")?
             .execute(params![hash.0, enum_text(&o.raw.media_type)?, o.raw.body])?;
         absorb_echo(c, j, item, &o.key, now)?;
+        // The provider has the item now: the collection's active full read
+        // counts it seen, so a listing taken before our write cannot tombstone it.
         c.prepare_cached(
             "UPDATE items SET validator = ?2, raw_hash = ?3, schema_version = ?4,
-               mapping_version = ?5, provisional = 0, key = ?6
+               mapping_version = ?5, provisional = 0, key = ?6,
+               seen = coalesce((SELECT active_read FROM collections WHERE id = items.collection), seen)
              WHERE id = ?1",
         )?
         .execute(params![

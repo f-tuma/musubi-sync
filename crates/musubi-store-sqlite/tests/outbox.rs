@@ -12,7 +12,8 @@ use common::{TENANT, TempDir, collection, event, page, storage, t};
 use musubi_model::placement::Delivery;
 use musubi_model::store::{
     AcceptBody, Cmd, CmdKind, ConflictRow, DeliveryState, DeliveryWrite, EntityProjection, Include,
-    MutationOp, Occurrences, OutcomeBody, Pos, ProjectionWrite, ProvisionalItem, SentBody,
+    MutationOp, Occurrences, OutcomeBody, PlacementWrite, Pos, ProjectionWrite, ProvisionalItem,
+    SentBody, StoredObject,
 };
 use musubi_model::{EntityId, EntityKind, ItemId, PlacementId, ReadId, RemoteKey, TenantStore};
 use musubi_store_sqlite::outbox::Outbox;
@@ -507,6 +508,45 @@ fn a_full_read_keeps_a_provisional_item() {
     assert!(tenant.unseen(col, ReadId(1), None, 10).unwrap().is_empty());
     tenant.finish_full_read(col, ReadId(1)).unwrap();
     assert!(live(&tenant, entity), "the acknowledged create survives");
+}
+
+/// A create delivered while a full read runs, whose listing was taken
+/// before the write, is not tombstoned when the read finishes.
+#[test]
+fn a_full_read_keeps_a_create_delivered_during_it() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, _o) = open(&dir);
+    let (col, entity) = project_create(&mut tenant);
+    let mut p = page(col, Vec::new());
+    p.read = Some(ReadId(1));
+    tenant.apply_page(&p).unwrap();
+    let w = event("new", "ours", 0);
+    let delivered = PlacementWrite {
+        placement: PlacementId::from_u128(0xc1),
+        stored: Some(StoredObject {
+            key: RemoteKey("new".into()),
+            validator: w.validator,
+            raw: w.raw,
+            schema_version: w.schema_version,
+            mapping_version: w.mapping_version,
+        }),
+        gone: false,
+        delivered_hash: None,
+        delivery: Some(Delivery::Synced),
+    };
+    tenant
+        .project(&ProjectionWrite {
+            through: None,
+            entities: Vec::new(),
+            conflicts: Vec::new(),
+            placements: vec![delivered],
+        })
+        .unwrap();
+    p.last = true;
+    tenant.apply_page(&p).unwrap();
+    assert_eq!(tenant.unseen_count(col, ReadId(1)).unwrap(), 0);
+    tenant.finish_full_read(col, ReadId(1)).unwrap();
+    assert!(live(&tenant, entity), "the delivered create survives");
 }
 
 /// The provider's echo of the create fills the provisional item in and
