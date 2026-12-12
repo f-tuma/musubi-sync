@@ -474,6 +474,8 @@ struct Gate {
     in_flight: watch::Sender<usize>,
     max_in_flight: std::sync::atomic::AtomicUsize,
     held: watch::Sender<bool>,
+    /// Writes waiting for [`FakeGoogle::release`].
+    waiting: watch::Sender<usize>,
     /// Held requests end unanswered on release ([`FakeGoogle::drop_held`]).
     dropping: std::sync::atomic::AtomicBool,
     /// Answers wait after their handler ran ([`FakeGoogle::hold_answers`]).
@@ -491,6 +493,22 @@ impl<'a> InFlight<'a> {
                 .fetch_max(*n, std::sync::atomic::Ordering::SeqCst);
         });
         InFlight(gate)
+    }
+}
+
+/// Counts one write waiting for the hold to end until dropped.
+struct Waiting<'a>(&'a Gate);
+
+impl<'a> Waiting<'a> {
+    fn enter(gate: &'a Gate) -> Self {
+        gate.waiting.send_modify(|n| *n += 1);
+        Waiting(gate)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.send_modify(|n| *n -= 1);
     }
 }
 
@@ -593,6 +611,7 @@ impl FakeGoogle {
                 in_flight: watch::Sender::new(0),
                 max_in_flight: 0.into(),
                 held: watch::Sender::new(false),
+                waiting: watch::Sender::new(0),
                 dropping: false.into(),
                 answers: watch::Sender::new(false),
             },
@@ -839,6 +858,14 @@ impl FakeGoogle {
         rx.wait_for(|c| *c >= n).await.expect("gate alive");
     }
 
+    /// Waits until `n` writes wait for [`FakeGoogle::release`]; reads never
+    /// count, unlike [`FakeGoogle::reached`].
+    pub async fn holding(&self, n: usize) {
+        let mut rx = self.inner.gate.waiting.subscribe();
+        // The sender lives in `inner`, which `self` keeps alive.
+        rx.wait_for(|c| *c >= n).await.expect("gate alive");
+    }
+
     /// The most requests in flight at once so far.
     pub fn max_in_flight(&self) -> usize {
         self.inner
@@ -1015,8 +1042,11 @@ impl Inner {
             let write = Endpoint::AnyWrite.covers(endpoint);
             if write {
                 let mut held = self.gate.held.subscribe();
-                // The sender lives in `self`.
-                held.wait_for(|h| !h).await.expect("gate alive");
+                if *held.borrow() {
+                    let _waiting = Waiting::enter(&self.gate);
+                    // The sender lives in `self`.
+                    held.wait_for(|h| !h).await.expect("gate alive");
+                }
             }
             // Read while counted: `drop_held` waits for the count to reach 0.
             write && self.gate.dropping.load(std::sync::atomic::Ordering::SeqCst)
