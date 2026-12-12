@@ -203,16 +203,13 @@ fn recompute<T: TenantStore>(
     }
     st.rebase(entity, doc, rev);
     drop(st);
-    // After `main.db`, durably (`Outbox::insert_deliveries`).
-    // shortcut: a crash between the two commits leaves these deliveries
-    // `pending` with nothing to send, so the worker settles them `synced`
-    // although the conflict rows hold their values. The stale marks cannot
-    // simply go first: a `conflict` delivery is no longer outstanding, so a
-    // crash before `main.db` would lose the conflict rows for good. Fix with
-    // a mutation position on the conflict rows that settles such a delivery
-    // (risk R10, docs/plan/phase3.md).
+    // After `main.db`, durably (`Outbox::insert_deliveries`). Not first: a
+    // `conflict` delivery is no longer outstanding, so a crash before
+    // `main.db` would lose the conflict rows. A crash between the two loses
+    // only the marks: the rows name their mutations, and the delivery worker
+    // settles those deliveries `conflict` (`TenantStore::conflicted`, risk R10).
     if !stale.is_empty() {
-        store.insert_deliveries(&[], &[], &stale)?;
+        store.mark_stale(&stale)?;
     }
     Ok(true)
 }
@@ -237,7 +234,7 @@ pub(crate) fn commit_page<T: TenantStore>(
     drop(st);
     // After `main.db`, as in `compensate`.
     if !r.stale.is_empty() {
-        s.insert_deliveries(&[], &[], &r.stale)?;
+        s.mark_stale(&r.stale)?;
     }
     Ok((seq, r.stale))
 }
@@ -392,15 +389,18 @@ pub(crate) fn rebase_page<T: TenantStore>(
             f.canonical.as_ref(),
             theirs,
         );
-        if lost.iter().any(|l| l.field.is_empty()) {
-            out.stale.extend(outs.iter().map(|m| m.pos));
-        }
+        // Ours lost whole: every mutation on its way is left with nothing to deliver.
+        let settled: Vec<Pos> = match lost.iter().any(|l| l.field.is_empty()) {
+            true => outs.iter().map(|m| m.pos).collect(),
+            false => Vec::new(),
+        };
         for p in &f.placements {
             w.conflicts.extend(
                 lost.iter()
-                    .map(|l| l.clone().row(st.entity, Some(p.id), now)),
+                    .map(|l| l.clone().row(st.entity, Some(p.id), now, &settled)),
             );
         }
+        out.stale.extend(settled);
         if upsert.is_some() && doc.as_ref().map(|d| d.get()) != theirs.map(|d| d.get()) {
             f.canonical = doc.clone();
             f.rev += 1; // the upsert's revision, written over
@@ -517,7 +517,7 @@ fn stale_rows(m: &Mutation, patch: &PatchObject, f: &Fold) -> Vec<ConflictRow> {
         .iter()
         .flat_map(|p| {
             lost.iter()
-                .map(|l| l.clone().row(m.entity, *p, m.accepted_at))
+                .map(|l| l.clone().row(m.entity, *p, m.accepted_at, &[m.pos]))
         })
         .collect()
 }

@@ -66,7 +66,8 @@ pub struct Outbox {
     c: Connection,
 }
 
-fn pos_sql(p: u64) -> Result<i64> {
+/// `p` as an SQLite integer; `Corrupt` above `i64::MAX`.
+pub(crate) fn pos_sql(p: u64) -> Result<i64> {
     i64::try_from(p).map_err(|_| corrupt(format!("position {p} over i64")))
 }
 
@@ -620,8 +621,10 @@ impl Outbox {
     /// A step that changes a delivery (a stale mark or a cancel) commits with
     /// `synchronous=FULL`: `main.db` (also `FULL`) then never keeps the
     /// watermark or the conflict rows of these mutations without it. Lost
-    /// alone, a stale mark leaves its delivery `pending` with nothing to send,
-    /// and the worker settles it `synced`.
+    /// alone, a stale mark leaves its delivery `pending` with nothing to send;
+    /// the conflict rows naming its mutation still settle it `conflict`
+    /// (`TenantStore::conflicted`), as after a crash between `main.db` and
+    /// the stale marks that follow it (`stale-marks`).
     ///
     /// [`TenantStore::insert_deliveries`]: musubi_model::store::TenantStore::insert_deliveries
     pub fn insert_deliveries(

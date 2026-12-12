@@ -65,8 +65,10 @@ jobs:
       - run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash -- --nocapture
       # K10: 200 SIGKILLs of the whole binary during write load against the fake
       # Google and DAV servers (`crash_write`), and replay before ingest after a
-      # kill between the two projection steps (`crash_replay`).
-      - run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash_write --test crash_replay -- --nocapture
+      # kill between the two projection steps (`crash_replay`); a conflict
+      # row settles its delivery after a kill before the stale marks
+      # (`crash_conflict`, R10).
+      - run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash_write --test crash_replay --test crash_conflict -- --nocapture
       # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
       # (`accept_crash`), with named crash points; the accept path with a
       # held applier (`acceptlog`); a killed restore and its rerun (`restore_crash`).

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::Result;
 
 /// `MAIN_MIGRATIONS[i]` takes a tenant file from version `i` to `i + 1`.
-pub(crate) const MAIN_MIGRATIONS: &[&str] = &[MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4];
+pub(crate) const MAIN_MIGRATIONS: &[&str] = &[MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4, MAIN_V5];
 
 /// Schema version this binary writes.
 pub(crate) const MAIN_VERSION: u32 = MAIN_MIGRATIONS.len() as u32;
@@ -107,6 +107,20 @@ CREATE TABLE conflicts(
   id INTEGER PRIMARY KEY AUTOINCREMENT, entity BLOB NOT NULL, placement BLOB NOT NULL,
   field TEXT NOT NULL, ours TEXT, theirs TEXT, base TEXT, at INTEGER NOT NULL, resolved INTEGER);
 CREATE INDEX conflicts_open ON conflicts(entity) WHERE resolved IS NULL;
+"#;
+
+/// Version 5 (risk R10, docs/plan/phase3.md): `conflict_mutations` names the
+/// accepted mutations (accept-log positions) whose deliveries a `conflicts`
+/// row settles as `conflict`, written in the row's transaction. The
+/// migration adds the table empty and changes no row: a version-4 file never
+/// recorded which mutations its rows settled, so those deliveries keep
+/// relying on their stale marks in `outbox.db`, as before.
+const MAIN_V5: &str = r#"
+-- `conflict` is the rowid (`id`) of a `conflicts` row.
+CREATE TABLE conflict_mutations(
+  pos INTEGER NOT NULL, conflict INTEGER NOT NULL,
+  PRIMARY KEY(pos, conflict)) WITHOUT ROWID;
+CREATE INDEX conflict_mutations_conflict ON conflict_mutations(conflict);
 "#;
 
 /// Occurrences longer than this (7 days, µs) are found through `occurrences_long`
@@ -441,10 +455,11 @@ mod tests {
             MAIN_V2,
             MAIN_V3,
             MAIN_V4,
+            MAIN_V5,
             "ALTER TABLE raw ADD COLUMN extra INTEGER NOT NULL DEFAULT 7",
         ];
         migrate(&mut c, &next).unwrap();
-        assert_eq!(main_version(&c).unwrap(), 5);
+        assert_eq!(main_version(&c).unwrap(), 6);
         let extra: i64 = c
             .query_row("SELECT extra FROM raw", [], |r| r.get(0))
             .unwrap();
@@ -454,8 +469,8 @@ mod tests {
         assert!(matches!(
             err.0,
             StoreError::SchemaTooNew {
-                found: 5,
-                supported: 4
+                found: 6,
+                supported: 5
             }
         ));
     }
@@ -477,7 +492,7 @@ mod tests {
                (x'a1', x'e1', x'01', x'c0', 'primary', 'both', 'full', 'manual', 'synced');",
         )
         .unwrap();
-        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..4]).unwrap();
         assert_eq!(main_version(&c).unwrap(), 4);
         let one = |q: &str| -> rusqlite::types::Value { c.query_row(q, [], |r| r.get(0)).unwrap() };
         assert_eq!(one("SELECT v FROM meta WHERE k = 'projected'"), 0.into());
@@ -497,6 +512,37 @@ mod tests {
             StoreError::SchemaTooNew {
                 found: 4,
                 supported: 3
+            }
+        ));
+    }
+
+    /// `MAIN_V5` keeps every `conflicts` row of a `MAIN_V4` file and names
+    /// no mutation for any of them: which ones they settled was never
+    /// recorded. A binary that knows only `MAIN_V4` refuses the result.
+    #[test]
+    fn v5_adds_conflict_mutations_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..4]).unwrap();
+        c.execute(
+            "INSERT INTO conflicts(entity, placement, field, ours, at) VALUES
+               (x'e1', x'a1', 'title', '\"ours\"', 100)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 5);
+        let one = |q: &str| -> i64 { c.query_row(q, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            one("SELECT count(*) FROM conflicts WHERE field = 'title'"),
+            1
+        );
+        assert_eq!(one("SELECT count(*) FROM conflict_mutations"), 0);
+        let err = migrate(&mut c, &MAIN_MIGRATIONS[..4]).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 5,
+                supported: 4
             }
         ));
     }

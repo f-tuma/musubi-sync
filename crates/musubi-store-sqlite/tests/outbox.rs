@@ -525,8 +525,8 @@ fn the_echo_clears_provisional() {
     assert!(live(&tenant, entity));
 }
 
-/// A conflict row of a projection is stored, and its placement shows
-/// `conflict`, journalled.
+/// A conflict row of a projection is stored with the mutations it settles,
+/// and its placement shows `conflict`, journalled.
 #[test]
 fn a_conflict_placement_is_journalled() {
     let dir = TempDir::new();
@@ -546,6 +546,7 @@ fn a_conflict_placement_is_journalled() {
         theirs: Some(serde_json::value::to_raw_value("theirs").unwrap()),
         base: None,
         at: jiff::Timestamp::from_second(1).unwrap(),
+        mutations: vec![Pos(1), Pos(2)],
     };
     let w = ProjectionWrite {
         through: Some(Pos(2)),
@@ -565,12 +566,22 @@ fn a_conflict_placement_is_journalled() {
         ("title", Some("\"ours\""))
     );
     assert!(row.base.is_none());
+    assert_eq!(row.mutations, [Pos(1), Pos(2)]);
+    assert_eq!(
+        tenant.conflicted(&[Pos(3), Pos(2), Pos(1)]).unwrap(),
+        [Pos(2), Pos(1)]
+    );
     // Resolved once: then closed, and no longer listed.
     assert!(matches!(tenant.conflict(*id).unwrap(), Some((_, false))));
     assert!(tenant.resolve_conflict(*id).unwrap());
     assert!(!tenant.resolve_conflict(*id).unwrap());
     assert!(matches!(tenant.conflict(*id).unwrap(), Some((_, true))));
     assert!(tenant.conflicts(entity).unwrap().is_empty());
+    assert_eq!(
+        tenant.conflicted(&[Pos(1)]).unwrap(),
+        [Pos(1)],
+        "resolved too"
+    );
     assert!(tenant.conflict(id + 1).unwrap().is_none());
 }
 

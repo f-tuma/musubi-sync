@@ -89,7 +89,7 @@ fn older_file_migrates_and_newer_is_refused_untouched() {
         s.open(new),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 4
+            supported: 5
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -352,7 +352,7 @@ fn phase1_tenant_file_migrates_to_last_version() {
     // Back to the phase-1 schema: version 1 had none of the columns or indexes.
     {
         let c = Connection::open(main_db(d.path(), TENANT)).unwrap();
-        c.execute_batch(V4_UNDO).unwrap();
+        c.execute_batch(TO_V3).unwrap();
         c.execute_batch(
             "DROP INDEX entities_kind;
              ALTER TABLE collections DROP COLUMN push_resource;
@@ -409,7 +409,7 @@ fn phase1_tenant_file_migrates_to_last_version() {
         .unwrap()
         .query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(schema, 4);
+    assert_eq!(schema, 5);
     assert_eq!(tn.stats().unwrap().items, 2);
     assert_eq!(tn.range(&all(10)).unwrap().occurrences.len(), 1);
     let tasks = tn
@@ -424,19 +424,20 @@ fn phase1_tenant_file_migrates_to_last_version() {
     );
 }
 
-/// Takes a `MAIN_V4` file back to `MAIN_V3`. Keep in step with
+/// Takes a `MAIN_V5` file back to `MAIN_V3`. Keep in step with
 /// `musubi_testkit::store::downgrade_to_main_v3`, which this crate cannot use.
-const V4_UNDO: &str = "DROP TABLE conflicts;
+const TO_V3: &str = "DROP TABLE conflict_mutations;
+     DROP TABLE conflicts;
      ALTER TABLE items DROP COLUMN provisional;
      ALTER TABLE placements DROP COLUMN delivered_hash;
      DELETE FROM meta WHERE k = 'projected';
      UPDATE meta SET v = 3 WHERE k = 'schema';";
 
 /// docs/plan/phase3.md K1: a `MAIN_V3` tenant file with data migrates to
-/// `MAIN_V4` on open and keeps every row; a version-5 file is refused and
+/// `MAIN_V5` on open and keeps every row; a version-6 file is refused and
 /// stays byte-identical.
 #[test]
-fn main_v3_file_migrates_to_v4_and_v5_is_refused_untouched() {
+fn main_v3_file_migrates_to_v5_and_v6_is_refused_untouched() {
     let d = TempDir::new();
     let path = main_db(d.path(), TENANT);
     {
@@ -449,7 +450,7 @@ fn main_v3_file_migrates_to_v4_and_v5_is_refused_untouched() {
     let v4 = tables(&path);
     Connection::open(&path)
         .unwrap()
-        .execute_batch(V4_UNDO)
+        .execute_batch(TO_V3)
         .unwrap();
     let one = |q: &str| -> rusqlite::types::Value {
         Connection::open(&path)
@@ -464,13 +465,14 @@ fn main_v3_file_migrates_to_v4_and_v5_is_refused_untouched() {
         assert_eq!(tn.stats().unwrap().items, 2);
     }
     assert_eq!(tables(&path), v4, "migration keeps every row");
-    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 4.into());
+    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 5.into());
     assert_eq!(one("SELECT v FROM meta WHERE k = 'projected'"), 0.into());
     assert_eq!(one("SELECT count(*) FROM conflicts"), 0.into());
+    assert_eq!(one("SELECT count(*) FROM conflict_mutations"), 0.into());
 
     {
         let c = Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 6 WHERE k = 'schema'", [])
             .unwrap();
         c.pragma_update(None, "journal_mode", "DELETE").unwrap();
     }
@@ -479,8 +481,8 @@ fn main_v3_file_migrates_to_v4_and_v5_is_refused_untouched() {
     assert!(matches!(
         s.open(TENANT),
         Err(StoreError::SchemaTooNew {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");

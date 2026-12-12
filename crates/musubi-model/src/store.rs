@@ -312,6 +312,11 @@ pub trait TenantStore: Send {
         stale: &[Pos],
     ) -> Result<(), StoreError>;
 
+    /// The stale marks of `stale` alone ([`TenantStore::insert_deliveries`]
+    /// without deliveries), after `main.db` has committed the conflict rows
+    /// that name these mutations ([`ConflictRow::mutations`]).
+    fn mark_stale(&mut self, stale: &[Pos]) -> Result<(), StoreError>;
+
     /// Projection step 2 into `main.db`, in one transaction: revisions,
     /// journal, placements with provisional items, and the watermark
     /// `meta.projected = w.through`. A write whose `through` is not above the
@@ -345,6 +350,13 @@ pub trait TenantStore: Send {
     /// The open (unresolved) `conflicts` rows of `entity` with their ids,
     /// oldest first.
     fn conflicts(&self, entity: EntityId) -> Result<Vec<(u64, ConflictRow)>, StoreError>;
+
+    /// The positions among `positions` whose mutation a `conflicts` row
+    /// settles ([`ConflictRow::mutations`]), resolved or not (reads
+    /// `main.db`). The delivery worker settles their deliveries `conflict`:
+    /// the rows commit in `main.db` before the stale marks in `outbox.db`,
+    /// so after a crash between the two only the rows tell.
+    fn conflicted(&self, positions: &[Pos]) -> Result<Vec<Pos>, StoreError>;
 
     /// The `conflicts` row `id` and whether it is resolved; `None` without one.
     fn conflict(&self, id: u64) -> Result<Option<(ConflictRow, bool)>, StoreError>;
@@ -473,6 +485,11 @@ pub struct ConflictRow {
     pub base: Option<CanonicalJson>,
     /// When it was decided.
     pub at: Timestamp,
+    /// The mutations this loss leaves with nothing to deliver: their
+    /// deliveries end `conflict` ([`TenantStore::conflicted`]). Empty when
+    /// the mutations still deliver what did not lose, and for a row written
+    /// before `main.db` recorded them (schema 4).
+    pub mutations: Vec<Pos>,
 }
 
 /// What a delivery learnt of one placement ([`ProjectionWrite::placements`]).

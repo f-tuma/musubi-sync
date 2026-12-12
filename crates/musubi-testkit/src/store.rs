@@ -2,14 +2,31 @@
 
 use std::path::Path;
 
+/// Turns a tenant's `main.db` into the `MAIN_V4` file a binary before risk
+/// R10's fix had: no `conflict_mutations`, so no conflict row names the
+/// mutations it settles, schema 4. The next open migrates it to `MAIN_V5`
+/// (docs/plan/phase3.md R10).
+///
+/// # Panics
+/// If the file cannot be opened or changed.
+fn downgrade_to_main_v4(main_db: &Path) {
+    let c = rusqlite::Connection::open(main_db).expect("open main.db");
+    c.execute_batch(
+        "DROP TABLE conflict_mutations;
+         UPDATE meta SET v = 4 WHERE k = 'schema';",
+    )
+    .expect("downgrade to MAIN_V4");
+}
+
 /// Turns a tenant's `main.db` into the `MAIN_V3` file a binary without writes
-/// had: no projection watermark, provisional items, delivered hashes or
-/// conflicts, schema 3. The next open migrates it to `MAIN_V4`
-/// (docs/plan/phase3.md 4.2).
+/// had: [`downgrade_to_main_v4`], then no projection watermark, provisional
+/// items, delivered hashes or conflicts, schema 3. The next open migrates it
+/// to the last version (docs/plan/phase3.md 4.2).
 ///
 /// # Panics
 /// If the file cannot be opened or changed.
 pub fn downgrade_to_main_v3(main_db: &Path) {
+    downgrade_to_main_v4(main_db);
     let c = rusqlite::Connection::open(main_db).expect("open main.db");
     c.execute_batch(
         "DROP TABLE conflicts;
