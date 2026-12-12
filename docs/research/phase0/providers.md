@@ -320,7 +320,10 @@ Zdroje jsou uvedeny u každého faktu. Pokud není u data uvedeno jinak, znamen�
   - Kap. 14.6 platí. Zkoušku „přidat místního účastníka samostatným PATCH se `sendUpdates=none`" provést (T9).
   - Výslovné varování o ztrátě událostí u `none` je důvod nepoužívat `none` u schůzek s vnějšími účastníky. Doplnit do kap. 14.6.
   - Tvrzení „Google vloží událost účastníkovi s účtem Google i bez e-mailu" je ověřené jen nepřímo: závisí na jeho nastavení.
-- **Živý test potřeba** (T9).
+- **Ověřeno živě (T9, [live-t9.md](../phase3/live-t9.md) 3.1, 3.2).**
+  - `none` nepošle e-mail ani při přidání účastníka. Pozvaný přidaný se `none` původní pozvánku nikdy nedostane, první e-mail je „Updated invitation" až u další změny se `all`.
+  - Pozvanému s Google účtem a nastavením „jen od známých odesílatelů" (`hideInvitationsSetting=UNKNOWN_SENDERS`) se událost neznámého organizátora neobjeví v kalendáři se `none` ani s `all`, dokud neodpoví z e-mailu.
+  - Musubi u schůzky s účastníky `none` nepoužívá (plán fáze 3, 5.5).
 
 ### O6. Smí organizátor zapsat `attendees[].responseStatus`?
 
@@ -331,7 +334,10 @@ Zdroje jsou uvedeny u každého faktu. Pokud není u data uvedeno jinak, znamen�
 - **Dopad (kap. 11.3 riziko 6, 14.6).**
   - U Googlu jde odpověď místního účastníka do položky organizátora zapsat, takže ji vnější účastníci uvidí.
   - Riziko je ve vedlejších účincích u účastníků s Google účtem. Zda se zápis drží i u účastníka, který je zároveň uživatelem Google, je potřeba vyzkoušet.
-- **Živý test potřeba** (T9, krok 4).
+- **Ověřeno živě (T9, [live-t9.md](../phase3/live-t9.md) 3.3).**
+  - Zápis organizátora se drží u účastníka s účtem Google i mimo Google.
+  - Změna času se `sendUpdates=all` vrátí odpovědi všech účastníků kromě organizátora na `needsAction`, zapsané organizátorem i vlastní odpovědi pozvaných.
+  - Musubi odpověď za jiného účastníka ve fázi 3 nezapisuje; RSVP pozvaného jde `PATCH`em vlastního `responseStatus` s `If-Match` (`412` při zastaralém).
 
 ### O7. Google Tasks: klientská ID, skryté pole pro značku, sync tokeny
 

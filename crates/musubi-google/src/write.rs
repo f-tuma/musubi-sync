@@ -120,6 +120,14 @@ pub fn created_key(
         .map(RemoteKey)
 }
 
+/// The address the account answers invitations under in `collection`: a
+/// calendar's id. Google marks the attendee whose e-mail is the calendar's id
+/// as `self` (the copy of the event in that calendar); for the primary
+/// calendar it is the account's e-mail. `None` outside calendars.
+pub fn own_address(collection: &CollectionRef) -> Option<String> {
+    matches!(Target::of(collection), Target::Calendar).then(|| collection.0.clone())
+}
+
 fn not_reserved() -> SyncError {
     permanent("client key is not a reserved key")
 }

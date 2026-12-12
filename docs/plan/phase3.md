@@ -640,6 +640,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
 - **Crates:** `musubi-engine`, `musubi-google`, `musubi-dav`, `musubi-ical` (záplata `PARTSTAT`).
 - **Přijetí:** scénáře `rsvp_*` a `organizer_*` (kapitola 8); API povolí změnu `participationStatus` jen u `ATTENDEE` vlastního účtu (kodek K4 zapíše `PARTSTAT` libovolného existujícího účastníka, adresu účtu nezná) — test, že změna cizího účastníka vrátí chybu dřív, než dojde ke kodeku; `no_scheduling_channel` před přijetím u kolekce bez plánování s účastníky; Google nikdy `sendUpdates=none` u události s účastníky (test na falešném serveru čte parametr); kanál účastníka v odpovědi API; chování podle výsledků T9 zapsané do kapitoly 14.6 návrhu.
 - **Závisí na:** K5, K6, K7, T9.
+- **Stav:** T9 hotovo 12. 12. 2026 ([live-t9.md](../research/phase3/live-t9.md)). Google RSVP vlastního účastníka, `not_own_attendee` (i výměnou celého `participants`), `no_scheduling_channel` pro nového účastníka, `channel` u kolekcí v `GET /v1/collections` a převzetí resetu odpovědí po změně času: testy `musubi-engine` (`attendee.rs`) a `musubi-syncd` (`tests/write.rs`). Zbývá (`shortcut:`): CalDAV nezjišťuje adresu účtu ani podporu RFC 6638, takže tam se odpověď nezapisuje a kanál je `none`; scénáře `rsvp_*` a `organizer_*` v konformační sadě.
 
 ### K9. Server
 

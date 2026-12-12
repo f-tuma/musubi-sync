@@ -126,7 +126,8 @@ impl From<MutationError> for ApiError {
             MutationError::StaleRevision { current } => {
                 e.extra = Some(Box::new(("current", json!(current))))
             }
-            MutationError::UnsupportedField { fields } => {
+            MutationError::UnsupportedField { fields }
+            | MutationError::NotOwnAttendee { fields } => {
                 e.extra = Some(Box::new(("fields", json!(fields))))
             }
             MutationError::ProjectionLagging { retry_after } => {
@@ -240,7 +241,6 @@ impl MutationRequest {
                 ));
             }
         };
-        participation_status(&self.patch)?;
         Ok(Proposal {
             entity: self
                 .entity
@@ -251,33 +251,6 @@ impl MutationRequest {
             patch: self.patch,
         })
     }
-}
-
-/// `participants/*/participationStatus` may only set the account's own
-/// `ATTENDEE` (plan 5.5, K8); anything else is `422` with the pointers.
-///
-/// shortcut: the account's own attendee identity is K8's work, blocked on a
-/// second Google account; until it lands every such pointer is refused. Fill
-/// in the identity check here once K8 stores it.
-fn participation_status(patch: &PatchObject) -> Result<(), ApiError> {
-    let fields: Vec<&String> = patch
-        .keys()
-        .filter(|k| {
-            let p: Vec<&str> = k.split('/').collect();
-            matches!(p.as_slice(), ["participants", _, "participationStatus"])
-        })
-        .collect();
-    if fields.is_empty() {
-        return Ok(());
-    }
-    Err(ApiError {
-        extra: Some(Box::new(("fields", json!(fields)))),
-        ..ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "not_own_attendee",
-            "participationStatus is writable only for the account's own attendee",
-        )
-    })
 }
 
 /// The `Idempotency-Key` header (required).

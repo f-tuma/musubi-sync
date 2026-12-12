@@ -105,9 +105,18 @@ pub(crate) fn account_view(a: &App, rec: &AccountRecord) -> Result<Value, ApiErr
 pub(crate) async fn collections(State(app): State<Arc<App>>, caller: Caller) -> Out {
     let tenant = caller.tenant(Scope::Read)?;
     let cols = app
-        .run(move |a| Ok(a.storage.open(tenant)?.collections()?))
+        .run(move |a| {
+            let cols = a.storage.open(tenant)?.collections()?;
+            let json = |c: &CollectionState| {
+                let channel = match c.remote.kind {
+                    EntityKind::Event => Some(a.engine.channel(c)?),
+                    _ => None,
+                };
+                Ok::<_, ApiError>(collection_json(c, channel))
+            };
+            cols.iter().map(json).collect::<Result<Vec<Value>, _>>()
+        })
         .await?;
-    let cols: Vec<Value> = cols.iter().map(collection_json).collect();
     Ok(Json(json!({ "collections": cols })))
 }
 
@@ -128,7 +137,8 @@ fn password_rejected<'a>(reasons: impl Iterator<Item = &'a str>) -> bool {
     rejected
 }
 
-fn collection_json(c: &CollectionState) -> Value {
+/// `channel`: of the participants of an event collection ([`SyncEngine::channel`]).
+fn collection_json(c: &CollectionState, channel: Option<&str>) -> Value {
     let s = &c.status;
     let coverage = match s.coverage {
         Coverage::None => json!({ "type": "none" }),
@@ -139,6 +149,7 @@ fn collection_json(c: &CollectionState) -> Value {
         "id": c.id,
         "account": c.account,
         "remote": c.remote,
+        "channel": channel,
         "gone": c.gone,
         "coverage": coverage,
         "synced_at": s.synced_at,

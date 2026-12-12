@@ -29,6 +29,13 @@ pub enum MutationError {
     /// body (`422`).
     #[error("idempotency key reused with a different request")]
     IdempotencyKeyReused,
+    /// The change sets the reply of a participant that is not the account's
+    /// own attendee: only the account's own reply is written (`422`).
+    #[error("participationStatus is writable only for the account's own attendee: {}", fields.join(", "))]
+    NotOwnAttendee {
+        /// JSON pointers of the refused replies.
+        fields: Vec<String>,
+    },
     /// An event with external attendees in a collection that has no way to
     /// deliver invitations (`422`).
     #[error("no scheduling channel for the attendees")]
@@ -56,6 +63,7 @@ impl MutationError {
             MutationError::StaleRevision { .. } => "stale_revision",
             MutationError::UnsupportedField { .. } => "unsupported_field",
             MutationError::IdempotencyKeyReused => "idempotency_key_reused",
+            MutationError::NotOwnAttendee { .. } => "not_own_attendee",
             MutationError::NoSchedulingChannel => "no_scheduling_channel",
             MutationError::ProjectionLagging { .. } => "projection_lagging",
             MutationError::AcceptBackpressure => "accept_backpressure",

@@ -7,11 +7,11 @@ use std::time::Duration;
 use musubi_model::event::PatchObject;
 use musubi_model::store::{AcceptBody, EntityView, Include, MutationOp, Pos, created_placement};
 use musubi_model::{
-    EntityId, EntityKind, MutationError, Storage, StoreError, TenantId, TenantStore,
+    CollectionId, EntityId, EntityKind, MutationError, Storage, StoreError, TenantId, TenantStore,
 };
 
 use crate::overlay::Entry;
-use crate::{Engine, EngineError, blocking, merge, project};
+use crate::{Engine, EngineError, attendee, blocking, merge, project};
 
 /// A mutation a client asks for.
 #[derive(Debug, Clone)]
@@ -69,7 +69,10 @@ impl<S: Storage + 'static> Engine<S> {
     /// mutation joins the overlay reserved; the lock is released before
     /// waiting for the log, and the mutation shows in reads once durable.
     ///
-    /// Refusals: `StaleRevision`, `UnsupportedField`, `AcceptBackpressure`
+    /// Refusals: `StaleRevision`, `UnsupportedField`, `NotOwnAttendee`
+    /// (a reply other than the account's own, [`crate::Codecs::own_address`]),
+    /// `NoSchedulingChannel` (a new attendee where nobody delivers invitations),
+    /// `AcceptBackpressure`
     /// ([`crate::Config::overlay_cap`]), `NotFound` (no such live entity or
     /// collection), `AlreadyExists` (a create of a known id).
     pub async fn accept<E>(
@@ -83,7 +86,8 @@ impl<S: Storage + 'static> Engine<S> {
     {
         self.replay(tenant).await?;
         let ov = self.inner.overlays.of(tenant);
-        let (storage, cap, entity) = (
+        let (inner, storage, cap, entity) = (
+            self.inner.clone(),
             self.inner.storage.clone(),
             self.inner.config.overlay_cap,
             p.entity,
@@ -97,7 +101,8 @@ impl<S: Storage + 'static> Engine<S> {
                 if st.len() >= cap {
                     return Err(MutationError::AcceptBackpressure.into());
                 }
-                let (entry, body) = prepare(&store, &st, tenant, &p)?;
+                let own = |cols: &[CollectionId]| inner.attendance(&store, cols);
+                let (entry, body) = prepare(&store, &st, tenant, &p, &own)?;
                 prepared = Some(entry);
                 Ok(body.encode()?)
             };
@@ -267,11 +272,14 @@ const PLACEMENTS: Include = Include {
 
 /// Checks `p` against the entity's current state (the overlay's last
 /// mutation, else `main.db`) and builds its overlay entry and record body.
+/// `own` gives what the account may write of participants in the entity's
+/// collections.
 fn prepare<T: TenantStore>(
     store: &T,
     st: &crate::overlay::State,
     tenant: TenantId,
     p: &Proposal,
+    own: &dyn Fn(&[CollectionId]) -> Result<attendee::Attendance, StoreError>,
 ) -> Result<(Entry, AcceptBody), EngineError> {
     let main = store.entity(p.entity, PLACEMENTS)?;
     let last = st.last(p.entity);
@@ -280,7 +288,7 @@ fn prepare<T: TenantStore>(
         (None, Some(m)) => (m.rev, m.canonical.clone().filter(|_| !m.tombstone), true),
         (None, None) => (0, None, false),
     };
-    let placements = match p.op {
+    let (placements, cols) = match p.op {
         MutationOp::Create { collection } => {
             if known {
                 return Err(StoreError::AlreadyExists.into());
@@ -295,7 +303,7 @@ fn prepare<T: TenantStore>(
             if p.base_rev.is_some() {
                 return Err(MutationError::StaleRevision { current: 0 }.into());
             }
-            Vec::new()
+            (Vec::new(), vec![collection])
         }
         MutationOp::Update | MutationOp::Delete => {
             let kind = last.map(|e| e.kind).or(main.as_ref().map(|m| m.kind));
@@ -307,14 +315,21 @@ fn prepare<T: TenantStore>(
             }
             match st.create_of(p.entity) {
                 Some(c) => match c.op {
-                    MutationOp::Create { collection } => {
-                        vec![created_placement(tenant, c.pos, collection)]
-                    }
+                    MutationOp::Create { collection } => (
+                        vec![created_placement(tenant, c.pos, collection)],
+                        vec![collection],
+                    ),
                     _ => unreachable!("create_of finds creates"),
                 },
                 None => main
                     .as_ref()
-                    .map(|m| m.placements.iter().map(|pl| pl.id).collect())
+                    .map(|m| {
+                        let pl = &m.placements;
+                        (
+                            pl.iter().map(|pl| pl.id).collect(),
+                            pl.iter().map(|pl| pl.collection).collect(),
+                        )
+                    })
                     .unwrap_or_default(),
             }
         }
@@ -328,6 +343,9 @@ fn prepare<T: TenantStore>(
         }
         _ => merge::apply_op(p.kind, p.op, doc.as_ref(), &p.patch)?,
     };
+    if attendee::touches(&p.patch) {
+        attendee::check(doc.as_ref(), canonical.as_ref(), &own(&cols)?)?;
+    }
     let patch =
         serde_json::value::to_raw_value(&p.patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
     Ok((
