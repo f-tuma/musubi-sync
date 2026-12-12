@@ -580,6 +580,82 @@ async fn a_write_without_its_scope_is_delivered_once_the_scope_is_granted() {
     assert_eq!(tasks[0]["title"], "buy milk", "{tasks:?}");
 }
 
+/// A task update or delete is one request. A task inserted after the
+/// written one moved it down and changed its etag (K11 10.6), so the write
+/// answers `412` and is sent again after a read: three requests, by the
+/// owner's decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
+    let (n, api, _engine, _delivery) = node().await;
+    let list = n.google.put_task_list("todo");
+    let t = n.tenant().await;
+    let (admin, _) = n.key(t, "admin").await;
+    let (read, _) = n.key(t, "read").await;
+    api.connect(&admin).await;
+    let col = collection(&api, &read, "task").await;
+    let wait = "?wait=primary&timeout_ms=20000";
+    let mut entities = Vec::new();
+    for title in ["older", "newer"] {
+        let body = json!({ "op": "create", "kind": "task", "collection": col,
+                           "patch": { "uid": format!("{title}@musubi.test"), "title": title } });
+        let (s, v) = post(&api, &admin, Some(title), wait, &body).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        entities.push(v["entity"].as_str().expect("entity").to_owned());
+    }
+    let task_writes = |from: usize| -> Vec<String> {
+        n.google.requests()[from..]
+            .iter()
+            .filter(|r| r.contains("/tasks/T"))
+            .map(|r| r.split(' ').next().unwrap_or_default().to_owned())
+            .collect()
+    };
+    for (entity, title, sent) in [
+        (&entities[1], "newer 2", vec!["PATCH"]),
+        (&entities[0], "older 2", vec!["PATCH", "GET", "PATCH"]),
+    ] {
+        let (_, e) = get(&api, &read, &format!("/v1/entities/{entity}")).await;
+        let body = json!({ "op": "update", "kind": "task", "entity": entity,
+                           "base_rev": e["rev"], "patch": { "title": title } });
+        let from = n.google.requests().len();
+        let (s, v) = post(&api, &admin, Some(title), wait, &body).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        assert_eq!(task_writes(from), sent, "{title}");
+    }
+    let mut titles: Vec<Value> = n
+        .google
+        .tasks(&list)
+        .iter()
+        .map(|t| t["title"].clone())
+        .collect();
+    titles.sort_by_key(Value::to_string);
+    assert_eq!(titles, [json!("newer 2"), json!("older 2")]);
+
+    // Deletes: `newer` is as its update left it; a foreign insert moves `older`.
+    for (entity, foreign, sent) in [
+        (&entities[1], false, vec!["DELETE"]),
+        (&entities[0], true, vec!["DELETE", "GET", "DELETE"]),
+    ] {
+        if foreign {
+            n.google.put_task(&list, json!({ "title": "foreign" }));
+        }
+        let (_, e) = get(&api, &read, &format!("/v1/entities/{entity}")).await;
+        let body =
+            json!({ "op": "delete", "kind": "task", "entity": entity, "base_rev": e["rev"] });
+        let from = n.google.requests().len();
+        let (s, v) = post(&api, &admin, Some(&format!("d-{entity}")), wait, &body).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        assert_eq!(task_writes(from), sent, "delete, foreign insert: {foreign}");
+    }
+    let live: Vec<Value> = n
+        .google
+        .tasks(&list)
+        .into_iter()
+        .filter(|t| t["deleted"] != true)
+        .map(|t| t["title"].clone())
+        .collect();
+    assert_eq!(live, [json!("foreign")]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn participation_status_is_refused_until_the_own_attendee_is_known() {
     let (n, api, _engine, _delivery) = node().await;
