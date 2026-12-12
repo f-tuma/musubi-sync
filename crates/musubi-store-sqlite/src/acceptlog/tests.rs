@@ -648,6 +648,19 @@ fn acceptlog_segments_lock_and_limits() {
     log.close().unwrap();
 }
 
+/// A lock file that cannot be opened is an I/O error, not `Locked`. A
+/// directory in its place fails the open even for root, unlike a read-only
+/// parent.
+#[test]
+fn acceptlog_lock_open_failure_is_io() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join(".lock")).unwrap();
+    assert!(matches!(
+        AcceptLog::open(opts(d.path())),
+        Err(AcceptLogError::Io(_))
+    ));
+}
+
 /// Concurrent submitters: every acknowledged command is in the log once, at
 /// its position, in submit order.
 #[test]

@@ -24,6 +24,7 @@ mod control;
 #[cfg(feature = "crash-points")]
 pub mod crash;
 pub mod datadir;
+mod lockfile;
 pub mod outbox;
 mod schema;
 mod storage;
@@ -39,6 +40,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 pub use control::SqliteControl;
+pub use lockfile::LockFile;
 pub use storage::{SqliteStorage, SqliteTenant};
 
 /// How long a statement waits for a lock before `Busy`.
