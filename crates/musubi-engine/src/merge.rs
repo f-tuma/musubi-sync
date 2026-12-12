@@ -44,9 +44,10 @@ pub(crate) fn apply_op(
 /// `patch` is a JSCalendar/JSContact `PatchObject` (RFC 8984 1.4.9): each key
 /// is a JSON pointer without its leading `/`, its value replaces the target
 /// and `null` removes it; the target's parent must be an object. A pointer
-/// that cannot be applied, a result that is not a document of `kind`, or a
-/// field the canonical form would drop is `UnsupportedField` with those
-/// pointers: no field is lost silently.
+/// that cannot be applied or a field the canonical form would drop is
+/// `UnsupportedField` with those pointers: no field is lost silently. A
+/// result that is not a document of `kind` is `InvalidDocument` naming the
+/// field.
 pub(crate) fn apply_patch(
     kind: EntityKind,
     doc: Option<&CanonicalJson>,

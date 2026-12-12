@@ -1657,7 +1657,8 @@ fn outcome_name(o: &ApplyOutcome) -> &'static str {
         ApplyOutcome::Conflict { .. } => "conflict",
         ApplyOutcome::KeyTaken { .. } => "key_taken",
         ApplyOutcome::Rejected { .. } => "rejected",
-        _ => "uncertain",
+        ApplyOutcome::Uncertain => "uncertain",
+        _ => "other",
     }
 }
 

@@ -120,48 +120,33 @@ fn openapi_lists_every_delivery_state() {
             .map(|s| s.as_str().expect("a string").to_owned())
             .collect()
     };
-    // Exhaustive: a new variant fails to compile here until it is listed.
-    let row = |s: S| match s {
-        S::Pending
-        | S::Sent
-        | S::Synced
-        | S::Conflict
-        | S::Failed
-        | S::Uncertain
-        | S::Cancelled => json!(s),
-    };
-    let rows = [
-        S::Pending,
-        S::Sent,
-        S::Synced,
-        S::Conflict,
-        S::Failed,
-        S::Uncertain,
-        S::Cancelled,
-    ];
-    assert_eq!(names(rows.map(row).to_vec()), openapi_enum("DeliveryState"));
-    let placement = |d: Delivery| match d {
-        Delivery::Synced
-        | Delivery::Pending
-        | Delivery::Conflict
-        | Delivery::Failed
-        | Delivery::Uncertain
-        | Delivery::Diverged
-        | Delivery::Suspended => json!(d),
-    };
-    let placements = [
-        Delivery::Synced,
-        Delivery::Pending,
-        Delivery::Conflict,
-        Delivery::Failed,
-        Delivery::Uncertain,
-        Delivery::Diverged,
-        Delivery::Suspended,
-    ];
-    assert_eq!(
-        names(placements.map(placement).to_vec()),
-        openapi_enum("Delivery")
-    );
+    // Every variant, walked through an exhaustive match: a new variant fails
+    // to compile until it has a place in the walk.
+    fn walk<T: Copy + serde::Serialize>(first: T, next: impl Fn(T) -> Option<T>) -> Vec<Value> {
+        std::iter::successors(Some(first), |s| next(*s))
+            .map(|s| json!(s))
+            .collect()
+    }
+    let rows = walk(S::Pending, |s| match s {
+        S::Pending => Some(S::Sent),
+        S::Sent => Some(S::Synced),
+        S::Synced => Some(S::Conflict),
+        S::Conflict => Some(S::Failed),
+        S::Failed => Some(S::Uncertain),
+        S::Uncertain => Some(S::Cancelled),
+        S::Cancelled => None,
+    });
+    assert_eq!(names(rows), openapi_enum("DeliveryState"));
+    let placements = walk(Delivery::Synced, |d| match d {
+        Delivery::Synced => Some(Delivery::Pending),
+        Delivery::Pending => Some(Delivery::Conflict),
+        Delivery::Conflict => Some(Delivery::Failed),
+        Delivery::Failed => Some(Delivery::Uncertain),
+        Delivery::Uncertain => Some(Delivery::Diverged),
+        Delivery::Diverged => Some(Delivery::Suspended),
+        Delivery::Suspended => None,
+    });
+    assert_eq!(names(placements), openapi_enum("Delivery"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
