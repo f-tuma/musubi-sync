@@ -708,7 +708,7 @@ impl Applier {
             std::fs::remove_file(&s.path)?;
             #[cfg(feature = "crash-points")]
             crate::crash::point("acceptlog-after-unlink", true);
-            std::fs::File::open(&self.log_dir)?.sync_all()?;
+            crate::sync_dir(&self.log_dir)?;
             self.segs.pop_front();
         }
         // A record of the tenant may still be on its way to the applier: the

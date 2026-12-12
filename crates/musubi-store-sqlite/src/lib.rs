@@ -106,6 +106,24 @@ fn connect(path: &Path, synchronous: &str, autocheckpoint: u32) -> Result<Connec
     Ok(c)
 }
 
+/// Moves the whole WAL into the database file, synced, and closes `c`.
+/// Commits under `synchronous=NORMAL` do not sync the WAL, and `close` does
+/// not report a checkpoint that failed, so a checkpoint another connection
+/// blocks is [`StoreError::Busy`].
+fn checkpoint_close(c: Connection) -> Result<()> {
+    let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err(Error(StoreError::Busy));
+    }
+    c.close().map_err(|(_, e)| e)?;
+    Ok(())
+}
+
+/// Syncs the entries of directory `dir`.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
 /// Timestamps are stored as microseconds since the Unix epoch.
 fn us(t: Timestamp) -> i64 {
     t.as_microsecond()

@@ -21,7 +21,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, pa
 use serde_json::value::RawValue;
 
 use crate::schema::{OUTBOX_MIGRATIONS, main_version, migrate, open_probe};
-use crate::{Result, connect, corrupt, enum_text, parse_enum, us};
+use crate::{Result, checkpoint_close, connect, corrupt, enum_text, parse_enum, sync_dir, us};
 
 /// The positions an outbox records (plan 3.5 and 4.2); a missing key is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -327,15 +327,14 @@ fn create(path: &Path) -> Result<(), StoreError> {
     let built = (|| -> Result<()> {
         let mut c = connect(&tmp, "NORMAL", 1000)?;
         migrate(&mut c, OUTBOX_MIGRATIONS)?;
-        // Closing the last connection checkpoints and removes `-wal` and `-shm`.
-        c.close().map_err(|(_, e)| e)?;
+        checkpoint_close(c)?;
         match std::fs::hard_link(&tmp, path) {
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
             _ => {}
         }
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
         let dir = dir.unwrap_or(Path::new("."));
-        std::fs::File::open(dir)?.sync_all()?;
+        sync_dir(dir)?;
         Ok(())
     })();
     if let Err(e) = std::fs::remove_file(&tmp)

@@ -15,11 +15,11 @@ use musubi_model::store::Pos;
 use musubi_model::{StoreError, TenantId};
 use rusqlite::OptionalExtension;
 
-use crate::SqliteControl;
 use crate::acceptlog::{
     AcceptLogError, Restore, RestoreMarker, list_segments, log_head, restore_log,
 };
 use crate::outbox::Outbox;
+use crate::{SqliteControl, sync_dir};
 
 /// Exists while [`restore`] fills the directory. Empty until the accept log
 /// holds the restore marker, then `<R> <log_id>`.
@@ -279,7 +279,7 @@ pub fn restore(
             .and_then(|()| fs::File::open(&flag)?.sync_all())
             .map_err(io_at(&flag))?;
     }
-    sync_dir(data)?;
+    sync_dir(data).map_err(io_at(data))?;
     #[cfg(feature = "crash-points")]
     crate::crash::point("restore-flagged", true);
     let marker = match mark(from, log_dir, discard_log, now) {
@@ -291,7 +291,7 @@ pub fn restore(
             return Err(
                 match fs::remove_file(&flag)
                     .map_err(io_at(&flag))
-                    .and_then(|()| sync_dir(data))
+                    .and_then(|()| sync_dir(data).map_err(io_at(data)))
                 {
                     Ok(()) => e,
                     Err(flag) => RestoreError::FlagKept {
@@ -307,7 +307,7 @@ pub fn restore(
     write_flag(data, &flag, &marker)?;
     let tenants = fill(data, from, &marker, now)?;
     fs::remove_file(&flag).map_err(io_at(&flag))?;
-    sync_dir(data)?;
+    sync_dir(data).map_err(io_at(data))?;
     Ok(Restored { marker, tenants })
 }
 
@@ -342,7 +342,7 @@ fn write_flag(data: &Path, flag: &Path, marker: &RestoreMarker) -> Result<(), Re
         })
         .map_err(io_at(&tmp))?;
     fs::rename(&tmp, flag).map_err(io_at(flag))?;
-    sync_dir(data)
+    sync_dir(data).map_err(io_at(data))
 }
 
 /// What a restore writes into the data directory besides the flag and the log.
@@ -433,10 +433,10 @@ fn fill(
         Outbox::mark_restored(&outbox, marker.r, lost, marker.known_from, now)
             .map_err(store(&outbox))?;
         set_mode(&outbox, 0o600).map_err(io_at(&outbox))?;
-        sync_dir(&tmp)?;
+        sync_dir(&tmp).map_err(io_at(&tmp))?;
         let dst = tenants.join(t.to_string());
         fs::rename(&tmp, &dst).map_err(io_at(&dst))?;
-        sync_dir(&tenants)?;
+        sync_dir(&tenants).map_err(io_at(&tenants))?;
         #[cfg(feature = "crash-points")]
         crate::crash::point("restore-tenant", true);
     }
@@ -451,7 +451,7 @@ fn fill(
         .map_err(io_at(&tmp))?;
     let dst = data.join("control.db");
     fs::rename(&tmp, &dst).map_err(io_at(&dst))?;
-    sync_dir(data)?;
+    sync_dir(data).map_err(io_at(data))?;
     #[cfg(feature = "crash-points")]
     crate::crash::point("restore-control", true);
     Ok(ids.len())
@@ -466,12 +466,6 @@ fn copy_synced(src: &Path, dst: &Path) -> Result<(), RestoreError> {
     fs::File::open(dst)
         .and_then(|f| f.sync_all())
         .map_err(io_at(dst))
-}
-
-fn sync_dir(dir: &Path) -> Result<(), RestoreError> {
-    fs::File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(io_at(dir))
 }
 
 /// Tenant directories (named by their id; temporary ones are skipped).
@@ -674,7 +668,10 @@ mod tests {
     /// A first restore whose backup cannot be read, on a file system that
     /// then refuses `unlink` (as after a remount read-only), keeps the flag
     /// and reports both errors.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     fn a_flag_that_cannot_be_removed_is_flag_kept() {
         use seccompiler::{SeccompAction, SeccompFilter, TargetArch};

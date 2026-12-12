@@ -32,7 +32,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
-use crate::{BUSY_TIMEOUT, Error, Result, connect};
+use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, sync_dir};
 
 const WAL_SOFT: u64 = 8 << 20;
 const WAL_HARD: u64 = 64 << 20;
@@ -240,12 +240,10 @@ impl Storage for SqliteStorage {
             fs::create_dir(&tmp)?;
             let mut c = connect(&tmp.join("main.db"), "NORMAL", TENANT_AUTOCHECKPOINT)?;
             migrate(&mut c, MAIN_MIGRATIONS)?;
-            // Closing the last connection checkpoints (syncing `main.db`) and
-            // removes the WAL; a failed close leaves the schema unsynced.
-            c.close().map_err(|(_, e)| e)?;
+            checkpoint_close(c)?;
             // Synced inside.
             drop(Outbox::open(&tmp.join("outbox.db"))?);
-            fs::File::open(&tmp)?.sync_all()?;
+            sync_dir(&tmp)?;
             // Replaces a missing or empty directory; a non-empty one is a tenant.
             fs::rename(&tmp, &dir).map_err(|e| match e.kind() {
                 std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::AlreadyExists => {
@@ -253,7 +251,7 @@ impl Storage for SqliteStorage {
                 }
                 _ => Error(StoreError::Io(e)),
             })?;
-            fs::File::open(&self.inner.tenants)?.sync_all()?;
+            sync_dir(&self.inner.tenants)?;
             Ok::<_, Error>(())
         })();
         if built.is_err() {
