@@ -669,22 +669,142 @@ async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
     assert_eq!(live, [json!("foreign")]);
 }
 
+/// The entity of the event titled `title`, once ingested.
+async fn entity_titled(w: &World, title: &str) -> String {
+    until("the ingested event", async || {
+        let range = "/v1/entities?kind=event&from=2026-12-01T00:00:00Z&to=2026-12-31T00:00:00Z";
+        let (_, v) = get(&w.api, &w.read, range).await;
+        v["occurrences"]
+            .as_array()?
+            .iter()
+            .find(|o| o["canonical"]["title"] == title)
+            .map(|o| o["entity"].as_str().expect("entity").to_owned())
+    })
+    .await
+}
+
+/// Plan 5.5, K8: the invitee writes its own reply only; the organizer's
+/// move of the meeting resets every reply at Google (T9) and the entity
+/// takes that over without a conflict.
 #[tokio::test(flavor = "multi_thread")]
-async fn participation_status_is_refused_until_the_own_attendee_is_known() {
-    let (n, api, _engine, _delivery) = node().await;
-    let t = n.tenant().await;
-    let (admin, _) = n.key(t, "admin").await;
-    let body = json!({
-        "op": "update", "kind": "event", "entity": EntityId::from_u128(1),
-        "base_rev": 1, "patch": { "participants/p1/participationStatus": "accepted" },
-    });
-    let (s, v) = post(&api, &admin, Some("p"), "", &body).await;
-    assert_eq!((s, &v["error"]), (422, &json!("not_own_attendee")), "{v}");
-    assert_eq!(
-        v["fields"],
-        json!(["participants/p1/participationStatus"]),
-        "{v}"
+async fn only_the_own_reply_is_written_and_a_move_resets_the_others() {
+    let w = World::start(google::Config::default(), &[]).await;
+    let cal = w.fake.primary();
+    let other = "other@example.test";
+    let at =
+        |h: u32| json!({ "dateTime": format!("2026-12-28T{h}:00:00Z"), "timeZone": "Etc/UTC" });
+    w.fake.put_event(
+        &cal,
+        json!({
+            "summary": "Invited", "start": at(10), "end": at(11),
+            "organizer": { "email": "org@example.test" },
+            "attendees": [
+                { "email": cal, "self": true, "responseStatus": "needsAction" },
+                { "email": other, "responseStatus": "accepted" },
+            ],
+        }),
     );
+    let invited = entity_titled(&w, "Invited").await;
+    let (_, v) = get(&w.api, &w.read, "/v1/collections").await;
+    let events = v["collections"].as_array().expect("collections").iter();
+    let events: Vec<_> = events.filter(|c| c["remote"]["kind"] == "event").collect();
+    assert!(events.iter().all(|c| c["channel"] == "provider"), "{v}");
+    let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{invited}")).await;
+    let foreign = format!("participants/{other}/participationStatus");
+    let body = json!({ "op": "update", "kind": "event", "entity": invited,
+                       "base_rev": e["rev"], "patch": { &foreign: "declined" } });
+    let (s, v) = post(&w.api, &w.admin, Some("theirs"), "", &body).await;
+    assert_eq!((s, &v["error"]), (422, &json!("not_own_attendee")), "{v}");
+    assert_eq!(v["fields"], json!([foreign]), "{v}");
+    // Replacing the whole member is the same change.
+    let mut all = e["canonical"]["participants"].clone();
+    all[other]["participationStatus"] = json!("declined");
+    let body = json!({ "op": "update", "kind": "event", "entity": invited,
+                       "base_rev": e["rev"], "patch": { "participants": all } });
+    let (s, v) = post(&w.api, &w.admin, Some("theirs-all"), "", &body).await;
+    assert_eq!((s, &v["error"]), (422, &json!("not_own_attendee")), "{v}");
+
+    // An occurrence's override answers for nobody else either.
+    let over =
+        json!({ "recurrenceOverrides": { "2026-12-29T10:00:00": { &foreign: "declined" } } });
+    let body = json!({ "op": "update", "kind": "event", "entity": invited,
+                       "base_rev": e["rev"], "patch": over });
+    let (s, v) = post(&w.api, &w.admin, Some("theirs-once"), "", &body).await;
+    assert_eq!((s, &v["error"]), (422, &json!("not_own_attendee")), "{v}");
+
+    let own = json!({ format!("participants/{cal}/participationStatus"): "accepted" });
+    synced_update(&w, &invited, "mine", own).await;
+    // A read-back equal to what was sent is the delivery itself: one
+    // revision, no incoming change on top.
+    let (_, after) = get(&w.api, &w.read, &format!("/v1/entities/{invited}")).await;
+    assert_eq!(
+        after["rev"],
+        json!(e["rev"].as_u64().expect("rev") + 1),
+        "{after}"
+    );
+    let snap = w.fake.snapshot(&cal);
+    let ev = snap
+        .values()
+        .find(|e| e["summary"] == "Invited")
+        .expect("event");
+    let replies: Vec<(&Value, &Value)> = ev["attendees"]
+        .as_array()
+        .expect("attendees")
+        .iter()
+        .map(|a| (&a["email"], &a["responseStatus"]))
+        .collect();
+    assert_eq!(
+        replies,
+        [
+            (&json!(cal), &json!("accepted")),
+            (&json!(other), &json!("accepted"))
+        ],
+        "{ev}"
+    );
+
+    // The account organizes a meeting another attendee accepted; moving it
+    // sends no attendees, and Google's reset reaches the entity.
+    w.fake.put_event(
+        &cal,
+        json!({
+            "summary": "Organized", "start": at(12), "end": at(13),
+            "organizer": { "email": cal, "self": true },
+            "attendees": [{ "email": other, "responseStatus": "accepted" }],
+        }),
+    );
+    let organized = entity_titled(&w, "Organized").await;
+    let (_, before) = get(&w.api, &w.read, &format!("/v1/entities/{organized}")).await;
+    let from = w.fake.requests().len();
+    synced_update(
+        &w,
+        &organized,
+        "move",
+        json!({ "start": "2026-12-28T14:00:00" }),
+    )
+    .await;
+    let patches: Vec<String> = w.fake.requests()[from..]
+        .iter()
+        .filter(|r| r.starts_with("PATCH "))
+        .cloned()
+        .collect();
+    assert_eq!(patches.len(), 1, "{patches:?}");
+    assert!(patches[0].contains("sendUpdates=all"), "{patches:?}");
+    let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{organized}")).await;
+    // The delivery and then Google's reset as an incoming change.
+    let rev = before["rev"].as_u64().expect("rev");
+    assert_eq!(e["rev"], json!(rev + 2), "{e}");
+    assert_eq!(e["canonical"]["start"], "2026-12-28T14:00:00", "{e}");
+    assert_eq!(
+        e["canonical"]["participants"][other]["participationStatus"], "needs-action",
+        "{e}"
+    );
+    let (s, v) = get(
+        &w.api,
+        &w.read,
+        &format!("/v1/conflicts?entity={organized}"),
+    )
+    .await;
+    assert_eq!((s, &v["conflicts"]), (200, &json!([])), "{v}");
 }
 
 /// A task created through the API reaches a DAV server (`generic`, and the
@@ -697,6 +817,7 @@ async fn dav_write(profile: Profile) {
     .await
     .expect("fake dav");
     let cal = d.add_collection(Kind::Calendar(&["VTODO"]), "tasks", "Tasks");
+    d.add_collection(Kind::Calendar(&["VEVENT"]), "events", "Events");
     let (dav, connect) = match profile {
         Profile::Generic => (
             json!({ "allow_private": true }),
@@ -729,6 +850,28 @@ async fn dav_write(profile: Profile) {
         .await;
     assert_eq!(s, 200, "{v}");
     let col = collection(&api, &read, "task").await;
+
+    // Plan 5.5: RFC 6638 support is not discovered, so nobody delivers
+    // invitations and a new attendee is refused before it is accepted.
+    let events = collection(&api, &read, "event").await;
+    let (_, v) = get(&api, &read, "/v1/collections").await;
+    let channels: Vec<&Value> = v["collections"]
+        .as_array()
+        .expect("collections")
+        .iter()
+        .map(|c| &c["channel"])
+        .collect();
+    assert!(channels.contains(&&json!("none")), "{v}");
+    let mut meeting = event(&events, "meeting");
+    meeting["patch"]["participants"] = json!({
+        "x": { "email": "x@example.test", "roles": { "attendee": true } },
+    });
+    let (s, v) = post(&api, &admin, Some("meeting"), "", &meeting).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (422, &json!("no_scheduling_channel")),
+        "{v}"
+    );
 
     let body = json!({
         "op": "create", "kind": "task", "collection": col,

@@ -1681,7 +1681,7 @@ Místní účastník se proto zapisuje **také do seznamu účastníků u poskyt
 - CalDAV: parametr `SCHEDULE-AGENT=CLIENT` u účastníka říká serveru, aby ho nezval (RFC 6638, ověřeno). Odpověď tohoto účastníka pak do položky zapisuje jádro. iCloud ho podle jediné sekundární zkoušky ignoruje (T12), proto má profil `suppress_per_attendee: false` a místní účastník se k němu zapisuje jako u Graphu.
 - Google: `sendUpdates` platí pro celý požadavek, ne pro jednotlivého účastníka (ověřeno). Zda se událost účastníkovi s účtem Google objeví v kalendáři i bez e-mailu, řídí jeho nastavení „Add invitations to my calendar" (ověřeno ve fázi 0).
 - Graph: potlačení nemá (ověřeno ve fázi 0). Obchvat přes `isDraft` a MAPI vlastnosti zamítáme. EWS končí 1. 4. 2027.
-- Ke zkoušce v živém testu T9 (před fází 3): přidat místního účastníka u Googlu samostatným požadavkem se `sendUpdates=none`. Ušetřilo by to první e-mail; pozdější změny schůzky by mu Google oznámil stejně. Návrh na tom nestojí.
+- Google se `sendUpdates=none` (živě T9, [live-t9.md](../research/phase3/live-t9.md)): přidání účastníka nepošle žádný e-mail a pozvaný původní pozvánku nikdy nedostane, první e-mail je „Updated invitation" až u další změny se `all`. Pozvanému s účtem Google, který zobrazuje jen pozvánky od známých odesílatelů, se událost neznámého organizátora neobjeví v kalendáři se `none` ani s `all`, dokud neodpoví z e-mailu. Přidat místního účastníka samostatným požadavkem se `none` tedy první e-mail ušetří, ale u takového účastníka se událost bez pozvánky jádra neobjeví vůbec. Vnější účastníky musubi se `none` nezve nikdy.
 
 Návrh je bezpečný i tam, kde potlačení selže. Když server parametr ignoruje, pozvánka přijde dvěma cestami a příjemce si ji spojí. Selhání znamená e-mail navíc, ne druhou pozvánku v kalendáři.
 
@@ -1694,7 +1694,7 @@ Návrh je bezpečný i tam, kde potlačení selže. Když server parametr ignoru
 
 Stav účastníka v entitě organizátora je jedno pole. Obě cesty do něj ústí a pro téhož účastníka nikdy neběží zároveň.
 
-**Zápis odpovědi organizátorem:** u Googlu je `attendees[].responseStatus` zapisovatelné (ověřeno ve fázi 0), ale zápis může účastníkům s některými nastaveními vrátit odpověď na `needsAction` a nad 200 pozvaných se nepropaguje (T9 krok 4). U Graphu to dokumentace neříká, výchozí schopnost je `false` (T4). Kde to nejde, vidí odpověď místního účastníka místní lidé a aplikace, ale vnější účastníci u něj vidí „čeká". Schopnost je v popisu adaptéru (kapitola 6.2).
+**Zápis odpovědi organizátorem:** u Googlu je `attendees[].responseStatus` zapisovatelné a zápis se drží (T9), ale každá změna času se `sendUpdates=all` vrátí odpovědi všech účastníků kromě organizátora na `needsAction`, zapsané organizátorem i vlastní odpovědi pozvaných (T9). Nad 200 pozvaných se nepropaguje. Odpověď místního účastníka zapsaná organizátorem tedy vydrží jen do další změny času (fáze 6). Ve fázi 3 se odpověď za jiného účastníka nezapisuje vůbec (místní účastníci nejsou). U Graphu to dokumentace neříká, výchozí schopnost je `false` (T4). Kde to nejde, vidí odpověď místního účastníka místní lidé a aplikace, ale vnější účastníci u něj vidí „čeká". Schopnost je v popisu adaptéru (kapitola 6.2).
 
 **Cena, kterou je poctivé říct:**
 

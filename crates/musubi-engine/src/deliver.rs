@@ -798,6 +798,16 @@ impl<S: Storage + 'static> Engine<S> {
         if !self.hand_over(r, cx, &sent.req).await? {
             return Ok(Step::Wait);
         }
+        // The update changed more than we sent (Google asks every attendee
+        // of a moved meeting again, T9): the rest is an incoming change.
+        if matches!(sent.req.op, WriteOp::Update { .. })
+            && !self.matches(&r.wf, cx, &object, target)
+        {
+            self.incoming(tenant, cx, r.col, object).await?;
+            return self
+                .delivered(tenant, p, t, None, false, target, &r.rec)
+                .await;
+        }
         self.delivered(tenant, p, t, Some(object), false, target, &r.rec)
             .await
     }

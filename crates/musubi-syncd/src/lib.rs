@@ -193,6 +193,7 @@ impl App {
                         contact_write: Some(WriteFn::of::<Contact, PeopleCodec>()),
                         created_key: Some(musubi_google::created_key),
                         exceptions: Some(musubi_google::exceptions),
+                        own_address: Some(musubi_google::own_address),
                     },
                 )
                 .with(dav.clone(), dav_codecs())
@@ -370,6 +371,10 @@ fn dav_codecs() -> Codecs {
         contact_write: Some(WriteFn::of::<Contact, VCardCodec>()),
         created_key: Some(musubi_dav::created_key),
         exceptions: None,
+        // shortcut: the account's calendar-user-address-set (RFC 6638) is not
+        // discovered, so no CalDAV reply is written yet; store it per account
+        // when CalDAV RSVP is verified live (T14).
+        own_address: None,
     }
 }
 

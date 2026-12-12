@@ -340,8 +340,12 @@ pub(super) async fn events_patch(
     if !matches(&h, &event["etag"]) {
         return stale_patch();
     }
+    let when_before = (event["start"].clone(), event["end"].clone());
     merge(&mut event, &patch);
     event["id"] = json!(id);
+    if (event["start"].clone(), event["end"].clone()) != when_before {
+        reset_replies(&mut event);
+    }
     if !is_cancelled(&event) && when(&event["start"]).is_none() {
         return bad_request("Invalid start time.");
     }
@@ -353,6 +357,17 @@ pub(super) async fn events_patch(
     g.notify(&mut s, &cal);
     let stored = s.calendars[&cal].events[&id].body.clone();
     finish(s, e, ok(stored))
+}
+
+/// A moved meeting asks every attendee again: Google sets each reply but
+/// the organizer's to `needsAction`, the organizer's earlier writes of
+/// replies included (docs/research/phase3/live-t9.md).
+fn reset_replies(event: &mut Value) {
+    for a in event["attendees"].as_array_mut().into_iter().flatten() {
+        if a["organizer"] != true {
+            a["responseStatus"] = json!("needsAction");
+        }
+    }
 }
 
 pub(super) async fn events_delete(

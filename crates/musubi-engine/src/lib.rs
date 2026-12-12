@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use http::Uri;
 use jiff::Timestamp;
-use musubi_model::capability::ProviderId;
+use musubi_model::capability::{ProviderId, SchedulingMode};
 use musubi_model::control::{
     AccountRecord, AccountState, ChannelRecord, Job, JobKind, JobSpec, Lane,
 };
@@ -34,6 +34,7 @@ use musubi_model::{
 use tokio::sync::{Notify, Semaphore};
 
 mod accept;
+mod attendee;
 mod deliver;
 mod ingest;
 mod jobs;
@@ -165,10 +166,17 @@ pub struct Codecs {
     /// `recurrenceOverrides` member it takes over. The delivery hands them over before it records the write.
     /// `None`: the provider keeps exceptions in the series.
     pub exceptions: Option<ExceptionsFn>,
+    /// The address under which the account answers invitations in a
+    /// collection: its own attendee there may change its reply (plan 5.5,
+    /// K8). `None`, or a collection it gives none for: no reply is written.
+    pub own_address: Option<OwnAddressFn>,
 }
 
 /// [`Codecs::exceptions`].
 pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String)>;
+
+/// [`Codecs::own_address`].
+pub type OwnAddressFn = fn(&CollectionRef) -> Option<String>;
 
 /// [`Codecs::created_key`].
 pub type CreatedKeyFn = fn(&CollectionRef, EntityKind, &RemoteKey) -> Option<RemoteKey>;
@@ -227,6 +235,60 @@ impl<S: Storage> Inner<S> {
             .and_then(|(_, c)| c.created_key)
             .and_then(|f| f(&col.remote.remote, kind, client_key)))
     }
+
+    /// What the account may write of participants in `cols` (plan 5.5):
+    /// the addresses it answers under, and whether every one of them
+    /// delivers invitations. A collection without its account has neither.
+    fn attendance<T: TenantStore>(
+        &self,
+        store: &T,
+        cols: &[CollectionId],
+    ) -> Result<attendee::Attendance, StoreError> {
+        let mut found = Vec::new();
+        for c in store.collections()?.iter().filter(|c| cols.contains(&c.id)) {
+            let rec = self.control.account(c.account)?;
+            let p = rec.as_ref().and_then(|r| self.providers.get(&r.provider));
+            let channel = p.is_some_and(|(p, _)| scheduled(p.as_ref(), c));
+            let own = p.and_then(|(_, k)| k.own_address);
+            found.push((c.id, channel, own.and_then(|f| f(&c.remote.remote))));
+        }
+        Ok(attendee::Attendance::of(cols, found))
+    }
+}
+
+/// Who delivers the invitations of `col` (plan 5.5): its own mode, else its
+/// provider's. Phase 3 has no core inbox, so only the provider counts.
+fn scheduled(p: &dyn Provider, col: &CollectionState) -> bool {
+    let mode = col
+        .remote
+        .scheduling
+        .unwrap_or(p.descriptor().scheduling.mode);
+    mode == SchedulingMode::ProviderSide
+}
+
+impl<S: Storage> Engine<S> {
+    /// The channel of the participants of events in `col` (plan 5.5, proposal
+    /// 14.6): `provider` where its provider delivers invitations, else
+    /// `none`. Phase 3 has no local participants.
+    pub fn channel(&self, col: &CollectionState) -> Result<Channel, EngineError> {
+        let rec = self.inner.control.account(col.account)?;
+        let p = rec.and_then(|r| self.inner.providers.get(&r.provider).cloned());
+        Ok(match p {
+            Some((p, _)) if scheduled(p.as_ref(), col) => Channel::Provider,
+            _ => Channel::None,
+        })
+    }
+}
+
+/// Who delivers invitations and replies to the participants of a
+/// collection's events (plan 5.5, proposal 14.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    /// The provider, by e-mail.
+    Provider,
+    /// Nobody: a new attendee is refused (`NoSchedulingChannel`).
+    None,
 }
 
 /// Engine tuning.

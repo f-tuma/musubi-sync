@@ -362,7 +362,11 @@ People `people:createContact`, `people/{id}:updateContact` and
   never writes such an event silently (plan 5.5).
 - **Calendar patch** is a JSON Merge Patch (RFC 7386): objects merge, `null`
   removes, arrays replace. The response is the stored event with its new
-  `etag`. A missing event is `404`.
+  `etag`. A missing event is `404`. A patch that moves `start` or `end` sets
+  every attendee's `responseStatus` but the organizer's to `needsAction`
+  (*verified (T9)*, `docs/research/phase3/live-t9.md`). The fake applies
+  every reply a patch writes; whose reply a client may write is musubi's
+  check (plan 5.5).
 - **Calendar delete** keeps a `cancelled` tombstone with the same id
   (*verified (T13)*); deleting it again is `410 deleted`. The fake does not
   model `calendars.delete`'s ~26 s of eventual consistency.
