@@ -130,10 +130,11 @@ impl App {
     pub fn open(c: &Config) -> Result<Arc<Self>, String> {
         c.check()?;
         let data = |e: std::io::Error| format!("{}: {e}", c.data_dir.display());
-        admin::private_dir_all(&c.data_dir).map_err(data)?;
+        musubi_store_sqlite::datadir::private_dir_all(&c.data_dir).map_err(data)?;
         // An existing directory keeps its mode otherwise; it holds every secret.
-        admin::set_mode(&c.data_dir, 0o700).map_err(data)?;
+        musubi_store_sqlite::datadir::set_mode(&c.data_dir, 0o700).map_err(data)?;
         let lock = lock_data_dir(&c.data_dir)?;
+        musubi_store_sqlite::datadir::check_start(&c.data_dir, &c.accept_log_dir()).map_err(err)?;
         let control = Arc::new(SqliteControl::open(&c.data_dir.join("control.db")).map_err(err)?);
         // The lock makes this the only node on the directory: leases left by a
         // killed run would hold their jobs for the rest of their term.
@@ -312,7 +313,8 @@ impl App {
     /// The tenants with a store on disk.
     pub fn tenants(&self) -> Result<Vec<TenantId>, String> {
         let dir = self.data_dir.join("tenants");
-        admin::tenant_dirs(&dir).map_err(|e| format!("{}: {e}", dir.display()))
+        musubi_store_sqlite::datadir::tenant_dirs(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))
     }
 
     /// The sync engine over this node's stores.

@@ -45,10 +45,8 @@ use musubi_model::store::{
 use musubi_model::{
     ControlStore, EntityId, EntityKind, PlacementId, Storage, TenantId, TenantStore,
 };
-use musubi_store_sqlite::acceptlog::{
-    AcceptLogError, Accepted, Acceptor, AcceptorOptions, Event, Restore, restore_log,
-};
-use musubi_store_sqlite::outbox::Outbox;
+use musubi_store_sqlite::acceptlog::{AcceptLogError, Accepted, Acceptor, AcceptorOptions, Event};
+use musubi_store_sqlite::datadir::{self, StartRefused};
 use musubi_store_sqlite::{SqliteControl, SqliteStorage, SqliteTenant};
 
 use musubi_testkit::lazyfs::Lazy;
@@ -95,7 +93,10 @@ fn options(dir: &Path) -> AcceptorOptions {
     o
 }
 
+/// Starts the node as `musubi-syncd` does: [`datadir::check_start`] first.
 fn open(dir: &Path) -> Result<Acceptor, AcceptLogError> {
+    datadir::check_start(dir, &dir.join("accept-log"))
+        .unwrap_or_else(|e| panic!("the start refused: {e}"));
     let control = SqliteControl::open(&dir.join("control.db"))?;
     Acceptor::open(Arc::new(control), options(dir))
 }
@@ -324,10 +325,11 @@ fn powerloss_child() {
 }
 
 /// `musubi-syncd restore` of a backup equal to the node (plan 3.5), a no-op
-/// unless `MUSUBI_PL_RESTORE` is set: the marker from the log, every outbox
-/// marked, then control.db. Prints `restore R`, `marked <tenant>` and
-/// `restored` as each step returns.
-// shortcut: marks the outboxes in place, without copying a backup over them; the copy is musubi-syncd's (K7 crash test).
+/// unless `MUSUBI_PL_RESTORE` is set. The first run moves the node aside to
+/// `backup` (the backup), keeping its log in the node. Then
+/// [`datadir::restore`], the restore of `musubi-syncd`, fills the node from
+/// the backup; a run after an interrupted one is the operator's rerun.
+/// Prints `restored R` once it returns.
 #[test]
 #[ignore = "the child of powerloss"]
 fn powerloss_restore_child() {
@@ -335,45 +337,70 @@ fn powerloss_restore_child() {
         return;
     };
     let node = Path::new(&node);
-    let path = |t: TenantId| node.join("tenants").join(t.to_string()).join("outbox.db");
-    let applied = (0..TENANTS)
-        .map(|i| {
-            (
-                tenant(i),
-                Outbox::read_meta(&path(tenant(i))).unwrap().applied,
-            )
-        })
-        .collect();
-    let now: Timestamp = NOW.parse().unwrap();
-    let m = restore_log(&Restore {
-        dir: node.join("accept-log"),
-        backup_log_head: 0,
-        applied,
-        discard_log: false,
-        now,
-    })
+    let backup = node.with_file_name("backup");
+    let log = node.join("accept-log");
+    let sync = |d: &Path| std::fs::File::open(d).unwrap().sync_all().unwrap();
+    if !backup.exists() {
+        // Closed by the last start: a WAL left over would not be copied.
+        assert!(
+            !node.join("control.db-wal").exists(),
+            "control.db has a WAL"
+        );
+        std::fs::rename(node, &backup).unwrap();
+        sync(node.parent().unwrap());
+    }
+    if !node.exists() {
+        std::fs::create_dir(node).unwrap();
+        sync(node.parent().unwrap());
+    }
+    if backup.join("accept-log").exists() {
+        std::fs::rename(backup.join("accept-log"), &log).unwrap();
+        sync(&backup);
+        sync(node);
+    }
+    let done = datadir::restore(
+        node,
+        &node.join("musubi.lock"),
+        &backup,
+        &log,
+        false,
+        NOW.parse().unwrap(),
+    )
     .unwrap();
     // Every round ends with everything applied: the restore loses no key.
-    assert!(m.lost.is_empty());
-    println!("restore {}", m.r.0);
-    for i in 0..TENANTS {
-        Outbox::mark_restored(&path(tenant(i)), m.r, &[], m.known_from, now).unwrap();
-        println!("marked {}", tenant(i));
-    }
-    SqliteControl::open(&node.join("control.db"))
-        .unwrap()
-        .set_restore_marker(m.r.0, m.log_id)
+    assert!(done.marker.lost.is_empty());
+    println!("restored {}", done.marker.r.0);
+}
+
+/// Runs [`powerloss_restore_child`] to its end; returns `R`.
+fn rerun_restore(exe: &Path, node: &Path) -> u64 {
+    let out = Command::new(exe)
+        .args([
+            "powerloss_restore_child",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("MUSUBI_PL_RESTORE", node)
+        .env_remove("MUSUBI_CRASH_AT")
+        .output()
         .unwrap();
-    println!("restored");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "the restore failed: {out:?}");
+    stdout
+        .lines()
+        .find_map(|l| l.rsplit(" ... ").next()?.strip_prefix("restored "))
+        .unwrap_or_else(|| panic!("no `restored` in {stdout}"))
+        .parse()
+        .unwrap()
 }
 
 /// A line of the child: an acknowledged command, its crash point, or the end.
 enum Line {
     Try(TenantId, String),
     Acked(TenantId, String, u64),
-    Restore(u64),
-    Marked(TenantId),
-    Restored,
+    Restored(u64),
     Sent(TenantId, u64),
     Synced(TenantId, u64),
     Point,
@@ -401,9 +428,9 @@ enum Mode {
         occurrence: u64,
         persist: &'static str,
     },
-    /// The restore, killed after this many outboxes are marked (`TENANTS + 1`:
-    /// after control.db), then the power loss.
-    Restore(u64),
+    /// The restore, killed at a crash point of [`datadir::restore`] or (`None`)
+    /// after it returned, then the power loss.
+    Restore(Option<(&'static str, u64)>),
 }
 
 #[test]
@@ -457,8 +484,13 @@ fn powerloss() {
             12..14 => Mode::Kill("acceptlog-after-write", 1 + rand(80)),
             // Half of the restores finish.
             14 => Mode::Restore(match rand(2) {
-                0 => TENANTS as u64 + 1,
-                _ => rand(TENANTS as u64 + 1),
+                0 => None,
+                _ => match rand(TENANTS as u64 + 3) {
+                    0 => Some(("restore-flagged", 1)),
+                    1 => Some(("restore-marked", 1)),
+                    k if k <= TENANTS as u64 + 1 => Some(("restore-tenant", k - 1)),
+                    _ => Some(("restore-control", 1)),
+                },
             }),
             _ => Mode::Torn {
                 occurrence: 1 + rand(24),
@@ -507,7 +539,7 @@ fn powerloss() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let point = match mode {
-            Mode::Clear(n, k) | Mode::Kill(n, k) => {
+            Mode::Clear(n, k) | Mode::Kill(n, k) | Mode::Restore(Some((n, k))) => {
                 c.env("MUSUBI_CRASH_AT", format!("{n}:{k}"));
                 Some(n)
             }
@@ -527,9 +559,7 @@ fn powerloss() {
                     ["acked", t, k, p] => {
                         Line::Acked(t.parse().unwrap(), k.into(), p.parse().unwrap())
                     }
-                    ["restore", r] => Line::Restore(r.parse().unwrap()),
-                    ["marked", t] => Line::Marked(t.parse().unwrap()),
-                    ["restored"] => Line::Restored,
+                    ["restored", r] => Line::Restored(r.parse().unwrap()),
                     ["sent", t, p] => Line::Sent(t.parse().unwrap(), p.parse().unwrap()),
                     ["synced", t, p] => Line::Synced(t.parse().unwrap(), p.parse().unwrap()),
                     _ => continue,
@@ -557,7 +587,6 @@ fn powerloss() {
 
         let mut lines = vec![];
         let mut n_acks = 0;
-        let mut marked = 0;
         let mut hung = false;
         loop {
             // The timeout only notices a stall; a stall LazyFS did not cause fails.
@@ -581,12 +610,7 @@ fn powerloss() {
                     n_acks += 1;
                     n_acks >= n
                 }
-                (Line::Restore(_), Mode::Restore(0)) => true,
-                (Line::Marked(_), Mode::Restore(n)) => {
-                    marked += 1;
-                    marked >= n
-                }
-                (Line::Restored, Mode::Restore(_)) => true,
+                (Line::Restored(_), Mode::Restore(_)) => true,
                 (Line::Eof, Mode::Torn { .. }) => true,
                 (Line::Eof, _) => {
                     let _ = child.wait();
@@ -610,16 +634,12 @@ fn powerloss() {
         lines.extend(rx.try_iter());
         let mut new = vec![];
         let mut tried = vec![];
-        let (mut r, mut marked, mut restored) = (None, HashSet::new(), false);
+        let mut r = None;
         for l in lines {
             match l {
                 Line::Try(t, k) => tried.push((t, k)),
                 Line::Acked(t, k, p) => new.push((t, k, p)),
-                Line::Restore(p) => r = Some(p),
-                Line::Marked(t) => {
-                    marked.insert(t);
-                }
-                Line::Restored => restored = true,
+                Line::Restored(p) => r = Some(p),
                 Line::Sent(t, p) => {
                     acked.sent.insert((t, p));
                 }
@@ -648,9 +668,13 @@ fn powerloss() {
                 *points.entry(n).or_default() += 1;
                 "kill"
             }
-            Mode::Restore(_) => {
+            Mode::Restore(at) => {
                 lazy.clear_cache();
-                "restore"
+                if at.is_some() {
+                    "restore-interrupted"
+                } else {
+                    "restore"
+                }
             }
             Mode::Torn { .. } => {
                 assert!(
@@ -668,7 +692,24 @@ fn powerloss() {
 
         let what = format!("round {round} {mode:?}");
         if let Mode::Restore(_) = mode {
-            markers = check_markers(&node, &what, &markers, r, &marked, restored);
+            let r = match r {
+                Some(r) => r,
+                None => {
+                    // Stopped at a crash point after `restore-in-progress`
+                    // was synced (a hung round: anywhere): no start.
+                    if !hung {
+                        let e = datadir::check_start(&node, &node.join("accept-log")).err();
+                        assert!(
+                            matches!(e, Some(StartRefused::RestoreInterrupted(_))),
+                            "{what}: the start after an interrupted restore: {e:?}"
+                        );
+                    }
+                    let r = rerun_restore(&exe, &node);
+                    lazy.clear_cache();
+                    r
+                }
+            };
+            markers = check_markers(&node, &what, r);
         }
         // H1: the client repeats what it got no answer for after the kill.
         let retry: Vec<(TenantId, String)> = match mode {
@@ -683,6 +724,11 @@ fn powerloss() {
             _ => vec![],
         };
         let (h, tail, repeated) = verify(&node, &what, &new, &retry, &acked);
+        if let Mode::Restore(_) = mode {
+            // Gone for good before the next restore looks for it.
+            std::fs::remove_dir_all(node.with_file_name("backup")).unwrap();
+            std::fs::File::open(lazy.mnt()).unwrap().sync_all().unwrap();
+        }
         head = h;
         *tails.entry(format!("{name}/{tail:?}")).or_default() += 1;
         if let Mode::Kill(..) = mode {

@@ -593,6 +593,19 @@ async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
     let (read, _) = n.key(t, "read").await;
     api.connect(&admin).await;
     let col = collection(&api, &read, "task").await;
+    // The import's full read is followed by a catch-up delta; the list was
+    // empty, so that delta lists every task. Run after `newer` is inserted,
+    // it would give syncd the moved `older`'s new etag. The next read is the
+    // adaptive poll, minutes away.
+    until("the delta after the import", async || {
+        let (_, v) = get(&api, &read, "/v1/collections").await;
+        let c = v["collections"]
+            .as_array()?
+            .iter()
+            .find(|c| c["id"] == col)?;
+        (!c["full_read_at"].is_null() && c["synced_at"] != c["full_read_at"]).then_some(())
+    })
+    .await;
     let wait = "?wait=primary&timeout_ms=20000";
     let mut entities = Vec::new();
     for title in ["older", "newer"] {
