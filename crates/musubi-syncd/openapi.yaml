@@ -332,17 +332,18 @@ paths:
         hold, answers `422 unsupported_field` with `fields`.
 
         A change of any participant's `participationStatus` other than the
-        account's own attendee's answers `422 not_own_attendee` with `fields`,
-        replacing the whole `participants` member included: the account
+        account's own attendee's answers `422 not_own_attendee` with
+        `fields`, replacing the whole `participants` member and any
+        occurrence's `recurrenceOverrides` entry included: the account
         answers only for itself. The own attendee is the attendee whose
-        `email` is the address the account answers under (Google: the
-        calendar's id; CalDAV: none yet, so no reply is written there). A
-        new attendee in a collection whose `channel` is `none` answers
-        `422 no_scheduling_channel`: nobody would deliver the invitation.
-        Google sends invitations and updates of an event with attendees
-        (`sendUpdates=all`); moving such a meeting resets every reply but
-        the organizer's to `needs-action`, which comes back as the
-        provider's change.
+        `email` is the address the account answers under, before and after
+        the change (Google: the calendar's id; CalDAV: none yet, so no
+        reply is written there). A new attendee in a collection whose
+        `channel` is `none` answers `422 no_scheduling_channel`: nobody
+        would deliver the invitation. Google sends invitations and updates
+        of an event with attendees (`sendUpdates=all`); moving such a
+        meeting resets every reply but the organizer's to `needs-action`,
+        which comes back as the provider's change.
 
         The same `Idempotency-Key` with the same body answers the first
         acceptance again; with another body `422 idempotency_key_reused`.

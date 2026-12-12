@@ -244,11 +244,14 @@ impl<S: Storage> Inner<S> {
         store: &T,
         cols: &[CollectionId],
     ) -> Result<attendee::Attendance, StoreError> {
+        let found = store.collections()?;
+        let found: Vec<_> = found.iter().filter(|c| cols.contains(&c.id)).collect();
+        // No known collection delivers nothing.
         let mut out = attendee::Attendance {
             own: Vec::new(),
-            channel: true,
+            channel: !found.is_empty(),
         };
-        for c in store.collections()?.iter().filter(|c| cols.contains(&c.id)) {
+        for c in found {
             let rec = self.control.account(c.account)?;
             let p = rec.as_ref().and_then(|r| self.providers.get(&r.provider));
             out.channel &= p.is_some_and(|(p, _)| scheduled(p.as_ref(), c));
@@ -273,14 +276,25 @@ impl<S: Storage> Engine<S> {
     /// The channel of the participants of events in `col` (plan 5.5, proposal
     /// 14.6): `provider` where its provider delivers invitations, else
     /// `none`. Phase 3 has no local participants.
-    pub fn channel(&self, col: &CollectionState) -> Result<&'static str, EngineError> {
+    pub fn channel(&self, col: &CollectionState) -> Result<Channel, EngineError> {
         let rec = self.inner.control.account(col.account)?;
         let p = rec.and_then(|r| self.inner.providers.get(&r.provider).cloned());
         Ok(match p {
-            Some((p, _)) if scheduled(p.as_ref(), col) => "provider",
-            _ => "none",
+            Some((p, _)) if scheduled(p.as_ref(), col) => Channel::Provider,
+            _ => Channel::None,
         })
     }
+}
+
+/// Who delivers invitations and replies to the participants of a
+/// collection's events (plan 5.5, proposal 14.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    /// The provider, by e-mail.
+    Provider,
+    /// Nobody: a new attendee is refused (`NoSchedulingChannel`).
+    None,
 }
 
 /// Engine tuning.

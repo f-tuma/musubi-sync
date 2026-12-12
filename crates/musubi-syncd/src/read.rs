@@ -11,6 +11,7 @@ use futures_util::Stream;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use musubi_dav::Profile;
+use musubi_engine::Channel;
 use musubi_model::control::{AccountRecord, AccountState, ApiKeyHash, Scope};
 use musubi_model::placement::Delivery;
 use musubi_model::remote::MediaType;
@@ -137,8 +138,8 @@ fn password_rejected<'a>(reasons: impl Iterator<Item = &'a str>) -> bool {
     rejected
 }
 
-/// `channel`: of the participants of an event collection ([`SyncEngine::channel`]).
-fn collection_json(c: &CollectionState, channel: Option<&str>) -> Value {
+/// `channel`: of the participants of an event collection ([`musubi_engine::Engine::channel`]).
+fn collection_json(c: &CollectionState, channel: Option<Channel>) -> Value {
     let s = &c.status;
     let coverage = match s.coverage {
         Coverage::None => json!({ "type": "none" }),

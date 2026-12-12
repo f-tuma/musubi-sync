@@ -724,8 +724,24 @@ async fn only_the_own_reply_is_written_and_a_move_resets_the_others() {
     let (s, v) = post(&w.api, &w.admin, Some("theirs-all"), "", &body).await;
     assert_eq!((s, &v["error"]), (422, &json!("not_own_attendee")), "{v}");
 
+    // An occurrence's override answers for nobody else either.
+    let over =
+        json!({ "recurrenceOverrides": { "2026-12-29T10:00:00": { &foreign: "declined" } } });
+    let body = json!({ "op": "update", "kind": "event", "entity": invited,
+                       "base_rev": e["rev"], "patch": over });
+    let (s, v) = post(&w.api, &w.admin, Some("theirs-once"), "", &body).await;
+    assert_eq!((s, &v["error"]), (422, &json!("not_own_attendee")), "{v}");
+
     let own = json!({ format!("participants/{cal}/participationStatus"): "accepted" });
     synced_update(&w, &invited, "mine", own).await;
+    // A read-back equal to what was sent is the delivery itself: one
+    // revision, no incoming change on top.
+    let (_, after) = get(&w.api, &w.read, &format!("/v1/entities/{invited}")).await;
+    assert_eq!(
+        after["rev"],
+        json!(e["rev"].as_u64().expect("rev") + 1),
+        "{after}"
+    );
     let snap = w.fake.snapshot(&cal);
     let ev = snap
         .values()
@@ -757,6 +773,7 @@ async fn only_the_own_reply_is_written_and_a_move_resets_the_others() {
         }),
     );
     let organized = entity_titled(&w, "Organized").await;
+    let (_, before) = get(&w.api, &w.read, &format!("/v1/entities/{organized}")).await;
     let from = w.fake.requests().len();
     synced_update(
         &w,
@@ -773,6 +790,9 @@ async fn only_the_own_reply_is_written_and_a_move_resets_the_others() {
     assert_eq!(patches.len(), 1, "{patches:?}");
     assert!(patches[0].contains("sendUpdates=all"), "{patches:?}");
     let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{organized}")).await;
+    // The delivery and then Google's reset as an incoming change.
+    let rev = before["rev"].as_u64().expect("rev");
+    assert_eq!(e["rev"], json!(rev + 2), "{e}");
     assert_eq!(e["canonical"]["start"], "2026-12-28T14:00:00", "{e}");
     assert_eq!(
         e["canonical"]["participants"][other]["participationStatus"], "needs-action",

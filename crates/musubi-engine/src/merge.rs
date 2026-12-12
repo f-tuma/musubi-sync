@@ -73,7 +73,7 @@ pub(crate) fn apply_patch(
 
 /// Sets (or with `null` removes) the target of `path` in `doc`; `None` if the
 /// pointer has an empty segment or its parent is not an object.
-fn set(doc: &mut Value, path: &str, value: &Value) -> Option<()> {
+pub(crate) fn set(doc: &mut Value, path: &str, value: &Value) -> Option<()> {
     let segs = segments(path);
     if segs.iter().any(String::is_empty) {
         return None;

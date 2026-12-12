@@ -9,9 +9,9 @@ O5: co pošle Google pozvanému při `sendUpdates=none` a `all` (přidání úč
 ## 2. Metoda a omezení
 
 - 2026-12-12, tři adresy, které vlastní uživatel (plán 11.1): **organizátor A** = testovací účet Google, **pozvaný C** = druhý účet Google, **pozvaný X** = adresa mimo Google. Jiná adresa se do události nedostala.
-- Jedna událost v kalendáři, který T9 sama založila u A, s předponou `musubi-k11-` a termínem 28. 12. 2026; po kontrole smazaný kalendář i tenant.
+- T9 běžela v rámci živé kontroly K11, proto nesou její objekty předponu K11, ne `musubi-t9-`: kalendář `musubi-k11-<tag>-t9`, který T9 sama založila u A, a v něm jedna událost `musubi-k11-<tag>-t9a` na 28. 12. 2026, založená se `sendUpdates=none` a bez účastníků. Po kontrole smazaný kalendář i tenant.
 - A zapisoval skriptem přímo do Calendar API (mimo repozitář, stdlib Python, tokeny ze souborů 0600). C byl připojený do `musubi-syncd` (tenant jen pro T9) přes zachytávací proxy, která pro syrové požadavky C podržela jeho přístupový token; po kontrole token odvolán (`revoke` `200`, další požadavek `401`) a soubory s tokeny a adresami smazány.
-- Pošta: schránku C viděl pracovník jen u e-mailů s předponou `musubi-k11-`, schránku X zkontroloval vlastník.
+- Pošta: ve schránce C pracovník otevřel jen e-maily, jejichž předmět nese název události `musubi-k11-<tag>-t9a`; schránku X zkontroloval vlastník.
 - Jen jeden účet Google jako pozvaný a jeho nastavení skrývá pozvánky od neznámých odesílatelů (3.1). Druhou hodnotu nastavení „Add invitations to my calendar" T9 nezkoušela: osobní účet vlastníka se pro T9 neměnil.
 
 ## 3. Výsledky
@@ -26,11 +26,13 @@ O5: co pošle Google pozvanému při `sendUpdates=none` a `all` (přidání úč
 | krok A | `sendUpdates` | C (Google) | X (mimo Google) |
 | --- | --- | --- | --- |
 | přidání C a X do existující události | `none` | nic | nic |
+| změna času | `none` | nic | nic |
+| odpověď `accepted` za C a X | `none` | nic | nic |
 | změna času | `all` | „Updated invitation from an unknown sender" | „Updated invitation" |
 | druhá změna času | `all` | „Updated invitation" | „Updated invitation" |
 | zrušení (smazání) | `all` | „Cancelled event" | „Cancelled event" |
 
-- `none` neposlal žádný e-mail, ani při přidání účastníků.
+- `none` neposlal žádný e-mail, ani při přidání účastníků, změně času nebo zápisu odpovědi.
 - **Pozvaný, kterého organizátor přidal se `none`, nikdy nedostane původní pozvánku:** první e-mail je až „Updated invitation" u další změny se `all`. Proto musubi u schůzky s účastníky `none` nepoužívá (plán 5.5) a přidání účastníka jde se `sendUpdates=all`.
 - Po zrušení je kopie u C `status: cancelled`.
 
