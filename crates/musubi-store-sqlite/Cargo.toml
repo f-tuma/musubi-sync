@@ -32,6 +32,11 @@ name = "accept_crash"
 # Named crash points of the accept log (plan K0).
 required-features = ["crash-points"]
 
+[[test]]
+name = "restore_crash"
+# kill -9 of a restore at its crash points, then the rerun (plan 3.5).
+required-features = ["crash-points"]
+
 [[bench]]
 name = "acceptlog"
 # Z1 and Z4 (plan 12.2) count fdatasync calls through the probe.

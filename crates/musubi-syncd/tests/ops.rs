@@ -381,6 +381,20 @@ async fn restore_writes_the_marker_and_guards_the_log() {
     let out = restore(&fresh, false);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(marker(&fresh), 5 + RESTORE_GAP);
+    // A finished restore starts; an interrupted one, or tenants without
+    // control.db, refuse.
+    let config: musubi_syncd::config::Config =
+        serde_json::from_value(config_json("127.0.0.1:1", &fresh, &google)).expect("config");
+    assert!(!fresh.join("restore-in-progress").exists());
+    drop(musubi_syncd::App::open(&config).expect("a finished restore starts"));
+    std::fs::write(fresh.join("restore-in-progress"), "").expect("flag");
+    let e = musubi_syncd::App::open(&config).err().expect("refused");
+    assert!(e.contains("restore interrupted"), "{e}");
+    std::fs::remove_file(fresh.join("restore-in-progress")).expect("flag");
+    std::fs::rename(fresh.join("control.db"), dir.path().join("aside.db")).expect("aside");
+    let e = musubi_syncd::App::open(&config).err().expect("refused");
+    assert!(e.contains("no control.db"), "{e}");
+    assert!(!fresh.join("control.db").exists(), "no control.db created");
 
     // A kept log at head 1, behind the backup.
     let behind = dir.path().join("behind");
