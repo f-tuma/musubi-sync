@@ -232,15 +232,20 @@ impl Storage for SqliteStorage {
             return Err(StoreError::AlreadyExists);
         }
         // Built aside and renamed into place, so a crash never leaves a
-        // half-created tenant; `new` removes the leftovers.
+        // half-created tenant; `new` removes the leftovers. The files, the
+        // directory's entries and then `tenants/` are synced before `Ok`.
         let nanos = jiff::Timestamp::now().as_nanosecond();
         let tmp = self.inner.tenants.join(format!(".{t}.{nanos}{TMP_SUFFIX}"));
         let built = (|| {
             fs::create_dir(&tmp)?;
             let mut c = connect(&tmp.join("main.db"), "NORMAL", TENANT_AUTOCHECKPOINT)?;
             migrate(&mut c, MAIN_MIGRATIONS)?;
-            drop(c);
+            // Closing the last connection checkpoints (syncing `main.db`) and
+            // removes the WAL; a failed close leaves the schema unsynced.
+            c.close().map_err(|(_, e)| e)?;
+            // Synced inside.
             drop(Outbox::open(&tmp.join("outbox.db"))?);
+            fs::File::open(&tmp)?.sync_all()?;
             // Replaces a missing or empty directory; a non-empty one is a tenant.
             fs::rename(&tmp, &dir).map_err(|e| match e.kind() {
                 std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::AlreadyExists => {

@@ -671,6 +671,57 @@ mod tests {
         ));
     }
 
+    /// A first restore whose backup cannot be read, on a file system that
+    /// then refuses `unlink` (as after a remount read-only), keeps the flag
+    /// and reports both errors.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_flag_that_cannot_be_removed_is_flag_kept() {
+        use seccompiler::{SeccompAction, SeccompFilter, TargetArch};
+
+        let d = tempfile::TempDir::new().unwrap();
+        let data = d.path().join("data");
+        let log = data.join("accept-log");
+        fs::create_dir(&data).unwrap();
+        let missing = d.path().join("no-backup");
+        let mut rules = std::collections::BTreeMap::new();
+        #[cfg(target_arch = "x86_64")]
+        rules.insert(libc::SYS_unlink, Vec::new());
+        rules.insert(libc::SYS_unlinkat, Vec::new());
+        let filter = SeccompFilter::new(
+            rules,
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::EROFS as u32),
+            TargetArch::try_from(std::env::consts::ARCH).unwrap(),
+        )
+        .unwrap();
+        let bpf: seccompiler::BpfProgram = filter.try_into().unwrap();
+        // The filter binds only the thread that applies it.
+        let e = std::thread::scope(|s| {
+            s.spawn(|| {
+                seccompiler::apply_filter(&bpf).unwrap();
+                run(&data, &missing)
+            })
+            .join()
+            .unwrap()
+        })
+        .unwrap_err();
+        let RestoreError::FlagKept { source, flag } = &e else {
+            panic!("{e}");
+        };
+        assert!(matches!(**source, RestoreError::Backup { .. }), "{e}");
+        assert!(
+            matches!(&**flag, RestoreError::Io { path, source }
+                if *path == data.join(RESTORE_IN_PROGRESS)
+                    && source.raw_os_error() == Some(libc::EROFS)),
+            "{e}"
+        );
+        assert!(matches!(
+            check_start(&data, &log),
+            Err(StartRefused::RestoreInterrupted(_))
+        ));
+    }
+
     /// An accept log inside the restore output is never deleted with it.
     #[test]
     fn a_log_inside_the_restore_output_is_refused() {

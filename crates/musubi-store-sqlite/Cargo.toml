@@ -50,5 +50,10 @@ musubi-testkit.workspace = true
 rusqlite = { workspace = true, features = ["hooks"] }
 tempfile.workspace = true
 
+# A seccomp filter fails `unlink` in the `RestoreError::FlagKept` unit test.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+seccompiler.workspace = true
+
 [lints]
 workspace = true
