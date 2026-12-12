@@ -96,8 +96,12 @@ impl Applier {
 /// The storage with step 1 going through the test's applier, the tenant and
 /// the applier.
 fn open(dir: &TempDir) -> (SqliteStorage, SqliteTenant, Applier) {
+    attach(storage(dir.path()), dir)
+}
+
+/// The tenant of `s`, with its outbox writer held as the applier holds it.
+fn attach(s: SqliteStorage, dir: &TempDir) -> (SqliteStorage, SqliteTenant, Applier) {
     use musubi_model::Storage as _;
-    let s = storage(dir.path());
     let path = dir
         .path()
         .join("tenants")
@@ -616,5 +620,137 @@ fn concurrent_first_opens_of_a_missing_outbox() {
             .collect();
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(Outbox::read_meta(&path).unwrap(), Default::default());
+    }
+}
+
+/// Every row of every table of the tenant's `main.db`, by table name.
+fn main_rows(dir: &TempDir) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+    let path = dir
+        .path()
+        .join("tenants")
+        .join(TENANT.to_string())
+        .join("main.db");
+    let c = rusqlite::Connection::open(path).unwrap();
+    let names: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    names
+        .into_iter()
+        .map(|t| {
+            let mut q = c.prepare(&format!("SELECT * FROM {t}")).unwrap();
+            let n = q.column_count();
+            let mut rows: Vec<Vec<rusqlite::types::Value>> = q
+                .query_map([], |r| (0..n).map(|i| r.get(i)).collect())
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+            (t, rows)
+        })
+        .collect()
+}
+
+/// docs/plan/phase3.md R10: a `MAIN_V4` file with an entity, its placement,
+/// occurrences, journal and an open conflict migrates to `MAIN_V5` on open
+/// and keeps every row; the old conflict names no mutation, and a new
+/// conflict stores and reports the mutations it settles.
+#[test]
+fn main_v4_file_with_a_conflict_migrates_to_v5() {
+    let dir = TempDir::new();
+    let entity = {
+        let (_s, mut tenant, _o) = open(&dir);
+        let (col, entity) = project_create(&mut tenant);
+        tenant
+            .apply_page(&page(col, vec![event("e", "1", 1)]))
+            .unwrap();
+        tenant.set_push_resource(col, "res").unwrap();
+        tenant
+            .project(&ProjectionWrite {
+                through: Some(Pos(2)),
+                entities: Vec::new(),
+                conflicts: vec![conflict(entity, "title", vec![Pos(2)])],
+                placements: Vec::new(),
+            })
+            .unwrap();
+        entity
+    };
+    let path = dir
+        .path()
+        .join("tenants")
+        .join(TENANT.to_string())
+        .join("main.db");
+    // The `MAIN_V4` file: no `conflict_mutations`, schema 4.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE conflict_mutations;
+             UPDATE meta SET v = 4 WHERE k = 'schema';",
+        )
+        .unwrap();
+    let mut v4 = main_rows(&dir);
+    for (t, rows) in &v4 {
+        assert!(!rows.is_empty() || t == "sqlite_sequence", "{t} has data");
+    }
+
+    let (_s, mut tenant, _o) = attach(SqliteStorage::new(dir.path(), 8).unwrap(), &dir);
+    let old = tenant.conflicts(entity).unwrap();
+    let mut v5 = main_rows(&dir);
+    let (t, rows) = v5.remove(
+        v5.iter()
+            .position(|(t, _)| t == "conflict_mutations")
+            .unwrap(),
+    );
+    assert!(rows.is_empty(), "{t}: the migration names no mutation");
+    for (t, rows) in &mut v4 {
+        if t == "meta" {
+            for r in rows
+                .iter_mut()
+                .filter(|r| r[0] == "schema".to_owned().into())
+            {
+                r[1] = 5.into();
+            }
+        }
+    }
+    assert_eq!(v5, v4, "migration keeps every row");
+
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].1.field, "title");
+    assert!(old[0].1.mutations.is_empty());
+    assert!(tenant.conflicted(&[Pos(2)]).unwrap().is_empty());
+
+    tenant
+        .project(&ProjectionWrite {
+            through: Some(Pos(3)),
+            entities: Vec::new(),
+            conflicts: vec![conflict(entity, "location", vec![Pos(3)])],
+            placements: Vec::new(),
+        })
+        .unwrap();
+    let rows = tenant.conflicts(entity).unwrap();
+    let fields: Vec<_> = rows
+        .iter()
+        .map(|(_, r)| (r.field.as_str(), r.mutations.clone()))
+        .collect();
+    assert_eq!(fields, [("title", vec![]), ("location", vec![Pos(3)])]);
+    assert_eq!(tenant.conflicted(&[Pos(2), Pos(3)]).unwrap(), [Pos(3)]);
+    assert!(tenant.resolve_conflict(old[0].0).unwrap());
+    assert_eq!(tenant.conflicts(entity).unwrap().len(), 1);
+}
+
+/// A conflict of every placement of `entity` on `field`, settling `mutations`.
+fn conflict(entity: EntityId, field: &str, mutations: Vec<Pos>) -> ConflictRow {
+    ConflictRow {
+        entity,
+        placement: None,
+        field: field.into(),
+        ours: Some(serde_json::value::to_raw_value("ours").unwrap()),
+        theirs: None,
+        base: None,
+        at: t(1),
+        mutations,
     }
 }

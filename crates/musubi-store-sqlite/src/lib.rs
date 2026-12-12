@@ -148,3 +148,57 @@ fn enum_text<T: Serialize>(v: &T) -> Result<String> {
 fn parse_enum<T: DeserializeOwned>(s: String) -> Result<T> {
     Ok(serde_json::from_value(serde_json::Value::String(s))?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader holding the file blocks the checkpoint: the caller gets
+    /// `Busy`, every committed row stays in the WAL, and the next
+    /// `checkpoint_close` after the reader ends moves them into the file.
+    #[test]
+    fn checkpoint_close_is_busy_while_a_reader_holds_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("main.db");
+        let open = || {
+            let c = connect(&path, "NORMAL", 1000).unwrap();
+            // The checkpoint would otherwise wait the whole BUSY_TIMEOUT for the reader.
+            c.busy_timeout(Duration::ZERO).unwrap();
+            c
+        };
+        let c = open();
+        c.execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1), (2);")
+            .unwrap();
+        let reader = open();
+        reader.execute_batch("BEGIN").unwrap();
+        let seen: i64 = reader
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seen, 2);
+        c.execute("INSERT INTO t VALUES (3)", []).unwrap();
+
+        let err = checkpoint_close(c).unwrap_err();
+        assert!(matches!(err.0, StoreError::Busy), "{err:?}");
+        let wal = path.with_extension("db-wal");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0, "WAL kept");
+
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+        let c = open();
+        let rows: Vec<i64> = c
+            .prepare("SELECT v FROM t ORDER BY v")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, [1, 2, 3], "no committed row lost");
+        checkpoint_close(c).unwrap();
+        assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+        let c = Connection::open(&path).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3);
+    }
+}
