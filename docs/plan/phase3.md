@@ -690,6 +690,7 @@ Závislosti, které diagram zjednodušuje: K7 testuje s `FakeProvider` (dostane 
 - **Cíl:** kapitola 6.
 - **Hotovo:** `docs/contract/v0.md` kapitoly 2, 3, 5 a 6 doplněné o zápisy a výsledky K10 a K11; seznam živě neověřeného (pravděpodobně Tasks `If-Match`, iCloud RSVP); `contract_freeze` a `contract_additive` zelené. Pokud K11 vynutila lámající změnu, vznikne místo toho `docs/contract/v1.md` podle pravidel v0.
 - **Přijetí:** K10 a K11 prošly; CI zelené.
+- **Stav:** hotovo 12. 12. 2026. K11 lámající změnu nevynutila, `v1.md` nevzniká; `docs/contract/v0.md` kapitoly 2, 3 a 6, seznam živě neověřeného v kapitole 3. Tasks `If-Match` u úpravy je ověřené živě (live-k11.md 10.9).
 - **Závisí na:** K11.
 
 ## 11. Rozsah
