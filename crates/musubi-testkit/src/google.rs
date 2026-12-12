@@ -86,7 +86,7 @@ pub struct Config {
     /// Delay before every response (benchmarks B1/B2 use 150 ms).
     pub latency: Duration,
     /// Spread of the delay: each response waits `latency ± jitter`, drawn
-    /// uniformly and deterministically (benchmark Z2 uses 150 ± 50 ms).
+    /// uniformly and deterministically.
     pub jitter: Duration,
     /// Server-side page cap below `maxResults` (Google may return fewer).
     pub max_page_size: u32,
@@ -465,6 +465,7 @@ struct Inner {
     state: Mutex<State>,
     notices: mpsc::UnboundedSender<Notice>,
     gate: Gate,
+    served: crate::served::Log,
 }
 
 /// Requests waiting in [`Inner::enter`] (latency or a hold), for
@@ -519,6 +520,9 @@ struct State {
     occupied: u32,
     latency: Duration,
     jitter: Duration,
+    /// `latency ± jitter` per endpoint, before `latency`: the first that
+    /// covers a request ([`FakeGoogle::set_endpoint_latency`]).
+    latencies: Vec<(Endpoint, Duration, Duration)>,
     /// Delays drawn so far, the input of [`jittered`].
     draws: u64,
     requests: Vec<String>,
@@ -592,6 +596,7 @@ impl FakeGoogle {
                 dropping: false.into(),
                 answers: watch::Sender::new(false),
             },
+            served: crate::served::Log::default(),
         });
         let app = Router::new()
             .route("/calendar/v3/users/me/calendarList", get(calendar_list))
@@ -636,6 +641,10 @@ impl FakeGoogle {
             .layer(axum::middleware::from_fn_with_state(
                 inner.clone(),
                 hold_answer,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                inner.served.clone(),
+                crate::served::record,
             ))
             .with_state(inner.clone());
         let server = tokio::spawn(async move {
@@ -775,6 +784,15 @@ impl FakeGoogle {
         self.inner.lock().jitter = jitter;
     }
 
+    /// Makes requests to `endpoint` wait `latency ± jitter` instead of the
+    /// general delay; the first matching call wins.
+    pub fn set_endpoint_latency(&self, endpoint: Endpoint, latency: Duration, jitter: Duration) {
+        self.inner
+            .lock()
+            .latencies
+            .push((endpoint, latency, jitter));
+    }
+
     /// Makes every write ([`Endpoint::AnyWrite`]) wait before it is
     /// answered, counted in flight, until [`FakeGoogle::release`]; reads go
     /// on, as the fake DAV's gate does.
@@ -871,6 +889,12 @@ impl FakeGoogle {
     /// Requests received so far, as `METHOD /path?query`.
     pub fn requests(&self) -> Vec<String> {
         self.inner.lock().requests.clone()
+    }
+
+    /// Waits until no request is in the fake, then takes the requests
+    /// answered since the last call, with the time each spent in the fake.
+    pub async fn served(&self) -> Vec<crate::served::Served> {
+        self.inner.served.take().await
     }
 
     /// Webhook deliveries attempted so far, in sending order.
@@ -975,7 +999,12 @@ impl Inner {
             let mut s = self.lock();
             s.requests.push(req);
             s.draws += 1;
-            jittered(s.latency, s.jitter, s.draws)
+            let (latency, jitter) = s
+                .latencies
+                .iter()
+                .find(|(e, ..)| e.covers(endpoint))
+                .map_or((s.latency, s.jitter), |&(_, l, j)| (l, j));
+            jittered(latency, jitter, s.draws)
         };
         let dropped = {
             let _counted = InFlight::enter(&self.gate);

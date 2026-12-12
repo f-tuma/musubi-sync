@@ -229,15 +229,15 @@ Shrnutí:
 - Bez testovacího limitu 60/min klesl medián Googlu z 1 283 ms (kapitola 6) na 365 ms. p95 z 2 389 na 1 719 ms. Část rozdílu je i jiný mix (kapitola 6 neměla události).
 - Brána Z2 (medián pod 400 ms, p95 pod 1 s) živě: Google medián **splňuje**, p95 **ne** (kvůli People). iCloud **nesplňuje** ani medián, protože jeden zápis jsou dva požadavky po 200–450 ms. Ani nulové jádro by Z2 živě nesplnilo.
 
-### 10.7 Návrh nového znění Z2 (`docs/plan/phase3.md`, kapitola 12.2)
+### 10.7 Nové znění Z2, přijato (`docs/plan/phase3.md`, kapitola 12.2)
 
-Jen návrh, rozhodne vlastník. Z2 dnes měří celkový čas proti falešným serverům s odezvou 150 ± 50 ms na požadavek. Živě je ale celkový čas věcí poskytovatele: jeden zápis do iCloudu jsou dva požadavky po 200–450 ms a zápis People trvá 1,6–1,7 s. Brána by proto měla měřit to, co ovlivní jádro:
+Vlastník znění přijal; je v plánu 12.2 a benchmark `z2.rs` ho měří. Z2 dřív měřilo celkový čas proti falešným serverům s odezvou 150 ± 50 ms na požadavek. Živě je ale celkový čas věcí poskytovatele: jeden zápis do iCloudu jsou dva požadavky po 200–450 ms a zápis People trvá 1,6–1,7 s. Brána proto měří to, co ovlivní jádro:
 
 > | Z2 | režie jádra u zápisu potvrzeného poskytovatelem: od `POST` po `synced` minus čas, který požadavky zápisu strávily u (falešného) poskytovatele. Falešný Google a falešný DAV s odezvou podle K11 (Calendar 350 ms, Tasks 250 ms, People zápis 1 600 ms, DAV `PUT` 450 ms a `GET` 220 ms, vše ± 20 %), počet požadavků na zápis se hlásí zvlášť | **režie p95 pod 150 ms, medián pod 50 ms; nejvýš 2 požadavky na vytvoření nebo úpravu a 1 (Google) nebo 2 (People) na smazání** (brána fáze 3) |
 
 > Doplňkové, ne brána: živý celkový čas z K-kontroly (K11 10.6: Google medián 365 ms a p95 1,7 s, iCloud medián 560 ms a p95 0,8 s) se hlásí u každé živé kontroly a sleduje proti předchozí.
 
-Důvody: (1) Režie jádra je jediná část, kterou může změnit kód; K11 ji naměřila na 14 / 139 ms (Google) a asi 20–50 ms (iCloud). (2) Počet požadavků je druhá věc, kterou jádro ovládá. Úprava úkolu dnes posílá tři požadavky (`PATCH` + `GET` + `PATCH`) a hlídání počtu by to zachytilo. (3) Odezvy falešných serverů podle živých čísel nahradí poznámku „neověřeno, jaká odezva je realistická“.
+Důvody přijetí: (1) Režie jádra je jediná část, kterou může změnit kód; K11 ji naměřila na 14 / 139 ms (Google) a asi 20–50 ms (iCloud). (2) Počet požadavků je druhá věc, kterou jádro ovládá. Úprava úkolu dnes posílá tři požadavky (`PATCH` + `GET` + `PATCH`) a hlídání počtu to zachytí. (3) Odezvy falešných serverů podle živých čísel nahradily poznámku „neověřeno, jaká odezva je realistická“.
 
 ### 10.8 Úklid
 
@@ -252,4 +252,4 @@ Syncd smazal všech 77 entit z této kontroly, surové objekty skriptu se mazaly
 
 ## 11. Dopad
 
-Zápisová cesta (přijetí, promítnutí, doručení, konflikt, `locate` po ztracené odpovědi i po pádu) funguje živě u Tasks, People, CalDAV i CardDAV. Kopie ani ztracený zápis nevznikly. 8.1 a 8.2 jsou opravené a živě ověřené (kapitola 10), takže K12 už neblokují. Z2 je živě nad cílem, ale skoro celý čas tvoří poskytovatel; návrh nového znění je v 10.7.
+Zápisová cesta (přijetí, promítnutí, doručení, konflikt, `locate` po ztracené odpovědi i po pádu) funguje živě u Tasks, People, CalDAV i CardDAV. Kopie ani ztracený zápis nevznikly. 8.1 a 8.2 jsou opravené a živě ověřené (kapitola 10), takže K12 už neblokují. Z2 je živě nad cílem, ale skoro celý čas tvoří poskytovatel; nové znění, přijaté, je v 10.7.

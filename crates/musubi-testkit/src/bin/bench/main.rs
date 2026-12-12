@@ -1,6 +1,6 @@
 //! Benchmarks B1–B7 (and B7n) of plan 6.5, D1, D2 and D4 of phase 2 plan 11.2
 //! B3t of phase 2 plan 12.7 and the write benchmarks Z1–Z4, Z7 and Z8 of
-//! phase 3 plan 12.2 (`writes.rs`): the
+//! phase 3 plan 12.2 (`writes.rs`, Z2 in `z2.rs`): the
 //! release `musubi-syncd` binary as a child process over the fake Google or
 //! DAV server, measured from the client side (HTTP over loopback included).
 //! B8/B9 and D3 are crate benches (`musubi-google`, `musubi-recurrence`,
@@ -10,7 +10,7 @@
 //!
 //! `--smoke` runs small (and of the Z benchmarks only Z1, Z2, Z4 and Z7,
 //! plan 12.1) and fails only on an order-of-magnitude miss (10× a
-//! time budget); without it the scale and budgets are plan 6.5's. Prints a
+//! time budget; Z2's request counts keep their limits); without it the scale and budgets are plan 6.5's. Prints a
 //! Markdown table; exits 1 when a budget (or smoke guard) is missed.
 
 use std::path::{Path, PathBuf};
@@ -28,6 +28,7 @@ use tokio::sync::Mutex;
 mod dav_sync;
 mod resources;
 mod writes;
+mod z2;
 
 /// The engine's push coalescing window (`musubi_engine::COALESCE`).
 const COALESCE: Duration = Duration::from_millis(150);
@@ -53,6 +54,7 @@ struct Node {
     daemon: Daemon,
 }
 
+#[derive(Clone)]
 struct Tenant {
     id: String,
     admin: String,
@@ -695,7 +697,7 @@ async fn main() {
         rows.extend(writes::z1(&o).await);
     }
     if want("Z2") {
-        rows.extend(writes::z2(&o).await);
+        rows.extend(z2::z2(&o).await);
     }
     if want("Z3") {
         rows.extend(writes::z3(&o).await);

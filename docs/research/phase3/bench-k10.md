@@ -44,7 +44,7 @@ CI: `bench-smoke` na PR spouští `bench --smoke` (Z1, Z2, Z4, Z7 se strážcem 
 
 Pro srovnání tentýž běh s uzlem na tmpfs: Z1 p99 3,1 / 4,9 / 4,9 ms; Z2 Google medián 149,2 ms, p95 207,4 ms; DAV medián 304,1 ms, p95 385,2 ms; Z3 p99 3,3 / 3,0 ms; Z4 p99 21,0 ms; Z7 p50 4,7 ms, p99 101,7 ms; Z8 p50 405,3 ms. Rozdíl Z1 a Z3 mezi tmpfs a btrfs je cena `fdatasync` na tomto disku.
 
-**Z2 (brána fáze 3): splněno** u Googlu i DAV, na tmpfs i btrfs. DAV potřebuje na jeden zápis dva požadavky (`PUT` a čtení zpět), proto zhruba dvojnásobek.
+**Z2 (brána fáze 3): splněno** u Googlu i DAV, na tmpfs i btrfs. (Platí pro tehdejší znění Z2, celkový čas proti 150 ± 50 ms. Z2 teď měří režii jádra s odezvami podle K11, plán 12.2 a `live-k11.md` 10.7.) DAV potřebuje na jeden zápis dva požadavky (`PUT` a čtení zpět), proto zhruba dvojnásobek.
 
 ### Nad accept logem (`acceptlog`, btrfs, plná velikost)
 

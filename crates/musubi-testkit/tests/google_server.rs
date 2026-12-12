@@ -862,6 +862,33 @@ async fn latency_delays_every_response() {
     let at = Instant::now();
     get(&events_url(&g, "primary", ""), &t).await;
     assert!(at.elapsed() < Duration::from_millis(150));
+
+    // An endpoint's own latency; the log holds the time each request spent.
+    g.set_endpoint_latency(
+        Endpoint::EventsList,
+        Duration::from_millis(80),
+        Duration::ZERO,
+    );
+    get(&events_url(&g, "primary", ""), &t).await;
+    let list = format!("{}/users/me/calendarList", g.calendar_api());
+    get(&list, &t).await;
+    let served = g.served().await;
+    let [.., events, calendars] = served.as_slice() else {
+        panic!("{served:?}")
+    };
+    assert_eq!(
+        (events.method.as_str(), events.path.as_str()),
+        ("GET", "/calendar/v3/calendars/primary/events"),
+        "{events:?}"
+    );
+    assert!(events.took >= Duration::from_millis(80), "{events:?}");
+    assert!(
+        calendars.path.ends_with("/users/me/calendarList"),
+        "{calendars:?}"
+    );
+    assert!(calendars.took < Duration::from_millis(80), "{calendars:?}");
+    assert!(calendars.start >= events.end(), "in order");
+    assert!(g.served().await.is_empty(), "taken");
 }
 
 async fn next_hook(

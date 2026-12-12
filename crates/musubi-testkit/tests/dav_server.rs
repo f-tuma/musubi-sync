@@ -924,6 +924,30 @@ async fn delay_fault_and_latency_slow_responses_down() {
     let t = Instant::now();
     send("PROPFIND", &url, Some("0"), &body, ALICE).await;
     assert!(t.elapsed() >= Duration::from_millis(200));
+
+    // A method's own latency; the log holds the time each request spent.
+    dav.set_latency(Duration::ZERO);
+    dav.set_latency_for(
+        Req::Method("PROPFIND"),
+        Duration::from_millis(80),
+        Duration::ZERO,
+    );
+    send("PROPFIND", &url, Some("0"), &body, ALICE).await;
+    send("REPORT", &url, Some("0"), &body, ALICE).await;
+    let served = dav.served().await;
+    let [.., propfind, report] = served.as_slice() else {
+        panic!("{served:?}")
+    };
+    assert_eq!(
+        (propfind.method.as_str(), propfind.path.as_str()),
+        ("PROPFIND", "/")
+    );
+    assert!(propfind.took >= Duration::from_millis(80), "{propfind:?}");
+    assert_eq!(
+        (report.method.as_str(), report.path.as_str()),
+        ("REPORT", "/")
+    );
+    assert!(report.took < Duration::from_millis(80), "{report:?}");
 }
 
 #[tokio::test]

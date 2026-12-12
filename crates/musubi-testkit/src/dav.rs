@@ -95,7 +95,7 @@ pub struct Config {
     /// Delay before every response (benchmark D1 uses 50 ms).
     pub latency: Duration,
     /// Spread of the delay: each response waits `latency ± jitter`, drawn
-    /// uniformly and deterministically (benchmark Z2 uses 150 ± 50 ms).
+    /// uniformly and deterministically.
     pub jitter: Duration,
 }
 
@@ -284,6 +284,19 @@ pub enum Req {
     Path(String),
 }
 
+impl Req {
+    /// A request of `method` to `path` (a `REPORT` with root element
+    /// `report`) matches `self`.
+    fn matches(&self, method: &str, path: &str, report: Option<&str>) -> bool {
+        match self {
+            Req::Any => true,
+            Req::Method(m) => *m == method,
+            Req::Report(r) => report == Some(r),
+            Req::Path(p) => same_path(p, path),
+        }
+    }
+}
+
 /// One logged request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -335,6 +348,7 @@ struct Inner {
     bases: BTreeMap<Host, String>,
     state: Mutex<State>,
     gate: faults::Gate,
+    served: crate::served::Log,
 }
 
 #[derive(Default)]
@@ -343,6 +357,9 @@ struct State {
     password: String,
     latency: Duration,
     jitter: Duration,
+    /// `latency ± jitter` per kind of request, before `latency`: the first
+    /// that matches ([`FakeDav::set_latency_for`]).
+    latencies: Vec<(Req, Duration, Duration)>,
     /// Delays drawn so far, the input of `google::jittered`.
     draws: u64,
     collections: BTreeMap<String, Collection>,
@@ -427,11 +444,16 @@ impl FakeDav {
             bases,
             state: Mutex::new(state),
             gate: faults::Gate::default(),
+            served: crate::served::Log::default(),
         });
         let mut tasks = Vec::new();
         for (host, listener) in listeners {
             let app = Router::new()
                 .fallback(handle)
+                .layer(axum::middleware::from_fn_with_state(
+                    inner.served.clone(),
+                    crate::served::record,
+                ))
                 .with_state((inner.clone(), host));
             tasks.push(tokio::spawn(async move {
                 // shortcut: serve errors end the task silently; tests then see connection errors.
@@ -589,6 +611,18 @@ impl FakeDav {
         self.inner.lock().latency = latency;
     }
 
+    /// Makes requests matching `req` wait `latency ± jitter` instead of
+    /// the general delay; the first matching call wins.
+    pub fn set_latency_for(&self, req: Req, latency: Duration, jitter: Duration) {
+        self.inner.lock().latencies.push((req, latency, jitter));
+    }
+
+    /// Waits until no request is in the fake, then takes the requests
+    /// answered since the last call, on every host, with the time each spent in the fake.
+    pub async fn served(&self) -> Vec<crate::served::Served> {
+        self.inner.served.take().await
+    }
+
     /// Requests received so far, in order.
     pub fn requests(&self) -> Vec<Request> {
         self.inner.lock().requests.clone()
@@ -687,12 +721,7 @@ impl State {
             .and_then(|c| c.objects.get(name))
             .is_some_and(|o| o.body.is_some());
         let i = self.faults.iter().position(|(req, fault, times)| {
-            let hit = match req {
-                Req::Any => true,
-                Req::Method(m) => *m == method,
-                Req::Report(r) => report == Some(r),
-                Req::Path(p) => same_path(p, path),
-            };
+            let hit = req.matches(method, path, report);
             let applies = match fault {
                 Fault::Truncate(_) | Fault::InvalidSyncToken { .. } => {
                     report == Some("sync-collection")
@@ -859,7 +888,12 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
             if_none_match: header_str(&headers, header::IF_NONE_MATCH).map(str::to_owned),
         });
         s.draws += 1;
-        let latency = crate::google::jittered(s.latency, s.jitter, s.draws);
+        let (latency, jitter) = s
+            .latencies
+            .iter()
+            .find(|(r, ..)| r.matches(&method, &path, report.as_deref()))
+            .map_or((s.latency, s.jitter), |&(_, l, j)| (l, j));
+        let latency = crate::google::jittered(latency, jitter, s.draws);
         (latency, s.fault(&method, &path, report.as_deref()))
     };
     tokio::time::sleep(latency).await;
@@ -1823,7 +1857,9 @@ fn multiget(
         }
     }
     out.push_str("</D:multistatus>\n");
-    xml(StatusCode::MULTI_STATUS, out)
+    let mut r = xml(StatusCode::MULTI_STATUS, out);
+    r.extensions_mut().insert(crate::served::Names(hrefs));
+    r
 }
 
 /// The decoded path of an href that may be an absolute URL.
