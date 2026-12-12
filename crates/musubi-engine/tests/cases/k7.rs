@@ -380,6 +380,47 @@ async fn a_create_carries_updated_from_the_clock() {
     assert!(!h.item("cal1", &key.0).validator.0.is_empty(), "no longer provisional");
 }
 
+/// A create delivered after a full read started, which its listing does not
+/// show, survives the read below the deletion guard's threshold.
+#[tokio::test]
+async fn a_full_read_listed_before_a_delivered_create_keeps_it() {
+    let h = H::with(|c| c.guard_threshold = 20);
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    let log = Log::default();
+    h.engine.record_log(records(&log, &h));
+    h.fake.hold_full_reads();
+    h.fake.expire_cursors();
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    let engine = h.engine.clone();
+    let run = tokio::spawn(async move { engine.run_until_idle().await });
+    until(|| h.fake.calls().full_reads == 2).await;
+
+    let id = EntityId::from_u128(0x7002);
+    let doc = json!({
+        "uid": "new", "start": "2026-01-02T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H"
+    });
+    let create = Proposal {
+        entity: id,
+        kind: EntityKind::Event,
+        op: MutationOp::Create { collection: h.col("cal1") },
+        base_rev: None,
+        patch: patch(doc),
+    };
+    let m = projected(&h, &log, create).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    let key = h.store().deliveries_of(m).unwrap()[0].remote_key.clone().unwrap();
+    // The held read's listing was taken before the write.
+    h.fake.hide_from_reads(&cal("cal1"), &key);
+    h.fake.release_full_reads();
+    run.await.unwrap().unwrap();
+
+    assert!(h.collection("cal1").unwrap().active_read.is_none(), "the read finished");
+    assert!(!stored(&h, id).tombstone, "the delivered create survives");
+    assert_eq!(h.entity_changes(ChangeOp::Deleted), []);
+}
+
 #[tokio::test]
 async fn reauth_after_sent_waits_and_resumes_with_locate() {
     let (h, e, rev, log) = delivering().await;

@@ -854,6 +854,7 @@ impl<S: Storage + 'static> Engine<S> {
         let (upserts, unchanged) =
             blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
         let w = page(r.col, upserts, unchanged, Vec::new());
+        self.recording(id);
         let ov = self.inner.overlays.of(r.tenant);
         let e = r.t.entity.id;
         let ours: Vec<Pos> = r.t.rows.iter().map(|x| x.mutation).collect();
@@ -1242,6 +1243,7 @@ impl<S: Storage + 'static> Engine<S> {
         let (upserts, unchanged) =
             blocking(move || Ok(ingest::prepare(vec![o], known, &codecs, index))).await?;
         let w = page(col, upserts, unchanged, Vec::new());
+        self.recording(id);
         Ok(self.commit_page(tenant, codecs, w).await?.1)
     }
 
@@ -1334,6 +1336,9 @@ impl<S: Storage + 'static> Engine<S> {
         }
         let ours: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
         let e = t.entity.id;
+        if let Some(c) = &t.col {
+            self.recording(c.id);
+        }
         self.write(tenant, move |s| {
             // The placement went while we sent (absorbed, deleted at the
             // provider): the answer is late and records nothing.

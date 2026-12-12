@@ -499,7 +499,8 @@ pub struct PlacementWrite {
     pub placement: PlacementId,
     /// The provider's state of its item, stored as the raw layer (the
     /// canonical view is the entity's): after an applied write the echo of
-    /// that state in a delta is a no-op. Clears `provisional`.
+    /// that state in a delta is a no-op. Clears `provisional` and counts as
+    /// seen by the collection's active full read.
     pub stored: Option<StoredObject>,
     /// The provider no longer has the item: item, placement and entity are
     /// tombstoned.
