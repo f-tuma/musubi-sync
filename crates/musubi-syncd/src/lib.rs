@@ -747,4 +747,15 @@ mod tests {
         assert_eq!(join("https://h/sync/"), "https://h/sync/v1/webhooks/google");
         assert_eq!(join("https://h"), "https://h/v1/webhooks/google");
     }
+
+    /// A lock file that cannot be opened names the I/O error, not a running
+    /// node. A directory in its place fails the open even for root.
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_is_not_in_use() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("musubi.lock")).unwrap();
+        let e = lock_data_dir(d.path()).expect_err("refused");
+        assert!(!e.contains("in use"), "{e}");
+        assert!(e.contains("musubi.lock: "), "{e}");
+    }
 }

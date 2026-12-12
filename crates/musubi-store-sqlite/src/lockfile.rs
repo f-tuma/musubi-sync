@@ -4,6 +4,9 @@
 //! description until it execs (`O_CLOEXEC` closes it only then), and `flock`
 //! keeps the lock while any copy is open. [`LockFile`] therefore unlocks
 //! explicitly on drop, so the lock is free once the holder is gone.
+//!
+//! A holder that crashes never runs `Drop`: the kernel closes its descriptor,
+//! and the lock stays held until every child it forked has exec'd or exited.
 
 use std::fs::{File, TryLockError};
 use std::path::Path;
