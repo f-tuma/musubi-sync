@@ -11,15 +11,22 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
+use musubi_model::store::Pos;
 use musubi_model::{StoreError, TenantId};
 use rusqlite::OptionalExtension;
 
 use crate::SqliteControl;
-use crate::acceptlog::{AcceptLogError, Restore, RestoreMarker, list_segments, restore_log};
+use crate::acceptlog::{
+    AcceptLogError, Restore, RestoreMarker, list_segments, log_head, restore_log,
+};
 use crate::outbox::Outbox;
 
-/// Exists while [`restore`] fills the directory.
+/// Exists while [`restore`] fills the directory. Empty until the accept log
+/// holds the restore marker, then `<R> <log_id>`.
 pub const RESTORE_IN_PROGRESS: &str = "restore-in-progress";
+
+/// The flag's next content, renamed over it.
+const RESTORE_IN_PROGRESS_NEW: &str = ".restore-in-progress.new";
 
 /// Why a node must not start on its data directory.
 #[derive(Debug, thiserror::Error)]
@@ -99,8 +106,27 @@ pub enum RestoreError {
         .0.display()
     )]
     NotEmpty(PathBuf),
-    /// The restore failed, and removing [`RESTORE_IN_PROGRESS`] after it
-    /// failed too: the directory is refused until the restore runs again.
+    /// The accept log of an interrupted restore is no longer at the marker
+    /// the flag records: a node ran on the directory since and may have
+    /// accepted writes. Nothing is deleted.
+    #[error(
+        "{}: the accept log is not at restore marker {r} of log {log_id:016x} (found id and head {found:?}); \
+         a node ran since the interrupted restore, so its data is not deleted",
+        path.display()
+    )]
+    LogChanged {
+        /// The log directory.
+        path: PathBuf,
+        /// `R` in the flag.
+        r: u64,
+        /// The log id in the flag.
+        log_id: u64,
+        /// The log's id and head, `None` without a log.
+        found: Option<(u64, u64)>,
+    },
+    /// A first restore failed before writing anything but the log, and
+    /// removing [`RESTORE_IN_PROGRESS`] after it failed too: the directory is
+    /// refused until the restore runs again.
     #[error("{source}; then {flag}")]
     FlagKept {
         /// Why the restore failed.
@@ -173,14 +199,20 @@ pub struct Restored {
 /// by an earlier `discard_log` (`<log>.discarded-*`, kept) and, with
 /// [`RESTORE_IN_PROGRESS`], what an interrupted restore wrote (`tenants/`,
 /// `control.db` with its `-wal` and `-shm`, `.control.db.restore.new`),
-/// which is deleted first. Anything else is [`RestoreError::NotEmpty`].
+/// which is deleted first. Anything else, or an allow-listed entry holding
+/// `log_dir`, is [`RestoreError::NotEmpty`].
 ///
 /// [`RESTORE_IN_PROGRESS`] is written and synced before the accept log is
 /// touched. The log then gives the restore marker `R`: a rerun over the log
-/// an interrupted restore left gives the same `R` and lost keys. A log
-/// behind the backup or damaged beyond the crash model fails here (with
-/// `discard_log` it is set aside first) and the flag is removed: nothing but
-/// the log was written. Each tenant (its outbox marked) and then
+/// an interrupted restore left gives the same `R` and lost keys. `R` and the
+/// log id go into the flag (atomically) before anything else is written, and
+/// a rerun deletes only while the log still has that id and head: a node
+/// starting on the directory (only a binary that ignores the flag could)
+/// moves the head, which is [`RestoreError::LogChanged`]. A flag without
+/// `R` means nothing a node starts on was written yet. A log behind the
+/// backup or damaged beyond the crash model fails here (with `discard_log`
+/// it is set aside first); on a first restore the flag is removed, as
+/// nothing but the log was written, on a rerun it stays. Each tenant (its outbox marked) and then
 /// `control.db` (with `meta.restored_at_pos`) are copied aside, synced and
 /// renamed into place; only then the flag goes. After a later failure or a
 /// crash it stays, [`check_start`] refuses the directory, and running the
@@ -211,12 +243,29 @@ pub fn restore(
         if p == lock || p == log_dir || set_aside || p == flag {
             continue;
         }
+        if log_dir.starts_with(&p) {
+            return Err(RestoreError::NotEmpty(data.to_owned()));
+        }
         if !(interrupted && RESTORE_OUTPUT.iter().any(|o| name == *o)) {
             return Err(RestoreError::NotEmpty(data.to_owned()));
         }
         partial.push(p);
     }
     if interrupted {
+        if let Some((r, log_id)) = read_flag(&flag)? {
+            let found = log_head(log_dir).map_err(|source| RestoreError::Log {
+                path: log_dir.to_owned(),
+                source,
+            })?;
+            if found != Some((log_id, r)) {
+                return Err(RestoreError::LogChanged {
+                    path: log_dir.to_owned(),
+                    r: r.0,
+                    log_id,
+                    found: found.map(|(id, head)| (id, head.0)),
+                });
+            }
+        }
         for p in &partial {
             if p.is_dir() {
                 fs::remove_dir_all(p)
@@ -235,6 +284,9 @@ pub fn restore(
     crate::crash::point("restore-flagged", true);
     let marker = match mark(from, log_dir, discard_log, now) {
         Ok(m) => m,
+        // The flag of a rerun stays: the partial output is gone, but the
+        // directory still says the restore did not finish.
+        Err(e) if interrupted => return Err(e),
         Err(e) => {
             return Err(
                 match fs::remove_file(&flag)
@@ -252,14 +304,50 @@ pub fn restore(
     };
     #[cfg(feature = "crash-points")]
     crate::crash::point("restore-marked", true);
+    write_flag(data, &flag, &marker)?;
     let tenants = fill(data, from, &marker, now)?;
     fs::remove_file(&flag).map_err(io_at(&flag))?;
     sync_dir(data)?;
     Ok(Restored { marker, tenants })
 }
 
+/// `R` and the log id from the flag; `None` while it is empty.
+fn read_flag(flag: &Path) -> Result<Option<(Pos, u64)>, RestoreError> {
+    let s = fs::read_to_string(flag).map_err(io_at(flag))?;
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let mut it = s.trim_end().split(' ').map(str::parse::<u64>);
+    match (it.next(), it.next(), it.next()) {
+        (Some(Ok(r)), Some(Ok(id)), None) => Ok(Some((Pos(r), id))),
+        _ => Err(RestoreError::Io {
+            path: flag.to_owned(),
+            source: io::Error::new(io::ErrorKind::InvalidData, format!("bad content {s:?}")),
+        }),
+    }
+}
+
+/// Replaces the flag by one holding `R` and the log id: written aside,
+/// synced, renamed over it and the directory synced.
+fn write_flag(data: &Path, flag: &Path, marker: &RestoreMarker) -> Result<(), RestoreError> {
+    let tmp = data.join(RESTORE_IN_PROGRESS_NEW);
+    private_new_file(&tmp)
+        .and_then(|()| {
+            let mut f = fs::OpenOptions::new().write(true).open(&tmp)?;
+            io::Write::write_all(
+                &mut f,
+                format!("{} {}\n", marker.r.0, marker.log_id).as_bytes(),
+            )?;
+            f.sync_all()
+        })
+        .map_err(io_at(&tmp))?;
+    fs::rename(&tmp, flag).map_err(io_at(flag))?;
+    sync_dir(data)
+}
+
 /// What a restore writes into the data directory besides the flag and the log.
-const RESTORE_OUTPUT: [&str; 7] = [
+const RESTORE_OUTPUT: [&str; 8] = [
+    RESTORE_IN_PROGRESS_NEW,
     "tenants",
     "control.db",
     "control.db-wal",
@@ -553,11 +641,9 @@ mod tests {
         check_start(&data, &data.join("accept-log")).unwrap();
     }
 
-    /// When the flag cannot be removed after a refused log, both errors are
-    /// reported.
-    #[cfg(unix)]
+    /// A rerun that fails after deleting the partial output keeps the flag.
     #[test]
-    fn a_kept_flag_keeps_the_cause() {
+    fn a_failed_rerun_keeps_the_flag() {
         let d = tempfile::TempDir::new().unwrap();
         let from = backup(d.path(), 5);
         let data = d.path().join("data");
@@ -565,22 +651,12 @@ mod tests {
         let (l, _) =
             crate::acceptlog::AcceptLog::open(crate::acceptlog::Options::new(&log, 7)).unwrap();
         l.close().unwrap();
+        fs::create_dir(data.join("tenants")).unwrap();
         fs::write(data.join(RESTORE_IN_PROGRESS), "").unwrap();
-        // The flag of an interrupted restore stays: nothing is created, and
-        // the directory refuses its removal.
-        set_mode(&data, 0o500).unwrap();
-        assert!(
-            fs::write(data.join("probe"), "").is_err(),
-            "the data directory must be read-only (not root)"
-        );
         let e = run(&data, &from).unwrap_err();
-        set_mode(&data, 0o700).unwrap();
-        let RestoreError::FlagKept { source, flag } = &e else {
-            panic!("{e}");
-        };
         assert!(
             matches!(
-                **source,
+                e,
                 RestoreError::Log {
                     source: AcceptLogError::LogBehindBackup { .. },
                     ..
@@ -588,7 +664,47 @@ mod tests {
             ),
             "{e}"
         );
-        assert!(matches!(**flag, RestoreError::Io { .. }), "{e}");
-        assert!(data.join(RESTORE_IN_PROGRESS).exists());
+        assert!(!data.join("tenants").exists(), "the partial output is gone");
+        assert!(matches!(
+            check_start(&data, &log),
+            Err(StartRefused::RestoreInterrupted(_))
+        ));
+    }
+
+    /// An accept log inside the restore output is never deleted with it.
+    #[test]
+    fn a_log_inside_the_restore_output_is_refused() {
+        let d = tempfile::TempDir::new().unwrap();
+        let from = backup(d.path(), 5);
+        let data = d.path().join("data");
+        let log = data.join("tenants").join("accept-log");
+        let (l, _) =
+            crate::acceptlog::AcceptLog::open(crate::acceptlog::Options::new(&log, 7)).unwrap();
+        l.close().unwrap();
+        fs::write(data.join(RESTORE_IN_PROGRESS), "").unwrap();
+        let e = restore(
+            &data,
+            &data.join("lock"),
+            &from,
+            &log,
+            false,
+            Timestamp::now(),
+        )
+        .unwrap_err();
+        assert!(matches!(e, RestoreError::NotEmpty(_)), "{e}");
+        assert!(!list_segments(&log).unwrap().is_empty(), "the log stays");
+    }
+
+    /// A flag that is neither empty nor `<R> <log_id>` is refused.
+    #[test]
+    fn a_damaged_flag_is_refused() {
+        let d = tempfile::TempDir::new().unwrap();
+        let from = backup(d.path(), 5);
+        let data = d.path().join("data");
+        fs::create_dir_all(data.join("tenants")).unwrap();
+        fs::write(data.join(RESTORE_IN_PROGRESS), "3").unwrap();
+        let e = run(&data, &from).unwrap_err();
+        assert!(matches!(e, RestoreError::Io { .. }), "{e}");
+        assert!(data.join("tenants").exists(), "nothing deleted");
     }
 }

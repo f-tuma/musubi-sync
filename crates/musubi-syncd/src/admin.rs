@@ -288,7 +288,9 @@ pub async fn backup(c: &Config, to: &Path) -> Result<(), String> {
 /// anything but the log is written; with `discard_log` it is set aside
 /// instead. After a later failure or a crash the directory keeps
 /// `restore-in-progress`, no node starts on it, and running `restore` again
-/// deletes the partial restore (never the log) and finishes it.
+/// deletes the partial restore (never the log) and finishes it. It refuses
+/// instead when the log moved past the restore marker the flag records: a
+/// node that ignores the flag ran there.
 pub fn restore(c: &Config, from: &Path, discard_log: bool) -> Result<(), String> {
     let data = &c.data_dir;
     private_dir_all(data)

@@ -17,7 +17,7 @@ use musubi_model::store::{Cmd, CmdKind};
 use musubi_model::{ControlStore, TenantId};
 use musubi_store_sqlite::SqliteControl;
 use musubi_store_sqlite::acceptlog::{AcceptLog, Options, RESTORE_GAP};
-use musubi_store_sqlite::datadir::{self, Restored, StartRefused};
+use musubi_store_sqlite::datadir::{self, RestoreError, Restored, StartRefused};
 use musubi_store_sqlite::outbox::{IdemHit, Outbox};
 
 const T: TenantId = TenantId::from_u128(0xA);
@@ -44,20 +44,24 @@ fn setup(dir: &Path, head: i64) {
         .unwrap();
     let (log, _) = AcceptLog::open(Options::new(dir.join("data/accept-log"), 7)).unwrap();
     for k in KEYS {
-        let cmd = Cmd {
-            tenant: T,
-            kind: CmdKind::Accept {
-                idem_key: k.into(),
-                request_hash: [0; 32],
-            },
-            body: k.as_bytes().to_vec(),
-        };
-        log.submit(cmd).unwrap().wait().unwrap();
+        accept(&log, k);
     }
     log.close().unwrap();
 }
 
-fn restore(dir: &Path, discard: bool) -> Restored {
+fn accept(log: &AcceptLog, k: &str) {
+    let cmd = Cmd {
+        tenant: T,
+        kind: CmdKind::Accept {
+            idem_key: k.into(),
+            request_hash: [0; 32],
+        },
+        body: k.as_bytes().to_vec(),
+    };
+    log.submit(cmd).unwrap().wait().unwrap();
+}
+
+fn restore(dir: &Path, discard: bool) -> Result<Restored, RestoreError> {
     let data = dir.join("data");
     datadir::restore(
         &data,
@@ -67,7 +71,6 @@ fn restore(dir: &Path, discard: bool) -> Restored {
         discard,
         Timestamp::now(),
     )
-    .unwrap()
 }
 
 #[test]
@@ -75,7 +78,7 @@ fn restore_crash_child() {
     let Ok(dir) = std::env::var("MUSUBI_RC_DIR") else {
         return;
     };
-    restore(Path::new(&dir), std::env::var("MUSUBI_RC_DISCARD").is_ok());
+    restore(Path::new(&dir), std::env::var("MUSUBI_RC_DISCARD").is_ok()).unwrap();
     panic!("the restore passed its crash point");
 }
 
@@ -138,7 +141,7 @@ fn a_rerun_after_each_crash_point_finishes_the_restore() {
         let d = tempfile::tempdir().unwrap();
         setup(d.path(), 0);
         interrupt(d.path(), point, false);
-        let done = restore(d.path(), false);
+        let done = restore(d.path(), false).unwrap();
         assert_eq!(done.marker.r.0, 3, "{point}");
         let lost: HashSet<String> = done.marker.lost[&T]
             .iter()
@@ -157,7 +160,7 @@ fn a_rerun_keeps_a_discarded_log() {
         // The log (head 3) is behind the backup: set aside.
         setup(d.path(), 100);
         interrupt(d.path(), point, true);
-        let done = restore(d.path(), true);
+        let done = restore(d.path(), true).unwrap();
         assert_eq!(done.marker.r.0, 100 + RESTORE_GAP, "{point}");
         let aside: Vec<PathBuf> = std::fs::read_dir(d.path().join("data"))
             .unwrap()
@@ -179,4 +182,48 @@ fn a_rerun_keeps_a_discarded_log() {
         assert!(lost_in_outbox(d.path()).is_empty(), "{point}");
         started(d.path());
     }
+}
+
+/// A node that ignores the flag (a binary from before it) started on the
+/// directory of an interrupted restore and accepted a write: the rerun
+/// refuses and deletes nothing.
+#[test]
+fn a_rerun_after_a_node_accepted_writes_deletes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    setup(d.path(), 0);
+    interrupt(d.path(), "restore-control", false);
+    let data = d.path().join("data");
+    let (log, _) = AcceptLog::open(Options::new(data.join("accept-log"), 7)).unwrap();
+    accept(&log, "k3");
+    log.close().unwrap();
+    let before = tree(&data);
+    let e = restore(d.path(), false).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            RestoreError::LogChanged {
+                r: 3,
+                log_id: 7,
+                found: Some((7, 4)),
+                ..
+            }
+        ),
+        "{e}"
+    );
+    assert_eq!(tree(&data), before, "nothing deleted");
+    assert!(data.join("control.db").exists() && data.join(format!("tenants/{T}")).exists());
+}
+
+/// Every path under `dir`.
+fn tree(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(tree(&p));
+        }
+        out.push(p);
+    }
+    out.sort();
+    out
 }
