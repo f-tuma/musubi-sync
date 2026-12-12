@@ -827,14 +827,15 @@ impl<S: Storage + 'static> Engine<S> {
     /// their own at the provider ([`crate::Codecs::exceptions`]) come in as
     /// their own items, as an ingest makes them, and leave the series entity
     /// ([`project::hand_over`]) once every accepted mutation of it is
-    /// projected, so none escapes its check; `rows` are the deliveries `req`
-    /// carried. `false`, storing neither the exceptions nor the series'
-    /// change, when an exception cannot be read back, the projection lags,
-    /// or an edit of the series is accepted between the wait and the write
-    /// on both attempts: the rows stay `sent`, and `resolve_unsure` hands the
-    /// exceptions of the sent write (kept in the accept log) over again once
-    /// `locate` finds it applied.
-    // shortcut: until that retry, a sync ingests the exceptions as items while our overrides stay in the series, so such an occurrence shows twice; and where `locate` finds no match (Google reads the series without its instances) the write is resent, which Google refuses if an instance changed since (`patch_instances`). Record the pending hand-over in `main.db` for ingest to apply if either is seen in practice.
+    /// projected, so none escapes its check; `rows` are the live (non-stale)
+    /// deliveries `req` carried. An exception the provider does not have is
+    /// none: its occurrence stays in the series. `false`, storing neither the
+    /// exceptions nor the series' change, when the read of the exceptions
+    /// fails, the projection lags, or an edit of the series is accepted
+    /// between the wait and the write on both attempts: the rows stay `sent`,
+    /// and `resolve_unsure` hands the exceptions of the sent write (kept in
+    /// the accept log) over again once `locate` finds it applied.
+    // shortcut: until that retry, and for an exception the read missed but a later page lists, a sync ingests the exceptions as items while our overrides stay in the series, so such an occurrence shows twice; and where `locate` finds no match (Google reads the series without its instances) the write is resent, which Google refuses if an instance changed since (`patch_instances`). Record the pending hand-over in `main.db` for ingest to apply if either is seen in practice.
     async fn hand_over(
         &self,
         r: &Ready<'_>,
@@ -853,10 +854,17 @@ impl<S: Storage + 'static> Engine<S> {
                 key: key.clone(),
             })
             .collect();
-        let objects = match self.fetch(cx, refs).await {
-            Ok(v) if v.len() == handed.len() => v,
-            _ => return Ok(false),
+        let Ok(objects) = self.fetch(cx, refs).await else {
+            return Ok(false);
         };
+        let rids: Vec<String> = handed
+            .into_iter()
+            .filter(|(key, _)| objects.iter().any(|o| o.key == *key))
+            .map(|(_, rid)| rid)
+            .collect();
+        if rids.is_empty() {
+            return Ok(true);
+        }
         let keys: Vec<RemoteKey> = objects.iter().map(|o| o.key.clone()).collect();
         let id = r.col.id;
         let known = self
@@ -870,7 +878,6 @@ impl<S: Storage + 'static> Engine<S> {
         let ov = self.inner.overlays.of(r.tenant);
         let e = r.t.entity.id;
         let ours: Vec<Pos> = rows.iter().map(|x| x.mutation).collect();
-        let rids: Vec<String> = handed.into_iter().map(|(_, rid)| rid).collect();
         // Twice at most: an edit accepted between the wait and the write
         // leaves the delivery `sent` for the next round.
         for _ in 0..2 {
