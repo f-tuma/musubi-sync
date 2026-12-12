@@ -3,7 +3,7 @@
 //! on with.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use musubi_model::TenantId;
@@ -46,6 +46,14 @@ pub struct RestoreMarker {
     pub known_from: Pos,
     /// Where a log behind the backup went.
     pub discarded: Option<PathBuf>,
+}
+
+/// The id and head of the log in `dir`, read without writing anything; `None`
+/// without a segment.
+pub fn log_head(dir: &Path) -> Result<Option<(u64, Pos)>, AcceptLogError> {
+    recover::log_id_of(dir)?
+        .map(|id| Ok((id, Pos(AcceptLog::read(Options::new(dir, id))?.found.head))))
+        .transpose()
 }
 
 /// Computes `R` (plan 3.5). An existing log is first read, writing nothing:

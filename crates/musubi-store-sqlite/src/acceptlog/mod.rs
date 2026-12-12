@@ -44,7 +44,8 @@ pub use accept::{Accepted, Acceptor, AcceptorOptions, Clock, DEDUP_WINDOW, HoldA
 use format::MAX_BATCH_BYTES;
 pub use recover::Record;
 use recover::Recovered;
-pub use restore::{RESTORE_GAP, Restore, RestoreMarker, restore_log};
+pub(crate) use recover::list_segments;
+pub use restore::{RESTORE_GAP, Restore, RestoreMarker, log_head, restore_log};
 use writer::Writer;
 
 /// Default segment size limit (plan 3.3).

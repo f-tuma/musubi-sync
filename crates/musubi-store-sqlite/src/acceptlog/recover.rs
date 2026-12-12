@@ -155,7 +155,7 @@ pub(super) fn log_id_of(dir: &Path) -> Result<Option<u64>, AcceptLogError> {
 }
 
 /// Segments of `dir` by first position; a missing directory has none.
-pub(super) fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, AcceptLogError> {
+pub(crate) fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, AcceptLogError> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),

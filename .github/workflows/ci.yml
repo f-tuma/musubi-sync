@@ -69,8 +69,8 @@ jobs:
       - run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash_write --test crash_replay -- --nocapture
       # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
       # (`accept_crash`), with named crash points; the accept path with a
-      # held applier (`acceptlog`).
-      - run: cargo test -p musubi-store-sqlite --features crash-points --release --locked --lib --test accept_crash --test acceptlog --test acceptlog_killed -- --nocapture
+      # held applier (`acceptlog`); a killed restore and its rerun (`restore_crash`).
+      - run: cargo test -p musubi-store-sqlite --features crash-points --release --locked --lib --test accept_crash --test acceptlog --test acceptlog_killed --test restore_crash -- --nocapture
 
   # Phase 2 (plan 8.1, 8.3, 11.1): the conformance suite, with a local Radicale.
   conformance:
