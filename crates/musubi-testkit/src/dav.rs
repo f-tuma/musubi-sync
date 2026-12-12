@@ -617,10 +617,10 @@ impl FakeDav {
         self.inner.lock().latencies.push((req, latency, jitter));
     }
 
-    /// Requests answered so far, on every host, with the time each spent
-    /// in the fake.
-    pub fn served(&self) -> Vec<crate::served::Served> {
-        self.inner.served.all()
+    /// Waits until no request is in the fake, then takes the requests
+    /// answered since the last call, on every host, with the time each spent in the fake.
+    pub async fn served(&self) -> Vec<crate::served::Served> {
+        self.inner.served.take().await
     }
 
     /// Requests received so far, in order.
@@ -1857,7 +1857,9 @@ fn multiget(
         }
     }
     out.push_str("</D:multistatus>\n");
-    xml(StatusCode::MULTI_STATUS, out)
+    let mut r = xml(StatusCode::MULTI_STATUS, out);
+    r.extensions_mut().insert(crate::served::Names(hrefs));
+    r
 }
 
 /// The decoded path of an href that may be an absolute URL.

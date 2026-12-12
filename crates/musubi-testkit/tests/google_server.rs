@@ -872,23 +872,23 @@ async fn latency_delays_every_response() {
     get(&events_url(&g, "primary", ""), &t).await;
     let list = format!("{}/users/me/calendarList", g.calendar_api());
     get(&list, &t).await;
-    let served = g.served();
+    let served = g.served().await;
     let [.., events, calendars] = served.as_slice() else {
         panic!("{served:?}")
     };
-    assert!(
-        events
-            .line
-            .starts_with("GET /calendar/v3/calendars/primary/events"),
+    assert_eq!(
+        (events.method.as_str(), events.path.as_str()),
+        ("GET", "/calendar/v3/calendars/primary/events"),
         "{events:?}"
     );
     assert!(events.took >= Duration::from_millis(80), "{events:?}");
     assert!(
-        calendars.line.ends_with("/users/me/calendarList"),
+        calendars.path.ends_with("/users/me/calendarList"),
         "{calendars:?}"
     );
     assert!(calendars.took < Duration::from_millis(80), "{calendars:?}");
     assert!(calendars.start >= events.end(), "in order");
+    assert!(g.served().await.is_empty(), "taken");
 }
 
 async fn next_hook(

@@ -891,9 +891,10 @@ impl FakeGoogle {
         self.inner.lock().requests.clone()
     }
 
-    /// Requests answered so far with the time each spent in the fake.
-    pub fn served(&self) -> Vec<crate::served::Served> {
-        self.inner.served.all()
+    /// Waits until no request is in the fake, then takes the requests
+    /// answered since the last call, with the time each spent in the fake.
+    pub async fn served(&self) -> Vec<crate::served::Served> {
+        self.inner.served.take().await
     }
 
     /// Webhook deliveries attempted so far, in sending order.

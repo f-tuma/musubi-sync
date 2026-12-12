@@ -934,13 +934,19 @@ async fn delay_fault_and_latency_slow_responses_down() {
     );
     send("PROPFIND", &url, Some("0"), &body, ALICE).await;
     send("REPORT", &url, Some("0"), &body, ALICE).await;
-    let served = dav.served();
+    let served = dav.served().await;
     let [.., propfind, report] = served.as_slice() else {
         panic!("{served:?}")
     };
-    assert_eq!(propfind.line, "PROPFIND /");
+    assert_eq!(
+        (propfind.method.as_str(), propfind.path.as_str()),
+        ("PROPFIND", "/")
+    );
     assert!(propfind.took >= Duration::from_millis(80), "{propfind:?}");
-    assert_eq!(report.line, "REPORT /");
+    assert_eq!(
+        (report.method.as_str(), report.path.as_str()),
+        ("REPORT", "/")
+    );
     assert!(report.took < Duration::from_millis(80), "{report:?}");
 }
 
