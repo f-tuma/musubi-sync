@@ -795,9 +795,11 @@ impl<S: Storage + 'static> Engine<S> {
     /// their own at the provider ([`crate::Codecs::exceptions`]) come in as
     /// their own items, as an ingest makes them, and leave the series entity
     /// ([`project::hand_over`]) once every accepted mutation of it is
-    /// projected, so none escapes its check. `false` when an exception
-    /// cannot be read back, or the projection lags.
-    // shortcut: on `false` the delivery stays `sent` and its resend after `locate` no longer knows the hand-over (Google: the instance, ours now, is refused as someone's exception, so the write is reported rejected though it applied); keep the hand-over durable if a lagging projection or a failed read-back is ever seen in practice.
+    /// projected, so none escapes its check. `false`, storing neither the
+    /// exceptions nor the series' change, when an exception cannot be read
+    /// back, the projection lags, or an edit of the series is accepted
+    /// between the wait and the write on both attempts.
+    // shortcut: on `false` the delivery stays `sent` and its resend after `locate` no longer knows the hand-over (Google: the instance, ours now, is refused as someone's exception, so the write is reported rejected though it applied); and a normal sync before the next hand-over ingests the instance while our override stays in the series, so the occurrence shows twice until then. Keep the hand-over durable if any of the three causes is ever seen in practice.
     async fn hand_over(
         &self,
         r: &Ready<'_>,
