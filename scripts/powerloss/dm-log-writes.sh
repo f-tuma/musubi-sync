@@ -19,6 +19,15 @@
 # the start does not stop, no key or position twice, a mutation found at one
 # point is found at every later one, and at the last point every acknowledged
 # accept is in.
+#
+# H1=1 runs the plan's "kill, restart, repeat, power loss" instead: the first
+# child is killed at acceptlog-after-write:$KILL_AT (after `write`, before
+# `fdatasync`), the second (`powerloss_repeat_child`) starts over the
+# page-cache tail, repeats every key the first one got no answer for with the
+# same key, prints the answers and gets kill -9; then the mark `h1`. The power
+# loss is the last FUA point before `h1`: there every accept acknowledged so
+# far, the repeats included, must be in. The replay and its other checks are
+# the same.
 set -euo pipefail
 
 fs=${1:?usage: dm-log-writes.sh <ext4|xfs|btrfs> <powerloss test binary> <replay-log>}
@@ -26,6 +35,7 @@ exe=$(realpath "${2:?test binary}")
 replay=$(realpath "${3:?replay-log}")
 KILL_AT=${KILL_AT:-60}
 END_AT=${END_AT:-200}
+H1=${H1:-0}
 [ "$(id -u)" = 0 ] || { echo "dm-log-writes: run as root in a VM" >&2; exit 1; }
 
 work=$(mktemp -d /tmp/musubi-dmlog.XXXXXX)
@@ -61,21 +71,33 @@ sync
 # The node is set up before any fault, as in the LazyFS test: the replay
 # starts here, not at mkfs (the setup itself is not crash-safe).
 dmsetup message musubi-log 0 mark setup
-# One child up to its crash point: stderr goes through a fifo so the kill
-# waits for the point itself, not for a time.
+# One child up to its stop line on stderr (a crash point, or the end of the
+# repeats): stderr goes through a fifo so the kill waits for the line itself,
+# not for a time.
+# child <round> <test> <stop line prefix> [VAR=value...]
 child() {
-  local round=$1 at=$2
+  local round=$1 test=$2 stop=$3
+  shift 3
   mkfifo "$work/err$round"
-  MUSUBI_PL_DIR=$mnt/node MUSUBI_PL_ROUND=$round MUSUBI_CRASH_AT=acceptlog-after-sync:$at \
-    "$exe" powerloss_child --ignored --exact --nocapture --test-threads=1 \
+  env MUSUBI_PL_DIR="$mnt/node" MUSUBI_PL_ROUND="$round" "$@" \
+    "$exe" "$test" --ignored --exact --nocapture --test-threads=1 \
     >"$work/acked$round" 2>"$work/err$round" &
   local pid=$!
-  grep -m1 -q '^musubi-crashpoint: ' "$work/err$round"
+  grep -m1 -q "^$stop" "$work/err$round"
   kill -9 "$pid"
   wait "$pid" || true
 }
-child 0 "$KILL_AT"
-child 1 "$END_AT"
+if [ "$H1" = 1 ]; then
+  child 0 powerloss_child 'musubi-crashpoint: ' MUSUBI_CRASH_AT="acceptlog-after-write:$KILL_AT"
+  child 1 powerloss_repeat_child 'musubi-pl: repeated ' MUSUBI_PL_REPEAT="$work/acked0"
+  dmsetup message musubi-log 0 mark h1
+  # A repeat answered from the recovered tail is what H1 is about.
+  grep -q 'repeat .* duplicate$' "$work/acked1" ||
+    { echo "dm-log-writes: H1: no repeat found its key in the tail" >&2; exit 1; }
+else
+  child 0 powerloss_child 'musubi-crashpoint: ' MUSUBI_CRASH_AT="acceptlog-after-sync:$KILL_AT"
+  child 1 powerloss_child 'musubi-crashpoint: ' MUSUBI_CRASH_AT="acceptlog-after-sync:$END_AT"
+fi
 cat "$work/acked0" "$work/acked1" >"$work/acked"
 umount "$mnt"
 dmsetup message musubi-log 0 mark end
@@ -86,20 +108,33 @@ dmsetup remove musubi-log
 "$replay" --log "$log" --replay "$rdev" --end-mark setup
 end=$("$replay" --log "$log" --find --end-mark end | cut -d@ -f1)
 cur=$("$replay" --log "$log" --find --end-mark setup | cut -d@ -f1)
-points=0
+fuas=()
 while next=$("$replay" --log "$log" --find --next-fua --start-entry "$((cur + 1))" | cut -d@ -f1) &&
   [ -n "$next" ] && [ "$next" -lt "$end" ]; do
+  fuas+=("$next")
+  cur=$next
+done
+# H1: the power loss is the last FUA point before the mark `h1`.
+h1_at=
+if [ "$H1" = 1 ]; then
+  h1=$("$replay" --log "$log" --find --end-mark h1 | cut -d@ -f1)
+  for e in "${fuas[@]}"; do [ "$e" -lt "$h1" ] && h1_at=$e; done
+  [ -n "$h1_at" ] || { echo "dm-log-writes: no FUA point before the mark h1" >&2; exit 1; }
+fi
+points=0
+for next in "${fuas[@]}"; do
   "$replay" --log "$log" --replay "$rdev" --limit "$((next + 1))"
   cp "$work/replay.img" "$work/check.img"
   cdev=$(losetup -f --show "$work/check.img")
   mount "${mount_opts[@]}" "$cdev" "$mnt"
-  MUSUBI_PL_CHECK=$mnt/node MUSUBI_PL_FOUND=$work/found \
+  acked=()
+  [ "$next" = "$h1_at" ] && acked=(MUSUBI_PL_ACKED="$work/acked")
+  env MUSUBI_PL_CHECK="$mnt/node" MUSUBI_PL_FOUND="$work/found" "${acked[@]}" \
     "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep -o 'powerloss-step:.*' |
     sed "s/^/entry $next: /" | tee -a "$work/tails"
   umount "$mnt"
   losetup -d "$cdev"
   points=$((points + 1))
-  cur=$next
 done
 # The final state: everything acknowledged is in.
 "$replay" --log "$log" --replay "$rdev" --limit "$((end + 1))"
@@ -108,5 +143,10 @@ MUSUBI_PL_CHECK=$mnt/node MUSUBI_PL_FOUND=$work/found MUSUBI_PL_ACKED=$work/acke
   "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep -o 'powerloss-step:.*'
 umount "$mnt"
 [ "$points" -gt 0 ] || { echo "dm-log-writes: no FUA point replayed" >&2; exit 1; }
-echo "dm-log-writes: ok fs=$fs points=$points acked=$(grep -c '^acked' "$work/acked")"
+echo "dm-log-writes: ok fs=$fs points=$points acked=$(grep -c 'acked ' "$work/acked")"
+if [ "$H1" = 1 ]; then
+  echo "dm-log-writes: h1 repeated=$(grep -c 'acked ' "$work/acked1")" \
+    "duplicates=$(grep -c 'repeat .* duplicate$' "$work/acked1")" \
+    "point $(grep "^entry $h1_at: " "$work/tails")"
+fi
 cut -d' ' -f3- "$work/tails" | sort | uniq -c
