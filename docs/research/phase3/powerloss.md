@@ -140,6 +140,22 @@ Stav konce v posledním stavu byl na všech FS `NoCommit`. `TornAfterBatch`, `Co
 
 Výslovně podle K2: **potvrzená dávka se neodřízla** (každý bod viděl všechno, co viděl bod před ním, a konec obsahoval každé potvrzené přijetí) a **start se po výpadku nezastavil** v žádném z 2232 bodů. `TornHeader` (hlavička nového segmentu ještě nebyla trvalá), který LazyFS nikdy nevyvolal, tu nastal na ext4 i XFS a start ho prošel.
 
+### Varianta H1
+
+`H1=1 scripts/powerloss/dm-log-writes.sh …` pustí místo dvou potomků variantu „kill, restart, opakování, výpadek" z kapitoly 9 plánu, stejně jako kolo `kill` v `acceptlog-after-write` u LazyFS (kapitola 5). První potomek přijímá do `acceptlog-after-write:$KILL_AT` (po `write`, před `fdatasync`) a dostane `kill -9`. Druhý potomek, `powerloss_repeat_child`, nastartuje nad konec logu v page cache, z výstupu prvního vezme každý klíč, který má `try` a nemá `acked`, a zopakuje ho se stejným klíčem jako klient. Každou odpověď vypíše jako `acked` a řádkem `repeat … new|duplicate` řekne, zda start klíč našel v konci logu. Pak dostane `kill -9` a skript zapíše značku `h1`. Výpadek je poslední FUA bod před `h1`: stav bez všeho, co po posledním flushi nebylo trvalé. V tom bodě `powerloss_step` kromě obvyklých kontrol vyžaduje každé dosud potvrzené přijetí, opakovaná včetně. Skript selže, když žádné opakování nebylo `duplicate` (pak H1 neproběhla) nebo před `h1` není žádný FUA bod. Přehrání ostatních bodů a kontrola posledního stavu zůstaly beze změny.
+
+Běh z 12. 12. 2026, větev `dm-log-writes-h1` (základ `e3ddd67`), `H1=1`, výchozí `KILL_AT=60`: **na všech třech FS bez nálezu.** Opakované přijetí, potvrzené po restartu, bylo v bodě výpadku na každém FS. Start se nezastavil v žádném bodě a žádný klíč nebyl dvakrát.
+
+| FS | mount | FUA bodů | potvrzených přijetí | z toho opakovaných (`duplicate`) | bod výpadku (záznam, stav konce) | `NoCommit` | `NoBatch` | `Sealed` | `TornAfterBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 314 | 50 | 1 (1) | 3677, `NoBatch` | 161 | 117 | 23 | 13 | 293 s |
+| XFS | výchozí | 292 | 46 | 1 (1) | 1422, `NoBatch` | 170 | 113 | 9 | 0 | 108 s |
+| btrfs | `nodatacow` | 171 | 47 | 1 (1) | 4266, `NoBatch` | 90 | 74 | 7 | 0 | 33 s |
+
+Stav konce v posledním stavu byl na všech FS `NoBatch`. Doba ext4 je delší kvůli zátěži hostitele (load average kolem 70 od jiných procesů), ne kvůli testu. Předchozí běh téže varianty (bez řádku `repeat` a jeho kontroly) prošel také: ext4 296 bodů, 48 potvrzených, 1 opakované; XFS 320, 41, 3; btrfs 178, 46, 1.
+
+Při `kill -9` v `acceptlog-after-write` zůstane bez odpovědi jen dávka, kterou zapisovač právě zapsal. Opakování je proto v běhu jen jedno až tři.
+
 ### VM a prostředí
 
 - Hostitel: CachyOS, jádro `7.3.8-1-cachyos`, QEMU 11.1.4 s KVM.
@@ -163,6 +179,8 @@ vng -r --busybox /tmp/dmlog-tools/busybox --user root -m 16G -p 8 --rwdir=/tmp/d
   --exec "/tmp/dmlog-runner/guest.sh ext4"
 # guest.sh (ve VM, root): modprobe loop; modprobe dm-log-writes; pak
 scripts/powerloss/dm-log-writes.sh ext4 target/release/deps/powerloss-<hash> /tmp/dmlog-tools/replay-log
+# varianta H1
+H1=1 scripts/powerloss/dm-log-writes.sh ext4 target/release/deps/powerloss-<hash> /tmp/dmlog-tools/replay-log
 ```
 
 ### Opravy skriptu
@@ -179,7 +197,7 @@ Skript před tímto během nikdy neběžel a měl tři chyby; žádná nebyla v 
   - body jsou jen FUA zápisy, ne samotné flush bez FUA a ne stavy mezi nimi (stejně jako xfstests generic/482); přeuspořádání zápisů mezi dvěma FUA body nepřehrává;
   - `powerloss_step` kontroluje přijetí (mutace v outboxech), ne `Sent`, `Outcome`, `main.db` ani `meta.projected`; ty kryje jen LazyFS;
   - jedna zátěž (2 potomci, `KILL_AT=60`, `END_AT=200`), jeden běh na FS;
-  - varianta H1 (`kill -9` po `write` před `fdatasync`, opakování nepotvrzených se stejným klíčem, výpadek) v `dm-log-writes` není: první potomek končí v `acceptlog-after-sync` a druhý nic neopakuje. H1 kryje jen LazyFS (kapitola 5).
+  - varianta H1 jen s jedním bodem zabití (`acceptlog-after-write:60`), jedním až třemi opakovanými klíči a výpadkem jen v posledním FUA bodu před značkou `h1`; po výpadku H1 už žádný potomek nepřijímá.
 - `torn-op` cílí jen na první segment potomka; utržené zápisy do WAL `outbox.db`/`main.db` test nevkládá (SQLite má vlastní kontrolní součty WAL).
 - Záloha je uzel přesunutý stranou, ne kopie běžícího uzlu (`admin::backup_into`); obnova z ní je ale kód `musubi-syncd restore` (`datadir::restore`).
 - Jen 4 vlákna a 16 tenantů na jednom uzlu, zátěž pod limity `max_write`.
