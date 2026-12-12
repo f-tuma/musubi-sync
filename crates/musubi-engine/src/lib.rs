@@ -244,21 +244,15 @@ impl<S: Storage> Inner<S> {
         store: &T,
         cols: &[CollectionId],
     ) -> Result<attendee::Attendance, StoreError> {
-        let found = store.collections()?;
-        let found: Vec<_> = found.iter().filter(|c| cols.contains(&c.id)).collect();
-        // No known collection delivers nothing.
-        let mut out = attendee::Attendance {
-            own: Vec::new(),
-            channel: !found.is_empty(),
-        };
-        for c in found {
+        let mut found = Vec::new();
+        for c in store.collections()?.iter().filter(|c| cols.contains(&c.id)) {
             let rec = self.control.account(c.account)?;
             let p = rec.as_ref().and_then(|r| self.providers.get(&r.provider));
-            out.channel &= p.is_some_and(|(p, _)| scheduled(p.as_ref(), c));
+            let channel = p.is_some_and(|(p, _)| scheduled(p.as_ref(), c));
             let own = p.and_then(|(_, k)| k.own_address);
-            out.own.extend(own.and_then(|f| f(&c.remote.remote)));
+            found.push((c.id, channel, own.and_then(|f| f(&c.remote.remote))));
         }
-        Ok(out)
+        Ok(attendee::Attendance::of(cols, found))
     }
 }
 

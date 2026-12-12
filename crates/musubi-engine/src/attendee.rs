@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use musubi_model::event::{Participant, ParticipantRole, ParticipationStatus, PatchObject};
 use musubi_model::store::CanonicalJson;
-use musubi_model::{MutationError, StoreError};
+use musubi_model::{CollectionId, MutationError, StoreError};
 use serde_json::{Value, json};
 
 use crate::{EngineError, merge};
@@ -18,6 +18,26 @@ pub(crate) struct Attendance {
     pub(crate) own: Vec<String>,
     /// Every collection has a provider that delivers invitations.
     pub(crate) channel: bool,
+}
+
+impl Attendance {
+    /// Of the entity's collections `cols` from what each one `found` gives:
+    /// `(id, delivers invitations, own address)`. The channel needs every
+    /// collection of `cols` found and delivering; none at all delivers
+    /// nothing.
+    pub(crate) fn of(
+        cols: &[CollectionId],
+        found: Vec<(CollectionId, bool, Option<String>)>,
+    ) -> Self {
+        let wanted: BTreeSet<_> = cols.iter().collect();
+        let seen: BTreeSet<_> = found.iter().map(|(id, _, _)| id).collect();
+        Attendance {
+            channel: !wanted.is_empty()
+                && wanted == seen
+                && found.iter().all(|(_, channel, _)| *channel),
+            own: found.into_iter().filter_map(|(_, _, own)| own).collect(),
+        }
+    }
 }
 
 /// The patch may change a participant (a check is needed): of the master or
@@ -34,21 +54,23 @@ pub(crate) fn touches(patch: &PatchObject) -> bool {
 /// Refuses `after` when it sets the reply of a participant other than the
 /// account's own attendee differently from `before` (a new participant had
 /// none, which is `needs-action`), or adds an attendee without a channel.
-/// The master and every occurrence whose override names participants are
-/// checked alike, each against its participants before and after.
+/// The master and every occurrence whose override in `after` names
+/// participants are checked alike, each against its participants before; a
+/// removed or cancelled override writes no reply.
 /// The own attendee is an attendee (required or optional) whose e-mail is
-/// one of `own`, case-insensitively, before and after the change.
+/// one of `own`, case-insensitively; an existing entry whose e-mail becomes
+/// the own address is not.
 // shortcut: only a new attendee needs the channel; a change of an existing meeting in a collection without one is written and its attendees hear of it only if the server schedules on its own. CalDAV collections have no channel until RFC 6638 support is discovered per collection (plan 5.5); refuse such changes too once it is.
 pub(crate) fn check(
     before: Option<&CanonicalJson>,
     after: Option<&CanonicalJson>,
     who: &Attendance,
 ) -> Result<(), EngineError> {
-    let (before, after) = (scopes(before)?, scopes(after)?);
+    let (before, after) = (scopes(before, true)?, scopes(after, false)?);
     let empty = BTreeMap::new();
     let mut fields = Vec::new();
     let mut invited = false;
-    for scope in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+    for scope in after.keys() {
         let (b, a) = (of(&before, scope, &empty), of(&after, scope, &empty));
         invited |= a
             .iter()
@@ -60,7 +82,7 @@ pub(crate) fn check(
                     let status =
                         was.map_or(ParticipationStatus::NeedsAction, |w| w.participation_status);
                     p.participation_status != status
-                        && !(is_own(p, &who.own) && was.is_some_and(|w| is_own(w, &who.own)))
+                        && !(is_own(p, &who.own) && was.is_none_or(|w| is_own(w, &who.own)))
                 })
                 .map(|(k, _)| format!("{scope}participants/{k}/participationStatus")),
         );
@@ -99,11 +121,13 @@ fn is_own(p: &Participant, own: &[String]) -> bool {
 }
 
 /// Participants by scope: `""` the master's, `recurrenceOverrides/<id>/`
-/// those of an occurrence whose override names participants (the master's
-/// with the override applied).
+/// those of an occurrence whose override names participants and does not
+/// cancel it (the master's with the override applied).
 type Scopes = BTreeMap<String, BTreeMap<String, Participant>>;
 
-fn scopes(doc: Option<&CanonicalJson>) -> Result<Scopes, EngineError> {
+/// `stored`: `doc` is the entity's stored form, so an override that does not
+/// apply is corrupt data, not a field of the mutation.
+fn scopes(doc: Option<&CanonicalJson>, stored: bool) -> Result<Scopes, EngineError> {
     let Some(doc) = doc else {
         return Ok(Scopes::new());
     };
@@ -119,6 +143,9 @@ fn scopes(doc: Option<&CanonicalJson>) -> Result<Scopes, EngineError> {
         let patch = patch
             .as_object()
             .ok_or_else(|| corrupt(format!("override {id}")))?;
+        if patch.get("excluded") == Some(&Value::Bool(true)) {
+            continue;
+        }
         let keys = patch
             .iter()
             .filter(|(k, _)| k.split('/').next() == Some("participants"));
@@ -126,9 +153,17 @@ fn scopes(doc: Option<&CanonicalJson>) -> Result<Scopes, EngineError> {
         let mut named = false;
         for (k, val) in keys {
             named = true;
-            merge::set(&mut v, k, val).ok_or_else(|| MutationError::UnsupportedField {
-                fields: vec![format!("recurrenceOverrides/{id}/{k}")],
-            })?;
+            let field = format!("recurrenceOverrides/{id}/{k}");
+            if merge::set(&mut v, k, val).is_none() {
+                return Err(if stored {
+                    corrupt(format!("{field} does not apply")).into()
+                } else {
+                    MutationError::UnsupportedField {
+                        fields: vec![field],
+                    }
+                    .into()
+                });
+            }
         }
         if named {
             out.insert(format!("recurrenceOverrides/{id}/"), parse(&v)?);
@@ -273,5 +308,77 @@ mod tests {
             refused(check(Some(&before), Some(&doc(v)), &own)),
             ["participants/x/participationStatus"]
         );
+    }
+
+    #[test]
+    fn dropping_an_override_with_anothers_reply_writes_no_reply() {
+        let own = who(&["me@example.test"]);
+        let with = |o: serde_json::Value| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(event("needs-action", "accepted").get()).unwrap();
+            v["recurrenceOverrides"] = json!({ "2026-12-08T09:00:00": o });
+            doc(v)
+        };
+        let stored = with(json!({ "participants/org/participationStatus": "declined" }));
+        let cancelled = with(json!({ "excluded": true }));
+        assert!(refused(check(Some(&stored), Some(&cancelled), &own)).is_empty());
+        let retitled = with(json!({ "title": "Moved" }));
+        assert!(refused(check(Some(&stored), Some(&retitled), &own)).is_empty());
+        let removed = event("needs-action", "accepted");
+        assert!(refused(check(Some(&stored), Some(&removed), &own)).is_empty());
+    }
+
+    #[test]
+    fn a_new_own_attendee_may_carry_its_reply() {
+        let own = who(&["me@example.test"]);
+        let created = event("accepted", "accepted");
+        assert_eq!(
+            refused(check(None, Some(&created), &own)),
+            ["participants/org/participationStatus"]
+        );
+        let org = doc(json!({ "participants": {
+            "org": { "email": "org@example.test", "roles": { "owner": true }, "participationStatus": "accepted" },
+        }}));
+        let joined = doc(json!({ "participants": {
+            "org": { "email": "org@example.test", "roles": { "owner": true }, "participationStatus": "accepted" },
+            "me": { "email": "me@example.test", "roles": { "attendee": true }, "participationStatus": "accepted" },
+        }}));
+        assert!(refused(check(Some(&org), Some(&joined), &own)).is_empty());
+        let copied = doc(json!({ "participants": {
+            "org": { "email": "me@example.test", "roles": { "owner": true, "attendee": true }, "participationStatus": "accepted" },
+        }}));
+        assert!(refused(check(None, Some(&copied), &who(&["me@example.test"]))).is_empty());
+    }
+
+    #[test]
+    fn a_stored_override_that_does_not_apply_is_corrupt() {
+        let stored = doc(json!({
+            "participants": {},
+            "recurrenceOverrides": { "2026-12-08T09:00:00": { "participants/x/y": "z" } },
+        }));
+        let after = event("needs-action", "accepted");
+        assert!(matches!(
+            check(Some(&stored), Some(&after), &who(&[])),
+            Err(EngineError::Store(StoreError::Corrupt(_)))
+        ));
+        assert!(matches!(
+            check(Some(&after), Some(&stored), &who(&[])),
+            Err(EngineError::Mutation(
+                MutationError::UnsupportedField { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn the_channel_needs_every_collection_found_and_delivering() {
+        let (a, b) = (CollectionId::from_u128(1), CollectionId::from_u128(2));
+        let of = |cols: &[CollectionId], found: &[(CollectionId, bool)]| {
+            let found = found.iter().map(|&(id, c)| (id, c, None)).collect();
+            Attendance::of(cols, found).channel
+        };
+        assert!(of(&[a, b], &[(a, true), (b, true)]));
+        assert!(!of(&[a, b], &[(a, true), (b, false)]));
+        assert!(!of(&[a, b], &[(a, true)]), "an unknown collection");
+        assert!(!of(&[], &[]), "no collection");
     }
 }
