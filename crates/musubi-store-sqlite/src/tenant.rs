@@ -25,6 +25,7 @@ use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde_json::value::RawValue;
 
+use crate::outbox::pos_sql;
 use crate::schema::LONG_SPAN;
 use crate::storage::SqliteTenant;
 use crate::{Result, corrupt, enum_text, opt_ts, parse_enum, ts, us};
@@ -1501,6 +1502,12 @@ impl TenantStore for SqliteTenant {
             .ok_or_else(|| {
                 StoreError::Backend("projection step 1 without the outbox writer".into())
             })?;
+        // Stale marks alone follow conflict rows `main.db` has committed
+        // (project.rs `recompute`, `commit_page`); the marks are not written yet.
+        #[cfg(feature = "crash-points")]
+        if recomputed.is_empty() {
+            crate::crash::point("stale-marks", true);
+        }
         w(self.tenant, recomputed, d, stale)?;
         // Step 1 is committed in `outbox.db`, step 2 has not started.
         #[cfg(feature = "crash-points")]
@@ -1544,6 +1551,19 @@ impl TenantStore for SqliteTenant {
         Ok(rows.into_iter().map(|(id, r, _)| (id, r)).collect())
     }
 
+    fn conflicted(&self, positions: &[Pos]) -> Result<Vec<Pos>, StoreError> {
+        Ok(self.shared.read(|c| {
+            let mut st = c.prepare_cached("SELECT 1 FROM conflict_mutations WHERE pos = ?1")?;
+            let mut out = Vec::new();
+            for &p in positions {
+                if st.exists([pos_sql(p.0)?])? {
+                    out.push(p);
+                }
+            }
+            Ok(out)
+        })?)
+    }
+
     fn conflict(&self, id: u64) -> Result<Option<(ConflictRow, bool)>, StoreError> {
         let id = i64::try_from(id).map_err(|_| StoreError::NotFound)?;
         let mut rows = self.shared.read(|c| read_conflicts(c, "id = ?1", id))?;
@@ -1580,7 +1600,7 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     }
     conflict_rows(c, &mut j, &w.conflicts)?;
     if let Some(t) = w.through {
-        let t = i64::try_from(t.0).map_err(|_| corrupt(format!("position {} over i64", t.0)))?;
+        let t = pos_sql(t.0)?;
         c.prepare_cached("UPDATE meta SET v = ?1 WHERE k = 'projected'")?
             .execute([t])?;
     }
@@ -1591,13 +1611,16 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     Ok(seq)
 }
 
-/// Inserts `rows` into `conflicts` and marks each row's placement
+/// Inserts `rows` into `conflicts`, with the mutations each settles into
+/// `conflict_mutations`, and marks each row's placement
 /// `conflict` (docs/plan/phase3.md 4.2, 5.2).
 fn conflict_rows(c: &Connection, j: &mut Journal, rows: &[ConflictRow]) -> Result<()> {
     let mut ins = c.prepare_cached(
         "INSERT INTO conflicts(entity, placement, field, ours, theirs, base, at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
+    let mut settles =
+        c.prepare_cached("INSERT INTO conflict_mutations(pos, conflict) VALUES (?1, ?2)")?;
     // A tombstoned placement too: the journal shows the loss either way.
     let mut mark =
         c.prepare_cached("UPDATE placements SET delivery = ?2 WHERE id = ?1 AND delivery <> ?2")?;
@@ -1610,7 +1633,10 @@ fn conflict_rows(c: &Connection, j: &mut Journal, rows: &[ConflictRow]) -> Resul
                 .collect::<rusqlite::Result<_>>()?,
         };
         for placement in placements {
-            conflict_row(&mut ins, &mut mark, j, r, placement)?;
+            let id = conflict_row(&mut ins, &mut mark, j, r, placement)?;
+            for &p in &r.mutations {
+                settles.execute(params![pos_sql(p.0)?, id])?;
+            }
         }
     }
     Ok(())
@@ -1622,26 +1648,24 @@ fn conflict_row(
     j: &mut Journal,
     r: &ConflictRow,
     placement: [u8; 16],
-) -> Result<()> {
-    {
-        let json = |v: &Option<CanonicalJson>| v.as_ref().map(|v| v.get().to_owned());
-        ins.execute(params![
-            r.entity.to_bytes(),
-            placement,
-            r.field,
-            json(&r.ours),
-            json(&r.theirs),
-            json(&r.base),
-            us(r.at)
-        ])?;
-        if mark.execute(params![placement, enum_text(&Delivery::Conflict)?])? > 0 {
-            j.record(
-                ChangeTarget::Placement(PlacementId::from_bytes(placement)),
-                ChangeOp::Updated,
-            );
-        }
+) -> Result<i64> {
+    let json = |v: &Option<CanonicalJson>| v.as_ref().map(|v| v.get().to_owned());
+    let id = ins.insert(params![
+        r.entity.to_bytes(),
+        placement,
+        r.field,
+        json(&r.ours),
+        json(&r.theirs),
+        json(&r.base),
+        us(r.at)
+    ])?;
+    if mark.execute(params![placement, enum_text(&Delivery::Conflict)?])? > 0 {
+        j.record(
+            ChangeTarget::Placement(PlacementId::from_bytes(placement)),
+            ChangeOp::Updated,
+        );
     }
-    Ok(())
+    Ok(id)
 }
 
 /// The provider's object at `key` is the one the delivery of `item` wrote
@@ -1762,7 +1786,8 @@ fn read_conflicts(
     p: impl rusqlite::ToSql,
 ) -> Result<Vec<(u64, ConflictRow, bool)>> {
     let mut st = c.prepare_cached(&format!(
-        "SELECT id, entity, placement, field, ours, theirs, base, at, resolved IS NOT NULL
+        "SELECT id, entity, placement, field, ours, theirs, base, at, resolved IS NOT NULL,
+           (SELECT group_concat(pos) FROM conflict_mutations WHERE conflict = conflicts.id)
          FROM conflicts
          WHERE {filter} ORDER BY id"
     ))?;
@@ -1778,12 +1803,19 @@ fn read_conflicts(
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, i64>(7)?,
                 r.get::<_, bool>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
         .map(
-            |(id, entity, placement, field, ours, theirs, base, at, resolved)| {
+            |(id, entity, placement, field, ours, theirs, base, at, resolved, mutations)| {
+                let mutations = mutations
+                    .iter()
+                    .flat_map(|m| m.split(','))
+                    .map(|p| p.parse().map(Pos))
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|e| corrupt(format!("conflict {id}: mutation position: {e}")))?;
                 let row = ConflictRow {
                     entity: EntityId::from_bytes(entity),
                     placement: Some(PlacementId::from_bytes(placement)),
@@ -1792,6 +1824,7 @@ fn read_conflicts(
                     theirs: canonical(theirs)?,
                     base: canonical(base)?,
                     at: ts(at)?,
+                    mutations,
                 };
                 Ok((id as u64, row, resolved))
             },

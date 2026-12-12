@@ -820,6 +820,7 @@ async fn conflict_round(
         theirs: Some(serde_json::value::to_raw_value("water the plants").expect("json")),
         base: None,
         at: jiff::Timestamp::from_second(1).expect("ts"),
+        mutations: Vec::new(),
     };
     let w = ProjectionWrite {
         through: None,

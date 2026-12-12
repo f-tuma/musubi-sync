@@ -431,6 +431,17 @@ impl<S: Storage + 'static> Engine<S> {
                 .collect();
             rows.sort_by_key(|r| r.mutation);
             rows.dedup_by_key(|r| r.mutation);
+            // A conflict row settles its mutation's delivery without the
+            // stale mark, which a crash after `main.db` loses (`TenantStore::conflicted`).
+            let unmarked: Vec<Pos> = rows
+                .iter()
+                .filter(|r| !r.stale)
+                .map(|r| r.mutation)
+                .collect();
+            let conflicted = s.conflicted(&unmarked)?;
+            for r in &mut rows {
+                r.stale |= conflicted.contains(&r.mutation);
+            }
             let Some(first) = rows.first() else {
                 return Ok(None);
             };

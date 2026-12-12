@@ -161,6 +161,7 @@ async fn every_route_checks_credential_scope_and_tenant() {
         theirs: None,
         base: None,
         at: Timestamp::from_second(1).expect("ts"),
+        mutations: Vec::new(),
     };
     let w = ProjectionWrite {
         through: None,

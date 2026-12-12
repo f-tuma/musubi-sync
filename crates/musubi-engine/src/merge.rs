@@ -6,7 +6,7 @@
 use jiff::Timestamp;
 use musubi_model::event::PatchObject;
 use musubi_model::patch;
-use musubi_model::store::{CanonicalJson, ConflictRow, MutationOp};
+use musubi_model::store::{CanonicalJson, ConflictRow, MutationOp, Pos};
 use musubi_model::{
     CalendarEvent, CalendarTask, ContactCard, EntityId, EntityKind, MutationError, PlacementId,
 };
@@ -141,12 +141,14 @@ pub(crate) struct Lost {
 }
 
 impl Lost {
-    /// The row of `conflicts` for `placement`.
+    /// The row of `conflicts` for `placement`; it settles the deliveries of
+    /// `mutations` ([`ConflictRow::mutations`]).
     pub(crate) fn row(
         self,
         entity: EntityId,
         placement: Option<PlacementId>,
         at: Timestamp,
+        mutations: &[Pos],
     ) -> ConflictRow {
         let json = |v: Option<Value>| v.and_then(|v| serde_json::value::to_raw_value(&v).ok());
         ConflictRow {
@@ -157,6 +159,7 @@ impl Lost {
             theirs: json(self.theirs),
             base: json(self.base),
             at,
+            mutations: mutations.to_vec(),
         }
     }
 }
