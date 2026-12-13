@@ -500,7 +500,8 @@ so stopping the canary and the node stops all writes. On `$HOST` unless said oth
    shred -u /etc/musubi-pilot-a/config.json /etc/musubi-pilot-a/*.h
    ```
    and delete the application, the bridge container (`docker rm musubi-pilot-bridge`,
-   `tailscale serve reset`), the backup units and the copy of `config.json` in the password
+   `tailscale serve --https=8443 off`, which removes only the handler on port 8443; not
+   `tailscale serve reset`, which clears every serve config of the host), the backup units and the copy of `config.json` in the password
    manager. Volumes and backups hold personal data and sealed tokens.
 
 Nothing in Musubi is rolled back: Musubi does nothing in Pilot A (plan section 4).
