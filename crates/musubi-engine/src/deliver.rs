@@ -766,7 +766,9 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// `apply` took `sent`: records the provider's state of the item, read
-    /// back when the answer has none.
+    /// back when the answer has none. A failed read goes the way of an error
+    /// of `locate` (`locate_error`, one token refresh first); one that will
+    /// not pass (`Permanent`, logged) delivers the write without its state.
     async fn on_applied(
         &self,
         r: &Ready<'_>,
@@ -789,8 +791,19 @@ impl<S: Storage + 'static> Engine<S> {
                     collection: r.col.remote.remote.clone(),
                     key,
                 };
-                // Applied but not read back: stays `sent`, resumed by `locate`.
-                let Ok(Some(o)) = self.fetch(cx, vec![at]).await.map(|mut v| v.pop()) else {
+                let o = match self.read_applied(r, cx, vec![at]).await {
+                    Ok(mut v) => v.pop(),
+                    // The write is applied: delivered, its state read by the next sync.
+                    Err(EngineError::Sync(SyncError::Permanent(m))) => {
+                        tracing::warn!(tenant = %tenant, placement = %p, error = %m, "an applied write cannot be read back; delivered without its state");
+                        return self
+                            .delivered(tenant, p, t, None, false, target, &r.rec)
+                            .await;
+                    }
+                    Err(e) => return self.locate_error(r, t, e).await,
+                };
+                // Applied but not found: stays `sent`, resumed by `locate`.
+                let Some(o) = o else {
                     return Ok(Step::Wait);
                 };
                 // Changed by someone else since our write: an incoming change,
@@ -860,19 +873,7 @@ impl<S: Storage + 'static> Engine<S> {
                 key: key.clone(),
             })
             .collect();
-        let read = match self.fetch(cx, refs.clone()).await {
-            Err(EngineError::Sync(SyncError::Unauthorized)) if cx.provider.oauth().is_some() => {
-                match self.cx(&r.rec, r.rev, true).await {
-                    Ok(fresh) => {
-                        *cx = fresh;
-                        self.fetch(cx, refs).await
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            read => read,
-        };
-        let objects = match read {
+        let objects = match self.read_applied(r, cx, refs).await {
             Ok(v) => v,
             // The write is applied: its occurrences stay in the series, as
             // for an exception the provider does not have.
@@ -928,6 +929,23 @@ impl<S: Storage + 'static> Engine<S> {
             }
         }
         Ok(Some(Step::Wait))
+    }
+
+    /// Reads `refs` after a write the provider applied, refreshing the token
+    /// once on `Unauthorized`.
+    async fn read_applied(
+        &self,
+        r: &Ready<'_>,
+        cx: &mut Cx,
+        refs: Vec<RemoteRef>,
+    ) -> Result<Vec<RemoteObject>, EngineError> {
+        match self.fetch(cx, refs.clone()).await {
+            Err(EngineError::Sync(SyncError::Unauthorized)) if cx.provider.oauth().is_some() => {
+                *cx = self.cx(&r.rec, r.rev, true).await?;
+                self.fetch(cx, refs).await
+            }
+            read => read,
+        }
     }
 
     /// Our create's object is `state`: the provisional item is recorded with

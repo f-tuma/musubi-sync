@@ -583,6 +583,37 @@ async fn an_applied_write_not_read_back_stays_sent() {
     assert_eq!(remote(&h, "a")["title"], "renamed");
 }
 
+/// An expired token on the read back of an applied write is refreshed once,
+/// as for `apply` and `locate`, and the write is delivered.
+#[tokio::test]
+async fn an_unauthorized_read_back_refreshes_the_token_and_delivers() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.script_apply(ApplyOutcome::applied_without_body(None));
+    h.fake.fail(Op::Fetch, SyncError::Unauthorized);
+    let before = h.fake.calls().refresh;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().refresh, before + 1);
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 0));
+}
+
+/// A read back of an applied write that will not pass delivers the write,
+/// never sends it again nor leaves it waiting.
+#[tokio::test]
+async fn a_permanent_read_back_error_delivers_the_applied_write() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.script_apply(ApplyOutcome::applied_without_body(None));
+    h.fake.fail(Op::Fetch, SyncError::Permanent("forbidden".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 0), "not sent again");
+}
+
 /// `locate` failing for good never fails the delivery, and does not hide it
 /// either: it is left to the application as `uncertain`, with the error.
 #[tokio::test]
