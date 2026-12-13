@@ -92,6 +92,76 @@ pub(crate) fn prepare(
     (upserts, unchanged)
 }
 
+/// An exception of a series that a delta listed, or that the store joins
+/// to a master the delta removed. Whether its series is gone is decided
+/// with the delta's last page ([`orphans`]): its master can come on any
+/// page, and a delta is not in key order.
+#[derive(Debug)]
+pub(crate) struct Exception {
+    pub key: RemoteKey,
+    pub master: RemoteKey,
+    pub seen: Seen,
+}
+
+/// How a delta came to an [`Exception`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// Listed live.
+    Live,
+    /// Listed as a cancelled occurrence.
+    Cancelled,
+    /// Stored, joined to a master the delta removed.
+    Stored,
+}
+
+/// The exceptions among a delta page's `objects` (those naming a master).
+pub(crate) fn exceptions(objects: &[RemoteObject], codecs: &Codecs) -> Vec<Exception> {
+    objects
+        .iter()
+        .filter_map(|o| {
+            let master = o.master.clone()?;
+            let cancelled = o.kind == EntityKind::Event
+                && decode(codecs.event, o).is_some_and(|ev| ev.status == EventStatus::Cancelled);
+            Some(Exception {
+                key: o.key.clone(),
+                master,
+                seen: if cancelled {
+                    Seen::Cancelled
+                } else {
+                    Seen::Live
+                },
+            })
+        })
+        .collect()
+}
+
+/// Keys of the `exceptions` whose series is gone, given whether each master
+/// is live at the end of the delta (`live`; absent: unknown). Removed are a
+/// cancelled exception whose master is not live and a stored one whose
+/// master is tombstoned. Google reports the changed occurrences of a deleted
+/// series as cancelled instances; a CalDAV deletion takes the overrides with
+/// the resource, and a full read lists neither, so both read kinds agree.
+/// An exception listed live is never removed, as a full read keeps it: an
+/// invitation to one occurrence has no live master in the calendar.
+pub(crate) fn orphans(exceptions: &[Exception], live: &HashMap<RemoteKey, bool>) -> Vec<RemoteKey> {
+    let mut out: Vec<RemoteKey> = Vec::new();
+    for e in exceptions {
+        let master = live.get(&e.master).copied();
+        let gone = match e.seen {
+            Seen::Live => false,
+            Seen::Cancelled => master != Some(true),
+            Seen::Stored => master == Some(false),
+        };
+        let listed_live = exceptions
+            .iter()
+            .any(|x| x.key == e.key && x.seen == Seen::Live);
+        if gone && !listed_live && !out.contains(&e.key) {
+            out.push(e.key.clone());
+        }
+    }
+    out
+}
+
 /// The write re-decoding a stored item from its raw content (plan ch. 10,
 /// point 1); `None` without raw content. Its `raw_hash` is the stored one, so
 /// the store skips it if the item changed since it was read.

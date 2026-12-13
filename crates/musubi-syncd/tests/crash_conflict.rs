@@ -54,7 +54,7 @@ async fn a_conflict_row_settles_its_delivery_after_a_crash_between_commits() {
         .expect("position")
         .parse()
         .expect("pos");
-    ws.w.fake.reached(1).await;
+    ws.w.fake.holding(1).await;
     ws.w.fake.delete_event(&ws.w.fake.primary(), &at.1);
     ws.w.fake.release();
 

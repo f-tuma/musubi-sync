@@ -118,14 +118,20 @@ impl World {
     }
 
     /// What the store must hold: every event of the fake except deleted ones
-    /// (a cancelled exception of a series is a live item).
+    /// (a cancelled exception of a live series is a live item).
     pub fn expected(&self) -> Items {
         let mut out = Items::new();
         for cal in self.fake.calendars() {
-            for (id, e) in self.fake.snapshot(&cal) {
-                if e["status"] == "cancelled" && e.get("recurringEventId").is_none() {
+            let events = self.fake.snapshot(&cal);
+            for (id, e) in &events {
+                let live_master = e["recurringEventId"]
+                    .as_str()
+                    .and_then(|m| events.get(m))
+                    .is_some_and(|m| m["status"] != "cancelled");
+                if e["status"] == "cancelled" && !live_master {
                     continue;
                 }
+                let id = id.clone();
                 let etag = e["etag"].as_str().expect("etag").to_owned();
                 out.insert((cal.clone(), id), etag);
             }

@@ -509,6 +509,209 @@ async fn exception_on_an_earlier_page_joins_when_its_master_lands() {
     );
 }
 
+/// A series `master` with a changed occurrence `child` is deleted at the
+/// provider, which reports the occurrence as cancelled (Google does). The
+/// delta (page size 2, key order; `filler` changes too when set) leaves
+/// neither live, and a full read afterwards, which does not list the
+/// cancelled occurrence of a deleted series, changes nothing. With
+/// `synced` false the series is created and deleted between two reads.
+async fn deleted_series_leaves_no_exception(master: &str, child: &str, filler: Option<&str>, synced: bool) {
+    let h = H::new();
+    h.put_at("anchor", 1);
+    let put_series = || {
+        h.put("cal1", master, "v1", &series(master), None);
+        h.put(
+            "cal1",
+            child,
+            "v1",
+            &exception(master, "confirmed", "2027-01-05T11:00:00"),
+            Some(master),
+        );
+    };
+    if synced {
+        put_series();
+    }
+    h.connect_and_sync().await;
+    if !synced {
+        put_series();
+    }
+    let keys = ["anchor", child, master];
+    let mut all = vec!["anchor", child, master];
+    all.sort();
+    assert_eq!(h.live("cal1", &keys), if synced { all } else { vec!["anchor"] });
+
+    h.fake.delete(&cal("cal1"), &RemoteKey(master.into()));
+    h.put(
+        "cal1",
+        child,
+        "v2",
+        &exception(master, "cancelled", "2027-01-05T09:00:00"),
+        Some(master),
+    );
+    if let Some(f) = filler {
+        h.put_at(f, 2);
+    }
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.live("cal1", &keys), ["anchor"], "after the delta");
+    assert_eq!(starts(&h), Vec::<String>::new());
+
+    let journal = h.journal().len();
+    h.fake.delete(&cal("cal1"), &RemoteKey(child.into()));
+    h.fake.expire_cursors();
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.live("cal1", &keys), ["anchor"], "after the full read");
+    assert_eq!(h.journal().len(), journal, "the full read found nothing to fix");
+}
+
+#[tokio::test]
+async fn deleted_series_takes_its_cancelled_exception_on_the_same_page() {
+    deleted_series_leaves_no_exception("m", "m_20270105T080000Z", None, true).await;
+}
+
+#[tokio::test]
+async fn deleted_series_takes_its_exception_from_an_earlier_page() {
+    deleted_series_leaves_no_exception("z", "a_z", Some("b"), true).await;
+}
+
+#[tokio::test]
+async fn cancelled_exception_after_its_deleted_series_is_removed() {
+    deleted_series_leaves_no_exception("m", "m_20270105T080000Z", Some("a"), true).await;
+}
+
+#[tokio::test]
+async fn cancelled_exception_of_a_series_never_read_is_removed() {
+    deleted_series_leaves_no_exception("m", "m_20270105T080000Z", Some("a"), false).await;
+}
+
+#[tokio::test]
+async fn cancelled_exception_before_its_new_series_in_a_delta_stays() {
+    let h = H::new();
+    h.put_at("anchor", 1);
+    h.connect_and_sync().await;
+
+    // Page size 2: `a_z` and `b` on page one, the new series `z` on page two.
+    h.put(
+        "cal1",
+        "a_z",
+        "v1",
+        &exception("z", "cancelled", "2027-01-05T09:00:00"),
+        Some("z"),
+    );
+    h.put_at("b", 2);
+    h.put("cal1", "z", "v1", &series("z"), None);
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+
+    assert_eq!(h.live("cal1", &["a_z", "z"]), ["a_z", "z"]);
+    assert_eq!(
+        starts(&h),
+        [
+            "2027-01-04T08:00:00Z",
+            "2027-01-06T08:00:00Z",
+            "2027-01-07T08:00:00Z",
+            "2027-01-08T08:00:00Z"
+        ]
+    );
+}
+
+/// A series `z` with the moved occurrence `child` is deleted, then restored
+/// with the same ids (Google's trash). `filler` puts `child` on the page
+/// before `z` (page size 2, key order).
+async fn restored_series_keeps_its_exception(child: &str, filler: Option<&str>) {
+    let h = H::new();
+    let moved = |validator: &str, status: &str| {
+        h.put(
+            "cal1",
+            child,
+            validator,
+            &exception("z", status, "2027-01-05T11:00:00"),
+            Some("z"),
+        );
+    };
+    h.put("cal1", "z", "v1", &series("z"), None);
+    moved("v1", "confirmed");
+    h.connect_and_sync().await;
+    let poll = || h.advance(h.config.poll_every_push + Duration::from_secs(1));
+
+    h.fake.delete(&cal("cal1"), &RemoteKey("z".into()));
+    moved("v2", "cancelled");
+    poll();
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.live("cal1", &[child, "z"]), Vec::<String>::new());
+
+    h.put("cal1", "z", "v3", &series("z"), None);
+    moved("v3", "confirmed");
+    if let Some(f) = filler {
+        h.put_at(f, 2);
+    }
+    poll();
+    h.engine.run_until_idle().await.unwrap();
+    let mut live = vec![child, "z"];
+    live.sort();
+    assert_eq!(h.live("cal1", &[child, "z"]), live);
+    assert_eq!(
+        starts(&h),
+        [
+            "2027-01-04T08:00:00Z",
+            "2027-01-05T10:00:00Z",
+            "2027-01-06T08:00:00Z",
+            "2027-01-07T08:00:00Z",
+            "2027-01-08T08:00:00Z"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn restored_series_keeps_its_exception_on_the_same_page() {
+    restored_series_keeps_its_exception("z_x", None).await;
+}
+
+#[tokio::test]
+async fn restored_series_keeps_its_exception_from_an_earlier_page() {
+    restored_series_keeps_its_exception("a_z", Some("b")).await;
+}
+
+/// Series `z` was deleted in an earlier delta; a later delta lists its
+/// exception `z_x` live again (the organizer edits one instance of a series
+/// the invitee deleted). It stays, as a full read keeps it.
+#[tokio::test]
+async fn live_exception_of_a_deleted_series_stays_as_a_full_read_keeps_it() {
+    let h = H::new();
+    let moved = |validator: &str, status: &str| {
+        h.put(
+            "cal1",
+            "z_x",
+            validator,
+            &exception("z", status, "2027-01-05T11:00:00"),
+            Some("z"),
+        );
+    };
+    h.put("cal1", "z", "v1", &series("z"), None);
+    moved("v1", "confirmed");
+    h.connect_and_sync().await;
+    let sync = || async {
+        h.advance(h.config.poll_every_push + Duration::from_secs(1));
+        h.engine.run_until_idle().await.unwrap();
+    };
+
+    h.fake.delete(&cal("cal1"), &RemoteKey("z".into()));
+    moved("v2", "cancelled");
+    sync().await;
+    assert_eq!(h.live("cal1", &["z", "z_x"]), Vec::<String>::new());
+
+    moved("v3", "confirmed");
+    sync().await;
+    assert_eq!(h.live("cal1", &["z", "z_x"]), ["z_x"], "after the delta");
+
+    let journal = h.journal().len();
+    h.fake.expire_cursors();
+    sync().await;
+    assert_eq!(h.live("cal1", &["z", "z_x"]), ["z_x"], "after the full read");
+    assert_eq!(h.journal().len(), journal, "the full read found nothing to fix");
+}
+
 #[tokio::test]
 async fn normal_series_with_shared_uid_is_unchanged() {
     let h = H::new();
