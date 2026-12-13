@@ -35,6 +35,25 @@ pub struct Node {
     pub http: reqwest::Client,
 }
 
+/// Whether `control` holds every channel live at `google` as open, with
+/// `t`'s channels compared to all of the fake's: it holds only on a node
+/// with the single tenant `t`. Until a channel's watch reply is stored the
+/// fake already notifies it, and the webhook still answers `404` (pending,
+/// see `push.rs`).
+pub fn channels_open(control: &dyn ControlStore, t: TenantId, google: &FakeGoogle) -> bool {
+    let mut open: Vec<String> = control
+        .channels(t, None)
+        .expect("channels")
+        .iter()
+        .filter(|c| c.open().is_some())
+        .map(|c| c.id().0.clone())
+        .collect();
+    let mut live = google.channels();
+    open.sort();
+    live.sort();
+    open == live
+}
+
 /// The configuration file contents for a node at `listen` over `data`.
 pub fn config_json(listen: &str, data: &Path, g: &FakeGoogle) -> Value {
     json!({
@@ -155,20 +174,9 @@ impl Node {
         Sse::open(&api, read).await
     }
 
-    /// Whether the node has stored the watch reply of every channel live at
-    /// the fake for `t`. Until then the fake already notifies a channel the
-    /// webhook still answers `404` (pending, see `push.rs`).
+    /// [`channels_open`] of this node's control store.
     pub fn channels_open(&self, t: TenantId) -> bool {
-        let mut open: Vec<String> = (self.app.control().channels(t, None))
-            .expect("channels")
-            .iter()
-            .filter(|c| c.open().is_some())
-            .map(|c| c.id().0.clone())
-            .collect();
-        let mut live = self.google.channels();
-        open.sort();
-        live.sort();
-        open == live
+        channels_open(&**self.app.control(), t, &self.google)
     }
 
     /// Creates a tenant over the admin API.

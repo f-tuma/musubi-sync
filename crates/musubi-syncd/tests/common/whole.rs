@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use musubi_model::journal::{ChangeOp, ChangeTarget, ChangesPage};
 use musubi_model::{Change, CollectionId, EntityId, PlacementId, Seq};
+use musubi_store_sqlite::SqliteControl;
 use musubi_testkit::google::{self, FakeGoogle};
 use musubi_testkit::harness::{Api, Daemon, config, free_addr};
 use rusqlite::{Connection, OpenFlags};
@@ -187,22 +188,12 @@ impl World {
         .expect("collections")
     }
 
-    /// Whether the node has stored the watch reply of every channel live at
-    /// the fake (a stored reply sets the token). Until then the fake already
-    /// notifies a channel the webhook still answers `404` (pending, see `push.rs`).
+    /// [`super::channels_open`] of the running node's `control.db`, which
+    /// the store opens safely beside another process.
     pub fn channels_open(&self) -> bool {
-        let db = self.control_db();
-        let mut q = db
-            .prepare("SELECT id FROM channels WHERE token IS NOT NULL ORDER BY id")
-            .expect("prepare");
-        let open: Vec<String> = q
-            .query_map([], |r| r.get(0))
-            .expect("channels")
-            .collect::<Result<_, _>>()
-            .expect("channels");
-        let mut live = self.fake.channels();
-        live.sort();
-        open == live
+        let control = SqliteControl::open(&self.data().join("control.db")).expect("control");
+        let t = self.tenant.parse().expect("tenant id");
+        super::channels_open(&control, t, &self.fake)
     }
 
     /// Rows of the job queue, for failure messages.
