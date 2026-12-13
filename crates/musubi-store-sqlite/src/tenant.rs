@@ -1077,6 +1077,40 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn items(
+        &self,
+        col: CollectionId,
+        after: Option<&RemoteKey>,
+        limit: u32,
+    ) -> Result<Option<Vec<ItemView>>, StoreError> {
+        Ok(self.shared.read(|c| {
+            let exists: bool = c
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM collections WHERE id = ?1)")?
+                .query_row([col.to_bytes()], |r| r.get(0))?;
+            if !exists {
+                return Ok(None);
+            }
+            // Driven by UNIQUE(collection, key).
+            let mut st = c.prepare_cached(
+                "SELECT id FROM items WHERE collection = ?1 AND (?2 IS NULL OR key > ?2)
+                 ORDER BY key LIMIT ?3",
+            )?;
+            let ids = st
+                .query_map(
+                    params![col.to_bytes(), after.map(|k| k.0.as_str()), limit],
+                    |r| r.get::<_, [u8; 16]>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids.into_iter()
+                .map(|id| {
+                    item(c, ItemId::from_bytes(id), Include::default())?
+                        .ok_or_else(|| corrupt("listed item vanished"))
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(Some)
+        })?)
+    }
+
     fn series_to_extend(&self, until: Timestamp, limit: u32) -> Result<Vec<SeriesRef>, StoreError> {
         Ok(self.shared.read(|c| {
             let mut st = c.prepare_cached(
