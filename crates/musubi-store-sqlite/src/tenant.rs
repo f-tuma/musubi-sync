@@ -1032,6 +1032,26 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn exceptions_of(
+        &self,
+        col: CollectionId,
+        masters: &[RemoteKey],
+    ) -> Result<Vec<RemoteKey>, StoreError> {
+        Ok(self.shared.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT key FROM items
+                 WHERE collection = ?1 AND uid = ?2 AND key <> ?2 AND tombstone = 0",
+            )?;
+            let mut out = Vec::new();
+            for m in masters {
+                for k in st.query_map(params![col.to_bytes(), m.0], |r| r.get(0))? {
+                    out.push(RemoteKey(k?));
+                }
+            }
+            Ok(out)
+        })?)
+    }
+
     fn range(&self, q: &RangeQuery) -> Result<RangePage, StoreError> {
         Ok(self.shared.read(|c| range(c, q))?)
     }

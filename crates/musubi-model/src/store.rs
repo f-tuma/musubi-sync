@@ -110,6 +110,15 @@ pub trait TenantStore: Send {
         keys: &[RemoteKey],
     ) -> Result<Vec<ItemState>, StoreError>;
 
+    /// Keys of the live items of `col` that are exceptions of one of the
+    /// series `masters` (their correlation `uid` is the master's key, their
+    /// own key another). Order unspecified.
+    fn exceptions_of(
+        &self,
+        col: CollectionId,
+        masters: &[RemoteKey],
+    ) -> Result<Vec<RemoteKey>, StoreError>;
+
     /// Occurrences overlapping `q.window`, one page.
     fn range(&self, q: &RangeQuery) -> Result<RangePage, StoreError>;
 

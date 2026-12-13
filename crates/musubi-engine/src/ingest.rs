@@ -2,7 +2,7 @@
 //! expansion. Pure functions; the engine runs them on a blocking thread, never
 //! inside the tenant writer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -90,6 +90,44 @@ pub(crate) fn prepare(
         }
     }
     (upserts, unchanged)
+}
+
+/// Takes the exceptions of a series that is gone out of `objects` and returns
+/// their keys, which the page removes instead: an exception whose master the
+/// page removes or the store holds as a tombstone (`masters`, the store's
+/// state of the objects' masters), and in a delta a cancelled one whose
+/// master is unknown. Google reports the changed occurrences of a deleted
+/// series as cancelled instances; a CalDAV deletion takes the overrides with
+/// the resource, and a full read lists neither, so both read kinds agree.
+/// A live exception of an unknown master stays: an invitation to one
+/// occurrence has no master in the calendar, and a full read may list an
+/// exception before its master.
+pub(crate) fn orphans(
+    objects: &mut Vec<RemoteObject>,
+    removals: &[RemoteKey],
+    masters: &[ItemState],
+    delta: bool,
+    codecs: &Codecs,
+) -> Vec<RemoteKey> {
+    let listed: HashSet<RemoteKey> = objects.iter().map(|o| o.key.clone()).collect();
+    let gone = |o: &RemoteObject| {
+        let Some(m) = &o.master else { return false };
+        if removals.contains(m) {
+            return true;
+        }
+        match masters.iter().find(|s| s.key == *m) {
+            Some(s) => s.tombstone,
+            None => {
+                delta
+                    && !listed.contains(m)
+                    && o.kind == EntityKind::Event
+                    && decode(codecs.event, o).is_some_and(|ev| ev.status == EventStatus::Cancelled)
+            }
+        }
+    };
+    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(objects).into_iter().partition(gone);
+    *objects = kept;
+    gone.into_iter().map(|o| o.key).collect()
 }
 
 /// The write re-decoding a stored item from its raw content (plan ch. 10,

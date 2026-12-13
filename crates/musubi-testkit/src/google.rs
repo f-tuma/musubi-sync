@@ -1234,6 +1234,22 @@ impl State {
             );
         }
         live_times(&mut event, &cal_zone);
+        // A deleted series cancels its changed occurrences, which deltas then
+        // report as cancelled instances (seen on live Google).
+        let exceptions: Vec<Value> =
+            match is_cancelled(&event) && event.get("recurringEventId").is_none() {
+                true => cal
+                    .events
+                    .values()
+                    .filter(|e| e.body["recurringEventId"] == id.as_str() && !is_cancelled(&e.body))
+                    .map(|e| {
+                        let mut body = e.body.clone();
+                        body["status"] = json!("cancelled");
+                        body
+                    })
+                    .collect(),
+                false => Vec::new(),
+            };
         cal.events.insert(
             id.clone(),
             Ev {
@@ -1243,6 +1259,9 @@ impl State {
             },
         );
         cal.changed = v;
+        for body in exceptions {
+            self.put(epoch, &cal_id, body);
+        }
         id
     }
 }
@@ -1893,10 +1912,13 @@ fn events_list_inner(g: &Inner, cal: &str, q: Vec<(String, String)>) -> Result<R
             // A key changed again after `until` drops out; the next delta from `until` has it.
             Some((since, until)) => e.version > since && e.version <= until,
             None => {
-                // Cancelled instances of a series are listed even without showDeleted.
+                // Cancelled instances of a live series are listed even without showDeleted.
                 let visible = pos.show_deleted
                     || !is_cancelled(&e.body)
-                    || e.body.get("recurringEventId").is_some();
+                    || e.body["recurringEventId"]
+                        .as_str()
+                        .and_then(|m| c.events.get(m))
+                        .is_some_and(|m| !is_cancelled(&m.body));
                 visible && overlaps(e.span, pos.time_min, pos.time_max)
             }
         });

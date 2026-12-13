@@ -1079,7 +1079,7 @@ impl<S: Storage + 'static> Engine<S> {
             pass,
             mut upserts,
             stubs,
-            removals,
+            mut removals,
             cursor,
             last,
             ..
@@ -1117,10 +1117,33 @@ impl<S: Storage + 'static> Engine<S> {
         // An object `fetch` does not return was deleted since the listing:
         // absence removes it after a full read, the next delta otherwise.
         upserts.extend(self.fetch(cx, refs).await?);
+        // A deleted series takes its exceptions along (`ingest::orphans`).
+        let masters: Vec<RemoteKey> = upserts.iter().filter_map(|o| o.master.clone()).collect();
+        let storage = self.inner.storage.clone();
+        let removed = removals.clone();
+        let (masters, exceptions) = blocking(move || {
+            let t = storage.open(tenant)?;
+            Ok((
+                t.items_by_remote(id, &masters)?,
+                t.exceptions_of(id, &removed)?,
+            ))
+        })
+        .await?;
         let codecs = cx.codecs;
-        let (upserts, more) =
-            blocking(move || Ok(ingest::prepare(upserts, known, &codecs, index))).await?;
+        let delta = pass == Pass::Delta;
+        let removed = removals.clone();
+        let (upserts, more, orphans) = blocking(move || {
+            let orphans = ingest::orphans(&mut upserts, &removed, &masters, delta, &codecs);
+            let (upserts, more) = ingest::prepare(upserts, known, &codecs, index);
+            Ok((upserts, more, orphans))
+        })
+        .await?;
         unchanged.extend(more);
+        for k in orphans.into_iter().chain(exceptions) {
+            if !removals.contains(&k) {
+                removals.push(k);
+            }
+        }
         let changed = !upserts.is_empty() || !removals.is_empty();
         self.with_col(id, |rt| {
             rt.changed |= changed;
