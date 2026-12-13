@@ -15,8 +15,8 @@ use musubi_model::provider::{Access, Pass, RemoteCollection};
 use musubi_model::remote::MediaType;
 use musubi_model::store::{DiscoveryWrite, ItemWrite, OccurrenceRow, Occurrences, PageWrite};
 use musubi_model::{
-    AccountId, CollectionId, CollectionRef, EntityKind, Raw, RemoteKey, Seq, Storage, TenantId,
-    TenantStore, Validator,
+    AccountId, CollectionId, CollectionRef, ControlStore, EntityKind, Raw, RemoteKey, Seq, Storage,
+    TenantId, TenantStore, Validator,
 };
 use musubi_syncd::App;
 use musubi_syncd::config::Config;
@@ -153,6 +153,22 @@ impl Node {
             http: self.http.clone(),
         };
         Sse::open(&api, read).await
+    }
+
+    /// Whether the node has stored the watch reply of every channel live at
+    /// the fake for `t`. Until then the fake already notifies a channel the
+    /// webhook still answers `404` (pending, see `push.rs`).
+    pub fn channels_open(&self, t: TenantId) -> bool {
+        let mut open: Vec<String> = (self.app.control().channels(t, None))
+            .expect("channels")
+            .iter()
+            .filter(|c| c.open().is_some())
+            .map(|c| c.id().0.clone())
+            .collect();
+        let mut live = self.google.channels();
+        open.sort();
+        live.sort();
+        open == live
     }
 
     /// Creates a tenant over the admin API.

@@ -301,8 +301,10 @@ async fn stop_signal_ends_serve_with_a_stream_open() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permanent_provider_error_is_logged_once() {
     let w = World::start(Default::default(), &[]).await;
-    w.converge(Duration::from_secs(30), |w| !w.fake.channels().is_empty())
-        .await;
+    w.converge(Duration::from_secs(30), |w| {
+        !w.fake.channels().is_empty() && w.channels_open()
+    })
+    .await;
     let forbidden = Fault::forbidden();
     w.fake.fail(Endpoint::EventsList, forbidden, 1);
     // Notified: the delta answers 403.

@@ -187,6 +187,24 @@ impl World {
         .expect("collections")
     }
 
+    /// Whether the node has stored the watch reply of every channel live at
+    /// the fake (a stored reply sets the token). Until then the fake already
+    /// notifies a channel the webhook still answers `404` (pending, see `push.rs`).
+    pub fn channels_open(&self) -> bool {
+        let db = self.control_db();
+        let mut q = db
+            .prepare("SELECT id FROM channels WHERE token IS NOT NULL ORDER BY id")
+            .expect("prepare");
+        let open: Vec<String> = q
+            .query_map([], |r| r.get(0))
+            .expect("channels")
+            .collect::<Result<_, _>>()
+            .expect("channels");
+        let mut live = self.fake.channels();
+        live.sort();
+        open == live
+    }
+
     /// Rows of the job queue, for failure messages.
     pub fn jobs(&self) -> Vec<String> {
         let db = self.control_db();
