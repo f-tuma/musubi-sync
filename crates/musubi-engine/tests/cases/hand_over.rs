@@ -120,15 +120,19 @@ async fn an_unauthorized_exception_read_refreshes_the_token_and_hands_over() {
     assert_eq!(handed_state(&h, e), (true, None), "the exception is an item of its own");
 }
 
-/// A read of the exceptions that will not pass is no silent wait: the
-/// applied write goes to the application as `uncertain`, with the error.
+/// A read of the exceptions that will not pass leaves the applied write
+/// delivered, never sent again: its occurrences stay in the series, as for
+/// an exception the provider does not have.
 #[tokio::test]
-async fn a_permanent_exception_read_error_leaves_the_delivery_to_the_application() {
-    let (h, log, first, _e, x) = handing().await;
+async fn a_permanent_exception_read_error_delivers_the_write_without_its_exceptions() {
+    let (h, _log, first, e, x) = handing().await;
     h.put("cal1", "a_x", "x1", &ev(x), Some("a"));
     h.fake.fail(Op::Fetch, SyncError::Permanent("forbidden".into()));
     h.engine.deliver(TENANT).await.unwrap();
-    assert_eq!(h.fake.calls().apply, 1);
-    assert_eq!(states(&h, first), vec![DeliveryState::Uncertain]);
-    assert_eq!(reason(&log, first).as_deref(), Some("hand_over_failed"));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 1, "not sent again");
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    let (item, overrides) = handed_state(&h, e);
+    assert!(!item);
+    assert!(overrides.is_some(), "the occurrence stays in the series");
 }

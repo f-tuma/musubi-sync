@@ -611,10 +611,7 @@ impl<S: Storage + 'static> Engine<S> {
             Ok(Resume::Later) => return Ok(Some(Step::Wait)),
             Err(e) => {
                 let sub = t.with(unsure);
-                return self
-                    .locate_error(r, &sub, e, "locate_failed")
-                    .await
-                    .map(Some);
+                return self.locate_error(r, &sub, e).await.map(Some);
             }
         };
         let (stale, live): (Vec<DueDelivery>, Vec<DueDelivery>) =
@@ -729,7 +726,7 @@ impl<S: Storage + 'static> Engine<S> {
                     Ok(Resume::Collision | Resume::Send) => {
                         self.fail(tenant, p, t, "remote_id_collision", None).await
                     }
-                    Err(e) => self.locate_error(r, t, e, "locate_failed").await,
+                    Err(e) => self.locate_error(r, t, e).await,
                     Ok(_) => Ok(Step::Wait),
                 }
             }
@@ -761,7 +758,7 @@ impl<S: Storage + 'static> Engine<S> {
                         self.fail(tenant, p, t, "remote_id_collision", None).await
                     }
                     Ok(Resume::Ambiguous(c)) => self.ambiguous(tenant, p, &t.rows, &c).await,
-                    Err(e) => self.locate_error(r, t, e, "locate_failed").await,
+                    Err(e) => self.locate_error(r, t, e).await,
                     _ => Ok(Step::Wait),
                 }
             }
@@ -834,16 +831,17 @@ impl<S: Storage + 'static> Engine<S> {
     /// ([`project::hand_over`]) once every accepted mutation of it is
     /// projected, so none escapes its check; `t` holds the deliveries `req`
     /// carried (in `resolve_unsure` the live ones). An exception the provider
-    /// does not have is none: its occurrence stays in the series. `None` once
+    /// does not have, or that a read failing for good (`Permanent`, logged)
+    /// cannot bring, is none: its occurrence stays in the series. `None` once
     /// handed over; else the step the rows take, storing neither the
-    /// exceptions nor the series' change. A failed read of the exceptions
-    /// goes the way of an error of `locate` (`locate_error`, one token
-    /// refresh first). The projection lagging, or an edit of the series
+    /// exceptions nor the series' change. Any other failed read of the
+    /// exceptions goes the way of an error of `locate` (`locate_error`, one
+    /// token refresh first). The projection lagging, or an edit of the series
     /// accepted between the wait and the write on both attempts, waits: the
     /// rows stay `sent`, and `resolve_unsure` hands the exceptions of the
     /// sent write (kept in the accept log) over again once `locate` finds it
     /// applied.
-    // shortcut: until that retry, and for an exception the read missed but a later page lists, a sync ingests the exceptions as items while our overrides stay in the series, so such an occurrence shows twice; and where `locate` finds no match (Google reads the series without its instances) the write is resent, which Google refuses if an instance changed since (`patch_instances`). Record the pending hand-over in `main.db` for ingest to apply if either is seen in practice.
+    // shortcut: until that retry, and for an exception the read missed or could not read but a later page lists, a sync ingests the exceptions as items while our overrides stay in the series, so such an occurrence shows twice; and where `locate` finds no match (Google reads the series without its instances) the write is resent, which Google refuses if an instance changed since (`patch_instances`). Record the pending hand-over in `main.db` for ingest to apply if either is seen in practice.
     async fn hand_over(
         &self,
         r: &Ready<'_>,
@@ -876,12 +874,13 @@ impl<S: Storage + 'static> Engine<S> {
         };
         let objects = match read {
             Ok(v) => v,
-            Err(e) => {
-                return self
-                    .locate_error(r, t, e, "hand_over_failed")
-                    .await
-                    .map(Some);
+            // The write is applied: its occurrences stay in the series, as
+            // for an exception the provider does not have.
+            Err(EngineError::Sync(SyncError::Permanent(m))) => {
+                tracing::warn!(tenant = %r.tenant, placement = %r.p, error = %m, "the exceptions of an applied write cannot be read; they stay in the series");
+                return Ok(None);
             }
+            Err(e) => return self.locate_error(r, t, e).await.map(Some),
         };
         let rids: Vec<String> = handed
             .into_iter()
@@ -1007,18 +1006,17 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// An error of `locate`, or of the read after a write it may have made,
-    /// which never fails a delivery (plan 5.2). One that will not pass
-    /// (`Permanent`) leaves the rows to the application as `uncertain`, with
-    /// `reason` and the error; the rest waits like any provider error.
+    /// which never fails a delivery (plan 5.2). One of `locate` that will not
+    /// pass (`Permanent`) leaves the rows to the application as `uncertain`,
+    /// with the error; the rest waits like any provider error.
     async fn locate_error(
         &self,
         r: &Ready<'_>,
         t: &Target,
         e: EngineError,
-        reason: &str,
     ) -> Result<Step, EngineError> {
         if let EngineError::Sync(SyncError::Permanent(m)) = &e {
-            let o = json!({ "reason": reason, "message": m.to_string() });
+            let o = json!({ "reason": "locate_failed", "message": m.to_string() });
             return self.uncertain(r.tenant, r.p, &t.rows, o).await;
         }
         self.provider_error(r.tenant, r.p, t, &r.rec, r.rev, e, true)
