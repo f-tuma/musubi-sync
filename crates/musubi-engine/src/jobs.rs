@@ -1058,58 +1058,20 @@ impl<S: Storage + 'static> Engine<S> {
                 read = Some(ReadId(last + 1));
             }
             let last = page.last;
-            let listed = self.ingest(tenant, cx, col, page, read).await?;
-            exceptions.extend(listed);
+            self.ingest(tenant, cx, col, page, read, &mut exceptions)
+                .await?;
             if last {
                 break;
             }
         }
-        // shortcut: the exceptions of a delta cut short by a crash are forgotten, so a series deleted then leaves them until the next full read; persist them with the cursor if that shows up.
-        if !exceptions.is_empty() {
-            self.remove_orphans(tenant, cx, col, exceptions, read)
-                .await?;
-        }
         Ok(read)
-    }
-
-    /// Removes the `exceptions` a delta saw whose series is gone, once every
-    /// page of the delta is written (`ingest::orphans`).
-    async fn remove_orphans(
-        &self,
-        tenant: TenantId,
-        cx: &Cx,
-        col: &CollectionState,
-        exceptions: Vec<ingest::Exception>,
-        read: Option<ReadId>,
-    ) -> Result<(), EngineError> {
-        let id = col.id;
-        let masters: Vec<RemoteKey> = exceptions.iter().map(|e| e.master.clone()).collect();
-        let masters = self
-            .read(tenant, move |s| s.items_by_remote(id, &masters))
-            .await?;
-        let removals = ingest::orphans(&exceptions, &masters);
-        if removals.is_empty() {
-            return Ok(());
-        }
-        self.with_col(id, |rt| rt.changed = true);
-        let w = PageWrite {
-            collection: id,
-            pass: Pass::Delta,
-            read,
-            last: false,
-            cursor: None,
-            upserts: Vec::new(),
-            unchanged: Vec::new(),
-            removals,
-            conflicts: Vec::new(),
-            merged: Vec::new(),
-        };
-        self.commit_page(tenant, cx.codecs, w).await?;
-        Ok(())
     }
 
     /// Fetches the page's changed stubs (plan 3.4), decodes and expands the
     /// page off the runtime, then commits it with its cursor.
+    ///
+    /// A delta page adds its exceptions to `exceptions`; the delta's last
+    /// page also removes those whose series is gone (`ingest::orphans`).
     async fn ingest(
         &self,
         tenant: TenantId,
@@ -1117,12 +1079,13 @@ impl<S: Storage + 'static> Engine<S> {
         col: &CollectionState,
         page: ChangePage,
         read: Option<ReadId>,
-    ) -> Result<Vec<ingest::Exception>, EngineError> {
+        exceptions: &mut Vec<ingest::Exception>,
+    ) -> Result<Seq, EngineError> {
         let ChangePage {
             pass,
             mut upserts,
             stubs,
-            removals,
+            mut removals,
             cursor,
             last,
             ..
@@ -1160,10 +1123,10 @@ impl<S: Storage + 'static> Engine<S> {
         // An object `fetch` does not return was deleted since the listing:
         // absence removes it after a full read, the next delta otherwise.
         upserts.extend(self.fetch(cx, refs).await?);
-        // A delta's exceptions, and the stored ones of the masters it removes:
-        // the read pass removes those whose series is gone (`ingest::orphans`).
-        let mut exceptions = Vec::new();
-        if pass == Pass::Delta && !removals.is_empty() {
+        // A delta's exceptions, and the stored ones of the masters it removes.
+        let delta = pass == Pass::Delta;
+        let listed_keys: Vec<RemoteKey> = upserts.iter().map(|o| o.key.clone()).collect();
+        if delta && !removals.is_empty() {
             let removed = removals.clone();
             let stored = self
                 .read(tenant, move |s| s.exceptions_of(id, &removed))
@@ -1171,7 +1134,7 @@ impl<S: Storage + 'static> Engine<S> {
             exceptions.extend(stored.into_iter().map(|(key, master)| ingest::Exception {
                 key,
                 master,
-                cancelled: false,
+                seen: ingest::Seen::Stored,
             }));
         }
         let codecs = cx.codecs;
@@ -1186,6 +1149,17 @@ impl<S: Storage + 'static> Engine<S> {
         .await?;
         exceptions.extend(listed);
         unchanged.extend(more);
+        // shortcut: a delta interrupted before its last page (provider error, expired cursor, crash) forgets the exceptions it collected; the orphans then stay until the next full read (stale only, nothing live is removed). Persist them with the cursor if that shows up.
+        if delta && last && !exceptions.is_empty() {
+            let orphans = self
+                .orphans(tenant, id, exceptions, listed_keys, &removals)
+                .await?;
+            for k in orphans {
+                if !removals.contains(&k) {
+                    removals.push(k);
+                }
+            }
+        }
         let changed = !upserts.is_empty() || !removals.is_empty();
         self.with_col(id, |rt| {
             rt.changed |= changed;
@@ -1203,8 +1177,29 @@ impl<S: Storage + 'static> Engine<S> {
             conflicts: Vec::new(),
             merged: Vec::new(),
         };
-        self.commit_page(tenant, cx.codecs, w).await?;
-        Ok(exceptions)
+        Ok(self.commit_page(tenant, cx.codecs, w).await?.0)
+    }
+
+    /// The delta's `exceptions` whose series is gone, from whether each
+    /// master is live once the last page is written: the store has the
+    /// earlier pages, the last page lists `listed` and removes `removals`.
+    async fn orphans(
+        &self,
+        tenant: TenantId,
+        id: CollectionId,
+        exceptions: &[ingest::Exception],
+        listed: Vec<RemoteKey>,
+        removals: &[RemoteKey],
+    ) -> Result<Vec<RemoteKey>, EngineError> {
+        let masters: Vec<RemoteKey> = exceptions.iter().map(|e| e.master.clone()).collect();
+        let stored = self
+            .read(tenant, move |s| s.items_by_remote(id, &masters))
+            .await?;
+        let mut live: std::collections::HashMap<RemoteKey, bool> =
+            stored.into_iter().map(|s| (s.key, !s.tombstone)).collect();
+        live.extend(listed.into_iter().map(|k| (k, true)));
+        live.extend(removals.iter().map(|k| (k.clone(), false)));
+        Ok(ingest::orphans(exceptions, &live))
     }
 
     /// Ends a completed full read: deletes what it did not see. Above the
@@ -1255,7 +1250,8 @@ impl<S: Storage + 'static> Engine<S> {
                 if !found.is_empty() {
                     let mut page = ChangePage::new(Pass::Full, None, false);
                     page.upserts = found;
-                    self.ingest(tenant, cx, col, page, Some(r)).await?;
+                    self.ingest(tenant, cx, col, page, Some(r), &mut Vec::new())
+                        .await?;
                 }
                 if !more {
                     break;

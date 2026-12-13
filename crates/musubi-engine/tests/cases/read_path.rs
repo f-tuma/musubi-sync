@@ -673,6 +673,45 @@ async fn restored_series_keeps_its_exception_from_an_earlier_page() {
     restored_series_keeps_its_exception("a_z", Some("b")).await;
 }
 
+/// Series `z` was deleted in an earlier delta; a later delta lists its
+/// exception `z_x` live again (the organizer edits one instance of a series
+/// the invitee deleted). It stays, as a full read keeps it.
+#[tokio::test]
+async fn live_exception_of_a_deleted_series_stays_as_a_full_read_keeps_it() {
+    let h = H::new();
+    let moved = |validator: &str, status: &str| {
+        h.put(
+            "cal1",
+            "z_x",
+            validator,
+            &exception("z", status, "2027-01-05T11:00:00"),
+            Some("z"),
+        );
+    };
+    h.put("cal1", "z", "v1", &series("z"), None);
+    moved("v1", "confirmed");
+    h.connect_and_sync().await;
+    let sync = || async {
+        h.advance(h.config.poll_every_push + Duration::from_secs(1));
+        h.engine.run_until_idle().await.unwrap();
+    };
+
+    h.fake.delete(&cal("cal1"), &RemoteKey("z".into()));
+    moved("v2", "cancelled");
+    sync().await;
+    assert_eq!(h.live("cal1", &["z", "z_x"]), Vec::<String>::new());
+
+    moved("v3", "confirmed");
+    sync().await;
+    assert_eq!(h.live("cal1", &["z", "z_x"]), ["z_x"], "after the delta");
+
+    let journal = h.journal().len();
+    h.fake.expire_cursors();
+    sync().await;
+    assert_eq!(h.live("cal1", &["z", "z_x"]), ["z_x"], "after the full read");
+    assert_eq!(h.journal().len(), journal, "the full read found nothing to fix");
+}
+
 #[tokio::test]
 async fn normal_series_with_shared_uid_is_unchanged() {
     let h = H::new();
