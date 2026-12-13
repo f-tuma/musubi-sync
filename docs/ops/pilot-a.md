@@ -81,7 +81,8 @@ chown 10001:10001 /etc/musubi-pilot-a/config.json
 chmod 0600 /etc/musubi-pilot-a/config.json
 rm /etc/musubi-pilot-a/admin_key /etc/musubi-pilot-a/signing_key /etc/musubi-pilot-a/token_key
 # Header files for the API calls below; root-only.
-jq -r '"Authorization: Bearer " + .admin_key' /etc/musubi-pilot-a/config.json > /etc/musubi-pilot-a/admin.h
+# python3, not jq: a stock Ubuntu host has python3 but no jq.
+(umask 077; python3 -c 'import json; print("Authorization: Bearer " + json.load(open("/etc/musubi-pilot-a/config.json"))["admin_key"])' > /etc/musubi-pilot-a/admin.h)
 ```
 
 **Keys apart from backups (E4).** Store a copy of `config.json` in the owner's password manager.
@@ -296,8 +297,8 @@ tailscale serve --bg --https=8443 http://127.0.0.1:18080
   gives `http://127.0.0.1:8080` locally.
 - A port published on `127.0.0.1` is not reachable from other machines; check from outside the
   tailnet that `$HOST:18080` does not answer.
-- Not verified here: the `tailscale serve` flags against the Tailscale version on `$HOST`
-  (`tailscale serve status` shows what is served).
+- Verified with Tailscale 1.104.5 on the pilot host: `tailscale serve status` then shows
+  `https://<host>.<tailnet>.ts.net:8443 (tailnet only)` proxying to `http://127.0.0.1:18080`.
 
 Below, `API=http://127.0.0.1:18080` (on `$HOST`).
 
@@ -467,7 +468,8 @@ so stopping the canary and the node stops all writes. On `$HOST` unless said oth
    `synced`, `conflict`, `failed` or `cancelled`:
    ```sh
    while read -r id; do
-     printf '%s ' "$id"; curl -sS -H @/etc/musubi-pilot-a/tenant.h "$API/v1/mutations/$id" | jq -r .state
+     printf '%s ' "$id"; curl -sS -H @/etc/musubi-pilot-a/tenant.h "$API/v1/mutations/$id" |
+       python3 -c 'import json, sys; print(json.load(sys.stdin)["state"])'
    done < open-mutations.txt
    ```
    Record what is still `pending`, `sent` or `uncertain`, with its collection (all are pilot
@@ -484,8 +486,10 @@ so stopping the canary and the node stops all writes. On `$HOST` unless said oth
    for 30 days: `systemctl disable --now musubi-pilot-backup.timer` stops new backups and the
    pruning. Do **not** call `DELETE /v1/admin/tenants/{id}` before the analysis (it never deletes
    provider objects, `shortcuts.md` section 5, but it deletes the local evidence).
-4. **Cut access.** In the owner's Google account → *Security* → *Third-party apps & services*
-   (myaccount.google.com/connections): remove the musubi-sync pilot app. At account.apple.com →
+4. **Cut access.** In the owner's Google account, myaccount.google.com/connections (*Linked
+   apps*): the pilot app is listed under the domain of its OAuth consent screen, not under its
+   name. Open the entry, check that its access is the pilot's (calendar, tasks, contacts) and
+   that no other app of the same domain is linked to this account, then *Delete all*. At account.apple.com →
    *App-Specific Passwords*: revoke `musubi-pilot-a`. Neither touches data. Remove the public
    routes: delete both domains of the application in Dokploy, then check that
    `https://sync.example.com/v1/oauth/google/callback` answers `404`.
@@ -507,4 +511,40 @@ so stopping the canary and the node stops all writes. On `$HOST` unless said oth
 Nothing in Musubi is rolled back: Musubi does nothing in Pilot A (plan section 4).
 
 E9 asks for this procedure to be rehearsed once on the test accounts; record the rehearsal in the
-pilot log.
+pilot log. To bring the node back after a rehearsal: recreate the two domains (section 6.1),
+`docker service scale "$APP=1"`, `docker start musubi-pilot-bridge`, `canary resume`, and check
+the probes of section 6.1 and the account states (section 8).
+
+## 12. Monitoring (A5, E5, E6)
+
+**Errors (E5).** Rustrak project for the pilot (platform `rust`), its DSN in `sentry.dsn` of
+`config.json` (section 5.3), `sentry.environment` `pilot-a`. Alert rule in Rustrak's web UI
+(project → *Alerts* → *New alert*): *New issue*, email channel, at most every 5 minutes. A
+forced `error!` without touching the pilot's data: start a scratch node from the pilot image with
+the same `sentry` settings, fresh keys, `/data` on a tmpfs and a 16 KiB tmpfs at `/scratch`, then
+`POST /v1/admin/backup` with `{"to":"/scratch/b1"}`: the backup fails with `database or disk is
+full` and `ApiError::internal` logs it at `error!`. Remove the scratch node and its keys after.
+
+**Uptime (E6).** A Rustrak uptime monitor on `GET https://sync.example.com/v1/oauth/google/callback`
+expecting `400` (section 6.1), every 5 minutes, down after 2 failures. It fails with `502` while
+the node is stopped and `404` once the domains are gone.
+
+**Stats, account states, disk, failed units (E6).** `scripts/pilot-a/monitor.py`, installed as
+`/usr/local/sbin/musubi-pilot-monitor` (mode `0700`) with its inputs in
+`/etc/musubi-pilot-a/monitor.json` (`{"tenant": "<tenant>", "accounts": ["<id>", …]}`, `0600`),
+runs hourly at `:05` from a `oneshot` service and timer (`musubi-pilot-monitor.service`,
+`OnCalendar=*-*-* *:05:00 UTC`, `Persistent=true`). It appends `stats`, account states, disk use
+of the volume's filesystem and failed `musubi-pilot*` units to
+`/var/lib/musubi-pilot/monitor/<day>.jsonl` and checks in to a Rustrak cron monitor
+`pilot-a-monitor` (interval 1 hour, margin 15 minutes, issue after 1 failure). A problem is an
+`error` check-in, a run that dies is a missed one; both open an issue.
+
+**Verifier and canary (A4, A6).** They live outside the repository (`f-tuma/musubi-pilot`, plan
+Q10). On the pilot host: a `git archive` of a pinned commit in `/opt/musubi-pilot` (its commit in
+`/opt/musubi-pilot/REVISION`), run by a wrapper `/usr/local/sbin/musubi-pilot` in a
+digest-pinned `python:3.12-slim` container (the tool needs Python 3.11 or later) with
+`--network host`, the config and credentials in `/etc/musubi-pilot-a/pilot/` (`0600`, read-only
+mount) and state and reports in `/var/lib/musubi-pilot/`. System units with the schedule of the
+tool's README: canary hourly at `:20`, verifier daily 05:00 UTC, canary report 00:30 UTC for the
+previous day. A run with findings exits 1, so its unit shows as failed and the monitor reports
+it.
