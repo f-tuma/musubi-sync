@@ -1,0 +1,75 @@
+# musubi-syncd container image
+
+The `Dockerfile` at the repository root builds `musubi-syncd` in release mode
+with the Rust of `rust-toolchain.toml` and copies it into a Debian slim image.
+CI (`image` job in `.github/workflows/ci.yml`) builds it on every pull request
+and on `main`; it does not push it anywhere.
+
+## Build
+
+```sh
+docker build --build-arg REVISION="$(git rev-parse HEAD)" -t musubi-syncd .
+```
+
+`REVISION` is required: it becomes the `org.opencontainers.image.revision`
+label, and the build fails without it.
+
+## What the image expects
+
+- **Config file** at `/etc/musubi-syncd/config.json` (the default command is
+  `serve --config /etc/musubi-syncd/config.json`). The file format is in
+  `crates/musubi-syncd/src/config.rs`. It holds every secret of the node, so
+  mount it read-only as a file, mode `0600`, owned by the image user; never
+  pass its values as environment variables or arguments. Nothing secret is
+  baked into the image.
+- **`data_dir` = `/data`**, a volume. The accept log defaults to
+  `/data/accept-log`, so one volume holds the whole node state. Run a single
+  container per volume: `musubi.lock` refuses a second node.
+- **`listen` = `0.0.0.0:8080`**, the exposed port. There is no health route;
+  any HTTP answer (e.g. `401` from `GET /v1/collections`) shows the node is up.
+- **User** `musubi`, uid and gid `10001`. A named volume takes the image's
+  `/data` ownership; a bind-mounted directory and the config file must be owned
+  by `10001:10001`.
+- **Environment** (optional): `MUSUBI_LOG` (`error` … `trace`, default `info`),
+  `SENTRY_DSN`, `SENTRY_ENVIRONMENT`.
+
+Minimal config for the container (see `config.rs` for the rest):
+
+```json
+{
+  "listen": "0.0.0.0:8080",
+  "data_dir": "/data",
+  "public_url": "https://sync.example.com",
+  "admin_key": "<head -c 32 /dev/urandom | base64>",
+  "signing_key": "<head -c 32 /dev/urandom | base64>",
+  "token_key": "<head -c 32 /dev/urandom | base64>",
+  "google": { "client_id": "...", "client_secret": "..." }
+}
+```
+
+## Run
+
+```sh
+sudo chown 10001:10001 config.json && sudo chmod 600 config.json
+docker run -d --name musubi-syncd \
+  -p 127.0.0.1:8080:8080 \
+  -v "$PWD/config.json:/etc/musubi-syncd/config.json:ro" \
+  -v musubi-data:/data \
+  musubi-syncd
+```
+
+`docker stop` sends SIGTERM; the node stops taking requests, waits up to 5 s
+for open ones and exits 0.
+
+## Backup and restore
+
+`backup` runs next to a running node, so it goes through `docker exec`
+(`--to` is a path inside the container, e.g. on a second mounted volume):
+
+```sh
+docker exec musubi-syncd musubi-syncd backup --config /etc/musubi-syncd/config.json --to /backup/<name>
+```
+
+`restore` needs the node stopped: stop the container, then run a one-off
+container on the same volumes with
+`restore --config /etc/musubi-syncd/config.json --from /backup/<name>`.
