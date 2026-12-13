@@ -98,8 +98,10 @@ async fn backup_during_sync_restores_its_state_and_catches_up_without_duplicates
         ..google::Config::default()
     };
     let mut w = World::start(fake, &[]).await;
-    w.converge(Duration::from_secs(60), |w| w.fake.channels().len() == 2)
-        .await;
+    w.converge(Duration::from_secs(60), |w| {
+        w.fake.channels().len() == 2 && w.channels_open()
+    })
+    .await;
 
     // A change whose delta stays in flight while the backup is taken.
     let latency = Duration::from_secs(5);

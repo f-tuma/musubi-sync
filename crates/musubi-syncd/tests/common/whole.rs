@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use musubi_model::journal::{ChangeOp, ChangeTarget, ChangesPage};
 use musubi_model::{Change, CollectionId, EntityId, PlacementId, Seq};
+use musubi_store_sqlite::SqliteControl;
 use musubi_testkit::google::{self, FakeGoogle};
 use musubi_testkit::harness::{Api, Daemon, config, free_addr};
 use rusqlite::{Connection, OpenFlags};
@@ -185,6 +186,14 @@ impl World {
         .expect("collections")
         .collect::<Result<_, _>>()
         .expect("collections")
+    }
+
+    /// [`super::channels_open`] of the running node's `control.db`, which
+    /// the store opens safely beside another process.
+    pub fn channels_open(&self) -> bool {
+        let control = SqliteControl::open(&self.data().join("control.db")).expect("control");
+        let t = self.tenant.parse().expect("tenant id");
+        super::channels_open(&control, t, &self.fake)
     }
 
     /// Rows of the job queue, for failure messages.

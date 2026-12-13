@@ -92,9 +92,10 @@ async fn google_account_syncs_end_to_end_and_removal_stops_its_channel() {
         assert_eq!(s, 200, "{v}");
         v
     };
-    until("the window read and the channel", async || {
+    until("the window read and the open channel", async || {
         let v = range(0, 72).await;
-        (starts(&v) == [at(24), at(48)] && n.google.channels().len() == 1).then_some(())
+        let open = n.google.channels().len() == 1 && n.channels_open(t);
+        (starts(&v) == [at(24), at(48)] && open).then_some(())
     })
     .await;
     let rec = n

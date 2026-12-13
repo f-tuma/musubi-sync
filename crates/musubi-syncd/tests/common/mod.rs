@@ -15,8 +15,8 @@ use musubi_model::provider::{Access, Pass, RemoteCollection};
 use musubi_model::remote::MediaType;
 use musubi_model::store::{DiscoveryWrite, ItemWrite, OccurrenceRow, Occurrences, PageWrite};
 use musubi_model::{
-    AccountId, CollectionId, CollectionRef, EntityKind, Raw, RemoteKey, Seq, Storage, TenantId,
-    TenantStore, Validator,
+    AccountId, CollectionId, CollectionRef, ControlStore, EntityKind, Raw, RemoteKey, Seq, Storage,
+    TenantId, TenantStore, Validator,
 };
 use musubi_syncd::App;
 use musubi_syncd::config::Config;
@@ -33,6 +33,25 @@ pub struct Node {
     pub dir: tempfile::TempDir,
     pub google: FakeGoogle,
     pub http: reqwest::Client,
+}
+
+/// Whether `control` holds every channel live at `google` as open, with
+/// `t`'s channels compared to all of the fake's: it holds only on a node
+/// with the single tenant `t`. Until a channel's watch reply is stored the
+/// fake already notifies it, and the webhook still answers `404` (pending,
+/// see `push.rs`).
+pub fn channels_open(control: &dyn ControlStore, t: TenantId, google: &FakeGoogle) -> bool {
+    let mut open: Vec<String> = control
+        .channels(t, None)
+        .expect("channels")
+        .iter()
+        .filter(|c| c.open().is_some())
+        .map(|c| c.id().0.clone())
+        .collect();
+    let mut live = google.channels();
+    open.sort();
+    live.sort();
+    open == live
 }
 
 /// The configuration file contents for a node at `listen` over `data`.
@@ -153,6 +172,11 @@ impl Node {
             http: self.http.clone(),
         };
         Sse::open(&api, read).await
+    }
+
+    /// [`channels_open`] of this node's control store.
+    pub fn channels_open(&self, t: TenantId) -> bool {
+        channels_open(&**self.app.control(), t, &self.google)
     }
 
     /// Creates a tenant over the admin API.
