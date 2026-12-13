@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 08d9cb73733aa9af0218d49cdcc71280b6bcc4f7900a219c2fa0275096cc569f # shrinks to (name, edit) = ("dst_crossing", Edit { pointer: "start", value: String("2026-10-24T14:00:00"), targets: ["DTSTART", "DTEND", "DURATION", "DUE"], master_only: false })

@@ -161,8 +161,14 @@ impl Writable for CalendarEvent {
                 {
                     return time_fields(&[("duration", true)]);
                 }
-                let end = plus(start, length, f.zone.as_ref(), date)?;
-                b.set_value(de, &moment(end, date, is_utc(b.text(de))))?;
+                match plus(start, length, f.zone.as_ref(), date)? {
+                    Some(end) => b.set_value(de, &moment(end, date, is_utc(b.text(de))))?,
+                    // An exact DURATION names the end a local DTEND cannot.
+                    None => {
+                        b.remove(de);
+                        b.insert_after(ds, format!("DURATION:{}", ical_duration(length)?));
+                    }
+                }
             } else if let Some(du) = b.first("DURATION") {
                 b.set_value(du, &ical_duration(length)?)?;
             } else if changed(old, new, "duration") {
