@@ -256,6 +256,7 @@ impl App {
             .route("/v1/collections", get(read::collections))
             .route("/v1/entities", get(read::entities))
             .route("/v1/entities/{id}", get(read::entity))
+            .route("/v1/items", get(read::items))
             .route("/v1/items/{id}", get(read::item))
             .route("/v1/changes", get(read::changes))
             .route("/v1/mutations/{id}", get(write::mutation))

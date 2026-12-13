@@ -1077,6 +1077,32 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn items(
+        &self,
+        col: CollectionId,
+        after: Option<&RemoteKey>,
+        limit: u32,
+    ) -> Result<Vec<ItemView>, StoreError> {
+        Ok(self.shared.read(|c| {
+            // Driven by UNIQUE(collection, key); "" sorts before every key.
+            let mut st = c.prepare_cached(
+                "SELECT id FROM items WHERE collection = ?1 AND key > ?2 ORDER BY key LIMIT ?3",
+            )?;
+            let ids = st
+                .query_map(
+                    params![col.to_bytes(), after.map_or("", |k| k.0.as_str()), limit],
+                    |r| r.get::<_, [u8; 16]>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids.into_iter()
+                .map(|id| {
+                    item(c, ItemId::from_bytes(id), Include::default())?
+                        .ok_or_else(|| corrupt("listed item vanished"))
+                })
+                .collect()
+        })?)
+    }
+
     fn series_to_extend(&self, until: Timestamp, limit: u32) -> Result<Vec<SeriesRef>, StoreError> {
         Ok(self.shared.read(|c| {
             let mut st = c.prepare_cached(

@@ -308,6 +308,13 @@ async fn every_route_checks_credential_scope_and_tenant() {
         ),
         r(
             "GET",
+            "/v1/items",
+            format!("/v1/items?collection={col}"),
+            None,
+            Need::Read,
+        ),
+        r(
+            "GET",
             "/v1/items/{id}",
             format!("/v1/items/{item}?include=raw"),
             None,
@@ -461,7 +468,7 @@ async fn every_route_checks_credential_scope_and_tenant() {
         if rt.need == Need::Read {
             let (s, v) = call(Some(&b_admin)).await;
             match rt.template {
-                "/v1/accounts/{id}" | "/v1/entities/{id}" | "/v1/items/{id}" => {
+                "/v1/accounts/{id}" | "/v1/entities/{id}" | "/v1/items" | "/v1/items/{id}" => {
                     assert_eq!(s, 404, "{what}: {v}");
                     assert!(no_data(&v), "{what}: {v}");
                 }

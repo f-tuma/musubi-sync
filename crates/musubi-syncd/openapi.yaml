@@ -263,6 +263,30 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Unavailable" }
+  /v1/items:
+    get:
+      summary: The items of one collection, paged
+      description: |
+        For checking syncd's copy against the provider: every item of the
+        collection, tombstones included until pruned, in key order.
+      parameters:
+        - { name: collection, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: after, in: query, description: "`next` of the previous page (opaque)", schema: { type: string } }
+      responses:
+        "200":
+          description: Items as GET /v1/items/{id} shows them, without `raw`; `next` continues a full page, null on the last.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { type: object } }
+                  next: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /v1/items/{id}:
     get:
       summary: One provider item

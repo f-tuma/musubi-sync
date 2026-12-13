@@ -14,7 +14,7 @@ use musubi_dav::Profile;
 use musubi_engine::Channel;
 use musubi_model::control::{AccountRecord, AccountState, ApiKeyHash, Scope};
 use musubi_model::placement::Delivery;
-use musubi_model::remote::MediaType;
+use musubi_model::remote::{MediaType, RemoteKey};
 use musubi_model::store::{
     CollectionState, Coverage, EntityView, Include, ItemView, OCCURRENCE_KINDS, Pos, RangeCursor,
     RangeQuery,
@@ -458,6 +458,62 @@ pub(crate) async fn item(
         .await?
         .ok_or_else(ApiError::not_found)?;
     item_json(&i)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ItemsParams {
+    collection: String,
+    limit: Option<u32>,
+    /// `next` of the previous page.
+    after: Option<String>,
+}
+
+/// `GET /v1/items?collection`: the collection's items as `GET /v1/items/{id}`
+/// shows them without `raw`, tombstones included, in key order; `next` (the
+/// last key, opaque) continues a full page.
+pub(crate) async fn items(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Query(p): Query<ItemsParams>,
+) -> Out {
+    let tenant = caller.tenant(Scope::Read)?;
+    let col: CollectionId = p
+        .collection
+        .parse()
+        .map_err(|_| ApiError::bad_request("collection must be a collection id"))?;
+    let limit = p.limit.unwrap_or(RANGE_LIMIT);
+    if !(1..=RANGE_LIMIT_MAX).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "limit must be 1..={RANGE_LIMIT_MAX}"
+        )));
+    }
+    let after = p
+        .after
+        .as_deref()
+        .map(|a| {
+            unb64(a)
+                .and_then(|b| String::from_utf8(b).ok())
+                .map(RemoteKey)
+                .ok_or_else(|| ApiError::bad_request("bad after cursor"))
+        })
+        .transpose()?;
+    let page = app
+        .run(move |a| {
+            let t = a.storage.open(tenant)?;
+            if !t.collections()?.iter().any(|c| c.id == col) {
+                return Err(ApiError::not_found());
+            }
+            Ok(t.items(col, after.as_ref(), limit)?)
+        })
+        .await?;
+    let next = (page.len() == limit as usize)
+        .then(|| page.last().map(|i| b64(i.key.0.as_bytes())))
+        .flatten();
+    let items = page
+        .iter()
+        .map(|i| item_json(i).map(|Json(v)| v))
+        .collect::<Result<Vec<Value>, _>>()?;
+    Ok(Json(json!({ "items": items, "next": next })))
 }
 
 fn item_json(i: &ItemView) -> Out {
