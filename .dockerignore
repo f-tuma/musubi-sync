@@ -1,0 +1,8 @@
+# Allow-list: the build context holds only what `cargo build -p musubi-syncd` reads.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!.cargo/config.toml
+!crates/
+crates/**/target/

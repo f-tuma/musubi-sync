@@ -97,6 +97,22 @@ jobs:
       # K8: the whole binary with a DAV account on the same Radicale.
       - run: MUSUBI_RADICALE="$RUNNER_TEMP/radicale" cargo test -p musubi-syncd --test radicale --locked -- --nocapture
 
+  # The container image (docs/ops/container.md): built only, never pushed.
+  # `github.sha` is the commit checked out (the merge commit on a pull request).
+  image:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          docker build --build-arg REVISION="$GITHUB_SHA" \
+            -t musubi-syncd:ci .
+      - run: |
+          key=org.opencontainers.image.revision
+          label=$(docker inspect musubi-syncd:ci \
+            -f "{{index .Config.Labels \"$key\"}}")
+          test "$label" = "$GITHUB_SHA"
+
   deny:
     runs-on: ubuntu-24.04
     steps:
