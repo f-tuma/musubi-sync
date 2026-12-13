@@ -137,15 +137,19 @@ pub trait TenantStore: Send {
         limit: u32,
     ) -> Result<Vec<RemoteKey>, StoreError>;
 
-    /// Items of `col` (tombstones included, until pruned) in key order,
-    /// starting after `after`, at most `limit` (keyset paging: a full page
-    /// continues after its last key), without raw content.
+    /// Items of `col` (tombstones and provisional items included, until
+    /// pruned) in key order, starting after `after`, at most `limit` (keyset
+    /// paging: a full page continues after its last key), without raw content;
+    /// `None` if `col` does not exist. Each page is one snapshot, but paging is
+    /// complete only for items whose key stays put: a provisional item that
+    /// gets its provider key, or an echo that swaps keys, between two pages
+    /// can be skipped or listed twice.
     fn items(
         &self,
         col: CollectionId,
         after: Option<&RemoteKey>,
         limit: u32,
-    ) -> Result<Vec<ItemView>, StoreError>;
+    ) -> Result<Option<Vec<ItemView>>, StoreError>;
 
     /// Series whose occurrence index ends before `until` and that continue past
     /// it, oldest index first, at most `limit`. Used to move the index horizon.

@@ -268,7 +268,11 @@ paths:
       summary: The items of one collection, paged
       description: |
         For checking syncd's copy against the provider: every item of the
-        collection, tombstones included until pruned, in key order.
+        collection, tombstones and provisional items included until pruned,
+        in key order. Each page is one snapshot. Paging is complete except
+        for items whose key changes between two pages (a provisional item
+        that gets its provider key, an echo that swaps keys): those can be
+        skipped or listed twice.
       parameters:
         - { name: collection, in: query, required: true, schema: { $ref: "#/components/schemas/Id" } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
@@ -281,12 +285,13 @@ paths:
               schema:
                 type: object
                 properties:
-                  items: { type: array, items: { type: object } }
+                  items: { type: array, items: { $ref: "#/components/schemas/Item" } }
                   next: { type: [string, "null"] }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Unavailable" }
   /v1/items/{id}:
     get:
       summary: One provider item
@@ -299,24 +304,15 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  id: { $ref: "#/components/schemas/Id" }
-                  entity: { $ref: "#/components/schemas/Id" }
-                  collection: { $ref: "#/components/schemas/Id" }
-                  kind: { type: string }
-                  key: { type: string }
-                  validator: { type: string }
-                  raw_hash: { type: string, description: SHA-256 hex }
-                  schema_version: { type: integer }
-                  mapping_version: { type: integer }
-                  observed: {}
-                  tombstone: { type: boolean }
-                  raw:
-                    type: object
+                allOf:
+                  - $ref: "#/components/schemas/Item"
+                  - type: object
                     properties:
-                      media_type: { type: string, enum: [json, calendar, vcard] }
-                      body: { description: "json: the provider's JSON object; calendar and vcard: the text as a string" }
+                      raw:
+                        type: object
+                        properties:
+                          media_type: { type: string, enum: [json, calendar, vcard] }
+                          body: { description: "json: the provider's JSON object; calendar and vcard: the text as a string" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
   /v1/changes:
@@ -789,6 +785,20 @@ components:
       required: true
       schema: { $ref: "#/components/schemas/Id" }
   schemas:
+    Item:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        entity: { $ref: "#/components/schemas/Id" }
+        collection: { $ref: "#/components/schemas/Id" }
+        kind: { type: string }
+        key: { type: string }
+        validator: { type: string, description: "The provider's validator; empty for a provisional item (accepted, not yet at the provider)" }
+        raw_hash: { type: string, description: SHA-256 hex }
+        schema_version: { type: integer }
+        mapping_version: { type: integer }
+        observed: {}
+        tombstone: { type: boolean }
     Id:
       type: string
       description: 128-bit id, 26 characters of base32hex.

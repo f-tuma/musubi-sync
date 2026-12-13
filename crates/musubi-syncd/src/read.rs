@@ -470,7 +470,8 @@ pub(crate) struct ItemsParams {
 
 /// `GET /v1/items?collection`: the collection's items as `GET /v1/items/{id}`
 /// shows them without `raw`, tombstones included, in key order; `next` (the
-/// last key, opaque) continues a full page.
+/// last key, opaque) continues a full page. Paging is complete except for
+/// items whose key changes meanwhile ([`TenantStore::items`]).
 pub(crate) async fn items(
     State(app): State<Arc<App>>,
     caller: Caller,
@@ -498,14 +499,9 @@ pub(crate) async fn items(
         })
         .transpose()?;
     let page = app
-        .run(move |a| {
-            let t = a.storage.open(tenant)?;
-            if !t.collections()?.iter().any(|c| c.id == col) {
-                return Err(ApiError::not_found());
-            }
-            Ok(t.items(col, after.as_ref(), limit)?)
-        })
-        .await?;
+        .run(move |a| Ok(a.storage.open(tenant)?.items(col, after.as_ref(), limit)?))
+        .await?
+        .ok_or_else(ApiError::not_found)?;
     let next = (page.len() == limit as usize)
         .then(|| page.last().map(|i| b64(i.key.0.as_bytes())))
         .flatten();

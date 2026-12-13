@@ -1082,15 +1082,22 @@ impl TenantStore for SqliteTenant {
         col: CollectionId,
         after: Option<&RemoteKey>,
         limit: u32,
-    ) -> Result<Vec<ItemView>, StoreError> {
+    ) -> Result<Option<Vec<ItemView>>, StoreError> {
         Ok(self.shared.read(|c| {
-            // Driven by UNIQUE(collection, key); "" sorts before every key.
+            let exists: bool = c
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM collections WHERE id = ?1)")?
+                .query_row([col.to_bytes()], |r| r.get(0))?;
+            if !exists {
+                return Ok(None);
+            }
+            // Driven by UNIQUE(collection, key).
             let mut st = c.prepare_cached(
-                "SELECT id FROM items WHERE collection = ?1 AND key > ?2 ORDER BY key LIMIT ?3",
+                "SELECT id FROM items WHERE collection = ?1 AND (?2 IS NULL OR key > ?2)
+                 ORDER BY key LIMIT ?3",
             )?;
             let ids = st
                 .query_map(
-                    params![col.to_bytes(), after.map_or("", |k| k.0.as_str()), limit],
+                    params![col.to_bytes(), after.map(|k| k.0.as_str()), limit],
                     |r| r.get::<_, [u8; 16]>(0),
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1099,7 +1106,8 @@ impl TenantStore for SqliteTenant {
                     item(c, ItemId::from_bytes(id), Include::default())?
                         .ok_or_else(|| corrupt("listed item vanished"))
                 })
-                .collect()
+                .collect::<Result<Vec<_>>>()
+                .map(Some)
         })?)
     }
 
