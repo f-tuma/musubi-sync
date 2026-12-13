@@ -1,32 +1,48 @@
 # Pilot A: entry gates (pilot log)
 
-Plan: `docs/plan/pilot-a.md` section 5. Runbook: `docs/ops/pilot-a.md`. Pinned commit:
-`d112848adc4191737af360ea9b9a55e270d844fb` (main, #111), image `sha256:f40a65597b06…`, label
-`org.opencontainers.image.revision` = the pinned commit, Sentry release
-`musubi-syncd@d112848adc4191737af360ea9b9a55e270d844fb`. Gates run 2026-12-13 against the test
-accounts only (one Google test account, the iCloud test account of T11); writes only into
-`musubi-pilot-…` collections and the canary's contacts.
+Plan: `docs/plan/pilot-a.md` section 5. Runbook: `docs/ops/pilot-a.md`. Gates run 2026-12-13
+against the test accounts only (one Google test account, the iCloud test account of T11); writes
+only into `musubi-pilot-…` collections and the canary's contacts.
+
+Deploys (runbook section 7):
+
+| Time (UTC) | Commit | Image | Reason |
+| --- | --- | --- | --- |
+| 15:51 | `d112848adc4191737af360ea9b9a55e270d844fb` (#111) | `sha256:f40a65597b06…` | first deploy |
+| 19:55 | `ca516fe339a0b22fe6fe514a3352d9eadc037c81` (#113) | `sha256:6832f477da19…` | fix of the E7 finding (section 4), CI [49145421583](https://github.com/f-tuma/musubi-sync/actions/runs/49145421583) |
+
+The pinned commit is now `ca516fe`: label `org.opencontainers.image.revision` and Sentry release
+`musubi-syncd@ca516fe…` follow it. The schema did not change between the two
+(`schema.rs` unchanged). No backup before the second deploy: there is no backup mount yet (E4
+deferred); the copy of `main.db` in section 4 is the only one.
 
 ## Result
 
 | # | Gate | Result | Evidence |
 | --- | --- | --- | --- |
-| E1 | CI green on the pinned commit | **PASS** | push run [49121368699](https://github.com/f-tuma/musubi-sync/actions/runs/49121368699): `test`, `conformance`, `deny`, `clippy`, `fmt`, `image` green; `bench-smoke` green on PR #111 (head `c93c540`, merged as the pinned commit) |
-| E2 | Power loss, 200 rounds, on the pinned commit | **PASS** | `workflow_dispatch` run [49126060238](https://github.com/f-tuma/musubi-sync/actions/runs/49126060238), job `powerloss`: `powerloss-syncd: ok rounds=200 acked=710 unacked=35 lost-resent=52`; section 1 |
+| E1 | CI green on the pinned commit | **PASS** | `ca516fe`: push run [49145421583](https://github.com/f-tuma/musubi-sync/actions/runs/49145421583), `test`, `conformance`, `deny`, `clippy`, `fmt`, `image` green; `bench-smoke` green on PR #113 ([49143128141](https://github.com/f-tuma/musubi-sync/actions/runs/49143128141)). Earlier `d112848`: [49121368699](https://github.com/f-tuma/musubi-sync/actions/runs/49121368699) |
+| E2 | Power loss, 200 rounds, on the pinned commit | **PASS** | `ca516fe`: `workflow_dispatch` run [49156605410](https://github.com/f-tuma/musubi-sync/actions/runs/49156605410), job `powerloss`: `ok rounds=200`; `d112848`: [49126060238](https://github.com/f-tuma/musubi-sync/actions/runs/49126060238); section 1 |
 | E3 | Backup and restore drill | **DEFERRED** | the owner deferred backups; A3 not run |
 | E4 | Scheduled backup | **DEFERRED** | as E3; no backup timer installed |
-| E5 | Error reporting, scrubbed | **PASS** | Rustrak event `83310219-5d3b-440e-acc6-5b44007d5f3f`; section 2 |
+| E5 | Error reporting, scrubbed | **PASS** | Rustrak events `83310219-5d3b-440e-acc6-5b44007d5f3f` (`d112848`) and `1df63832-4a8c-4989-9c19-124ecf162866` (`ca516fe`); section 2 |
 | E6 | Monitoring | **PASS for day 1**, day 2 pending | uptime monitor, hourly stats capture, disk and unit check; section 3 |
-| E7 | Verifier and canary, one full cycle | **FAIL** | canary PASS, verifier FAIL on one musubi-sync finding; section 4 |
+| E7 | Verifier and canary, one full cycle | **PASS** on `ca516fe` | canary PASS; verifier FAIL on `d112848` (musubi-sync bug, fixed in #113), PASS on `ca516fe` after a one-off full read; section 4 |
 | E8 | Shortcut triage merged | **PASS** | `docs/research/pilot-a/shortcuts.md`, #108 |
 | E9 | Stop and rollback rehearsed | **PASS** | section 5 |
 
-The pilot cannot start on real accounts until E7 passes on a fixed commit and E3/E4 are run.
+The pilot cannot start on real accounts until E3/E4 are run and E6 has its second day.
 
 ## 1. E2: power loss
 
-`gh workflow run ci.yml --ref main` on the pinned commit; the last earlier dispatched or nightly
-run was 49010255134 on `6b642c9`. `powerloss` ran 15:11–15:20 UTC.
+`gh workflow run ci.yml --ref main` on each deployed commit (push runs use 30 rounds only):
+
+- `d112848`: run [49126060238](https://github.com/f-tuma/musubi-sync/actions/runs/49126060238),
+  `powerloss-syncd: ok rounds=200 acked=710 unacked=35 lost-resent=52`; the nightly of 17:57
+  ([49143733803](https://github.com/f-tuma/musubi-sync/actions/runs/49143733803)) green too.
+- `ca516fe`: run [49156605410](https://github.com/f-tuma/musubi-sync/actions/runs/49156605410),
+  `powerloss-syncd: ok rounds=200 acked=705 unacked=52 lost-resent=44`.
+
+#113 changes no file under `acceptlog` or the outbox.
 
 `git log 2067240..d112848 -- crates/musubi-store-sqlite/src/acceptlog crates/musubi-store-sqlite/src/outbox*`
 (since the dm-log-writes run, #96) is not empty:
@@ -57,6 +73,10 @@ Fields seen in the event: `message` (`internal error`), `logger`, `level`, `plat
 contexts `Rust Tracing Fields` (`error`), `Rust Tracing Location` (`file`, `line`, `module_path`)
 and `trace` (`trace_id`, `span_id`); `server_name` empty. No `user`, `request`, `tags`, `extra` or
 breadcrumbs. No title, description, address or token.
+
+Repeated after the second deploy with the `ca516fe` image: event
+`1df63832-4a8c-4989-9c19-124ecf162866`, release `musubi-syncd@ca516fe…`, the same field list;
+the issue reopened as a regression and was resolved again.
 
 Limit: the scratch node held no accounts, so the event had no provider data to scrub; this shows
 the transport, the release and environment and the event's shape, not scrubbing on real content.
@@ -107,8 +127,23 @@ removed occurrence of a live series, also when the series itself is gone. Google
 exist; it stays until a full resync. Every daily canary series adds one. Related to, but not the
 case of, the watched `deliver.rs:857` row in `shortcuts.md`.
 
-A fix is being made in musubi-sync; E7 is rerun (verifier, after a full resync or cleanup of the
-existing orphans as the fix says) on the fixed and deployed commit.
+**Fix:** musubi-sync #113 (`ca516fe`): the last page of a delta removes the exceptions whose
+series is gone. Google does not send an existing orphan again, so it needs a full read of the
+collection.
+
+**One-off manual step on test data** (2026-12-13 19:53 UTC, during the second deploy): syncd has
+no supported way to force a full read of a collection (no API route; a reconnect's discovery
+leaves cursors alone); that is a follow-up, not part of this PR. With the canary stopped and the
+node scaled to 0, `main.db` of the tenant was copied (SQLite backup API, as uid 10001) to
+`/root/musubi-pilot-a-cursor-reset-20261213/main.db` on the pilot host, then
+`UPDATE collections SET cursor = NULL` on the one row of the Google pilot events calendar
+(checked: exactly one row). On start the engine ran a background full read of that collection
+(`full_read_at` 19:55:34); the orphan item is a tombstone since.
+
+**Verifier rerun** 2026-12-13 19:58:25 UTC on `ca516fe`: **PASS**, 0 findings in all 13
+collections, no changes outside the pilot collections (G3). The canary kept running hourly
+(17:20, 18:20, 19:20 without findings) and resumed after the deploy. The daily series of
+2026-12-14 is the first one whose deletion runs through the fix live.
 
 ## 5. E9: stop and rollback rehearsal
 
@@ -127,6 +162,9 @@ Runbook section 11 on the pilot host, 2026-12-13 16:21–16:24 UTC, test account
    test account. Neither step touches data.
 5. **Collections:** left in place.
 6. **After 30 days:** not applicable to a rehearsal.
+
+Rehearsed on `d112848`; the procedure does not depend on the commit, and the second deploy
+(section 4) repeated steps 1 and 2 on `ca516fe` (canary stop, scale to 0, clean stop).
 
 Back up: domains recreated, `scale "$APP=1"` (same image digest), bridge started,
 `canary resume`; probes `400`/`400`/`404`, private API `401`, both accounts `active`, monitor
