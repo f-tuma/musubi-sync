@@ -2,7 +2,7 @@
 //! expansion. Pure functions; the engine runs them on a blocking thread, never
 //! inside the tenant writer.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
@@ -92,42 +92,56 @@ pub(crate) fn prepare(
     (upserts, unchanged)
 }
 
-/// Takes the exceptions of a series that is gone out of `objects` and returns
-/// their keys, which the page removes instead: an exception whose master the
-/// page removes or the store holds as a tombstone (`masters`, the store's
-/// state of the objects' masters), and in a delta a cancelled one whose
-/// master is unknown. Google reports the changed occurrences of a deleted
-/// series as cancelled instances; a CalDAV deletion takes the overrides with
-/// the resource, and a full read lists neither, so both read kinds agree.
-/// A live exception of an unknown master stays: an invitation to one
-/// occurrence has no master in the calendar, and a full read may list an
-/// exception before its master.
-pub(crate) fn orphans(
-    objects: &mut Vec<RemoteObject>,
-    removals: &[RemoteKey],
-    masters: &[ItemState],
-    delta: bool,
-    codecs: &Codecs,
-) -> Vec<RemoteKey> {
-    let listed: HashSet<RemoteKey> = objects.iter().map(|o| o.key.clone()).collect();
-    let gone = |o: &RemoteObject| {
-        let Some(m) = &o.master else { return false };
-        if removals.contains(m) {
-            return true;
-        }
-        match masters.iter().find(|s| s.key == *m) {
+/// An exception of a series that a delta listed, or that the store joins
+/// to a master the delta removed. Whether its series is gone is decided
+/// after the delta's last page ([`orphans`]): its master can come on any
+/// page, and a delta is not in key order.
+#[derive(Debug)]
+pub(crate) struct Exception {
+    pub key: RemoteKey,
+    pub master: RemoteKey,
+    /// Listed as a cancelled occurrence.
+    pub cancelled: bool,
+}
+
+/// The exceptions among a delta page's `objects` (those naming a master).
+pub(crate) fn exceptions(objects: &[RemoteObject], codecs: &Codecs) -> Vec<Exception> {
+    objects
+        .iter()
+        .filter_map(|o| {
+            let master = o.master.clone()?;
+            let cancelled = o.kind == EntityKind::Event
+                && decode(codecs.event, o).is_some_and(|ev| ev.status == EventStatus::Cancelled);
+            Some(Exception {
+                key: o.key.clone(),
+                master,
+                cancelled,
+            })
+        })
+        .collect()
+}
+
+/// Keys of the `exceptions` whose series is gone, given the store's state
+/// of their masters after the delta (`masters`): a tombstoned master takes
+/// its exceptions along, and a cancelled exception of an unknown master is a
+/// deletion. Google reports the changed occurrences of a deleted series as
+/// cancelled instances; a CalDAV deletion takes the overrides with the
+/// resource, and a full read lists neither, so both read kinds agree. A live
+/// master keeps them (a series restored from the trash keeps its ids), and
+/// so does an unknown one a live exception: an invitation to one occurrence
+/// has no master in the calendar.
+pub(crate) fn orphans(exceptions: &[Exception], masters: &[ItemState]) -> Vec<RemoteKey> {
+    let mut out: Vec<RemoteKey> = Vec::new();
+    for e in exceptions {
+        let gone = match masters.iter().find(|s| s.key == e.master) {
             Some(s) => s.tombstone,
-            None => {
-                delta
-                    && !listed.contains(m)
-                    && o.kind == EntityKind::Event
-                    && decode(codecs.event, o).is_some_and(|ev| ev.status == EventStatus::Cancelled)
-            }
+            None => e.cancelled,
+        };
+        if gone && !out.contains(&e.key) {
+            out.push(e.key.clone());
         }
-    };
-    let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(objects).into_iter().partition(gone);
-    *objects = kept;
-    gone.into_iter().map(|o| o.key).collect()
+    }
+    out
 }
 
 /// The write re-decoding a stored item from its raw content (plan ch. 10,

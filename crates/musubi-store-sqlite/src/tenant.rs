@@ -1036,7 +1036,7 @@ impl TenantStore for SqliteTenant {
         &self,
         col: CollectionId,
         masters: &[RemoteKey],
-    ) -> Result<Vec<RemoteKey>, StoreError> {
+    ) -> Result<Vec<(RemoteKey, RemoteKey)>, StoreError> {
         Ok(self.shared.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT key FROM items
@@ -1045,7 +1045,7 @@ impl TenantStore for SqliteTenant {
             let mut out = Vec::new();
             for m in masters {
                 for k in st.query_map(params![col.to_bytes(), m.0], |r| r.get(0))? {
-                    out.push(RemoteKey(k?));
+                    out.push((RemoteKey(k?), m.clone()));
                 }
             }
             Ok(out)

@@ -586,6 +586,94 @@ async fn cancelled_exception_of_a_series_never_read_is_removed() {
 }
 
 #[tokio::test]
+async fn cancelled_exception_before_its_new_series_in_a_delta_stays() {
+    let h = H::new();
+    h.put_at("anchor", 1);
+    h.connect_and_sync().await;
+
+    // Page size 2: `a_z` and `b` on page one, the new series `z` on page two.
+    h.put(
+        "cal1",
+        "a_z",
+        "v1",
+        &exception("z", "cancelled", "2027-01-05T09:00:00"),
+        Some("z"),
+    );
+    h.put_at("b", 2);
+    h.put("cal1", "z", "v1", &series("z"), None);
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+
+    assert_eq!(h.live("cal1", &["a_z", "z"]), ["a_z", "z"]);
+    assert_eq!(
+        starts(&h),
+        [
+            "2027-01-04T08:00:00Z",
+            "2027-01-06T08:00:00Z",
+            "2027-01-07T08:00:00Z",
+            "2027-01-08T08:00:00Z"
+        ]
+    );
+}
+
+/// A series `z` with the moved occurrence `child` is deleted, then restored
+/// with the same ids (Google's trash). `filler` puts `child` on the page
+/// before `z` (page size 2, key order).
+async fn restored_series_keeps_its_exception(child: &str, filler: Option<&str>) {
+    let h = H::new();
+    let moved = |validator: &str, status: &str| {
+        h.put(
+            "cal1",
+            child,
+            validator,
+            &exception("z", status, "2027-01-05T11:00:00"),
+            Some("z"),
+        );
+    };
+    h.put("cal1", "z", "v1", &series("z"), None);
+    moved("v1", "confirmed");
+    h.connect_and_sync().await;
+    let poll = || h.advance(h.config.poll_every_push + Duration::from_secs(1));
+
+    h.fake.delete(&cal("cal1"), &RemoteKey("z".into()));
+    moved("v2", "cancelled");
+    poll();
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.live("cal1", &[child, "z"]), Vec::<String>::new());
+
+    h.put("cal1", "z", "v3", &series("z"), None);
+    moved("v3", "confirmed");
+    if let Some(f) = filler {
+        h.put_at(f, 2);
+    }
+    poll();
+    h.engine.run_until_idle().await.unwrap();
+    let mut live = vec![child, "z"];
+    live.sort();
+    assert_eq!(h.live("cal1", &[child, "z"]), live);
+    assert_eq!(
+        starts(&h),
+        [
+            "2027-01-04T08:00:00Z",
+            "2027-01-05T10:00:00Z",
+            "2027-01-06T08:00:00Z",
+            "2027-01-07T08:00:00Z",
+            "2027-01-08T08:00:00Z"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn restored_series_keeps_its_exception_on_the_same_page() {
+    restored_series_keeps_its_exception("z_x", None).await;
+}
+
+#[tokio::test]
+async fn restored_series_keeps_its_exception_from_an_earlier_page() {
+    restored_series_keeps_its_exception("a_z", Some("b")).await;
+}
+
+#[tokio::test]
 async fn normal_series_with_shared_uid_is_unchanged() {
     let h = H::new();
     h.put("cal1", "s", "v1", &series("s@google.com"), None);

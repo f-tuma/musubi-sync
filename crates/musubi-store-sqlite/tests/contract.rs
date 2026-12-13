@@ -445,6 +445,44 @@ fn exception_item_suppresses_master_occurrence() {
     );
 }
 
+/// `exceptions_of` lists the live exceptions joined to the masters asked for,
+/// with their master: never the master itself, a tombstone, another series'
+/// exception or one in another collection.
+#[test]
+fn exceptions_of_lists_live_exceptions_of_the_masters() {
+    let (_d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let other = collection(&mut t, "other");
+    let ex = |key: &str, master: &str, hour: i64| {
+        let mut w = event(key, "1", hour);
+        w.correlation = Some(musubi_model::store::Correlation {
+            uid: master.into(),
+            recurrence_id: Some(common::t(hour)),
+        });
+        w
+    };
+    t.apply_page(&page(
+        col,
+        vec![
+            series("s", 1, 3, Some(3)),
+            series("u", 1, 3, Some(3)),
+            ex("s_1", "s", 25),
+            ex("s_2", "s", 49),
+            ex("u_1", "u", 25),
+        ],
+    ))
+    .unwrap();
+    t.apply_page(&page(other, vec![ex("s_1", "s", 25)]))
+        .unwrap();
+    let mut gone = page(col, Vec::new());
+    gone.removals = keys(&["s_2"]);
+    t.apply_page(&gone).unwrap();
+
+    let found = t.exceptions_of(col, &keys(&["s", "absent"])).unwrap();
+    assert_eq!(found, [(RemoteKey("s_1".into()), RemoteKey("s".into()))]);
+    assert!(t.exceptions_of(col, &[]).unwrap().is_empty());
+}
+
 /// `item` as a task whose rows are done where `done(row index)`.
 fn task(
     mut w: musubi_model::store::ItemWrite,
