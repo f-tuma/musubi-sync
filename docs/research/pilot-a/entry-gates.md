@@ -25,7 +25,7 @@ deferred); the copy of `main.db` in section 4 is the only one.
 | E3 | Backup and restore drill | **DEFERRED** | the owner deferred backups; A3 not run |
 | E4 | Scheduled backup | **DEFERRED** | as E3; no backup timer installed |
 | E5 | Error reporting, scrubbed | **PASS** | Rustrak events `83310219-5d3b-440e-acc6-5b44007d5f3f` (`d112848`) and `1df63832-4a8c-4989-9c19-124ecf162866` (`ca516fe`); section 2 |
-| E6 | Monitoring | **PASS for day 1**, day 2 pending | uptime monitor, hourly stats capture, disk and unit check; section 3 |
+| E6 | Monitoring | **Day 1 captured**, day 2 due 2026-12-14 | uptime monitor, hourly stats capture, disk and unit check; section 3 |
 | E7 | Verifier and canary, one full cycle | **PASS** on `ca516fe` | canary PASS; verifier FAIL on `d112848` (musubi-sync bug, fixed in #113), PASS on `ca516fe` after a one-off full read; section 4 |
 | E8 | Shortcut triage merged | **PASS** | `docs/research/pilot-a/shortcuts.md`, #108 |
 | E9 | Stop and rollback rehearsed | **PASS** | section 5 |
@@ -93,8 +93,9 @@ field check (`report.rs` tests cover the scrubber itself).
   capture 2026-12-13 16:01 UTC: `entities` 220, `items` 220, `head` 556, `main_bytes` 1347584,
   `wal_bytes` 469712, `wal_max_bytes` 469712, `reset_failures` 0, both accounts `active`, disk
   use of the volume's filesystem 43 % (shared with the host's other applications; alert above 80 %).
-- **Two days of output** (gate evidence): the 2026-12-14 captures are still to come; this row
-  turns PASS when they are in `/var/lib/musubi-pilot/monitor/` without a problem.
+- **Two days of output** (gate evidence): day 1 (2026-12-13) captured hourly without a problem,
+  including across the second deploy; day 2 is due on 2026-12-14, when the monitor timer writes
+  `/var/lib/musubi-pilot/monitor/2026-12-14.jsonl`, and is added here then.
 
 ## 4. E7: verifier and canary
 
