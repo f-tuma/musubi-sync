@@ -105,3 +105,30 @@ async fn an_uncertain_write_located_applied_hands_its_exceptions_over() {
     assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
     assert_eq!(handed_state(&h, e), (true, None), "the exception is an item of its own");
 }
+
+/// An expired token on the read of the exceptions is refreshed once, as for
+/// `apply` and `locate`, and the hand-over finishes.
+#[tokio::test]
+async fn an_unauthorized_exception_read_refreshes_the_token_and_hands_over() {
+    let (h, _log, first, e, x) = handing().await;
+    h.put("cal1", "a_x", "x1", &ev(x), Some("a"));
+    h.fake.fail(Op::Fetch, SyncError::Unauthorized);
+    let before = h.fake.calls().refresh;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().refresh, before + 1);
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    assert_eq!(handed_state(&h, e), (true, None), "the exception is an item of its own");
+}
+
+/// A read of the exceptions that will not pass is no silent wait: the
+/// applied write goes to the application as `uncertain`, with the error.
+#[tokio::test]
+async fn a_permanent_exception_read_error_leaves_the_delivery_to_the_application() {
+    let (h, log, first, _e, x) = handing().await;
+    h.put("cal1", "a_x", "x1", &ev(x), Some("a"));
+    h.fake.fail(Op::Fetch, SyncError::Permanent("forbidden".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 1);
+    assert_eq!(states(&h, first), vec![DeliveryState::Uncertain]);
+    assert_eq!(reason(&log, first).as_deref(), Some("hand_over_failed"));
+}
