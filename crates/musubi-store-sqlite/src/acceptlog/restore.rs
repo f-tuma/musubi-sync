@@ -13,7 +13,7 @@ use super::{AcceptLog, AcceptLogError, Options, recover};
 
 /// The gap above every position a backup knows when the log is missing: it
 /// covers what the node acknowledged after the backup.
-// shortcut: more than 2^40 accepts between backup and restore could repeat a position; a restore epoch in the high bits replaces the gap then (plan 3.5).
+// shortcut: a node that acknowledged more than 2^40 positions after the backup it is restored from (3.5 years at 10,000 accepts a second) could hand out one of them again, and nothing detects it; replace the gap with a restore epoch in the high bits of `Pos` (plan 3.5) once a node accepts at a rate that makes that interval plausible.
 pub const RESTORE_GAP: u64 = 1 << 40;
 
 /// What the restore knows.

@@ -1,0 +1,138 @@
+// The hand-over of a series' exceptions after a delivered update
+// (`deliver::hand_over`). Uses the delivery harness of `k7.rs`.
+
+/// An engine whose provider makes exceptions of changed occurrences
+/// ([`handed`]), with an accepted, projected update of `a` that makes a
+/// series of it and changes its first occurrence: the update's position,
+/// the entity and the occurrence's provider exception `a_x` (not stored).
+async fn handing() -> (H, Log, Pos, EntityId, serde_json::Value) {
+    let (mut h, e, rev, log) = delivering().await;
+    h.engine = h.engine_codecs(h.vault.clone(), handing_codecs());
+    h.engine.record_log(records(&log, &h));
+    let a = remote(&h, "a");
+    let rid = a["start"].as_str().unwrap().to_owned();
+    let first = Proposal {
+        entity: e,
+        kind: EntityKind::Event,
+        op: MutationOp::Update,
+        base_rev: Some(rev),
+        patch: patch(json!({
+            "recurrenceRules": ["FREQ=DAILY;COUNT=3"],
+            "recurrenceOverrides": { &rid: { "title": "A" } },
+        })),
+    };
+    let first = projected(&h, &log, first).await;
+    let mut x = a;
+    x["recurrenceId"] = json!(rid);
+    x["title"] = json!("A");
+    (h, log, first, e, x)
+}
+
+fn handing_codecs() -> Codecs {
+    Codecs {
+        event: Some(DecodeFn::of::<CanonicalCodec>()),
+        event_write: Some(musubi_engine::WriteFn::of::<Event, CanonicalCodec>()),
+        exceptions: Some(handed),
+        ..Codecs::default()
+    }
+}
+
+/// A new engine over the same stores, as after a restart.
+fn restarted(h: &mut H, log: &Log) {
+    h.engine = h.engine_codecs(h.vault.clone(), handing_codecs());
+    h.engine.record_log(records(log, h));
+}
+
+/// Whether `a_x` is an item of its own, and the series' overrides.
+fn handed_state(h: &H, e: EntityId) -> (bool, Option<serde_json::Value>) {
+    let items = h
+        .store()
+        .items_by_remote(h.col("cal1"), &[RemoteKey("a_x".into())])
+        .unwrap();
+    let doc: serde_json::Value =
+        serde_json::from_str(stored(h, e).canonical.unwrap().get()).unwrap();
+    (!items.is_empty(), doc.get("recurrenceOverrides").cloned())
+}
+
+/// A hand-over that cannot finish (the read of its exception fails) leaves
+/// the delivery `sent`; after a restart `locate` finds the write applied and
+/// the exception is handed over from the write the log keeps, never left in
+/// the series alone.
+#[tokio::test]
+async fn a_hand_over_left_unfinished_runs_again_once_the_write_is_located() {
+    let (mut h, log, first, e, x) = handing().await;
+    h.put("cal1", "a_x", "x1", &ev(x), Some("a"));
+    h.fake.fail(Op::Fetch, SyncError::Transient("down".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, first), vec![DeliveryState::Sent]);
+
+    restarted(&mut h, &log);
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 1, "located, not sent again");
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    assert_eq!(handed_state(&h, e), (true, None), "the exception is an item of its own");
+}
+
+/// An exception the provider does not have (its read finds nothing) blocks
+/// no delivery: the write `locate` finds applied is delivered and the
+/// occurrence stays in the series.
+#[tokio::test]
+async fn a_missing_exception_never_holds_the_delivery() {
+    let (mut h, log, first, e, _) = handing().await;
+    h.fake.fail(Op::Fetch, SyncError::Transient("down".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, first), vec![DeliveryState::Sent]);
+
+    restarted(&mut h, &log);
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 1, "located, not sent again");
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    let (item, overrides) = handed_state(&h, e);
+    assert!(!item);
+    assert!(overrides.is_some(), "the occurrence stays in the series");
+}
+
+/// A write whose answer is lost and that `locate` finds applied hands its
+/// exceptions over like an answered one.
+#[tokio::test]
+async fn an_uncertain_write_located_applied_hands_its_exceptions_over() {
+    let (h, _log, first, e, x) = handing().await;
+    h.put("cal1", "a_x", "x1", &ev(x), Some("a"));
+    h.fake.lose_apply_reply();
+    h.engine.deliver(TENANT).await.unwrap();
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (1, 1));
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    assert_eq!(handed_state(&h, e), (true, None), "the exception is an item of its own");
+}
+
+/// An expired token on the read of the exceptions is refreshed once, as for
+/// `apply` and `locate`, and the hand-over finishes.
+#[tokio::test]
+async fn an_unauthorized_exception_read_refreshes_the_token_and_hands_over() {
+    let (h, _log, first, e, x) = handing().await;
+    h.put("cal1", "a_x", "x1", &ev(x), Some("a"));
+    h.fake.fail(Op::Fetch, SyncError::Unauthorized);
+    let before = h.fake.calls().refresh;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().refresh, before + 1);
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    assert_eq!(handed_state(&h, e), (true, None), "the exception is an item of its own");
+}
+
+/// A read of the exceptions that will not pass leaves the applied write
+/// delivered, never sent again: its occurrences stay in the series, as for
+/// an exception the provider does not have.
+#[tokio::test]
+async fn a_permanent_exception_read_error_delivers_the_write_without_its_exceptions() {
+    let (h, _log, first, e, x) = handing().await;
+    h.put("cal1", "a_x", "x1", &ev(x), Some("a"));
+    h.fake.fail(Op::Fetch, SyncError::Permanent("forbidden".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 1, "not sent again");
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    let (item, overrides) = handed_state(&h, e);
+    assert!(!item);
+    assert!(overrides.is_some(), "the occurrence stays in the series");
+}
