@@ -341,6 +341,24 @@ fn body_raw(body: &str) -> Raw {
     }
 }
 
+/// A moved start whose end falls in the repeated hour after a DST end: a
+/// local DTEND would name the first of the two hours, so the end is written
+/// as an exact DURATION and reads back as the patched item.
+#[test]
+fn an_end_in_the_repeated_hour_is_written_as_a_duration() {
+    let path = "events/dst_crossing.ics";
+    let base = event_of(&raw(path));
+    let out = encode(path, json!({"start": "2026-10-24T14:00:00"})).expect("written");
+    assert_eq!(
+        region(&raw(path).body, &out.body),
+        "@8\n-DTSTART;TZID=Europe/Prague:20261024T200000\n-DTEND;TZID=Europe/Prague:20261025T080000\n\
+         +DTSTART;TZID=Europe/Prague:20261024T140000\n+DURATION:PT13H\n"
+    );
+    let after = event_of(&out);
+    assert_eq!(after.start.to_string(), "2026-10-24T14:00:00");
+    assert_eq!(after.duration, base.duration);
+}
+
 /// A series with overrides or EXDATEs keeps its start, zone and rules: the
 /// overrides are keyed by the old occurrence times (H1).
 #[test]

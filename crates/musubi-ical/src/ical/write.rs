@@ -11,7 +11,7 @@
 //! | member | property |
 //! | --- | --- |
 //! | `title`, `description`, `locations` (one) | `SUMMARY`, `DESCRIPTION`, `LOCATION` |
-//! | `start`, `duration` (events) | `DTSTART` and `DTEND` (moved along) or `DURATION` |
+//! | `start`, `duration` (events) | `DTSTART` and `DTEND` (moved along; `DURATION` for an end in a repeated hour) or `DURATION` |
 //! | `start`, `due`, `estimatedDuration` (tasks) | `DTSTART`, `DUE`, `DURATION` |
 //! | `status`, `freeBusyStatus`, `privacy` | `STATUS`, `TRANSP`, `CLASS` |
 //! | `progress`, `progressUpdated`, `percentComplete`, `priority`, `keywords` | `STATUS`, `COMPLETED`, `PERCENT-COMPLETE`, `PRIORITY`, `CATEGORIES` |

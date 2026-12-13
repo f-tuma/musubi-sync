@@ -102,28 +102,36 @@ fn dhms(sign: &str, days: i64, h: i64, m: i64, s: i64) -> String {
 }
 
 /// `start` plus `length`: days for a date, absolute time in a resolved zone,
-/// wall time otherwise (as `between` reads it back).
+/// wall time otherwise (as `between` reads it back). `None` when the end is
+/// the second occurrence of a repeated wall time (the hour after a DST end):
+/// a local time names the first one (RFC 5545, 3.3.5), so no local end reads
+/// back as this end.
 pub(super) fn plus(
     start: DateTime,
     length: Span,
     zone: Option<&Zone>,
     date: bool,
-) -> Res<DateTime> {
+) -> Res<Option<DateTime>> {
     let bad = |e: jiff::Error| Unsupported::new(format!("end time: {e}"));
     if date {
-        return Ok(start
-            .date()
-            .checked_add(length)
-            .map_err(bad)?
-            .to_datetime(Time::midnight()));
+        return Ok(Some(
+            start
+                .date()
+                .checked_add(length)
+                .map_err(bad)?
+                .to_datetime(Time::midnight()),
+        ));
     }
     match zone.and_then(|z| z.tz.clone()) {
-        Some(tz) => Ok(start
-            .to_zoned(tz)
-            .and_then(|z| z.checked_add(length))
-            .map_err(bad)?
-            .datetime()),
-        None => start.checked_add(length).map_err(bad),
+        Some(tz) => {
+            let end = start
+                .to_zoned(tz.clone())
+                .and_then(|z| z.checked_add(length))
+                .map_err(bad)?;
+            let read_back = end.datetime().to_zoned(tz).map_err(bad)?;
+            Ok((read_back.timestamp() == end.timestamp()).then(|| end.datetime()))
+        }
+        None => start.checked_add(length).map(Some).map_err(bad),
     }
 }
 
