@@ -30,7 +30,8 @@ deferred); the copy of `main.db` in section 4 is the only one.
 | E8 | Shortcut triage merged | **PASS** | `docs/research/pilot-a/shortcuts.md`, #108 |
 | E9 | Stop and rollback rehearsed | **PASS** | section 5 |
 
-The pilot cannot start on real accounts until E3/E4 are run and the owner decides to start it.
+The owner started the pilot on the real accounts on 2026-12-14 with E3/E4 still deferred; see
+`run-log.md`.
 
 ## 1. E2: power loss
 
