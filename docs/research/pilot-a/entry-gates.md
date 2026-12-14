@@ -25,12 +25,12 @@ deferred); the copy of `main.db` in section 4 is the only one.
 | E3 | Backup and restore drill | **DEFERRED** | the owner deferred backups; A3 not run |
 | E4 | Scheduled backup | **DEFERRED** | as E3; no backup timer installed |
 | E5 | Error reporting, scrubbed | **PASS** | Rustrak events `83310219-5d3b-440e-acc6-5b44007d5f3f` (`d112848`) and `1df63832-4a8c-4989-9c19-124ecf162866` (`ca516fe`); section 2 |
-| E6 | Monitoring | **Day 1 captured**, day 2 due 2026-12-14 | uptime monitor, hourly stats capture, disk and unit check; section 3 |
+| E6 | Monitoring | **PASS** | two days of hourly captures without a problem, uptime and cron monitors `ok`; section 3 |
 | E7 | Verifier and canary, one full cycle | **PASS** on `ca516fe` | canary PASS; verifier FAIL on `d112848` (musubi-sync bug, fixed in #113), PASS on `ca516fe` after a one-off full read; section 4 |
 | E8 | Shortcut triage merged | **PASS** | `docs/research/pilot-a/shortcuts.md`, #108 |
 | E9 | Stop and rollback rehearsed | **PASS** | section 5 |
 
-The pilot cannot start on real accounts until E3/E4 are run and E6 has its second day.
+The pilot cannot start on real accounts until E3/E4 are run and the owner decides to start it.
 
 ## 1. E2: power loss
 
@@ -87,15 +87,31 @@ field check (`report.rs` tests cover the scrubber itself).
 
 - **Uptime:** Rustrak uptime monitor `pilot-a public callback`, `GET` on the public callback path,
   expects `400`, every 5 minutes, down after 2 failures. During the E9 rehearsal the path
-  answered `502` (node stopped) and `404` (domains removed).
+  answered `502` (node stopped) and `404` (domains removed). 2026-12-13 16:02 to 2026-12-14
+  08:57 UTC: 204 checks, 203 answered `400`, one failed (`404` at 16:22, the E9 rehearsal, below
+  the threshold); status `ok`.
 - **Stats, account states, disk, failed units:** `scripts/pilot-a/monitor.py` hourly at `:05`
   UTC, checking in to the Rustrak cron monitor `pilot-a-monitor` (runbook section 12). First
   capture 2026-12-13 16:01 UTC: `entities` 220, `items` 220, `head` 556, `main_bytes` 1347584,
   `wal_bytes` 469712, `wal_max_bytes` 469712, `reset_failures` 0, both accounts `active`, disk
   use of the volume's filesystem 43 % (shared with the host's other applications; alert above 80 %).
-- **Two days of output** (gate evidence): day 1 (2026-12-13) captured hourly without a problem,
-  including across the second deploy; day 2 is due on 2026-12-14, when the monitor timer writes
-  `/var/lib/musubi-pilot/monitor/2026-12-14.jsonl`, and is added here then.
+- **Disk figure:** both readings are right for their time. `disk_used` is
+  `shutil.disk_usage` of the volume's mount, i.e. the host's root filesystem (`df` agrees). It
+  read 0.43–0.44 until 19:05 UTC on 2026-12-13 and 0.25–0.27 from 20:05 on: dockerd pruned
+  unused images at 20:03 UTC, after the second deploy's build, and the build cache is empty
+  since. The pilot's own data did not shrink (`main_bytes` grew). The current figure is about 25 %.
+- **Two days of output** (gate evidence), `/var/lib/musubi-pilot/monitor/<day>.jsonl`:
+  - 2026-12-13: 13 captures (16:01–23:05 UTC, including the E9 rehearsal and the second deploy),
+    all with `problems` and `failed_units` empty.
+  - 2026-12-14: 9 hourly captures 00:05–08:05 UTC, all with `problems` and `failed_units`
+    empty; `reset_failures` 0; `wal_bytes` = `wal_max_bytes` 461472 throughout (flat),
+    `truncates` 0; `items` and `entities` 219–221 (the canary's create and delete);
+    `head` 936–1392; `main_bytes` 1486848–1654784; both accounts `active`; `disk_used`
+    0.247–0.248.
+  - Cron monitor `pilot-a-monitor`: 21 check-ins 2026-12-13 16:01 to 2026-12-14 08:05 UTC, all
+    `ok`, none missed or timed out; status `ok`.
+  - The other timers ran clean in the window: canary hourly, canary report at 00:30, verifier at
+    05:00 (`verify-2026-12-14T050010Z.md`: PASS, 0 findings).
 
 ## 4. E7: verifier and canary
 
