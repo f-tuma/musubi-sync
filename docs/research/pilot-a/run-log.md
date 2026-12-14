@@ -51,8 +51,11 @@ Writes go only into these four collections and the canary's `musubi-pilot-…` c
   report read FAIL only because the Google series' occurrence check waits for a calendar sync
   that starts after the update (README of the canary: "Google series not checked yet"); the
   series is checked and deleted by a later hourly run. `POST /v1/interest` does not
-  start that sync on a calendar with a push channel; it comes with the next change to the
-  calendar (the 11:20 UTC hourly run).
+  start that sync on a calendar with a push channel; it came with the next change to the
+  calendar, the 11:20 UTC hourly run (the 10:20 run sent nothing: hour 10 was done).
+- **Canary, day report after the 11:20 run: PASS**, 42 operations, 0 count mismatches, the
+  changed occurrence listed once, series checked and deleted, 0 open, 0 objects left at the
+  provider. Latency: DAV median 547 ms, p95 718 ms (21); Google median 417 ms, p95 1921 ms (21).
 - **Verifier** 10:10 UTC: **PASS**, 0 findings, 12 collections (4 pilot, 8 others), 239 objects
   on each side; first run, so no G3 comparison yet.
 
