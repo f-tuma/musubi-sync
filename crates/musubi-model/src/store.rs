@@ -807,8 +807,8 @@ pub struct PageWrite {
     /// the provider's state in `items.observed` and the entity alike).
     pub merged: Vec<EntityProjection>,
     /// New [`Versions`] of items, matched by key once the upserts and
-    /// removals are written; `None` forgets them. An unknown key is ignored.
-    pub versions: Vec<(RemoteKey, Option<Versions>)>,
+    /// removals are written. An unknown key is ignored.
+    pub versions: Vec<(RemoteKey, Versions)>,
 }
 
 /// What is known of the versions an item went through at the provider, kept
@@ -823,10 +823,14 @@ pub struct PageWrite {
 #[serde(deny_unknown_fields)]
 pub struct Versions {
     /// Versions the stored one replaced, oldest first, at most
-    /// [`Versions::PAST`].
+    /// [`Versions::PAST`]. Those that listings gave and replaced are left out.
     pub past: Vec<Validator>,
-    /// When the direct answer that gave the stored version was recorded.
-    pub at: Timestamp,
+    /// A version was dropped from `past` at that bound: one not in `past` may
+    /// have been replaced too.
+    pub dropped: bool,
+    /// When the direct answer that gave the stored version was recorded;
+    /// `None` if a listing gave it since.
+    pub at: Option<Timestamp>,
     /// The provider showed the stored version after the answer that gave it.
     pub confirmed: bool,
     /// Direct reads in a row that showed one of `past` instead.
@@ -837,8 +841,9 @@ pub struct Versions {
 }
 
 impl Versions {
-    /// How many replaced versions are remembered.
-    pub const PAST: usize = 8;
+    /// How many replaced versions are remembered: enough that few items ever
+    /// drop one, at some 80 bytes each at most.
+    pub const PAST: usize = 32;
 
     /// Records that `was` was replaced by `now`, the version stored next.
     pub fn replace(&mut self, was: Validator, now: &Validator) {
@@ -847,6 +852,7 @@ impl Versions {
         self.past.retain(|v| v != now);
         let over = self.past.len().saturating_sub(Self::PAST);
         self.past.drain(..over);
+        self.dropped |= over > 0;
     }
 }
 

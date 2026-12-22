@@ -15,10 +15,14 @@
 //!   read directly later.
 //! - Anything else is a change of someone else. If a listing shows it, the
 //!   item is read directly first; the direct answer decides.
-//! - A listing that began [`LAG_WITHIN`] after the direct answer no longer
-//!   lags behind it: once the stored version is confirmed, such a listing is
-//!   taken as it is and the versions are forgotten. One that goes on where
-//!   another stopped may be as old as that one, so it never counts as such.
+//! - A listing that began [`LAG_WITHIN`] after the direct answer, with the
+//!   stored version confirmed, is taken as it is, unless it shows a version
+//!   known to be replaced: that is still read directly, however late, since
+//!   no provider rules out that a listing goes back. One that goes on where
+//!   another stopped may be as old as that one, so it never counts as late.
+//! - At most [`Versions::PAST`] replaced versions are kept. A listing may show
+//!   one dropped at that bound too, so from then on every version of the item
+//!   that a listing changes is read directly, late or not.
 //!
 //! Nothing stays ignored: a written version is read directly if no answer
 //! confirms it within [`CONFIRM_WITHIN`], and after [`CHECKS`] direct reads
@@ -78,8 +82,8 @@ pub(crate) struct AsOf {
     direct: HashSet<RemoteKey>,
     /// The items the listing says were deleted: the provider had them.
     removed: HashSet<RemoteKey>,
-    /// The answer to our write over this version.
-    wrote: Option<Validator>,
+    /// The answer to our write: [`written`]'s `replaced` and `was`.
+    wrote: Option<(Option<Validator>, Validator)>,
 }
 
 impl AsOf {
@@ -116,18 +120,19 @@ impl AsOf {
         }
     }
 
-    /// The answer to our write, sent when `was` was stored of the item.
-    pub(crate) fn wrote(was: Validator) -> Self {
+    /// The answer to our write; `replaced` and `was` as in [`written`].
+    pub(crate) fn wrote(replaced: Option<Validator>, was: Validator) -> Self {
         AsOf {
-            wrote: Some(was),
+            wrote: Some((replaced, was)),
             ..AsOf::default()
         }
     }
 
-    /// Whether this is a listing too late to lag behind the answer `v` is of.
-    fn follows(&self, v: &Versions) -> bool {
-        let late = |b| b >= after(v.at, LAG_WITHIN);
-        v.confirmed && self.began.is_some_and(late)
+    /// Whether this is a listing to take as it is where it shows `shown`: too
+    /// late to lag behind the answer `v` is of, and at no replaced version.
+    fn follows(&self, v: &Versions, shown: &Validator) -> bool {
+        let late = |at| self.began.is_some_and(|b| b >= after(at, LAG_WITHIN));
+        v.confirmed && v.at.is_none_or(late) && !v.dropped && !v.past.contains(shown)
     }
 
     /// `known` are read directly from now on.
@@ -144,11 +149,14 @@ impl AsOf {
     }
 }
 
-/// The versions of an item once `new`, the answer to our write over `was`, is
-/// stored over `st`. Another version stored since we read `was` may be older
-/// or newer than our write: a direct read, due at once, tells.
+/// The versions of an item once `new`, the answer to our write, is stored over
+/// `st`. `was` was stored when we asked for the answer; `replaced` is what the
+/// write was sent over, if that was earlier. Another version stored since we
+/// read `was` may be older or newer than our write: a direct read, due at
+/// once, tells.
 pub(crate) fn written(
     st: Option<&ItemState>,
+    replaced: Option<Validator>,
     was: &Validator,
     new: &Validator,
     now: Timestamp,
@@ -156,16 +164,19 @@ pub(crate) fn written(
     let prev = st.and_then(|s| s.versions.clone());
     let stored = st.map(ItemState::version);
     let shown = stored.as_ref() == Some(new);
-    if let (true, Some(prev)) = (shown, &prev) {
-        return prev.clone();
-    }
+    let known = shown && prev.is_some();
     let mut v = prev.unwrap_or_default();
-    v.replace(was.clone(), new);
+    for old in replaced.into_iter().chain([was.clone()]) {
+        v.replace(old, new);
+    }
+    v.at = Some(now);
+    if known {
+        return v;
+    }
     let other = stored.filter(|s| s != was && !shown);
     if let Some(o) = &other {
         v.past.retain(|p| p != o);
     }
-    v.at = now;
     v.confirmed = shown;
     v.checks = 0;
     v.check_at = match (shown, other) {
@@ -190,10 +201,11 @@ enum Verdict {
 /// The rule of this module for one item, stored as `st`.
 fn verdict(st: &ItemState, shown: &Validator, asof: &AsOf, now: Timestamp) -> Verdict {
     let stored = st.version();
-    if let Some(was) = &asof.wrote {
-        return Verdict::Take(Some(written(Some(st), was, shown, now)));
+    if let Some((replaced, was)) = &asof.wrote {
+        let v = written(Some(st), replaced.clone(), was, shown, now);
+        return Verdict::Take(Some(v));
     }
-    let marks = st.versions.as_ref().filter(|v| !asof.follows(v));
+    let marks = st.versions.as_ref();
     if stored == *shown {
         return Verdict::Take(marks.cloned().map(|v| Versions {
             confirmed: true,
@@ -212,6 +224,15 @@ fn verdict(st: &ItemState, shown: &Validator, asof: &AsOf, now: Timestamp) -> Ve
         None if asof.listed => return Verdict::Take(None),
         m => m.cloned().unwrap_or_default(),
     };
+    if !direct && asof.follows(&marks, shown) {
+        let mut v = marks;
+        // What listings alone gave is not kept: they follow one another, and
+        // it would fill `past`.
+        if v.at.take().is_some() {
+            v.replace(stored, shown);
+        }
+        return Verdict::Take(Some(v));
+    }
     // The provider lists as deleted only what it had: that is no answer from
     // before our create.
     let deleted = shown.0.is_empty() && asof.removed.contains(&st.key);
@@ -236,7 +257,7 @@ fn verdict(st: &ItemState, shown: &Validator, asof: &AsOf, now: Timestamp) -> Ve
     }
     let mut v = marks;
     v.replace(stored, shown);
-    v.at = now;
+    v.at = Some(now);
     v.confirmed = true;
     v.checks = 0;
     v.check_at = None;
@@ -297,10 +318,10 @@ pub(crate) fn judge<T: TenantStore>(
             None if !asof.listed && !shown.0.is_empty() => {
                 let was = asof.wrote.as_ref();
                 Some(match was {
-                    Some(was) => written(None, was, shown, now),
+                    Some((replaced, was)) => written(None, replaced.clone(), was, shown, now),
                     None => Versions {
                         past: vec![absent.clone()],
-                        at: now,
+                        at: Some(now),
                         confirmed: true,
                         ..Versions::default()
                     },
@@ -308,7 +329,7 @@ pub(crate) fn judge<T: TenantStore>(
             }
             None => None,
         };
-        if before.get(key).map_or(v.is_some(), |b| **b != v) {
+        if let Some(v) = v.filter(|v| before.get(key).and_then(|b| b.as_ref()) != Some(v)) {
             w.versions.push((key.clone(), v));
         }
     }
@@ -457,8 +478,7 @@ impl<S: Storage + 'static> Engine<S> {
 
 /// The first check the versions of `w` ask for.
 pub(crate) fn next_check(w: &PageWrite) -> Option<Timestamp> {
-    let marks = w.versions.iter().filter_map(|(_, v)| v.as_ref());
-    marks.filter_map(|v| v.check_at).min()
+    w.versions.iter().filter_map(|(_, v)| v.check_at).min()
 }
 
 /// A page of answers outside a listing.

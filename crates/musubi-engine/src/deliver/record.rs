@@ -109,8 +109,9 @@ impl<S: Storage + 'static> Engine<S> {
         let (ov, worker) = (self.inner.overlays.of(tenant), self.inner.delivery.clone());
         let ours: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
         let e = t.entity.id;
+        let replaced = t.replaced.clone();
         // What the answer says of the item: its key there, the version it
-        // had when we sent, and the one it has now.
+        // had before this attempt, and the one it has now.
         let answer = t.item.as_ref().and_then(|i| {
             let (key, new) = match &stored {
                 Some(o) => (o.key.clone(), o.validator.clone()),
@@ -152,7 +153,7 @@ impl<S: Storage + 'static> Engine<S> {
                 let versions = match answer {
                     Some((col, key, was, new)) => {
                         let st = s.items_by_remote(col, &[key])?;
-                        Some(written(st.first(), &was, &new, now))
+                        Some(written(st.first(), replaced, &was, &new, now))
                     }
                     None => None,
                 };

@@ -23,6 +23,10 @@ enum Do {
     /// Listings and direct reads lag from now on.
     LagAll,
     CatchUp,
+    /// Hours pass: a listing begun from now on is a late one.
+    Hours,
+    /// Listings go back to the state before the current one.
+    Relapse,
     /// The provider's previous state is back, validator included.
     Undo,
     ForeignText,
@@ -35,7 +39,7 @@ enum Do {
 
 /// What an order is drawn from, with weights. Steps drawn one by one rarely
 /// line up to what Pilot A met, so those runs are drawn whole.
-const RUNS: [(usize, &[Do]); 21] = [
+const RUNS: [(usize, &[Do]); 25] = [
     (3, &[Do::Edit]),
     (2, &[Do::Deliver]),
     (1, &[Do::Delete]),
@@ -47,6 +51,8 @@ const RUNS: [(usize, &[Do]); 21] = [
     (1, &[Do::Lag]),
     (1, &[Do::LagAll]),
     (1, &[Do::CatchUp]),
+    (1, &[Do::Hours]),
+    (1, &[Do::Relapse]),
     (1, &[Do::Undo]),
     (1, &[Do::ForeignText]),
     (1, &[Do::ForeignTitle]),
@@ -56,8 +62,11 @@ const RUNS: [(usize, &[Do]); 21] = [
     // A page listed between two of our writes arrives after the second.
     (5, &[Do::Deliver, Do::List, Do::Edit, Do::Deliver, Do::Arrive]),
     (4, &[Do::Edit, Do::Deliver]),
-    (1, &[Do::Delete, Do::Deliver]),
+    (2, &[Do::Delete, Do::Deliver]),
     (2, &[Do::Edit, Do::Stamp, Do::Deliver]),
+    // A listing goes back hours after our write was confirmed.
+    (2, &[Do::Deliver, Do::Sync, Do::Hours, Do::Relapse, Do::Sync, Do::Edit, Do::Deliver]),
+    (1, &[Do::Deliver, Do::Sync, Do::Hours, Do::Relapse, Do::Sync, Do::Delete, Do::Deliver]),
 ];
 
 /// The orders of Pilot A: a stale page and then a second edit, or a delete;
@@ -70,7 +79,7 @@ const PILOT: [&[Do]; 3] = [
 
 /// Orders that found a defect once.
 #[rustfmt::skip]
-const FOUND: [&[Do]; 5] = [
+const FOUND: [&[Do]; 6] = [
     &[Do::Edit, Do::Lose, Do::Restart, Do::ForeignText, Do::Lag, Do::Undo, Do::Edit, Do::Sync,
       Do::Edit, Do::List],
     &[Do::Edit, Do::Lose, Do::Restart, Do::Edit, Do::Undo, Do::ForeignText, Do::Answer, Do::Edit,
@@ -80,10 +89,11 @@ const FOUND: [&[Do]; 5] = [
     &[Do::Edit, Do::Edit, Do::Lose, Do::Answer, Do::Sync, Do::Arrive, Do::Edit, Do::Lose,
       Do::ForeignTitle, Do::List, Do::List, Do::Undo],
     &[Do::Edit, Do::ForeignText, Do::Edit, Do::List, Do::Undo, Do::Lose],
+    &[Do::Edit, Do::Deliver, Do::Sync, Do::Hours, Do::Relapse, Do::Sync, Do::Delete, Do::Deliver],
 ];
 
-/// Which sequences of Pilot A an order went through, with nobody else
-/// changing the event and no lagging replica.
+/// Which sequences an order went through with nobody else changing the event:
+/// those of Pilot A, with no lagging replica, and a listing that goes back.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Seen {
     /// A write of ours reached the provider after a stale page came in and
@@ -92,6 +102,9 @@ struct Seen {
     delete: bool,
     /// An edit went over a change of `updated` alone made while it waited.
     stamp: bool,
+    /// A write of ours reached the provider after a late listing showed a
+    /// version it had replaced before.
+    late: bool,
 }
 
 /// A change we accepted: its title (`None`: the delete) and how many states
@@ -121,6 +134,9 @@ struct Order {
     shows: bool,
     /// The last page to come in was older than our last write.
     stale: bool,
+    /// The next page, or the last one, is a late one that went back.
+    back: bool,
+    shown_back: bool,
 }
 
 fn field(o: &musubi_model::RemoteObject, name: &str) -> Option<String> {
@@ -183,6 +199,7 @@ impl Order {
     /// Notes which sequence of Pilot A the deliveries since `n` states ended.
     fn note(&mut self, n: usize, waited: bool) {
         let history = self.history();
+        self.seen.late |= self.shown_back && !self.contested && history.len() > n;
         if self.contested || self.lagged || history.len() == n {
             return;
         }
@@ -242,7 +259,23 @@ impl Order {
                 self.lagged = true;
                 self.h.fake.lag(&col, d == Do::LagAll);
             }
-            Do::CatchUp => self.h.fake.catch_up(&col),
+            Do::CatchUp => {
+                self.h.fake.catch_up(&col);
+                (self.back, self.shown_back) = (false, false);
+            }
+            Do::Hours => self.h.advance(Duration::from_secs(2 * 60 * 60)),
+            Do::Relapse => {
+                let history = self.history();
+                let Some(n) = history.len().checked_sub(2) else { return };
+                let was = history[n].as_ref().map_or("", |o| &o.validator.0);
+                let hour = SignedDuration::from_hours(1);
+                self.back = marks(&self.h).is_some_and(|v| {
+                    let late = v.at.is_none_or(|at| at + hour <= self.h.clock_now());
+                    v.confirmed && late && v.past.iter().any(|p| p.0 == was)
+                });
+                self.lagged = true;
+                self.h.fake.relapse(&col, &Self::key(), 1);
+            }
             Do::Undo => {
                 let now = self.there();
                 let mut past = self.history().into_iter().rev().flatten();
@@ -265,6 +298,7 @@ impl Order {
                 self.arrive().await;
                 sync(&self.h).await;
                 (self.listed, self.stale) = (self.history().len(), false);
+                self.shown_back = std::mem::take(&mut self.back);
             }
             Do::Restart => {
                 self.answer().await;
@@ -361,6 +395,8 @@ impl Order {
             listed: 0,
             shows: false,
             stale: false,
+            back: false,
+            shown_back: false,
         };
         o.listed = o.history().len();
         for d in steps {
@@ -428,10 +464,11 @@ async fn the_orders_of_pilot_a_and_those_that_found_a_defect_hold() {
         Seen { stamp: true, ..none },
     ];
     assert_eq!(seen[..3], pilot);
+    assert_eq!(seen.last(), Some(&Seen { late: true, ..none }));
 }
 
 /// `MUSUBI_ORDERS=<from>..<to>` runs other seeds. The default ones go through
-/// each sequence of Pilot A often enough to guard it.
+/// each sequence of [`Seen`] often enough to guard it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn no_order_loses_an_edit_or_reports_one_synced_that_is_not() {
     let given = std::env::var("MUSUBI_ORDERS").ok();
@@ -441,8 +478,11 @@ async fn no_order_loses_an_edit_or_reports_one_synced_that_is_not() {
     let seen = all(seeds.map(order).collect()).await;
     let count = |f: fn(&Seen) -> bool| seen.iter().filter(|s| f(s)).count();
     let (edit, delete, stamp) = (count(|s| s.edit), count(|s| s.delete), count(|s| s.stamp));
-    println!("of {}: stale page, edit {edit}; stale page, delete {delete}; stamp {stamp}", seen.len());
+    let late = count(|s| s.late);
+    let all = seen.len();
+    println!("of {all}: stale page, edit {edit}, delete {delete}; stamp {stamp}; late {late}");
     if given.is_none() {
-        assert!(edit >= 20 && delete >= 5 && stamp >= 20, "{edit} {delete} {stamp}");
+        let enough = edit >= 20 && delete >= 5 && stamp >= 20 && late >= 20;
+        assert!(enough, "{edit} {delete} {stamp} {late}");
     }
 }

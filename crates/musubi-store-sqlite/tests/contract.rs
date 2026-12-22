@@ -1271,7 +1271,7 @@ fn channel_swap(d: &TempDir, col: musubi_model::CollectionId) {
 
 /// What a page or a delivery says of an item's versions is stored with it,
 /// survives a reopen and later pages that say nothing, and is found by the
-/// time of its check, for a tombstoned item too, until a page forgets it; a
+/// time of its check, for a tombstoned item too, until a page clears it; a
 /// damaged value is an error.
 #[test]
 fn item_versions_are_stored_and_found_by_check() {
@@ -1279,7 +1279,8 @@ fn item_versions_are_stored_and_found_by_check() {
     let at = |s: i64| jiff::Timestamp::from_second(s).unwrap();
     let marks = |past: &[&str], check: Option<i64>| Versions {
         past: past.iter().map(|v| Validator((*v).into())).collect(),
-        at: at(5),
+        dropped: past.len() > 1,
+        at: past.first().map(|_| at(5)),
         confirmed: false,
         checks: 2,
         check_at: check.map(at),
@@ -1296,9 +1297,9 @@ fn item_versions_are_stored_and_found_by_check() {
             vec![event("a", "1", 1), event("b", "1", 1), event("c", "1", 1)],
         );
         p.versions = vec![
-            (ks[0].clone(), Some(marks(&["0"], Some(20)))),
-            (ks[1].clone(), Some(marks(&["0", ""], Some(10)))),
-            (RemoteKey("unknown".into()), Some(marks(&[], Some(1)))),
+            (ks[0].clone(), marks(&["0"], Some(20))),
+            (ks[1].clone(), marks(&["0", ""], Some(10))),
+            (RemoteKey("unknown".into()), marks(&[], Some(1))),
         ];
         tn.apply_page(&p).unwrap();
         let mut p = page(col, vec![event("a", "2", 1)]);
@@ -1325,18 +1326,8 @@ fn item_versions_are_stored_and_found_by_check() {
     assert_eq!(tn.checks_due(col, at(20), 1).unwrap(), keys(&["b"]));
 
     let mut p = page(col, Vec::new());
-    p.versions = vec![(ks[1].clone(), Some(marks(&[], None)))];
+    p.versions = vec![(ks[1].clone(), marks(&[], None))];
     tn.apply_page(&p).unwrap();
-    assert_eq!(tn.next_check(col).unwrap(), Some(at(20)));
-
-    let mut p = page(col, Vec::new());
-    p.versions = vec![(ks[1].clone(), Some(marks(&[], Some(10))))];
-    tn.apply_page(&p).unwrap();
-    assert_eq!(tn.next_check(col).unwrap(), Some(at(10)));
-    p.versions = vec![(ks[1].clone(), None)];
-    tn.apply_page(&p).unwrap();
-    let states = tn.items_by_remote(col, &ks[1..2]).unwrap();
-    assert_eq!(states[0].versions, None);
     assert_eq!(tn.next_check(col).unwrap(), Some(at(20)));
 
     let main_db = d

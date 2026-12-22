@@ -344,6 +344,26 @@ impl FakeProvider {
         c.lagging = Some((c.objects.clone(), fetch));
     }
 
+    /// The listings of `col` go back: from now on they show `key` as it was
+    /// `n` changes ago and everything else as it is now, until
+    /// [`FakeProvider::catch_up`], and the next delta lists it. `fetch`,
+    /// writes and `locate` meet the current state.
+    pub fn relapse(&self, col: &CollectionRef, key: &RemoteKey, n: usize) {
+        self.lag(col, false);
+        let mut s = self.lock();
+        s.version += 1;
+        let v = s.version;
+        let c = s.collections.entry(col.clone()).or_default();
+        let past = c.history.get(key).and_then(|h| h.iter().rev().nth(n));
+        let old = past.expect("the key changed that often").clone();
+        let (listed, _) = c.lagging.as_mut().expect("lags");
+        let span = listed.remove(key).and_then(|o| o.span);
+        if let Some(object) = old {
+            listed.insert(key.clone(), FakeObject { object, span });
+        }
+        c.log.insert(key.clone(), v);
+    }
+
     /// Ends [`FakeProvider::lag`]: the next delta lists what it hid.
     pub fn catch_up(&self, col: &CollectionRef) {
         let mut s = self.lock();

@@ -1068,7 +1068,6 @@ impl<S: Storage + 'static> Engine<S> {
             read,
             began: (cursor.is_none() || ended).then(|| self.now()),
         };
-        let window = matches!(start, Start::Window(_));
         let mut hint = FetchHint::new(start);
         hint.page_size = self.inner.config.page_size;
         let mut pages = cx.provider.changes(cx, &col.remote.remote, cursor, hint);
@@ -1083,8 +1082,7 @@ impl<S: Storage + 'static> Engine<S> {
             self.ingest(tenant, cx, col, page, &listing, &mut exceptions)
                 .await?;
             if last {
-                // A window has no cursor to go on from.
-                self.with_col(col.id, |rt| rt.listed = !window);
+                self.with_col(col.id, |rt| rt.listed = true);
                 break;
             }
         }

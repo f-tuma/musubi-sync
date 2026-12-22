@@ -194,6 +194,9 @@ struct Target {
     entity: EntityView,
     item: Option<ItemView>,
     col: Option<CollectionState>,
+    /// The version a write sent in an earlier attempt replaced, once it is
+    /// known applied: a page that showed the write since has moved `item` on.
+    replaced: Option<Validator>,
 }
 
 impl Target {
@@ -204,6 +207,7 @@ impl Target {
             entity: self.entity.clone(),
             item: self.item.clone(),
             col: self.col.clone(),
+            replaced: self.replaced.clone(),
         }
     }
 }
@@ -529,6 +533,7 @@ impl<S: Storage + 'static> Engine<S> {
                 entity,
                 item,
                 col,
+                replaced: None,
             }))
         })
         .await
@@ -734,10 +739,12 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Some(Step::Done));
         }
         let gone = matches!(sent.req.op, WriteOp::Delete { .. });
+        let replaced = replaced(&sent.req.op);
         if !live.is_empty() {
             // The write's exceptions, rebuilt from it, are handed over
             // first, as after `apply`.
-            let sub = t.with(live);
+            let mut sub = t.with(live);
+            sub.replaced = Some(replaced);
             if let Some(step) = self.hand_over(r, cx, &sent.req, &sub).await? {
                 return Ok(Some(step));
             }
@@ -755,7 +762,7 @@ impl<S: Storage + 'static> Engine<S> {
                 let step = self.answered(tenant, p, &sub, o.key, o.validator);
                 return step.await.map(Some);
             }
-            let asof = AsOf::wrote(version(r.item));
+            let asof = AsOf::wrote(Some(replaced), version(r.item));
             self.incoming(tenant, cx, r.col, o, asof).await?;
         }
         if !stale.is_empty() {
@@ -944,7 +951,7 @@ impl<S: Storage + 'static> Engine<S> {
                                 return self.answered(tenant, p, t, ours.key, v).await;
                             }
                         } else {
-                            let asof = AsOf::wrote(was);
+                            let asof = AsOf::wrote(None, was);
                             lost = self.incoming(tenant, cx, r.col, ours, asof).await?;
                         }
                         let asof = AsOf::over(o.key.clone(), v);
@@ -969,7 +976,7 @@ impl<S: Storage + 'static> Engine<S> {
         if matches!(sent.req.op, WriteOp::Update { .. })
             && !self.matches(&r.wf, cx, &object, target)
         {
-            let asof = AsOf::wrote(version(r.item));
+            let asof = AsOf::wrote(None, version(r.item));
             let lost = self.incoming(tenant, cx, r.col, object, asof).await?;
             let t = &self.superseded(tenant, p, t, &lost).await?;
             return self.delivered(tenant, p, t, None, false, target, cx).await;
@@ -1763,6 +1770,15 @@ fn version(item: &ItemView) -> Validator {
     match item.tombstone {
         true => Validator(String::new()),
         false => item.validator.clone(),
+    }
+}
+
+/// The version the write `op` was sent over.
+fn replaced(op: &WriteOp) -> Validator {
+    match op {
+        WriteOp::Update { base, .. } => base.validator.clone(),
+        WriteOp::Delete { validator, .. } => validator.clone(),
+        _ => Validator(String::new()),
     }
 }
 

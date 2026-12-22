@@ -1,6 +1,8 @@
 // What a page shows against the versions we saw and made of an item: a
 // listing never overrules a direct answer (`musubi_engine::asof`).
 
+use musubi_model::store::Versions;
+
 /// The listing and the direct read behind it lag: they show the state our
 /// write replaced.
 #[tokio::test]
@@ -82,7 +84,7 @@ async fn delivering_polled(minutes: u64, page_size: Option<u32>) -> (H, EntityId
 }
 
 /// What is stored of the versions of `a`.
-fn marks(h: &H) -> Option<musubi_model::store::Versions> {
+fn marks(h: &H) -> Option<Versions> {
     let key = RemoteKey("a".into());
     h.store().items_by_remote(h.col("cal1"), &[key]).unwrap()[0].versions.clone()
 }
@@ -214,10 +216,10 @@ async fn a_foreign_text_undone_beside_an_unanswered_write_stays_undone() {
 }
 
 /// Within the hour a listing may lag, a foreign change over our confirmed
-/// write is read directly; after it the versions are forgotten, and the next
-/// changes cost no direct read.
+/// write is read directly; after it the next changes cost no direct read,
+/// however many, and what our write replaced is still known.
 #[tokio::test]
-async fn the_versions_of_a_confirmed_write_are_forgotten_after_the_longest_lag() {
+async fn foreign_changes_after_the_longest_lag_cost_no_direct_read() {
     let (h, e, log) = delivering_polled(4, None).await;
     edited(&h, &log, e, "ours").await;
     sync(&h).await;
@@ -226,19 +228,105 @@ async fn the_versions_of_a_confirmed_write_are_forgotten_after_the_longest_lag()
     change_remote(&h, "a", "f1", |d| d["title"] = json!("theirs"));
     sync(&h).await;
     assert_eq!((title(&stored(&h, e)).as_ref(), h.fake.calls().fetch), ("theirs", 1));
+    let mut past = marks(&h).unwrap().past;
+    past.push(h.item("cal1", "a").validator);
 
     h.advance(Duration::from_secs(60 * 60));
-    for (n, v) in ["f2", "f3"].into_iter().enumerate() {
-        change_remote(&h, "a", v, |d| d["title"] = json!(v));
+    for n in 2..Versions::PAST + 4 {
+        let v = format!("f{n}");
+        change_remote(&h, "a", &v, |d| d["title"] = json!(v));
         sync(&h).await;
-        assert_eq!((title(&stored(&h, e)).as_ref(), h.fake.calls().fetch), (v, 1), "{n}");
-        assert_eq!(marks(&h), None);
+        assert_eq!((title(&stored(&h, e)).as_ref(), h.fake.calls().fetch), (v.as_str(), 1));
+    }
+    let v = marks(&h).unwrap();
+    assert_eq!((v.past, v.dropped), (past, false));
+}
+
+/// Hours after a listing confirmed our write, one goes back to an earlier
+/// state: `edits` of ours ago, over `foreign` changes a late listing gave.
+async fn relapsed(edits: usize, foreign: usize) {
+    let case = format!("{edits} edits, {foreign} foreign");
+    let (h, e, log) = delivering_polled(4, None).await;
+    for n in 0..=edits {
+        edited(&h, &log, e, &format!("ours {n}")).await;
+    }
+    sync(&h).await;
+    h.advance(Duration::from_secs(2 * 60 * 60));
+    sync(&h).await;
+    for n in 0..foreign {
+        change_remote(&h, "a", &format!("f{n}"), |d| d["title"] = json!(format!("theirs {n}")));
+        sync(&h).await;
+    }
+    let v = marks(&h).unwrap();
+    assert!(v.confirmed, "{case}");
+    assert_eq!(v.dropped, edits >= Versions::PAST, "{case}");
+    let (now, fetched) = (h.item("cal1", "a").validator, h.fake.calls().fetch);
+    h.fake.relapse(&cal("cal1"), &RemoteKey("a".into()), edits + foreign);
+    sync(&h).await;
+    assert_eq!(h.item("cal1", "a").validator, now, "{case}: moved back");
+    assert_eq!(h.fake.calls().fetch, fetched + 1, "{case}");
+    let d = projected(&h, &log, removal(e, stored(&h, e).rev)).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert!(gone(&h, "a"), "{case}");
+    assert_eq!(states(&h, d), vec![DeliveryState::Synced], "{case}");
+    assert_eq!(conflicts(&h, e), 0, "{case}");
+}
+
+#[tokio::test]
+async fn a_listing_that_goes_back_after_hours_does_not_move_the_state_back() {
+    relapsed(1, 0).await;
+}
+
+/// Our last version is among the replaced ones once a late listing showed a
+/// foreign one.
+#[tokio::test]
+async fn a_listing_that_goes_back_to_our_replaced_write_is_read_directly() {
+    relapsed(0, 1).await;
+    relapsed(0, 2).await;
+}
+
+/// More versions were replaced than are kept: the oldest is not known any
+/// more, and the listing that shows it is read directly all the same.
+#[tokio::test]
+async fn a_version_dropped_at_the_bound_does_not_come_back() {
+    relapsed(Versions::PAST + 1, 0).await;
+}
+
+/// A sync records our write before its answer, or before `locate` finds it:
+/// what the write replaced is known all the same, also where only listings
+/// gave that.
+#[tokio::test]
+async fn what_a_write_seen_before_its_answer_replaced_is_known() {
+    for lost in [false, true] {
+        let (h, e, log) = delivering_polled(4, None).await;
+        projected(&h, &log, retitle(e, stored(&h, e).rev, "ours")).await;
+        if lost {
+            sent_and_unresolved(&h).await;
+            h.fake.unscript();
+            sync(&h).await;
+            h.engine.deliver(TENANT).await.unwrap();
+        } else {
+            h.fake.lose_apply_reply();
+            h.fake.hold(Op::Locate);
+            let engine = h.engine.clone();
+            let run = tokio::spawn(async move { engine.deliver(TENANT).await });
+            h.fake.reached(Op::Locate, 1).await;
+            sync(&h).await;
+            h.fake.release(Op::Locate);
+            run.await.unwrap().unwrap();
+        }
+        let now = h.item("cal1", "a").validator;
+        assert_eq!(remote(&h, "a")["title"], "ours");
+        h.advance(Duration::from_secs(2 * 60 * 60));
+        h.fake.relapse(&cal("cal1"), &RemoteKey("a".into()), 1);
+        sync(&h).await;
+        assert_eq!(h.item("cal1", "a").validator, now, "lost {lost}: moved back");
     }
 }
 
-/// The versions of a write nothing has confirmed are kept for however long.
+/// A write nothing has confirmed holds against a listing however late.
 #[tokio::test]
-async fn the_versions_of_an_unconfirmed_write_are_not_forgotten() {
+async fn an_unconfirmed_write_holds_against_a_late_listing() {
     let (h, e, log) = delivering_polled(4, None).await;
     edited(&h, &log, e, "first").await;
     sync(&h).await;

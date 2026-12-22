@@ -349,7 +349,7 @@ async fn a_clock_that_went_back_skips_a_run() {
 
 /// A delete that failed for want of a sign-in or consent waits longer than the
 /// retention for its revival, also when the provider deleted the object
-/// itself; once it ended, nothing of it stays.
+/// itself; once it ended, its entity goes.
 #[tokio::test]
 async fn a_revivable_delete_outlives_the_retention() {
     for reason in musubi_model::store::REVIVABLE {
@@ -391,6 +391,24 @@ async fn a_revivable_delete_outlives_the_retention() {
             assert!(!states(&h, m).is_empty(), "{case}");
         }
     }
+}
+
+/// A delivery the provider refused for good is pruned with its entity, once
+/// that is deleted for longer than the retention.
+#[tokio::test]
+async fn a_delivery_failed_for_good_is_pruned_with_its_entity() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "refused")).await;
+    h.fake.fail(Op::Apply, SyncError::Permanent("no".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
+    poll(&h).await;
+    assert!(stored(&h, e).tombstone);
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed], "not before the retention");
+    retained(&h).await;
+    assert!(!there(&h, e));
+    assert_eq!(states(&h, m), vec![]);
 }
 
 /// An edit that waits for a sign-in when the provider deletes its object ends
