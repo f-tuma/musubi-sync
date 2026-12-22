@@ -210,6 +210,7 @@ Every package runs only its own fast check while it is built; the project's full
 - **Tests:** none; it is the measurement. The script was run against a local Radicale and a stub of the Calendar API before it was committed, never against a provider: full runs, refusals (unlisted, empty and other account, foreign journal), a lost create answer, `kill -9` and Ctrl-C followed by cleanup.
 - **Files:** `scripts/live/t2_moves.py` (in this PR), `docs/research/phase4/live-t2.md`, fixtures under `crates/musubi-testkit/fixtures/`.
 - **Depends on:** test accounts from the owner (chapter 10, question 3).
+- **Status (2026-12-22):** partial, [live-t2.md](../research/phase4/live-t2.md). Radicale answers Q8–Q11 and contradicts nothing here. The Google half is approved and waits for a new consent on the test account (the phase 3 tokens are expired). The iCloud half is open.
 
 ### T15. Live check of the write paths fan-out multiplies (the coordinator runs it)
 
