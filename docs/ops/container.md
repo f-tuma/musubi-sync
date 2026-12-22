@@ -70,6 +70,14 @@ for open ones and exits 0.
 docker exec musubi-syncd musubi-syncd backup --config /etc/musubi-syncd/config.json --to /backup/<name>
 ```
 
+The node writes `/backup/<name>.partial`, syncs it, writes `backup-complete.json` as its last file
+and renames the directory to `<name>`, so `<name>` is always a complete backup. A failed or killed
+backup leaves `<name>.partial`: delete it before backing up to the same name again. Creating or
+deleting a tenant waits for a running backup.
+
 `restore` needs the node stopped: stop the container, then run a one-off
 container on the same volumes with
-`restore --config /etc/musubi-syncd/config.json --from /backup/<name>`.
+`restore --config /etc/musubi-syncd/config.json --from /backup/<name>`. It
+refuses an incomplete backup before writing anything: one without `backup-complete.json` (also
+every backup made before that file existed), with a file missing or of another size, with a tenant
+of `control.db` without data, or with a tenant directory `control.db` does not name.

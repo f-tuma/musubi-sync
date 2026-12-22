@@ -316,7 +316,8 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
    cid=$(docker ps -q --filter "label=com.docker.swarm.service.name=$APP")
    docker exec "$cid" musubi-syncd backup --config /etc/musubi-syncd/config.json --to "/backup/pre-deploy-$C"
    ```
-   (skip on the very first deploy). Note whether the schema changes between the running commit
+   (skip on the very first deploy). Go on only when it printed `{"tenants": N}` with the expected
+   `N`. Note whether the schema changes between the running commit
    `R` and `C`: `git diff --stat "$R" "$C" -- crates/musubi-store-sqlite/src/schema.rs`.
 3. Point the branch at `C` (from a clone of the repository):
    ```sh
@@ -379,27 +380,40 @@ accounts, preferably into a new tenant so the verifier's counts start clean.
 ```bash
 #!/usr/bin/env bash
 # Daily backup of the Pilot A node: a dated directory on the backup volume, copied off-host, 14 days kept.
+# A directory named YYYY-MM-DD is always a complete backup, here and off-host: an unfinished one is
+# called YYYY-MM-DD.partial until its last step, the rename.
 set -euo pipefail
 APP=<App Name>
 REMOTE=backup-host:musubi-pilot-a
 day=$(date -u +%F)
+vol=$(docker volume inspect musubi-pilot-backup --format '{{.Mountpoint}}')
 
 cid=$(docker ps -q --filter "label=com.docker.swarm.service.name=$APP")
 [ "$(printf '%s\n' "$cid" | grep -c .)" -eq 1 ] || { echo "expected one running $APP container" >&2; exit 1; }
-# The node writes the copy itself; an existing directory is refused, so a second run on one day fails.
-docker exec "$cid" musubi-syncd backup --config /etc/musubi-syncd/config.json --to "/backup/$day"
+# What a killed run left; the node refuses to write into it.
+rm -rf -- "$vol"/????-??-??.partial
+# The node writes $day.partial and renames it once it is complete and synced. If today's backup
+# exists, an earlier run made it and failed later: only the rest is done.
+if [ ! -e "$vol/$day" ]; then
+  docker exec "$cid" musubi-syncd backup --config /etc/musubi-syncd/config.json --to "/backup/$day"
+fi
+rsync -a --delete "$vol/$day/" "$REMOTE/$day.partial/"
 
-vol=$(docker volume inspect musubi-pilot-backup --format '{{.Mountpoint}}')
-rsync -a "$vol/$day/" "$REMOTE/$day/"
-
-# Keep today and the 13 days before it, here and off-host; only dated directories are touched.
+# Off-host: sync the copy, then give it its name (-T: never into an existing directory, so a day
+# already copied fails). Then keep today and the 13 days before it, here and off-host; only dated
+# directories are touched.
 cutoff=$(date -u -d '13 days ago' +%F)
 for d in "$vol"/????-??-??; do
   if [ -d "$d" ] && [[ "$(basename "$d")" < "$cutoff" ]]; then rm -rf -- "$d"; fi
 done
-ssh "${REMOTE%%:*}" bash -s -- "${REMOTE#*:}" "$cutoff" <<'EOF'
+ssh "${REMOTE%%:*}" bash -s -- "${REMOTE#*:}" "$cutoff" "$day" <<'EOF'
 set -euo pipefail
 cd "$1"
+sync -f "$3.partial"
+mv -nT -- "$3.partial" "$3"
+[ ! -e "$3.partial" ] || { echo "$3 already exists off-host" >&2; exit 1; }
+sync -f .
+rm -rf -- ????-??-??.partial
 for d in ????-??-??; do
   if [ -d "$d" ] && [[ "$d" < "$2" ]]; then rm -rf -- "$d"; fi
 done
@@ -434,12 +448,17 @@ systemctl list-timers musubi-pilot-backup.timer
 
 - A failed run leaves the unit `failed` (`systemctl --failed`); A5 alerts on it. Nothing retries
   it silently.
+  Start the unit again after fixing the cause: a backup already made that day is only copied.
 - `backup` prints `{"tenants": N}` (`crates/musubi-syncd/src/admin.rs`, `backup_route`); the copy
-  holds `control.db` and `tenants/<id>/main.db`, directories `0700`, files `0600`. It holds no
-  config and no keys (section 2).
+  holds `control.db`, `tenants/<id>/main.db` and `outbox.db` of every tenant in `control.db`, and
+  `backup-complete.json`, written last. Directories are `0700`, files `0600`. It holds no config
+  and no keys (section 2).
+- The newest directory with a plain date is the newest complete backup. `restore` checks that
+  itself (section 10), so never complete, rename or edit a backup by hand.
 - `backup-host` must keep the copies private (personal data and sealed tokens) and have the SSH
   key of `$HOST`'s root for this one directory.
 - `pre-deploy-*` directories are not dated and are not pruned; delete them by hand after 30 days.
+  A `pre-deploy-*.partial` is left from a failed backup: delete it before running the backup again.
 - E4 evidence: `ls "$vol"` and `ssh backup-host ls musubi-pilot-a` after the first two runs.
 
 ## 10. Restore
@@ -454,6 +473,13 @@ docker run --rm -v musubi-pilot-data-r1:/data -v musubi-pilot-backup:/backup:ro 
   -v /etc/musubi-pilot-a/config.json:/etc/musubi-syncd/config.json:ro \
   "$APP" restore --config /etc/musubi-syncd/config.json --from "/backup/<name>"
 ```
+
+`restore` refuses, before it writes anything, a backup that is not complete: one without
+`backup-complete.json`, with a file missing or of another size, with a tenant of `control.db`
+without data, or with a tenant directory `control.db` does not name. The error names the file or
+the tenant; take the next older backup. Backups made before `backup-complete.json` existed are
+refused too. Only the image that made such a backup restores it (image ids are in the pilot log).
+In general, restore with the image that made the backup or a newer one.
 
 Then change the `/data` mount of the application to `musubi-pilot-data-r1` and **Deploy**. The old
 volume stays until the analysis is done.
