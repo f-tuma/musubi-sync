@@ -12,8 +12,8 @@ use musubi_model::store::{
 };
 use musubi_model::store::{OccurrenceRow, Occurrences};
 use musubi_model::{
-    Cursor, EntityKind, ReadId, RemoteKey, Seq, Storage, StoreError, TenantStore, TimeWindow,
-    Validator,
+    Cursor, EntityKind, PlacementId, ReadId, RemoteKey, Seq, Storage, StoreError, TenantStore,
+    TimeWindow, Validator,
 };
 use musubi_store_sqlite::SqliteStorage;
 use rusqlite::Connection;
@@ -703,7 +703,25 @@ fn purge_collection_tombstones_everything() {
     t.apply_page(&page(col, vec![event("a", "1", 0), event("b", "1", 1)]))
         .unwrap();
     let before = t.head().unwrap();
+    let placements: Vec<PlacementId> = t
+        .changes(Seq(0), 10)
+        .unwrap()
+        .changes
+        .iter()
+        .filter_map(|c| match c.target {
+            ChangeTarget::Placement(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placements.len(), 2);
+    let gone = |t: &musubi_store_sqlite::SqliteTenant| {
+        let all = placements.iter().map(|p| t.collection_gone(*p).unwrap());
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!(gone(&t), [false, false]);
     t.purge_collection(col).unwrap();
+    assert_eq!(gone(&t), [true, true], "what a delivery to it ends with");
+    assert!(!t.collection_gone(PlacementId::from_u128(1)).unwrap());
     assert!(t.collections().unwrap().is_empty());
     assert!(t.range(&window(0, 10)).unwrap().occurrences.is_empty());
     let ch = t.changes(before, 10).unwrap().changes;

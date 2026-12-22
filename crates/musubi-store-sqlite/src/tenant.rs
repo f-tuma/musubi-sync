@@ -1104,6 +1104,19 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn collection_gone(&self, p: PlacementId) -> Result<bool, StoreError> {
+        Ok(self.shared.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT NOT EXISTS (SELECT 1 FROM collections c
+                                    WHERE c.id = p.collection AND c.gone = 0)
+                 FROM placements p WHERE p.id = ?1",
+            )?
+            .query_row([p.to_bytes()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false))
+        })?)
+    }
+
     fn exceptions_of(
         &self,
         col: CollectionId,

@@ -18,7 +18,7 @@ use musubi_model::{
     AccountCx, CalendarTask, ChangePage, CollectionRef, Cursor, EntityKind, Raw, RemoteKey,
     RemoteObject, SyncError, Task,
 };
-use reqwest::StatusCode;
+use reqwest::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -224,6 +224,15 @@ struct TaskList {
     title: Option<String>,
 }
 
+/// The error of a `tasks.list` answer: a `404` is the task list's own, which
+/// is gone (docs/research/phase3/live-t13.md).
+pub(crate) async fn list_error(resp: Response, now: Timestamp) -> SyncError {
+    match resp.status() {
+        StatusCode::NOT_FOUND => SyncError::Rediscover,
+        _ => error_for(resp, now, Some(EntityKind::Task)).await,
+    }
+}
+
 impl GoogleProvider {
     fn tasks_url(&self, segments: &[&str]) -> reqwest::Url {
         join(&self.config.tasks_base, segments)
@@ -313,7 +322,7 @@ impl GoogleProvider {
             return Err(SyncError::CursorExpired);
         }
         if !status.is_success() {
-            return Err(error_for(resp, cx.clock.now(), Some(EntityKind::Task)).await);
+            return Err(list_error(resp, cx.clock.now()).await);
         }
         build_page(&q, &body(resp).await?)
     }

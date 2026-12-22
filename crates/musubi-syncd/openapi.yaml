@@ -902,9 +902,10 @@ components:
               placement: { $ref: "#/components/schemas/Id" }
               state: { $ref: "#/components/schemas/DeliveryState" }
               attempts: { type: integer, description: "Sends so far; a Conflict answered by the provider's write makes a second send" }
-              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported" }
+              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported; or why a create is not sent yet: collection_not_listed, until its list was read once after a start" }
               message: { type: [string, "null"] }
               candidates: { type: array, items: { type: string }, description: "Uncertain only: remote keys that may be the write" }
+              deleted_candidates: { type: array, items: { type: string }, description: "Uncertain only: those of `candidates` that were deleted at the provider when they were found, so no entity shows them; adopting one deletes the entity" }
     Conflict:
       type: object
       properties:

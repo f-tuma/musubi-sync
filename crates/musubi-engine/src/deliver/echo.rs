@@ -18,17 +18,17 @@
 
 use std::sync::Arc;
 
-use musubi_model::patch;
-use musubi_model::remote::{CollectionRef, RemoteRef};
+use musubi_model::remote::RemoteRef;
 use musubi_model::store::{DeliveryState, DueDelivery, Include};
 use musubi_model::write::{WriteOp, WriteRequest};
 use musubi_model::{
-    CollectionId, EntityKind, ItemId, PlacementId, RemoteKey, RemoteObject, Storage, StoreError,
-    SyncError, TenantId, TenantStore, Validator,
+    CollectionId, ItemId, PlacementId, RemoteKey, RemoteObject, Storage, StoreError, SyncError,
+    TenantId, TenantStore, Validator,
 };
 use serde_json::json;
 
-use super::{Ready, Seen, Sent, SentWrite, Step, Target, Worker, lock, projected, unstamped};
+use super::candidates::names_objects;
+use super::{Ready, Seen, Sent, Step, Target, Worker, lock, projected, unstamped};
 use crate::asof::AsOf;
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, ingest, overlay};
@@ -147,9 +147,7 @@ impl<S: Storage + 'static> Engine<S> {
     /// is located or left to the application (`uncertain`).
     pub(super) async fn may_be_unlocated(&self, r: &Ready<'_>) -> Result<bool, EngineError> {
         let kind = r.item.kind;
-        let descriptor = r.provider.descriptor();
-        let named = descriptor.kinds.iter().find(|k| k.kind == kind);
-        if named.is_some_and(|k| k.client_id.is_some()) {
+        if !names_objects(&*r.provider, kind) {
             return Ok(false);
         }
         // `None` for a provisional item: nothing at the provider to hide.
@@ -159,47 +157,10 @@ impl<S: Storage + 'static> Engine<S> {
         else {
             return Ok(false);
         };
-        let lost = self.lost_creates(r.tenant, r.p, kind).await?;
-        Ok(lost.into_iter().any(|(col, target)| {
-            col == r.col.remote.remote && target.map(unstamped).as_ref() == Some(&content)
-        }))
-    }
-
-    /// Where the creates of `kind` to other placements than `p` that may have
-    /// reached the provider without an answer went, and what they carried.
-    /// They are other entities', so nothing of `p`'s own leads to them: read
-    /// are what this process sent and the outbox's `sent` rows. One that
-    /// cannot be read is left out: its delivery fails on it and sends nothing.
-    async fn lost_creates(
-        &self,
-        tenant: TenantId,
-        p: PlacementId,
-        kind: EntityKind,
-    ) -> Result<Vec<(CollectionRef, Option<patch::Map>)>, EngineError> {
-        // Before `seen`: what is sent meanwhile is there.
-        let sent = self.read(tenant, move |s| s.sent_deliveries(kind)).await?;
-        let seen = lock(&self.inner.delivery.seen);
-        let before = sent
-            .iter()
-            .filter(|d| d.placement != p && !seen.contains_key(&(tenant, d.mutation, d.placement)))
-            .filter_map(|d| serde_json::from_str::<SentWrite>(d.sent.as_deref()?).ok())
-            .filter(|w| w.op == "create" && w.validator.is_none())
-            .map(|w| (w.collection, w.target));
-        let here = seen.iter().filter_map(|((t, _, q), s)| match s {
-            Seen::Sent {
-                clean: false,
-                write: Some(w),
-            } if *t == tenant && *q != p && w.req.kind == kind && w.answered.is_none() => {
-                match &w.req.op {
-                    WriteOp::Create { collection, .. } => {
-                        Some((collection.clone(), w.target.clone()))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        });
-        Ok(before.chain(here).collect())
+        let creates = self
+            .other_creates(r.tenant, r.p, kind, &r.col.remote.remote)
+            .await?;
+        Ok(creates.iter().any(|c| c.lost_with(&content)))
     }
 
     /// Our create `t.rows` made the object at `key`, in version `made`, and
@@ -227,6 +188,7 @@ impl<S: Storage + 'static> Engine<S> {
             req: WriteRequest::new(sent.req.kind, op, sent.req.sent_at),
             target: sent.target,
             answered: Some(made),
+            since: None,
         };
         self.sent(tenant, p, &t.rows, Some(Arc::new(write)))
             .await?
@@ -320,8 +282,8 @@ impl<S: Storage + 'static> Engine<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use musubi_model::EntityId;
     use musubi_model::store::Pos;
+    use musubi_model::{EntityId, EntityKind};
 
     /// An edit delivered to another placement is still on its way to `P`.
     #[test]

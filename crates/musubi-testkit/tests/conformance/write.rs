@@ -207,6 +207,35 @@ impl Run<'_> {
             if state != want.state || !reason_ok {
                 return Err(format!("mutation of {r}: {v}, want {want:?}"));
             }
+            if let Some(n) = want.candidates {
+                let mut got: Vec<&str> = v["deliveries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d["candidates"].as_array())
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let label = self
+                    .labels
+                    .get(r)
+                    .ok_or_else(|| format!("no ref {r}"))?
+                    .clone();
+                let kind = self.kind_of(r)?;
+                let handles = self.target.find(kind, &label).await.map_err(|s| s.0)?;
+                // A handle ends with the object's id.
+                let mut at: Vec<&str> = handles
+                    .iter()
+                    .filter_map(|h| h.rsplit('\n').next())
+                    .collect();
+                got.sort_unstable();
+                at.sort_unstable();
+                if got.len() != n || got != at {
+                    return Err(format!(
+                        "candidates of {r}: {got:?}, at the provider {at:?}, want {n}"
+                    ));
+                }
+            }
         }
         for (r, n) in &e.conflicts {
             let id = self

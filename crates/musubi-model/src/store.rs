@@ -122,6 +122,11 @@ pub trait TenantStore: Send {
     /// The earliest [`Versions::check_at`] of the items of `col`.
     fn next_check(&self, col: CollectionId) -> Result<Option<Timestamp>, StoreError>;
 
+    /// Whether the collection of a placement is gone at the provider or purged
+    /// ([`TenantStore::purge_collection`]), which tombstones the placement.
+    /// `false` for an unknown one: pruned, or never projected.
+    fn collection_gone(&self, p: PlacementId) -> Result<bool, StoreError>;
+
     /// The live items of `col` that are exceptions of one of the series
     /// `masters` (their correlation `uid` is the master's key, their own key
     /// another), as (exception key, master key). Order unspecified.

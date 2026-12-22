@@ -66,6 +66,15 @@ impl FakeGoogle {
         id
     }
 
+    /// Deletes a task list with its tasks: every request to it is a `404`.
+    ///
+    /// # Panics
+    /// If the list does not exist.
+    pub fn delete_task_list(&self, list: &str) {
+        let gone = self.inner.lock().task_lists.remove(list);
+        gone.expect("unknown task list");
+    }
+
     /// Inserts or replaces a task. An `id` of a task in the list replaces
     /// it; any other `id` is ignored, as live `tasks.insert` does (T10), and
     /// a new one is generated. The server sets `kind`, `etag`, `updated`,

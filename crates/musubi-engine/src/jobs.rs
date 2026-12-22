@@ -1186,6 +1186,7 @@ impl<S: Storage + 'static> Engine<S> {
             rt.changed |= changed;
             rt.hashed |= hashed;
         });
+        let end = (last && pass != Pass::Window).then(|| cursor.clone());
         let w = PageWrite {
             collection: id,
             pass,
@@ -1199,7 +1200,12 @@ impl<S: Storage + 'static> Engine<S> {
             merged: Vec::new(),
             versions: Vec::new(),
         };
-        Ok(self.commit_page(tenant, cx, col, w, asof).await?.0)
+        let seq = self.commit_page(tenant, cx, col, w, asof).await?.0;
+        if end.is_some() {
+            self.with_col(id, |rt| rt.listed_to = end);
+            self.listing_ended(tenant, id);
+        }
+        Ok(seq)
     }
 
     /// The delta's `exceptions` whose series is gone, from whether each
