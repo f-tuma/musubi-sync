@@ -27,7 +27,8 @@ Input: one JSON file, mode 0600, never arguments or the environment:
   {"google": {"client_id": "...", "client_secret": "...", "refresh_token": "..."},
    "dav":    {"url": "https://caldav.icloud.com/", "username": "...", "password": "<app password>"}}
 Google scopes: `calendar.app.created` (writes only to calendars this client created) and
-`calendar.readonly` (whose the token is, and the leftover scan).
+`calendar.readonly` (whose the token is, and the leftover scan). Google refuses `events.move`
+under these (docs/research/phase4/live-t2.md); the run records that and goes on.
 
 Output directory (must not exist or be empty; created 0700): one JSON file per request and
 answer, `state.json`, and `summary.json` with the observations per question. Tokens, passwords,
@@ -72,6 +73,7 @@ PACE = 1.0  # seconds between request starts
 MAX_WAIT = 120  # longest Retry-After the run accepts, seconds
 READS = 10  # rounds spent waiting for a change to show
 UI_READS = 90  # rounds spent watching while the owner moves an event by hand
+GONE_READS = 90  # rounds spent waiting for a deleted calendar to stop answering (live: 30 to 45 s)
 HEADERS = {"etag", "location", "content-type", "content-length", "retry-after", "dav", "date",
            "last-modified"}
 D = "{DAV:}"
@@ -371,8 +373,9 @@ def google_run(run: Run, g: Google, args: argparse.Namespace) -> None:
     run.note("Q1 google move answer", {"http": ans.status, "before": before,
              "after": {k: (ans.json() or {}).get(k) for k in ("id", "iCalUID", "etag", "status",
                                                              "extendedProperties")}})
-    need(ans, 200)
-    run.note("Q2 Q3 google both calendars and get by id after move", g.watch("moved", a, b, tokens, single))
+    moved = ans.status == 200  # live, 2026-12-22: 403 under `calendar.app.created` alone
+    if moved:
+        run.note("Q2 Q3 google both calendars and get by id after move", g.watch("moved", a, b, tokens, single))
 
     # Q4: a series with one exception.
     ans = g.move("move-series", a, b, series)
@@ -385,9 +388,9 @@ def google_run(run: Run, g: Google, args: argparse.Namespace) -> None:
         run.note("Q4 google move of one instance", {"http": ans.status, "body": ans.json()})
 
     # Q5: back to the calendar that holds the cancelled entry with the same id.
-    ans = g.move("move-single-back", b, a, single)
-    run.note("Q5 google move back answer", {"http": ans.status})
-    if ans.status == 200:
+    ans = g.move("move-single-back", b, a, single) if moved else ans
+    run.note("Q5 google move back answer", {"http": ans.status if moved else "not asked: the first move was refused"})
+    if moved and ans.status == 200:
         run.note("Q5 google both calendars after move back", g.watch("back", a, b, tokens, single))
 
     # Q6: not a move, but looks like one: delete in A, import with the same iCalUID into B.
@@ -418,7 +421,7 @@ def google_cleanup(run: Run, g: Google) -> None:
     A create whose answer was lost left a name without an id in the journal. The account's list
     can show such a calendar late, so the list is read for all READS rounds before the name is
     given up as unresolved; it is never taken as proof that nothing exists. A known id counts as
-    gone only when `get` by that id answers 404, also within READS rounds (T13: a deleted
+    gone only when `get` by that id answers 404, within GONE_READS rounds (T13: a deleted
     calendar still answers for a while). Anything else is reported as unresolved."""
     ids: dict[str, str | None] = dict(run.state["ids"])
     unknown = [name for name, cid in ids.items() if cid is None]
@@ -445,9 +448,13 @@ def google_cleanup(run: Run, g: Google) -> None:
         if got.status == 200:
             if got.json().get("summary") != name:
                 raise Abort(f"calendar {cid} does not carry the name {name}; nothing more deleted")
-            need(g.call("cleanup-delete", "DELETE", path), 204, 404)
+            # Deleted once is enough: a deleted calendar still answers `get` for a while, and a
+            # second delete in that time is answered 400 (live, 2026-12-22).
+            if cid not in run.state.get("deleted", []):
+                need(g.call("cleanup-delete", "DELETE", path), 204, 404)
+                run.journal(deleted=run.state.get("deleted", []) + [cid])
         gone = run.rounds(lambda n: {"http": need(g.call(f"cleanup-check-{n}", "GET", path), 200, 404).status},
-                          lambda rs: bool(rs[-1]["http"] == 404))
+                          lambda rs: bool(rs[-1]["http"] == 404), GONE_READS)
         if gone["seen_after_rounds"] is None:
             unresolved.append(f"{name}: {cid} still answers after its delete")
     run.note("cleanup google", {"calendars": ids, "unresolved": unresolved})

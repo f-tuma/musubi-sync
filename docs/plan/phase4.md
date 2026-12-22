@@ -180,7 +180,7 @@ Loop guards beyond the first two (L5): normalisation is never a change, because 
 Default `detach`; `propagate` on the entity, else on the tenant (`PATCH /v1/settings`). The rule level of proposal 12.7 arrives with rules in phase 5. The seven safeguards of 12.7 are L6's done criteria. Fixed here:
 
 - Evidence is a delta tombstone, or `404`/`410` on a direct read of the item. Absence from a full read is never evidence.
-- Propagation waits for the end of the account's delta round and pairs a disappearance with an appearance of the same remote id or UID in another collection of the account. How each provider reports a move is what T2 measures (chapter 8); until its report is merged, the pairing rule is **(not verified)**.
+- Propagation waits for the end of the account's delta round and pairs a disappearance with an appearance of the same remote id or UID in another collection of the account. How each provider reports a move is what T2 measures (chapter 8); until it is answered, the pairing rule is **(not verified)**. Known from T2 so far (live-t2.md 2.2, Q6): on Google the same id in another calendar also follows a delete and an import of the same `iCalUID`, and the reappeared event has lost its private properties. Pairing by id keeps the record in both cases; L8 marks a paired item again when its marker is gone.
 - Mass-delete hold: more than 20 deletes from one account within 5 minutes, or a tenth of a collection **(proposed)**, go to `held_deletes`; each is confirmed by a direct read before anything propagates, and the journal carries the hold.
 - Restore window: 30 days **(proposed)**. `POST /v1/entities/{id}/restore` places the entity again under new remote ids; an event with attendees comes back as a copy without them.
 
@@ -210,7 +210,7 @@ Every package runs only its own fast check while it is built; the project's full
 - **Tests:** none; it is the measurement. The script was run against a local Radicale and a stub of the Calendar API before it was committed, never against a provider: full runs, refusals (unlisted, empty and other account, foreign journal), a lost create answer, `kill -9` and Ctrl-C followed by cleanup.
 - **Files:** `scripts/live/t2_moves.py` (in this PR), `docs/research/phase4/live-t2.md`, fixtures under `crates/musubi-testkit/fixtures/`.
 - **Depends on:** test accounts from the owner (chapter 10, question 3).
-- **Status (2026-12-22):** partial, [live-t2.md](../research/phase4/live-t2.md). Radicale answers Q8–Q11 and contradicts nothing here. The Google half is approved and waits for a new consent on the test account (the phase 3 tokens are expired). The iCloud half is open.
+- **Status (2026-12-22):** partial, [live-t2.md](../research/phase4/live-t2.md). Google: Q6 answered; Q1–Q5 unanswered because `events.move` is refused under `calendar.app.created`; Q7 not made. Radicale answers Q8–Q11. iCloud open.
 
 ### T15. Live check of the write paths fan-out multiplies (the coordinator runs it)
 
@@ -307,7 +307,7 @@ Every package runs only its own fast check while it is built; the project's full
 ### L10. Collection operations (R8)
 
 - **Goal:** create, rename and delete a calendar, task list or address book at the provider.
-- **Done means:** chapter 7, C4 in the adapters (Google `calendars`, `tasklists`; DAV `MKCALENDAR`, extended `MKCOL`, `PROPPATCH`, `DELETE`); a create whose answer was lost is settled by the next discovery, never by a second create; a deleted collection's URL is never used again (iCloud brings back the content of a deleted calendar created again at the same URL, live-k13.md 4.5); iCloud's address book cannot be created (live-t14.md 3.1) and says so in its capabilities; deleting a collection suspends its placements first and follows the deletion policy.
+- **Done means:** chapter 7, C4 in the adapters (Google `calendars`, `tasklists`; DAV `MKCALENDAR`, extended `MKCOL`, `PROPPATCH`, `DELETE`); a create whose answer was lost is settled by the next discovery, never by a second create; a deleted collection's URL is never used again (iCloud brings back the content of a deleted calendar created again at the same URL, live-k13.md 4.5); iCloud's address book cannot be created (live-t14.md 3.1) and says so in its capabilities; a Google calendar still answers `get` for up to a minute after its delete and a second delete in that time is `400` (live-t2.md 2.4), so a delete is settled by the listing and that `400` counts as deleted; deleting a collection suspends its placements first and follows the deletion policy.
 - **Tests:** `collection_operations_apply_once` (X10); `deleted_collection_url_is_not_reused`; `collection_delete_follows_the_deletion_policy`.
 - **Files:** as in chapter 3.
 - **Depends on:** L1, L6, and the owner's answer to question 1.
@@ -463,7 +463,7 @@ Rules of the script:
 
 How to run it:
 
-1. Put the credentials of the **test** accounts into a file, `chmod 0600` (format in the script's header). Google: a refresh token of the test account with scopes `calendar.app.created` and `calendar.readonly`.
+1. Put the credentials of the **test** accounts into a file, `chmod 0600` (format in the script's header). Google: a refresh token of the test account with scopes `calendar.app.created` and `calendar.readonly`. That is enough for everything except `events.move`, which Google refuses under it (live-t2.md 2.2): Q1–Q5 need a wider scope, which the owner decides; Q6 and Q7 do not.
 2. `scripts/live/t2_moves.py run google --account <test account> --config <file> --out <new dir> --ui`, then the same with `dav`. With `--ui` the script asks for one event to be moved by hand (Q7, Q12) and reads both calendars while that happens.
 3. If it ends with "CLEANUP FAILED", fix the cause it names and run `cleanup` with the same `--out` and `--account`.
 4. Hand the output directory to the coordinator, who writes `docs/research/phase4/live-t2.md` and the fixtures, checked again by hand.
