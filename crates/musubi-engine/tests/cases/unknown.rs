@@ -407,3 +407,43 @@ async fn an_object_last_changed_before_the_create_is_no_candidate() {
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
     assert_eq!(titles(&h), ["new", "theirs"]);
 }
+
+/// Before the create went out, a delta broke off after its first page. The
+/// position it stopped at resumes that delta, which ends where the delta
+/// began: what happened to our object since is not in it. Neither in this
+/// process nor in a new one does the search start there.
+#[tokio::test]
+async fn a_delta_that_broke_off_before_the_create_hides_no_change_of_it() {
+    for (deleted, restart) in [(false, false), (true, false), (false, true)] {
+        let (mut h, log) = naming().await;
+        let known = ["k1", "k2", "k3", "k4"];
+        for k in known {
+            h.put("cal1", k, "v1", &titled(&h, k), None);
+        }
+        poll(&h).await;
+        let before = h.collection("cal1").unwrap().cursor;
+        for k in known {
+            change_remote(&h, k, "v2", |d| d["title"] = "renamed".into());
+        }
+        h.fake.fail_after(Op::Page, 1, down());
+        h.advance(h.config.poll_every_push + Duration::from_secs(1));
+        h.engine.run_until_idle().await.unwrap();
+        assert_ne!(h.collection("cal1").unwrap().cursor, before, "the first page is in");
+        assert_eq!(title(&stored(&h, h.entity_of("cal1", "k4"))), "k4", "the second is not");
+        if restart {
+            h.engine = h.restart();
+            h.engine.record_log(records(&log, &h));
+        }
+
+        let m = lost(&h, &log, 0x5411, "new", true).await;
+        let key = h.fake.keys(&cal("cal1")).into_iter().find(|k| k.0.starts_with("srv")).unwrap();
+        match deleted {
+            true => h.fake.delete(&cal("cal1"), &key),
+            false => change_remote(&h, &key.0, "v2", |d| d["title"] = "edited there".into()),
+        }
+        pass(&h).await;
+        assert_eq!(asked(&h, m), [key.0.as_str()], "deleted {deleted}, restart {restart}");
+        let left: &[&str] = if deleted { &[] } else { &["edited there"] };
+        assert_eq!(titles(&h), left, "not sent again");
+    }
+}

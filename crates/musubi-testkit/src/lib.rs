@@ -148,8 +148,8 @@ pub struct Calls {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Scripted failures, consumed one per call of the op.
-    failures: BTreeMap<Op, VecDeque<SyncError>>,
+    /// Scripted failures, consumed one per call of the op; `None` lets it run.
+    failures: BTreeMap<Op, VecDeque<Option<SyncError>>>,
     calls: Calls,
     /// While set, full-read pages wait for a permit.
     full_gate: Option<Arc<tokio::sync::Semaphore>>,
@@ -304,7 +304,16 @@ impl FakeProvider {
 
     /// The next call of `op` fails with `err` instead of running (queued in order).
     pub fn fail(&self, op: Op, err: SyncError) {
-        self.lock().failures.entry(op).or_default().push_back(err);
+        self.fail_after(op, 0, err);
+    }
+
+    /// Like [`FakeProvider::fail`], once `n` more calls of `op` ran: a read
+    /// that breaks off after its first pages.
+    pub fn fail_after(&self, op: Op, n: usize, err: SyncError) {
+        let mut s = self.lock();
+        let q = s.failures.entry(op).or_default();
+        q.extend(std::iter::repeat_with(|| None).take(n));
+        q.push_back(Some(err));
     }
 
     /// The next `subscribe` opens its channel, then fails with `err`: the reply
@@ -477,8 +486,8 @@ impl FakeProvider {
             Op::Locate => c.locate += 1,
         }
         match s.failures.get_mut(&op).and_then(VecDeque::pop_front) {
-            Some(e) => Err(e),
-            None => Ok(()),
+            Some(Some(e)) => Err(e),
+            Some(None) | None => Ok(()),
         }
     }
 

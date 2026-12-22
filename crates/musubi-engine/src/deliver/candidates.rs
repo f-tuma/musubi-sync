@@ -29,7 +29,7 @@ use musubi_model::journal::{ChangeOp, ChangeTarget};
 use musubi_model::patch;
 use musubi_model::provider::{FetchHint, Start};
 use musubi_model::remote::{Cursor, RemoteRef};
-use musubi_model::store::{CollectionState, Coverage, DueDelivery, ItemView, Pos, created_item};
+use musubi_model::store::{CollectionState, DueDelivery, ItemView, Pos, created_item};
 use musubi_model::write::WriteOp;
 use musubi_model::{
     AccountId, CollectionRef, EntityId, EntityKind, ItemId, PlacementId, Provider, RemoteKey,
@@ -52,7 +52,8 @@ const SKEW: Duration = Duration::from_secs(60);
 pub(super) struct Since {
     /// Head of the store's journal.
     seq: Seq,
-    /// The collection's delta cursor; `None` before its first full read ends.
+    /// Where the collection's last listing that got to its end left off;
+    /// `None` before this process finished one.
     cursor: Option<Vec<u8>>,
 }
 
@@ -129,8 +130,9 @@ impl<S: Storage + 'static> Engine<S> {
 
     /// The [`Since`] of a create about to be sent.
     pub(super) async fn since(&self, r: &Ready<'_>) -> Result<Since, EngineError> {
-        let read = r.col.active_read.is_none() && r.col.status.coverage == Coverage::Full;
-        let cursor = r.col.cursor.clone().filter(|_| read);
+        // Not the stored cursor: in the middle of a listing it resumes that
+        // one, which leaves out what happens to our object after it began.
+        let cursor = self.with_col(r.col.id, |rt| rt.listed.clone());
         Ok(Since {
             seq: self.read(r.tenant, |s| s.head()).await?,
             cursor: cursor.map(|c| c.0),
@@ -268,7 +270,8 @@ impl<S: Storage + 'static> Engine<S> {
 
     /// What changed in the collection since `sent`, by key; `None` for an
     /// object that is deleted. Without a usable cursor everything the
-    /// collection holds, which shows no deletion. The collection's own cursor
+    /// collection holds, of which [`Engine::search`] takes what changed since
+    /// just before `sent`; that shows no deletion. The collection's own cursor
     /// stays where it is.
     async fn changed(
         &self,
