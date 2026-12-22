@@ -1165,7 +1165,7 @@ impl<S: Storage + 'static> Engine<S> {
             rt.changed |= changed;
             rt.hashed |= hashed;
         });
-        let end = cursor.clone().filter(|_| last && pass != Pass::Window);
+        let end = (last && pass != Pass::Window).then(|| cursor.clone());
         let w = PageWrite {
             collection: id,
             pass,
@@ -1181,6 +1181,7 @@ impl<S: Storage + 'static> Engine<S> {
         let seq = self.commit_page(tenant, cx.codecs, w).await?.0;
         if end.is_some() {
             self.with_col(id, |rt| rt.listed = end);
+            self.listing_ended(tenant, id);
         }
         Ok(seq)
     }

@@ -232,6 +232,8 @@ async fn a_restart_keeps_the_question_about_an_unknown_object() {
     h.engine = h.restart();
     h.engine.record_log(records(&log, &h));
     pass(&h).await;
+    assert_eq!(titles(&h), ["theirs"], "a new process lists the collection first");
+    poll(&h).await;
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
     assert_eq!(titles(&h), ["new", "theirs"]);
 }
@@ -441,6 +443,8 @@ async fn a_delta_that_broke_off_before_the_create_hides_no_change_of_it() {
         if restart {
             h.engine = h.restart();
             h.engine.record_log(records(&log, &h));
+            // The new process sends no create before it read the rest.
+            poll(&h).await;
         }
 
         let m = lost(&h, &log, 0x5411, "new", true).await;
@@ -477,6 +481,119 @@ async fn a_collection_gone_but_listed_is_not_asked_about_in_a_loop() {
         h.advance(Duration::from_secs(20 * 60));
         h.engine.deliver(TENANT).await.unwrap();
     }
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(titles(&h), ["new"]);
+}
+
+/// A create accepted by a process that just started, not delivered yet.
+async fn after_a_restart(id: u128) -> (H, Log, Pos) {
+    let (mut h, log) = naming().await;
+    h.engine = h.restart();
+    h.engine.record_log(records(&log, &h));
+    let create = Proposal {
+        entity: EntityId::from_u128(id),
+        kind: EntityKind::Event,
+        op: MutationOp::Create { collection: h.col("cal1") },
+        base_rev: None,
+        patch: patch(serde_json::to_value(titled(&h, "new")).unwrap()),
+    };
+    let m = projected(&h, &log, create).await;
+    (h, log, m)
+}
+
+/// The reason and the message the application sees for the delivery of `m`.
+async fn why(h: &H, m: Pos) -> (Option<String>, String) {
+    let d = h.engine.mutation(TENANT, m).await.unwrap().unwrap().deliveries;
+    let o = d[0].outcome.as_deref().unwrap_or("{}");
+    let o: serde_json::Value = serde_json::from_str(o).unwrap();
+    let text = |k: &str| o[k].as_str().map(str::to_owned);
+    (text("reason"), text("message").unwrap_or_default())
+}
+
+/// A process that has not listed the collection yet sends no create there:
+/// it asks for the listing, once, and the create goes out when that ended,
+/// with no delay of its own.
+#[tokio::test]
+async fn a_create_after_a_restart_waits_for_the_first_finished_listing() {
+    let (h, _log, m) = after_a_restart(0x5413).await;
+    let pages = h.fake.calls().pages;
+    for _ in 0..3 {
+        h.engine.deliver(TENANT).await.unwrap();
+    }
+    assert_eq!(h.fake.calls().apply, 0, "not sent");
+    assert_eq!(states(&h, m), vec![DeliveryState::Pending], "nor recorded as sent");
+    assert_eq!(why(&h, m).await.0.as_deref(), Some("collection_not_listed"));
+
+    // Due at once, though the collection's poll is an hour away.
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.fake.calls().pages, pages + 1, "one short listing");
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(why(&h, m).await.0, None);
+    assert_eq!(titles(&h), ["new"]);
+}
+
+/// So the search always starts from a finished listing, and sees what became
+/// of our object in the provider's app: a question, not a second object.
+#[tokio::test]
+async fn a_create_after_a_restart_deleted_in_the_providers_app_is_asked_about() {
+    let (h, _log, m) = after_a_restart(0x5414).await;
+    h.fake.lose_apply_reply();
+    h.fake.fail(Op::Locate, down());
+    h.engine.deliver(TENANT).await.unwrap();
+    h.engine.run_until_idle().await.unwrap();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
+    let key = h.fake.keys(&cal("cal1")).into_iter().find(|k| k.0.starts_with("srv")).unwrap();
+    h.fake.delete(&cal("cal1"), &key);
+    pass(&h).await;
+    assert_eq!(asked(&h, m), [key.0.as_str()]);
+    assert_eq!(deleted(&h, m), [key.0.as_str()]);
+    assert_eq!(titles(&h), [""; 0], "not brought back");
+}
+
+/// A listing that keeps failing: the create waits with a growing delay, says
+/// why, and goes out as soon as a listing ends, whatever delay is left.
+#[tokio::test]
+async fn a_create_says_why_it_waits_for_a_listing_that_keeps_failing() {
+    let (h, _log, m) = after_a_restart(0x5415).await;
+    let fail = || h.fake.fail(Op::Page, SyncError::Transient("list is down".into()));
+    fail();
+    h.engine.deliver(TENANT).await.unwrap();
+    h.engine.run_until_idle().await.unwrap();
+    // Two hours of recovery passes.
+    let mut failed = h.fake.calls().pages - 1;
+    let mut listings = Vec::new();
+    for _ in 0..2 {
+        let before = h.fake.calls().pages;
+        for _ in 0..240 {
+            if h.fake.calls().pages > failed {
+                failed += 1;
+                fail();
+            }
+            h.advance(Duration::from_secs(15));
+            h.engine.deliver(TENANT).await.unwrap();
+            h.engine.run_until_idle().await.unwrap();
+        }
+        listings.push(h.fake.calls().pages - before);
+    }
+    assert!((1..=20).contains(&listings[0]), "{listings:?}");
+    assert!((1..=8).contains(&listings[1]), "{listings:?}");
+    assert_eq!(h.fake.calls().apply, 0);
+    assert_eq!(states(&h, m), vec![DeliveryState::Pending]);
+    let (reason, message) = why(&h, m).await;
+    assert_eq!(reason.as_deref(), Some("collection_not_listed"));
+    assert!(message.ends_with("transient provider error"), "{message}");
+
+    // The last scripted failure may still be ahead of the listing that works.
+    let mut hours = 0;
+    while titles(&h).is_empty() && hours < 3 {
+        h.advance(Duration::from_secs(3600));
+        h.engine.run_until_idle().await.unwrap();
+        h.engine.deliver(TENANT).await.unwrap();
+        hours += 1;
+    }
+    h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
     assert_eq!(titles(&h), ["new"]);
 }

@@ -53,7 +53,7 @@ pub(super) struct Since {
     /// Head of the store's journal.
     seq: Seq,
     /// Where the collection's last listing that got to its end left off;
-    /// `None` before this process finished one.
+    /// `None` if the provider gave no cursor for it.
     cursor: Option<Vec<u8>>,
 }
 
@@ -128,15 +128,18 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
-    /// The [`Since`] of a create about to be sent.
-    pub(super) async fn since(&self, r: &Ready<'_>) -> Result<Since, EngineError> {
+    /// The [`Since`] of a create about to be sent; `None` before this process
+    /// listed the collection to its end ([`Engine::await_listing`]).
+    pub(super) async fn since(&self, r: &Ready<'_>) -> Result<Option<Since>, EngineError> {
         // Not the stored cursor: in the middle of a listing it resumes that
         // one, which leaves out what happens to our object after it began.
-        let cursor = self.with_col(r.col.id, |rt| rt.listed.clone());
-        Ok(Since {
+        let Some(cursor) = self.with_col(r.col.id, |rt| rt.listed.clone()) else {
+            return Ok(None);
+        };
+        Ok(Some(Since {
             seq: self.read(r.tenant, |s| s.head()).await?,
             cursor: cursor.map(|c| c.0),
-        })
+        }))
     }
 
     /// `locate` of `sent` (plan 5.3), with one token refresh on
@@ -273,10 +276,12 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// What changed in the collection since `sent`, by key; `None` for an
-    /// object that is deleted. Without a usable cursor everything the
-    /// collection holds, of which [`Engine::search`] takes what changed since
-    /// just before `sent`; that shows no deletion. The collection's own cursor
-    /// stays where it is.
+    /// object that is deleted. Everything the collection holds if the cursor
+    /// expired or there is none (the provider gave none, or an older version
+    /// recorded `sent`), of which [`Engine::search`] takes what changed since
+    /// just before `sent`; that shows no deletion. A Google Tasks cursor of a
+    /// finished listing does not expire. The collection's own cursor stays
+    /// where it is.
     async fn changed(
         &self,
         r: &Ready<'_>,

@@ -52,6 +52,7 @@ mod record;
 pub mod resolve;
 mod retry;
 pub mod status;
+mod unlisted;
 
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, merge, project};
@@ -81,6 +82,8 @@ pub(crate) struct Worker {
     seen: Mutex<HashMap<(TenantId, Pos, PlacementId), Seen>>,
     /// Placements whose last attempt failed in passing.
     retries: Mutex<retry::Retries>,
+    /// Placements whose create waits for its collection's first listing.
+    unlisted: Mutex<HashMap<(TenantId, PlacementId), unlisted::Unlisted>>,
     /// Contact deliveries of an account, one at a time.
     people: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Creates of an account that are found by content: shared by those being
@@ -393,6 +396,7 @@ impl<S: Storage + 'static> Engine<S> {
         forget_shown(&mut lock(&d.seen), tenant, &listed);
         if all {
             self.keep_retries(tenant, &listed);
+            self.keep_unlisted(tenant, &listed);
         }
         let mut placements: Vec<PlacementId> = Vec::new();
         for r in &listed {
@@ -785,7 +789,10 @@ impl<S: Storage + 'static> Engine<S> {
         // Before `Sent`: a create that waits here is not lost to a search.
         let turn = self.creating(r, &req.op).await;
         let since = match turn {
-            Some(_) => Some(self.since(r).await?),
+            Some(_) => match self.since(r).await? {
+                Some(since) => Some(since),
+                None => return self.await_listing(r).await,
+            },
             None => None,
         };
         let sent = Arc::new(Sent {

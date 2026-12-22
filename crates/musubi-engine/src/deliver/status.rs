@@ -24,7 +24,8 @@ pub struct MutationStatus {
     /// deliveries yet.
     pub applied: bool,
     /// Its deliveries, one per placement, as the outbox has them; `sent`
-    /// once this process recorded it, before the applier applied it.
+    /// once this process recorded it, before the applier applied it. The
+    /// outcome of one that waits for its collection's first listing says so.
     pub deliveries: Vec<DueDelivery>,
 }
 
@@ -91,6 +92,11 @@ impl<S: Storage + 'static> Engine<S> {
                     && d.state == DeliveryState::Pending
                 {
                     d.state = DeliveryState::Sent;
+                }
+                if matches!(d.state, DeliveryState::Pending | DeliveryState::Sent)
+                    && let Some(why) = self.unlisted(tenant, d)
+                {
+                    d.outcome = Some(why);
                 }
             }
             m

@@ -689,6 +689,55 @@ async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
     assert_eq!(live, [json!("foreign")]);
 }
 
+/// A task created right after a start: the node reads the task list once more
+/// before it sends the insert, asks for that itself (the list's poll is
+/// minutes away), and the write needs no recovery pass (15 s) to go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_created_after_a_restart_waits_for_one_listing() {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    let list = w.fake.put_task_list("todo");
+    w.api.connect(&w.admin).await;
+    let col = collection(&w.api, &w.read, "task").await;
+    let wait = "?wait=primary&timeout_ms=20000";
+    let mut took = Vec::new();
+    for (title, restart) in [("first", false), ("second", true), ("third", false)] {
+        if restart {
+            w.kill();
+            w.fake.set_latency(Duration::from_millis(250));
+            w.serve(&[]);
+            until("the start", async || {
+                let (s, _) = get(&w.api, &w.read, "/v1/collections").await;
+                (s == 200).then_some(())
+            })
+            .await;
+        }
+        let from = w.fake.requests().len();
+        let body = json!({ "op": "create", "kind": "task", "collection": col,
+                           "patch": { "uid": format!("{title}@musubi.test"), "title": title } });
+        let t0 = Instant::now();
+        let (s, v) = post(&w.api, &w.admin, Some(title), wait, &body).await;
+        took.push(t0.elapsed());
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        let sent: Vec<String> = w.fake.requests()[from..]
+            .iter()
+            .filter(|r| r.contains("/tasks"))
+            .cloned()
+            .collect();
+        if restart {
+            let insert = sent
+                .iter()
+                .position(|r| r.starts_with("POST"))
+                .expect("insert");
+            assert!(
+                sent[..insert].iter().any(|r| r.starts_with("GET")),
+                "{sent:?}"
+            );
+        }
+    }
+    assert!(took[1] < Duration::from_secs(10), "{took:?}");
+    assert_eq!(w.fake.tasks(&list).len(), 3);
+}
+
 /// A node with an empty Google task list, imported.
 struct Todo {
     n: Node,
