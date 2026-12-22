@@ -288,6 +288,7 @@ Klíč v `mutations_idem` je obsazený, dokud mutace není vyřízená (každé 
 | `insert_deliveries(&[DeliveryWrite])` | `outbox.db` | promítnutí krok 1, přes zapisovatele outboxu; insert-or-ignore |
 | `project(&ProjectionWrite)` | `main.db` | zapisovatel tenanta; revize, žurnál, umístění, `meta.projected` v jedné transakci |
 | `due_deliveries(limit)` | `outbox.db` (čtení) | doručovací pracovník; jen mutace pod `meta.projected` |
+| `sent_deliveries(kind)` | `outbox.db` (čtení, index `deliveries_due`) | doručovací pracovník; hledá vytvoření bez odpovědi (kapitola 5.2) |
 | `idem_lookup(key)` | `outbox.db` (čtení) | zapisovač logu |
 | `mark_restored(dir, r, lost_keys)` | kopie `outbox.db` při obnově (založí ji u zálohy z fáze 2) | `musubi-syncd restore` (kapitola 3.5) |
 
