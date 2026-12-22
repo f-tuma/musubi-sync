@@ -6,11 +6,26 @@
 #[derive(Clone, Default)]
 struct Warnings(Arc<Mutex<Vec<String>>>);
 
+thread_local! {
+    /// Where this thread's warnings go.
+    static CAPTURING: std::cell::RefCell<Option<Warnings>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ends the capture.
+struct Capture;
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        CAPTURING.set(None);
+    }
+}
+
 impl Warnings {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+    fn capture() -> (Self, Capture) {
+        PerThread::install();
         let w = Self::default();
-        let guard = tracing::subscriber::set_default(w.clone());
-        (w, guard)
+        CAPTURING.set(Some(w.clone()));
+        (w, Capture)
     }
 
     /// (outages started, outages ended).
@@ -18,6 +33,23 @@ impl Warnings {
         let l = self.0.lock().unwrap();
         let n = |s: &str| l.iter().filter(|m| m.contains(s)).count();
         (n("deliveries of the account fail in passing"), n("no delivery of the account fails"))
+    }
+}
+
+/// The subscriber of the whole test binary: hands each warning to the
+/// capture of the thread that logs it.
+///
+/// tracing asks once, on the thread that reaches a log statement first,
+/// whether anybody wants it, and keeps the answer for the process. With a
+/// subscriber per thread (`set_default`) that thread may be another test's
+/// that has none, and the statement stays silent for all. This one is global
+/// and [`engine_for`] installs it before any engine exists.
+struct PerThread;
+
+impl PerThread {
+    fn install() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::subscriber::set_global_default(PerThread).unwrap());
     }
 }
 
@@ -31,7 +63,7 @@ impl tracing::field::Visit for Message<'_> {
     }
 }
 
-impl tracing::Subscriber for Warnings {
+impl tracing::Subscriber for PerThread {
     fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
         *m.level() == tracing::Level::WARN
     }
@@ -41,9 +73,13 @@ impl tracing::Subscriber for Warnings {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, e: &tracing::Event<'_>) {
-        let mut m = String::new();
-        e.record(&mut Message(&mut m));
-        self.0.lock().unwrap().push(m);
+        CAPTURING.with_borrow(|c| {
+            if let Some(w) = c {
+                let mut m = String::new();
+                e.record(&mut Message(&mut m));
+                w.0.lock().unwrap().push(m);
+            }
+        });
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
@@ -93,6 +129,19 @@ async fn an_outage_is_retried_with_growing_bounded_delays_and_logged_once() {
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
     assert_eq!(remote(&h, "a")["title"], "renamed");
     assert_eq!(warnings.outages(), (1, 1));
+}
+
+/// A log statement another test's thread reaches first is still captured
+/// here, and only this thread's use of it.
+#[test]
+fn a_warning_another_thread_logged_first_is_captured() {
+    fn warn() {
+        tracing::warn!("reached by two threads");
+    }
+    let (warnings, _guard) = Warnings::capture();
+    std::thread::spawn(warn).join().unwrap();
+    warn();
+    assert_eq!(*warnings.0.lock().unwrap(), ["reached by two threads"]);
 }
 
 /// Two placements of one account fail: one outage, over with the last of them.
