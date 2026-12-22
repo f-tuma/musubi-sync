@@ -117,8 +117,8 @@ pub(super) fn alarms(new: &Map) -> Res<Vec<Vec<String>>> {
             _ => return refuse_fields(field(), "unknown alert trigger"),
         };
         if a.action != AlertAction::Display {
-            // shortcut: an EMAIL alarm needs an ATTENDEE recipient the alert does not carry;
-            // upgrade if e-mail alerts are created.
+            // An EMAIL alarm needs an ATTENDEE recipient the alert does not carry:
+            // `project` shows a new one instead, so none comes here from it.
             return refuse_fields(field(), "only display alerts are written");
         }
         out.push(vec![

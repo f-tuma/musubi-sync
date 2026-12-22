@@ -158,6 +158,10 @@ fn alerts(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
     Ok(())
 }
 
+/// Why an edit in place of a time is refused: the line it would change
+/// is in another zone or form than the item's.
+pub(super) const TWO_FORMS: &str = "the time lines are in another zone or form";
+
 /// A refusal of the time members marked `true`.
 fn time_fields(fields: &[(&str, bool)]) -> Res<()> {
     refuse_fields(
@@ -166,7 +170,7 @@ fn time_fields(fields: &[(&str, bool)]) -> Res<()> {
             .filter(|f| f.1)
             .map(|f| f.0.to_owned())
             .collect(),
-        "changing the time zone or all-day form is not written",
+        TWO_FORMS,
     )
 }
 
@@ -223,8 +227,8 @@ impl Writable for CalendarEvent {
                 b.set_value(ds, &moment(start, date, is_utc(b.text(ds))))?;
             }
             if let Some(de) = b.first("DTEND") {
-                // shortcut: an end in another zone than the start is not moved; upgrade
-                // if a client writes such events.
+                // An end in another zone than the start is not moved in
+                // place: both lines are written anew in the item's zone.
                 if params(b.text(de)) != params(b.text(ds))
                     || is_utc(b.text(de)) != is_utc(b.text(ds))
                 {
@@ -471,8 +475,8 @@ impl Writable for CalendarTask {
                         .as_deref()
                         .is_some_and(|o| params(o) != params(b.text(i)))
                     {
-                        // shortcut: DTSTART and DUE in different zones are not edited; upgrade
-                        // if a client writes such tasks.
+                        // DTSTART and DUE in different zones are not edited in
+                        // place: both are written anew in the task's zone.
                         return time_fields(&[(k, true)]);
                     }
                     b.set_value(i, &moment(at, date, is_utc(b.text(i))))?;
@@ -483,12 +487,12 @@ impl Writable for CalendarTask {
                         None => {
                             let zone = str_of(new.get("timeZone"));
                             match create::zone_form(zone, date, k)? {
-                                // shortcut: a VTIMEZONE is generated for creates only; upgrade
-                                // if zoned times are added to timeless tasks.
+                                // A zone the body has no VTIMEZONE of: the time lines
+                                // are written anew with it.
                                 (_, _, Some(_)) => {
                                     return refuse_fields(
                                         vec![k.into(), "timeZone".into()],
-                                        "a new zone is written only on create",
+                                        "the body has no VTIMEZONE of the zone",
                                     );
                                 }
                                 (form, utc, None) => (form, utc),

@@ -449,3 +449,31 @@ fn a_changed_entry_gets_its_line_anew_and_the_others_stay() {
     let more = json!({"photos/1": {"source": "embedded", "size": 3}});
     assert_eq!(card_update(base, more), Err(vec!["photos/1".to_owned()]));
 }
+
+/// A body whose end is in another zone than its start (another client's):
+/// a new length writes both time lines in the item's zone.
+#[test]
+fn an_end_in_another_zone_is_written_in_the_items_zone() {
+    let base = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nBEGIN:VEVENT\r\nUID:e1\r\n\
+        DTSTAMP:20261101T000000Z\r\nDTSTART;TZID=Europe/Prague:20261112T100000\r\n\
+        DTEND;TZID=Europe/London:20261112T100000\r\nSUMMARY:Call\r\nX-KEEP:1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let raw = Raw {
+        media_type: musubi_model::remote::MediaType::Calendar,
+        body: base.as_bytes().to_vec(),
+    };
+    let patch = EventPatch(object(json!({"duration": "PT2H"})));
+    let out = <IcalCodec as CodecWrite<Event>>::encode(Some(&raw), &patch).expect("written");
+    let out = String::from_utf8(out.body).expect("utf-8");
+    assert!(
+        out.contains("DTSTART;TZID=Europe/Prague:20261112T100000\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("DURATION:PT2H\r\n") && !out.contains("DTEND"),
+        "{out}"
+    );
+    assert!(
+        out.contains("X-KEEP:1\r\n") && out.contains("TZID:Europe/Prague\r\n"),
+        "{out}"
+    );
+}

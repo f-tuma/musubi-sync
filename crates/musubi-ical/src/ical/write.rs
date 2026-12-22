@@ -15,22 +15,28 @@
 //! | `start`, `due`, `estimatedDuration` (tasks) | `DTSTART`, `DUE`, `DURATION` |
 //! | `status`, `freeBusyStatus`, `privacy` | `STATUS`, `TRANSP`, `CLASS` |
 //! | `progress`, `progressUpdated`, `percentComplete`, `priority`, `keywords` | `STATUS`, `COMPLETED`, `PERCENT-COMPLETE`, `PRIORITY`, `CATEGORIES` |
-//! | `participants/<id>/participationStatus` | `PARTSTAT` of that `ATTENDEE` |
-//! | `recurrenceRules`, `created`, `updated`, `sequence` | `RRULE`, `CREATED`, `LAST-MODIFIED`, `SEQUENCE` |
-//!
-//! | `alerts` (on an item without any) | new `VALARM`s |
-//! | `participants` (an organizer alone, on an item without any) | `ORGANIZER` |
+//! | `participants` | one `ATTENDEE` line each (`CN`, `ROLE`, `PARTSTAT`, `RSVP`) and the owner's `ORGANIZER` |
+//! | `alerts` | `VALARM`s by position: a changed `TRIGGER`, a removed or a new component |
+//! | `recurrenceRules`, `excludedRecurrenceRules` | `RRULE`, `EXRULE` |
+//! | `relatedTo` (tasks) | the parent's `RELATED-TO` |
+//! | `created`, `updated`, `sequence` | `CREATED`, `LAST-MODIFIED`, `SEQUENCE` |
 //!
 //! An override that becomes `excluded` adds an `EXDATE` value (and removes
-//! the exception component); dropping such an override removes the value; a
-//! new override with changes adds an exception component copied from the
-//! base (without its rules), and dropping one removes the component. A
-//! cancelled exception that comes back is edited in place: its `STATUS`
-//! goes, its other lines and its `SEQUENCE` stay. While the item has
-//! overrides, its `start`, zone and rules stay: the recurrence ids would no
-//! longer match. A new IANA zone of a create gets its VTIMEZONE
-//! ([`create::vtimezone`]). Any other change is [`Unsupported`] and names
-//! its fields.
+//! the exception component), an added date an `RDATE` value; dropping such
+//! an override removes the value; a new override with changes adds an
+//! exception component copied from the base (without its rules), and
+//! dropping one removes the component. A cancelled exception that comes
+//! back is edited in place: its `STATUS` goes, its other lines and its
+//! `SEQUENCE` stay.
+//!
+//! Another zone or date form, a task's first time and a moved series whose
+//! patch replaces its overrides are not edits of single lines: the master's
+//! time lines are written anew ([`reframed`]) with the VTIMEZONE of the new
+//! zone ([`zone`]), and the overrides are added again as for a create. A
+//! moved series whose overrides stay as they were is refused: its
+//! recurrence ids would no longer match. What an iCalendar object does not
+//! store of an item ([`super::project`]) is [`Unsupported`] when a patch
+//! sets it, and so is any other change, naming its fields.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -154,7 +160,13 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let moved = ["start", "due", "timeZone", "recurrenceRules"]
         .into_iter()
         .any(differs);
-    let frame = differs("timeZone") || differs("showWithoutTime");
+    // Also where the master's own time lines are in two zones.
+    let two_forms = refused.reason == members::TWO_FORMS
+        && !refused
+            .fields
+            .iter()
+            .any(|f| f.starts_with("recurrenceOverrides/"));
+    let frame = differs("timeZone") || differs("showWithoutTime") || two_forms;
     let timeless = !old_json.contains_key("start") && !old_json.contains_key("due");
     let stale = moved && overrides.is_some() && !differs("recurrenceOverrides");
     if base.is_none() || stale || !(frame || timeless || (moved && overrides.is_some())) {
