@@ -1,0 +1,331 @@
+// Retries of a failing provider, the log of an outage, and edits of the echo
+// of our own create (docs/plan/phase3.md 5.2). Uses the accept log of `k3.rs`
+// and the delivering engine of `k7.rs`.
+
+/// The WARN messages logged on this thread while the guard lives.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl Warnings {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let w = Self::default();
+        let guard = tracing::subscriber::set_default(w.clone());
+        (w, guard)
+    }
+
+    /// (outages started, outages ended).
+    fn outages(&self) -> (usize, usize) {
+        let l = self.0.lock().unwrap();
+        let n = |s: &str| l.iter().filter(|m| m.contains(s)).count();
+        (n("deliveries of the account fail in passing"), n("no delivery of the account fails"))
+    }
+}
+
+struct Message<'a>(&'a mut String);
+
+impl tracing::field::Visit for Message<'_> {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        if f.name() == "message" {
+            *self.0 = format!("{v:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        *m.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut m = String::new();
+        e.record(&mut Message(&mut m));
+        self.0.lock().unwrap().push(m);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn down() -> SyncError {
+    SyncError::Transient("connection refused".into())
+}
+
+/// One pass in which the provider fails the next `n` calls of `op`, and is
+/// asked no more than that.
+async fn fails(h: &H, op: Op, n: u64) {
+    let count = |h: &H| {
+        let c = h.fake.calls();
+        u64::from(c.apply) + u64::from(c.locate)
+    };
+    let before = count(h);
+    for _ in 0..n {
+        h.fake.fail(op, down());
+    }
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(count(h) - before, n);
+}
+
+/// One pass that asks the provider nothing.
+async fn waits(h: &H) {
+    fails(h, Op::Apply, 0).await;
+}
+
+#[tokio::test]
+async fn an_outage_is_retried_with_growing_bounded_delays_and_logged_once() {
+    let (h, e, rev, log) = delivering().await;
+    let (warnings, _guard) = Warnings::capture();
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    fails(&h, Op::Apply, 1).await;
+    // The first retry is the next pass's; then each delay runs out in full.
+    fails(&h, Op::Apply, 1).await;
+    for secs in [30, 60, 120, 240, 480, 900, 900] {
+        h.advance(Duration::from_secs(secs - 1));
+        waits(&h).await;
+        h.advance(Duration::from_secs(1));
+        fails(&h, Op::Apply, 1).await;
+    }
+    assert_eq!(warnings.outages(), (1, 0));
+    h.advance(Duration::from_secs(900));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "renamed");
+    assert_eq!(warnings.outages(), (1, 1));
+}
+
+/// Two placements of one account fail: one outage, over with the last of them.
+#[tokio::test]
+async fn an_outage_of_two_placements_is_logged_once() {
+    let (h, a, rev, log) = delivering().await;
+    h.put_at("b", 2);
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let b = h.item("cal1", "b").entity;
+    let (warnings, _guard) = Warnings::capture();
+    let one = projected(&h, &log, retitle(a, rev, "a2")).await;
+    let two = projected(&h, &log, retitle(b, stored(&h, b).rev, "b2")).await;
+    fails(&h, Op::Apply, 2).await;
+    fails(&h, Op::Apply, 2).await;
+    assert_eq!(warnings.outages(), (1, 0));
+    h.advance(Duration::from_secs(30));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, one), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, two), vec![DeliveryState::Synced]);
+    assert_eq!(warnings.outages(), (1, 1));
+}
+
+/// `Retry-After` replaces the placement's own delay, here a shorter one.
+#[tokio::test]
+async fn retry_after_wins_over_the_backoff() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    fails(&h, Op::Apply, 1).await;
+    for wait in [0, 30, 60, 120] {
+        h.advance(Duration::from_secs(wait));
+        fails(&h, Op::Apply, 1).await;
+    }
+    // The next delay of the placement is 240 s.
+    h.advance(Duration::from_secs(240));
+    let retry_after = Some(Duration::from_secs(5));
+    h.fake.fail(Op::Apply, SyncError::RateLimited { retry_after });
+    h.engine.deliver(TENANT).await.unwrap();
+    h.advance(Duration::from_secs(4));
+    waits(&h).await;
+    h.advance(Duration::from_secs(1));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+}
+
+/// A create `m` of `id` the provider stored as `srv`, its answer lost, and
+/// the entity an ingest made of that object before we knew it is ours.
+struct EchoCase {
+    h: H,
+    log: Log,
+    id: EntityId,
+    m: Pos,
+    echo: EntityId,
+}
+
+impl EchoCase {
+    async fn new() -> Self {
+        let (h, _, _, log) = delivering().await;
+        let id = EntityId::from_u128(0x5301);
+        let created = single("new", h.clock_now());
+        let create = Proposal {
+            entity: id,
+            kind: EntityKind::Event,
+            op: MutationOp::Create { collection: h.col("cal1") },
+            base_rev: None,
+            patch: patch(serde_json::to_value(&created).unwrap()),
+        };
+        let m = projected(&h, &log, create).await;
+        h.fake.script_apply(ApplyOutcome::Uncertain);
+        let at = |k: &str| RemoteRef {
+            collection: cal("cal1"),
+            key: RemoteKey(k.into()),
+        };
+        h.fake.script_locate(Located::ambiguous(vec![at("srv"), at("other")]));
+        h.engine.deliver(TENANT).await.unwrap();
+        assert_eq!(states(&h, m), vec![DeliveryState::Uncertain]);
+        h.put("cal1", "srv", "v1", &created, None);
+        h.advance(h.config.poll_every_push + Duration::from_secs(1));
+        h.engine.run_until_idle().await.unwrap();
+        let echo = h.item("cal1", "srv").entity;
+        assert_ne!(echo, id, "the ingest made its own entity");
+        Self { h, log, id, m, echo }
+    }
+
+    fn edit(&self) -> Proposal {
+        retitle(self.echo, stored(&self.h, self.echo).rev, "echo edit")
+    }
+
+    async fn adopt(&self) {
+        let how = Resolve::Adopt(RemoteKey("srv".into()));
+        let r = self.h.engine.resolve(TENANT, self.m, how).await;
+        assert_eq!(r.unwrap(), Resolved::Done);
+    }
+
+    /// Passes until nothing more is due.
+    async fn settle(&self) {
+        for _ in 0..3 {
+            self.h.engine.deliver(TENANT).await.unwrap();
+        }
+    }
+
+    /// The edit landed, is reported so, and is on our entity, the only one.
+    fn assert_rebased(&self, edit: Pos) {
+        let h = &self.h;
+        assert_eq!(states(h, edit), vec![DeliveryState::Synced]);
+        assert_eq!(states(h, self.m), vec![DeliveryState::Synced]);
+        assert_eq!(remote(h, "srv")["title"], "echo edit");
+        assert_eq!(h.item("cal1", "srv").entity, self.id, "the key is ours");
+        assert!(stored(h, self.echo).tombstone);
+        let ours = stored(h, self.id);
+        assert!(!ours.tombstone);
+        assert_eq!(title(&ours), "echo edit");
+        assert_eq!(h.fake.calls().apply, 2, "the create once, the edit once");
+    }
+}
+
+#[tokio::test]
+async fn an_edit_of_the_echo_lands_and_moves_to_our_entity() {
+    let c = EchoCase::new().await;
+    let edit = projected(&c.h, &c.log, c.edit()).await;
+    c.adopt().await;
+    assert!(!stored(&c.h, c.echo).tombstone, "its edit is on its way");
+    c.settle().await;
+    c.assert_rebased(edit);
+}
+
+/// The edit is accepted, but not projected, when the create is adopted.
+#[tokio::test]
+async fn an_unprojected_edit_of_the_echo_is_waited_for() {
+    let c = EchoCase::new().await;
+    let edit = c.h.engine.accept(TENANT, c.edit(), c.log.submit()).await.unwrap().pos;
+    c.log.apply(&c.h);
+    c.adopt().await;
+    assert!(!stored(&c.h, c.echo).tombstone);
+    c.h.engine.project(TENANT).await.unwrap();
+    c.settle().await;
+    c.assert_rebased(edit);
+}
+
+#[tokio::test]
+async fn an_edit_of_the_echo_in_flight_lands_and_moves_to_our_entity() {
+    let c = EchoCase::new().await;
+    let edit = projected(&c.h, &c.log, c.edit()).await;
+    c.h.fake.hold(Op::Apply);
+    let engine = c.h.engine.clone();
+    let sending = tokio::spawn(async move { engine.deliver(TENANT).await });
+    c.h.fake.reached(Op::Apply, 1).await;
+    c.adopt().await;
+    assert!(!stored(&c.h, c.echo).tombstone);
+    c.h.fake.release(Op::Apply);
+    sending.await.unwrap().unwrap();
+    c.settle().await;
+    c.assert_rebased(edit);
+}
+
+/// The process ends while the create waits for the echo's edit: the next one
+/// reads the object at its key and neither locates nor sends the create.
+#[tokio::test]
+async fn a_restart_while_the_create_waits_sends_nothing_twice() {
+    let mut c = EchoCase::new().await;
+    let edit = projected(&c.h, &c.log, c.edit()).await;
+    c.adopt().await;
+    let locates = c.h.fake.calls().locate;
+    c.h.engine = c.h.restart();
+    c.h.engine.record_log(records(&c.log, &c.h));
+    c.settle().await;
+    c.assert_rebased(edit);
+    assert_eq!(c.h.fake.calls().locate, locates);
+}
+
+/// The reply to the edit is lost and the provider is down for a while: the
+/// create waits until the edit is located, and is then recorded.
+#[tokio::test]
+async fn an_uncertain_edit_of_the_echo_is_located_first() {
+    let c = EchoCase::new().await;
+    let edit = projected(&c.h, &c.log, c.edit()).await;
+    c.h.fake.lose_apply_reply();
+    c.h.fake.fail(Op::Locate, down());
+    c.h.engine.deliver(TENANT).await.unwrap();
+    c.adopt().await;
+    fails(&c.h, Op::Locate, 1).await;
+    assert!(!stored(&c.h, c.echo).tombstone);
+    c.h.advance(Duration::from_secs(30));
+    c.settle().await;
+    c.assert_rebased(edit);
+}
+
+/// A delete of the echo deletes the object, which is our entity's too.
+#[tokio::test]
+async fn a_delete_of_the_echo_deletes_our_entity() {
+    let c = EchoCase::new().await;
+    let mut p = c.edit();
+    p.op = MutationOp::Delete;
+    p.patch = serde_json::Map::new();
+    let del = projected(&c.h, &c.log, p).await;
+    c.adopt().await;
+    c.settle().await;
+    assert_eq!(states(&c.h, del), vec![DeliveryState::Synced]);
+    assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced]);
+    assert!(c.h.fake.object(&cal("cal1"), &RemoteKey("srv".into())).is_none());
+    assert!(stored(&c.h, c.echo).tombstone);
+    assert!(stored(&c.h, c.id).tombstone);
+    assert_eq!(c.h.fake.calls().apply, 2, "the create is not sent again");
+}
+
+/// The edit has landed and is settled before the create is adopted.
+#[tokio::test]
+async fn a_landed_edit_of_the_echo_moves_to_our_entity() {
+    let c = EchoCase::new().await;
+    let edit = projected(&c.h, &c.log, c.edit()).await;
+    c.settle().await;
+    assert_eq!(states(&c.h, edit), vec![DeliveryState::Synced]);
+    c.adopt().await;
+    c.settle().await;
+    c.assert_rebased(edit);
+}
+
+/// `locate` finds our create by its marker (People) after an edit of its
+/// echo landed: it is our create, not someone else's object on our key.
+#[tokio::test]
+async fn a_create_located_after_its_echo_was_edited_is_ours() {
+    let c = EchoCase::new().await;
+    let edit = projected(&c.h, &c.log, c.edit()).await;
+    c.settle().await;
+    let how = Resolve::Resend;
+    assert_eq!(c.h.engine.resolve(TENANT, c.m, how).await.unwrap(), Resolved::Done);
+    c.h.fake.script_apply(ApplyOutcome::Uncertain);
+    let now = c.h.fake.object(&cal("cal1"), &RemoteKey("srv".into())).unwrap();
+    c.h.fake.script_locate(Located::found(now));
+    c.settle().await;
+    assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced]);
+    assert_eq!(states(&c.h, edit), vec![DeliveryState::Synced]);
+    assert_eq!(c.h.item("cal1", "srv").entity, c.id);
+    assert_eq!(title(&stored(&c.h, c.id)), "echo edit");
+    assert!(stored(&c.h, c.echo).tombstone);
+}
