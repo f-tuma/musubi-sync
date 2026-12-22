@@ -478,6 +478,7 @@ async fn an_edit_accepted_without_a_sign_in_fails_until_the_sign_in() {
     assert_eq!(states(&h, edit), vec![DeliveryState::Synced]);
     assert_eq!(delivery(&h, e), Delivery::Synced);
     assert_eq!(remote(&h, "a")["title"], "again");
+    assert_eq!(h.fake.calls().apply, 2, "the sign-in sends one write");
 }
 
 async fn sign_in_again(h: &H) {
