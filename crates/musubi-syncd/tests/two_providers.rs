@@ -16,17 +16,21 @@
 //!    and `ws.delete_remote` are another client's changes at a provider.
 //! 3. Take `ws.side(t.other())` before the action and compare it after: it
 //!    has every object with its validator and every write the provider got.
-//! 4. Never sleep. To act while a write is on its way: `ws.hold(t)`, send
-//!    it, `ws.held(t).await`, act, `ws.release(t)`; to act once the
-//!    provider did the write but the node has no answer: `hold_answers` and
-//!    `answering(n).await` of the fake. To wait for what must come: `ws.settle`, or `Sse::until` on a stream opened before the
-//!    action. Before asserting that something did *not* happen:
-//!    `ws.fence(&targets)`, after which the node has taken in all earlier
-//!    changes at these providers, echoes of its own writes included.
-//! 5. Faults: `ws.down(t)` and `ws.up(t)` for a whole provider, `fail` of
-//!    the fakes for one kind of request. A crash is `ws.w.kill()` (SIGKILL),
-//!    the restart `ws.w.serve(&[])`; take the moment of the kill from a held
-//!    write, not from time.
+//! 4. Never sleep. To act while a write is on its way: `ws.hold(t)`, send it,
+//!    `ws.held(t).await`, act, `ws.release(t)`; to act once the provider did
+//!    the write but the node has no answer: `hold_answers` and
+//!    `answering(n).await` of the fake. To wait for what must come:
+//!    `ws.settle`, or `Sse::until` on a stream opened before the action.
+//!    Before asserting that something did *not* happen: `ws.fence(&targets)`,
+//!    after which the node has taken in all earlier changes at these
+//!    providers, echoes of its own writes included.
+//! 5. Faults: `ws.down(t)` and `ws.up(t)` for a whole provider, `fail` of the
+//!    fakes for one kind of request. A failed write goes out again with the
+//!    first request of the account that works; a failed read is repeated
+//!    after 10 s, or when a push or `POST /v1/interest` asks for it
+//!    (`outage`). A crash is `ws.w.kill()` (SIGKILL), the restart
+//!    `ws.w.serve(&[])`; take the moment of the kill from a held write, not
+//!    from time.
 //! 6. End with `ws.accepted()`: the exact mutations of the scenario, so that
 //!    a write nobody asked for fails it.
 
@@ -262,6 +266,9 @@ async fn a_delete_on_one_side_leaves_the_twin() {
 /// One provider answers nothing but `503`. The other one's writes and
 /// changes go on; what waits for the failing one is delivered once it is
 /// back, and changes made there meanwhile come in.
+///
+/// The waiting edit fails with every edit of the other side, so its own next
+/// attempt is 30 s or more away: the first read that works must send it.
 async fn outage(t: Target) {
     let mut ws = Writes::start(&[]).await;
     let twins = ws.twins("outage").await;
@@ -285,6 +292,14 @@ async fn outage(t: Target) {
     ws.edit_remote(t, &m.key, false, "Room 2");
     let side = ws.side(t.other());
     ws.up(t);
+    // A failed poll is repeated after 10 s; the user looking reads DAV now, as
+    // the fence's push does Google.
+    let (s, v) = (ws.w.api)
+        .call("POST", "/v1/interest", Some(&ws.w.read), None)
+        .await
+        .expect("interest");
+    assert!(s == 200 || s == 204, "{s} {v}");
+    ws.fence(&[t]).await;
     let v = ws.settle(&waits).await;
     assert_eq!(v["state"], "synced", "{v}");
     ws.fence(&Target::BOTH).await;
@@ -346,7 +361,7 @@ async fn a_lost_sign_in_stops_one_account_only() {
     assert!(e.to_string().contains("Room 1"), "{e}");
     assert_eq!(title(&ws, m), "auth", "the refused edit");
 
-    let side = ws.side(Target::Google);
+    let (side, before) = (ws.side(Target::Google), ws.side(Target::Dav));
     let mut sse = Sse::open(&ws.w.api, &ws.w.read).await;
     let again = json!({
         "profile": "generic", "server_url": ws.dav.server_url(),
@@ -363,6 +378,12 @@ async fn a_lost_sign_in_stops_one_account_only() {
     .await;
     assert_eq!(ws.settle(&refused).await["state"], "synced");
     assert_eq!(title(&ws, m), "ours");
+    ws.fence(&Target::BOTH).await;
+    assert_eq!(
+        new_writes(&before, &ws.side(Target::Dav)).len(),
+        1,
+        "the sign-in sends the edit once"
+    );
     assert_eq!(ws.side(Target::Google), side, "the sign-in at DAV");
 }
 
@@ -384,7 +405,7 @@ async fn creates_lost_on_the_way_at_a_kill_are_made_once() {
     for t in Target::BOTH {
         assert_eq!(ws.side(t).objects, BTreeMap::new(), "{t:?} did nothing");
     }
-    settle_after_restart(ws, &creates).await;
+    settle_after_restart(ws, &creates, 2).await;
 }
 
 /// Killed after both providers did the create and before the node heard
@@ -409,12 +430,13 @@ async fn creates_done_before_a_kill_are_found_not_repeated() {
         assert_eq!(ws.side(t).objects.len(), 1, "{t:?} did it");
         assert_eq!(ws.side(t).writes.len(), 1, "{t:?} was asked once");
     }
-    settle_after_restart(ws, &creates).await;
+    settle_after_restart(ws, &creates, 1).await;
 }
 
 /// Restarts the killed node; each create, sent again under its key, ends
-/// `synced` on exactly one object with one entity.
-async fn settle_after_restart(mut ws: Writes, creates: &[Request; 2]) {
+/// `synced` on exactly one object with one entity, after `sent` writes to each
+/// provider, those before the kill included.
+async fn settle_after_restart(mut ws: Writes, creates: &[Request; 2], sent: usize) {
     ws.w.serve(&[]);
     let mut made = Vec::new();
     let (g, d) = tokio::join!(ws.settle(&creates[0]), ws.settle(&creates[1]));
@@ -428,6 +450,10 @@ async fn settle_after_restart(mut ws: Writes, creates: &[Request; 2]) {
         .collect();
     ws.check(&all);
     check_store(&ws.w);
+    for t in Target::BOTH {
+        let writes = ws.side(t).writes;
+        assert_eq!(writes.len(), sent, "{t:?}: {writes:?}");
+    }
     let live: i64 = (ws.w.main_db())
         .query_row(
             "SELECT count(*) FROM items
