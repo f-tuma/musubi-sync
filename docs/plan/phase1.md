@@ -140,7 +140,10 @@ pub trait TenantStore: Send {
     fn set_collection_state(&mut self, col: CollectionId, s: &CollectionStatus)
         -> Result<(), StoreError>;                                                   // 20 stav, chyba, pokrytí
     fn extend_occurrences(&mut self, w: &OccurrenceWrite) -> Result<(), StoreError>; // 21
-    fn prune(&mut self, older_than: Timestamp) -> Result<PruneInfo, StoreError>;     // 22 náhrobky; osiřelá raw bez ohledu na stáří
+    fn prune_clock(&mut self, now: Timestamp, older_than: Timestamp)
+        -> Result<PruneClock, StoreError>;                                           // 22 pojistka hodin: podezřelý skok vynechá jeden běh
+    fn prune(&mut self, older_than: Timestamp, step: PruneStep)
+        -> Result<PruneInfo, StoreError>;                                            // 22 jeden omezený krok; osiřelá raw bez ohledu na stáří
 
     // Fáze 3 (soubor outboxu), zde jen pro tvar:
     // fn accept(&self, m: &MutationWrite) -> Result<Accepted, AcceptError>;        // outbox.db, FULL

@@ -20,7 +20,7 @@ use musubi_model::provider::{
 use musubi_model::remote::RemoteRef;
 use musubi_model::store::{
     CollectionError, CollectionState, CollectionStatus, Coverage, DiscoveryWrite, Include,
-    OccurrenceWrite, PageWrite, SeriesExtension,
+    OccurrenceWrite, PageWrite, PruneClock, PruneInfo, PruneStep, SeriesExtension,
 };
 use musubi_model::{
     AccountId, ChangePage, CollectionId, ControlStore, Cursor, Provider, ReadId, ReauthReason,
@@ -1617,8 +1617,11 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// Prunes what the tenant's store kept longer than [`Config::retention`]
-    /// and asks for the next pass. SQLite reuses the freed pages, so `main.db`
-    /// stops growing once a retention period is full; it never shrinks.
+    /// and asks for the next pass. The tenant's other writes run between its
+    /// steps. A run whose clock is in doubt is skipped
+    /// ([`TenantStore::prune_clock`]). SQLite reuses the freed pages, so
+    /// `main.db` stops growing once a retention period is full; it never
+    /// shrinks.
     ///
     /// [`Config::retention`]: crate::Config::retention
     async fn maintain(&self, tenant: TenantId) -> Result<(), EngineError> {
@@ -1626,15 +1629,32 @@ impl<S: Storage + 'static> Engine<S> {
         let now = self.now();
         // Out of range keeps everything.
         let cut = now.saturating_sub(c.retention).unwrap_or(Timestamp::MIN);
-        let p = self.write(tenant, move |s| s.prune(cut)).await?;
-        tracing::info!(
-            %tenant,
-            changes = p.changes,
-            tombstones = p.tombstones,
-            raw = p.raw,
-            oldest = p.oldest.0,
-            "tenant pruned"
-        );
+        match self.write(tenant, move |s| s.prune_clock(now, cut)).await? {
+            PruneClock::Steady => {
+                let mut p = PruneInfo::default();
+                let mut next = Some(PruneStep::default());
+                while let Some(step) = next {
+                    p = p.and(self.write(tenant, move |s| s.prune(cut, step)).await?);
+                    next = p.next;
+                }
+                tracing::info!(
+                    %tenant,
+                    changes = p.changes,
+                    tombstones = p.tombstones,
+                    raw = p.raw,
+                    conflicts = p.conflicts,
+                    mutations = p.mutations,
+                    oldest = p.oldest.0,
+                    "tenant pruned"
+                );
+            }
+            PruneClock::Behind { newest } => {
+                tracing::warn!(%tenant, %now, %newest, "pruning skipped once: the clock is behind what is stored")
+            }
+            PruneClock::Ahead { last } => {
+                tracing::warn!(%tenant, %now, %last, "pruning skipped once: the clock is ahead by more than the retention, or the node was off that long")
+            }
+        }
         self.enqueue(maintain_job(tenant, after(now, c.maintain_every)))
             .await
     }

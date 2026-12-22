@@ -29,7 +29,8 @@ The plan (section 8 A8, section 9) expects `deliver.rs` 1550 to flood Rustrak du
 
 Until this fix nothing called `TenantStore::prune`, so journal entries, tombstoned rows and replaced raw bodies stayed in `main.db`: on day 1 of the pilot it grew 4.3 times while the items grew 1.7 % (finding F2).
 
-- Each discovery queues one `Maintain` job per tenant, which runs daily. It removes journal entries and deleted items older than `sync.retention_days` (default 30) and every raw body no item refers to, whatever its age. A deleted item stays while a delivery still needs it.
+- The start of the node and each discovery queue one `Maintain` job per tenant, which runs daily. It removes journal entries, deleted items, resolved conflicts and mutations that ended in a conflict or failed for good, all older than `sync.retention_days` (default 30), and every raw body no item refers to, whatever its age. A deleted item stays while a delivery still needs it; an open conflict always stays.
+- It works in bounded transactions and gives the tenant's writer back between them.
 - `main.db` does not shrink: SQLite reuses the freed pages. Measured on a synthetic store (240 items of 1.2 KB, every item changed once a day for 120 days, pruned daily): 1.6 MB from day 31 on, 42 MB without pruning. Most of the growth there was replaced raw bodies, so the pilot's file should stop growing with the first run.
 - WAL size does not depend on this job: a background thread checkpoints every tenant with a non-empty WAL, and a write that finds 64 MB of WAL resets it (`crates/musubi-store-sqlite/src/storage.rs`).
 

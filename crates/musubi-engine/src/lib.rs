@@ -776,6 +776,16 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(channels.len())
     }
 
+    /// Queues the pruning of `tenants`, due now. Call once at startup with
+    /// every tenant: discovery queues it only once it succeeds.
+    pub async fn queue_maintain(&self, tenants: Vec<TenantId>) -> Result<(), EngineError> {
+        let now = self.now();
+        for tenant in tenants {
+            self.enqueue(maintain_job(tenant, now)).await?;
+        }
+        Ok(())
+    }
+
     /// Starts the scheduler: each lane leases due jobs up to its concurrency.
     pub fn start(&self) -> Running {
         let c = &self.inner.config;

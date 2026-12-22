@@ -47,9 +47,9 @@ async fn a_hand_over_conflict_settles_its_delivery_without_the_stale_mark() {
     log.apply(&h);
     // Stale marks alone (`TenantStore::mark_stale`) never reach `outbox.db`.
     let writer = h.outbox.clone();
-    h.storage.set_outbox_writer(Arc::new(move |_, recomputed, d, stale| match recomputed.is_empty() && d.is_empty() {
-        true => Ok(()),
-        false => writer.lock().unwrap().insert_deliveries(recomputed, d, stale),
+    h.storage.set_outbox_writer(Arc::new(move |_, step| match &step {
+        musubi_store_sqlite::outbox::OutboxStep::Deliveries { recomputed, deliveries, .. } if recomputed.is_empty() && deliveries.is_empty() => Ok(()),
+        _ => writer.lock().unwrap().step(step),
     }));
     let fetched = h.fake.calls().fetch;
     let (done, ()) = tokio::join!(h.engine.deliver(TENANT), async {

@@ -371,21 +371,19 @@ impl Acceptor {
             .map_err(AcceptLogError::Failed)
     }
 
-    /// Projection step 1 through the applier, the outboxes' one writer (plan
-    /// 4.3), for [`crate::SqliteStorage::set_outbox_writer`]. It queues behind
+    /// The tenant writer's [`crate::outbox::OutboxStep`]s through the applier,
+    /// the outboxes' one writer (plan 4.3), for [`crate::SqliteStorage::set_outbox_writer`]. It queues behind
     /// the records already fed and waits for its commit; once the acceptor is
     /// closed it fails.
     pub fn outbox_writer(&self) -> OutboxWriter {
         let feed = self.feed.clone();
         let shared = self.shared.clone();
-        Arc::new(move |tenant, recomputed, deliveries, stale| {
+        Arc::new(move |tenant, step| {
             let stopped = || StoreError::Backend(shared.applier_stopped().to_string().into());
             let (reply, rx) = mpsc::sync_channel(1);
-            let f = Fed::Deliveries {
+            let f = Fed::Step {
                 tenant,
-                recomputed: recomputed.to_vec(),
-                deliveries: deliveries.to_vec(),
-                stale: stale.to_vec(),
+                step,
                 reply,
             };
             send(&feed, f).map_err(|_| stopped())?;
