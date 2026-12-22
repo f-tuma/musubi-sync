@@ -48,6 +48,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import sys
@@ -117,6 +118,7 @@ class Run:
         self.out = out
         self.secrets = [s for s in secret_values if s]
         self.names: dict[str, str] = {}
+        self.segments: set[str] = set()
         for real, shown in names.items():
             self.hide(real, shown)
         self.last = 0.0
@@ -165,6 +167,8 @@ class Run:
             text = text.replace(s, "REDACTED")
         for real, shown in self.names.items():
             text = text.replace(real, shown)
+        for segment in self.segments:  # a principal id may be one letter: only as a whole path segment
+            text = re.sub(rf"(?<=/){re.escape(segment)}(?=/)", "DSID", text)
         return text
 
     def release(self) -> None:
@@ -510,7 +514,7 @@ class Dav:
             for url in (principal, home):
                 for segment in urllib.parse.urlsplit(url).path.split("/"):
                     if segment and segment not in ("calendars", "principal", "principals", "users", "dav"):
-                        self.run.hide(segment, "DSID")
+                        self.run.segments.add(segment)
         finally:
             self.run.release()
         self.home = home if home.endswith("/") else home + "/"
