@@ -672,16 +672,36 @@ fn a_moved_item_gets_its_vtimezone_regenerated() {
 }
 
 /// An item that becomes a series needs its zone over the series: Cairo
-/// follows no yearly rule for 30 years, so an open series is refused, a
-/// bounded one gets a VTIMEZONE over its occurrences.
+/// follows no yearly rule, so an open series gets every transition tzdb
+/// has up to the horizon (30 years past the item's stamp) and none after,
+/// a bounded one a VTIMEZONE over its occurrences. An edit of the series
+/// writes the VTIMEZONE anew, counted from that edit.
 #[test]
-fn a_new_series_rebuilds_or_refuses_its_vtimezone() {
+fn a_new_series_rebuilds_its_vtimezone() {
     let zone = "Africa/Cairo";
     let created = create(zoned(zone, "2026-12-01T10:00:00")).expect("creates");
     let rules = |r: &str| EventPatch(object(json!({"recurrenceRules": [r]})));
-    let e = <IcalCodec as CodecWrite<Event>>::encode(Some(&created), &rules("FREQ=WEEKLY"))
-        .expect_err("open series");
-    assert_eq!(e.fields, ["recurrenceRules", "timeZone"]);
+    let open = <IcalCodec as CodecWrite<Event>>::encode(Some(&created), &rules("FREQ=WEEKLY"))
+        .expect("open series");
+    let text = text_of(open.clone());
+    assert_offsets(&text, zone, "2026-12-01T00:00:00Z", "2056-11-01T00:00:00Z");
+    assert!(
+        !text.contains("RRULE:FREQ=YEARLY"),
+        "no rule is guessed: {text}"
+    );
+    let last = |t: &str| {
+        let onsets = t.lines().filter_map(|l| l.strip_prefix("DTSTART:"));
+        onsets.map(str::to_owned).max().expect("an observance")
+    };
+    assert!(last(&text).starts_with("2056"), "{}", last(&text));
+    // Edited ten years on, the same series is covered ten years further.
+    let later = EventPatch(object(json!({
+        "title": "Still on", "duration": "PT2H", "updated": "2036-12-01T10:00:00Z",
+    })));
+    let edited = <IcalCodec as CodecWrite<Event>>::encode(Some(&open), &later).expect("edited");
+    let text = text_of(edited);
+    assert!(last(&text).starts_with("2066"), "{}", last(&text));
+    assert_offsets(&text, zone, "2026-12-01T00:00:00Z", "2066-11-01T00:00:00Z");
     let out =
         <IcalCodec as CodecWrite<Event>>::encode(Some(&created), &rules("FREQ=WEEKLY;COUNT=40"))
             .expect("bounded series");
@@ -798,12 +818,13 @@ fn an_old_open_series_gets_explicit_then_yearly_observances() {
             assert_offsets(&text, zone, &format!("{start}Z"), "2056-11-19T00:00:00Z");
         }
     }
-    let mut cairo = zoned("Africa/Cairo", "2026-12-01T10:00:00");
-    cairo["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
-    assert_eq!(
-        create(cairo).expect_err("no yearly rule").fields,
-        ["timeZone", "recurrenceRules"]
-    );
+    // No yearly rule: every transition up to the horizon.
+    for zone in ["Africa/Cairo", "America/Santiago", "America/Nuuk"] {
+        let mut patch = zoned(zone, "2026-12-01T10:00:00");
+        patch["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
+        let text = text_of(create(patch).unwrap_or_else(|e| panic!("{zone}: {e:?}")));
+        assert_offsets(&text, zone, "2026-12-01T10:00:00Z", "2056-11-01T00:00:00Z");
+    }
 }
 
 /// A body with a VTIMEZONE that carries only current rules from 1970, as

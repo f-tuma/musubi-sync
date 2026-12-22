@@ -81,6 +81,10 @@ fn zone() -> impl Strategy<Value = Option<String>> {
             "Asia/Kolkata",
             "Australia/Lord_Howe",
             "America/Sao_Paulo",
+            // Daylight time by no yearly rule.
+            "Africa/Cairo",
+            "America/Santiago",
+            "America/Nuuk",
         ])
         .prop_map(|z| Some(z.to_owned())),
         1 => Just(Some("/Custom".to_owned())),
