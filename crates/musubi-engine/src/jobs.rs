@@ -30,9 +30,10 @@ use musubi_model::{
 use secrecy::SecretString;
 use tokio::sync::Semaphore;
 
+use crate::asof::{AsOf, Recorded};
 use crate::{
     AccountRt, Codecs, CollectionRt, Engine, EngineError, MISSING_SCOPE, after, blocking,
-    discover_job, gone_ok, ingest, project, sync_dedup,
+    discover_job, gone_ok, ingest, sync_dedup,
 };
 
 /// An account's provider context: the adapter's [`AccountCx`] with the
@@ -567,13 +568,6 @@ impl<S: Storage + 'static> Engine<S> {
         f(map.entry(id).or_default())
     }
 
-    /// Counts a provider state of an item of `col` the delivery worker is
-    /// about to record: a full read that listed `col` before it then
-    /// verifies what it did not see ([`Engine::finish`]).
-    pub(crate) fn recording(&self, col: CollectionId) {
-        self.with_col(col, |rt| rt.recorded += 1);
-    }
-
     /// The account's in-memory state, made with its provider's limits.
     pub(crate) fn with_rt<R>(&self, rec: &AccountRecord, f: impl FnOnce(&mut AccountRt) -> R) -> R {
         let mut map = self
@@ -915,11 +909,17 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(());
         }
         let background = lane == Lane::Background;
-        let recorded = Some(self.with_col(id, |rt| rt.recorded));
+        // Kept over failed passes until a read ends well ([`Engine::synced`]).
+        let resumed = col.active_read.is_some();
+        self.with_col(id, |rt| {
+            rt.recorded.get_or_insert_with(|| Recorded {
+                resumed,
+                ..Recorded::default()
+            });
+        });
         if let Some(r) = col.active_read {
-            // Started by an earlier pass: what was recorded since is unknown.
             if col.read_complete {
-                return self.finish(rec, cx, &col, r, true, None).await;
+                return self.finish(rec, cx, &col, r, true).await;
             }
             if !background {
                 return self.ensure_full(tenant, rec.id, id).await;
@@ -933,12 +933,12 @@ impl<S: Storage + 'static> Engine<S> {
                 }
                 res => res.map(|_| r)?,
             };
-            return self.finish(rec, cx, &col, r, true, None).await;
+            return self.finish(rec, cx, &col, r, true).await;
         }
         let wants_full = col.cursor.is_none() || col.status.coverage != Coverage::Full;
         if background && wants_full {
             let r = self.full_read(tenant, cx, &col).await?;
-            return self.finish(rec, cx, &col, r, true, recorded).await;
+            return self.finish(rec, cx, &col, r, true).await;
         }
         // A background job with no full read left is one whose finish
         // committed before a crash took its `synced`: the delta below
@@ -987,11 +987,11 @@ impl<S: Storage + 'static> Engine<S> {
                     }
                 }
                 let r = self.full_read(tenant, cx, &col).await?;
-                self.finish(rec, cx, &col, r, true, recorded).await
+                self.finish(rec, cx, &col, r, true).await
             }
             // The delta listed the whole collection (`Pass::Full`, a ctag
             // change): what it did not list is gone, as after a full read.
-            Ok(Some(r)) => self.finish(rec, cx, &col, r, false, recorded).await,
+            Ok(Some(r)) => self.finish(rec, cx, &col, r, false).await,
             Ok(None) => self.synced(rec, cx, &col, false).await,
             Err(e) => Err(e),
         }
@@ -1177,7 +1177,10 @@ impl<S: Storage + 'static> Engine<S> {
             conflicts: Vec::new(),
             merged: Vec::new(),
         };
-        Ok(self.commit_page(tenant, cx.codecs, w).await?.0)
+        Ok(self
+            .commit_page(tenant, cx, col, w, AsOf::listing())
+            .await?
+            .0)
     }
 
     /// The delta's `exceptions` whose series is gone, from whether each
@@ -1207,8 +1210,7 @@ impl<S: Storage + 'static> Engine<S> {
     /// still exist are marked seen and survive.
     ///
     /// So is every missing item when the delivery worker recorded a provider
-    /// state in the collection since `recorded`, taken before the read's
-    /// listing (`None`: unknown, a read an earlier pass started): such an
+    /// state in the collection since the read began ([`Recorded`]): such an
     /// item may be newer than the listing. The store marks the states
     /// recorded once the read is active as seen by it; this covers those
     /// recorded before its first page.
@@ -1219,7 +1221,6 @@ impl<S: Storage + 'static> Engine<S> {
         col: &CollectionState,
         r: ReadId,
         full: bool,
-        recorded: Option<u64>,
     ) -> Result<(), EngineError> {
         let (tenant, id) = (rec.tenant, col.id);
         let missing = self.read(tenant, move |s| s.unseen_count(id, r)).await?;
@@ -1227,7 +1228,7 @@ impl<S: Storage + 'static> Engine<S> {
             self.with_col(id, |rt| rt.changed = true);
         }
         let batch = self.inner.config.guard_batch.max(1);
-        let raced = recorded != Some(self.with_col(id, |rt| rt.recorded));
+        let raced = self.with_col(id, |rt| rt.recorded.as_ref().is_none_or(Recorded::any));
         if missing > self.inner.config.guard_threshold || (missing > 0 && raced) {
             tracing::info!(collection = %id, missing, "verifying missing items before deletion");
             let mut from: Option<RemoteKey> = None;
@@ -1264,21 +1265,6 @@ impl<S: Storage + 'static> Engine<S> {
         self.synced(rec, cx, col, full).await
     }
 
-    /// Writes an incoming page, merged with the mutations still on their way
-    /// ([`project::rebase_page`]). Returns the mutations it left stale.
-    pub(crate) async fn commit_page(
-        &self,
-        tenant: TenantId,
-        codecs: Codecs,
-        mut w: PageWrite,
-    ) -> Result<(Seq, Vec<musubi_model::store::Pos>), EngineError> {
-        let (ov, index, now) = (self.inner.overlays.of(tenant), self.index(), self.now());
-        self.write(tenant, move |s| {
-            project::commit_page(s, &mut w, &codecs, &ov, now, index)
-        })
-        .await
-    }
-
     /// [`Provider::fetch`] in calls of at most `limits.max_batch` refs.
     pub(crate) async fn fetch(
         &self,
@@ -1311,6 +1297,7 @@ impl<S: Storage + 'static> Engine<S> {
         let c = &self.inner.config;
         let no_delta = delta_support(&*cx.provider, col) == Some(DeltaSupport::None);
         let (full_reads, full_only, quiet, hashed) = self.with_col(col.id, |rt| {
+            rt.recorded = None;
             rt.full_reads = if full { rt.full_reads + 1 } else { 0 };
             if !full {
                 // A delta worked: the cursor is usable again.

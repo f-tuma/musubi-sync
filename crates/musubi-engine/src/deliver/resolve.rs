@@ -158,7 +158,7 @@ impl<S: Storage + 'static> Engine<S> {
             Some(object),
             false,
             sent.target.as_ref(),
-            &rec,
+            &cx,
         )
         .await?;
         Ok(Resolved::Done)

@@ -315,6 +315,52 @@ async fn a_created_event_keeps_its_uid_when_ingested_again() {
     assert_eq!(echoes, 1);
 }
 
+/// Google counted the event up (`sequence`, `updated`, a new etag) without an
+/// edit since our last state of it: our delete meets the new etag, is no
+/// conflict and reaches Google.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_does_not_lose_to_googles_own_count() {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    let col = collection(&w.api, &w.read, "event").await;
+    let wait = "?wait=primary&timeout_ms=20000";
+    let (s, v) = post(&w.api, &w.admin, Some("c"), wait, &event(&col, "counted")).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let entity = v["entity"].as_str().expect("entity").to_owned();
+    let cal = w.fake.primary();
+    let snap = w.fake.snapshot(&cal);
+    let (key, ev) = snap
+        .iter()
+        .find(|(_, e)| e["summary"] == "counted")
+        .expect("the event");
+
+    w.fake.hold();
+    let path = format!("/v1/entities/{entity}");
+    let (_, e) = get(&w.api, &w.read, &path).await;
+    let body = json!({ "op": "delete", "kind": "event", "entity": entity, "base_rev": e["rev"] });
+    let (s, v) = post(&w.api, &w.admin, Some("d"), "", &body).await;
+    assert_eq!(s, 202, "{v}");
+    let pos = v["position"].as_str().expect("position").to_owned();
+    w.fake.holding(1).await;
+    let mut counted = ev.clone();
+    counted["sequence"] = json!(ev["sequence"].as_u64().unwrap_or(0) + 1);
+    w.fake.put_event(&cal, counted);
+    w.fake.release();
+    let state = until("a settled delivery", async || {
+        let (_, v) = get(&w.api, &w.read, &format!("/v1/mutations/{pos}")).await;
+        let done = ["synced", "conflict", "failed", "uncertain"];
+        done.iter()
+            .any(|d| v["state"] == *d)
+            .then(|| v["state"].clone())
+    })
+    .await;
+    assert_eq!(state, "synced");
+    let left = w.fake.snapshot(&cal).remove(key);
+    assert!(left.is_none_or(|e| e["status"] == "cancelled"));
+    let (_, v) = get(&w.api, &w.read, &format!("/v1/conflicts?entity={entity}")).await;
+    assert_eq!(v["conflicts"], json!([]), "{v}");
+    w.kill();
+}
+
 /// `patch` of `entity` at its current revision, waited for until synced.
 async fn synced_update(w: &World, entity: &str, key: &str, patch: Value) {
     let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{entity}")).await;
