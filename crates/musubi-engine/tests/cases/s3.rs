@@ -435,3 +435,17 @@ async fn a_restart_does_not_let_the_edit_of_a_lost_create_out() {
     assert_eq!(states(&c.h, edit), vec![DeliveryState::Synced]);
     assert_eq!(remote(&c.h, &c.key.0)["title"], "echo edit");
 }
+
+/// Only what may be the lost object waits, not the rest of the collection.
+#[tokio::test]
+async fn an_edit_of_another_object_does_not_wait_for_a_lost_create() {
+    let c = LostCreate::new().await;
+    let other = c.h.item("cal1", "a").entity;
+    let edit = retitle(other, stored(&c.h, other).rev, "renamed");
+    let edit = projected(&c.h, &c.log, edit).await;
+    c.h.fake.fail(Op::Locate, down());
+    c.h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&c.h, c.m), vec![DeliveryState::Sent]);
+    assert_eq!(states(&c.h, edit), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&c.h, "a")["title"], "renamed");
+}

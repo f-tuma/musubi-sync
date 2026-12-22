@@ -414,14 +414,17 @@ impl<S: Storage + 'static> Engine<S> {
         p: PlacementId,
     ) -> Result<bool, EngineError> {
         let mut conflicts = 0;
+        // An answered create lets the edits of its echo go, which another
+        // pass sends ([`Engine::may_be_unlocated`]).
+        let mut answered = false;
         loop {
             let Some(t) = self.target(tenant, p).await? else {
-                return Ok(false);
+                return Ok(answered);
             };
             match self.attempt(tenant, p, &t).await? {
                 Step::Done => return Ok(true),
-                Step::Wait | Step::Limited | Step::Down(_) => return Ok(false),
-                Step::Answered => {}
+                Step::Wait | Step::Limited | Step::Down(_) => return Ok(answered),
+                Step::Answered => answered = true,
                 Step::Again if conflicts + 1 >= ROUNDS => {
                     let reason = json!({ "reason": "merge_rounds" });
                     self.settle(tenant, p, &t.rows, DeliveryState::Conflict, Some(reason))
@@ -616,6 +619,9 @@ impl<S: Storage + 'static> Engine<S> {
         // of the write that was sent; only then is the entity diffed again.
         if let Some(step) = self.resolve_unsure(r, &mut cx).await? {
             return Ok(step);
+        }
+        if self.may_be_unlocated(r).await? {
+            return Ok(Step::Wait);
         }
         self.send(r, cx).await
     }
@@ -1293,17 +1299,13 @@ impl<S: Storage + 'static> Engine<S> {
         };
         // `updated` is the engine's to set: the provider's (or the one our
         // create carried) is no change of ours.
-        let strip = |mut m: patch::Map| {
-            m.remove(merge::STAMP);
-            m
-        };
-        let ours = strip(projected(wf, doc).ok_or("the entity does not project")?);
+        let ours = unstamped(projected(wf, doc).ok_or("the entity does not project")?);
         // The provider's last state is the raw layer (`observed` is the entity's).
         let base = match provisional {
             false => {
                 let o = ingest::provider_state(item, codecs, self.index())
                     .ok_or("the item does not decode")?;
-                strip(projected(wf, &o).ok_or("the item does not project")?)
+                unstamped(projected(wf, &o).ok_or("the item does not project")?)
             }
             true => patch::Map::new(),
         };
@@ -1374,11 +1376,7 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(target), Some(doc)) = (target, decode(cx, o, self.index())) else {
             return false;
         };
-        let strip = |mut m: patch::Map| {
-            m.remove(merge::STAMP);
-            m
-        };
-        projected(wf, &doc).map(strip) == Some(strip(target.clone()))
+        projected(wf, &doc).map(unstamped) == Some(unstamped(target.clone()))
     }
 
     /// The provider's state `o` of an item, as an incoming change.
@@ -1822,6 +1820,12 @@ fn projected(wf: &WriteFn, doc: &CanonicalJson) -> Option<patch::Map> {
         Value::Object(m) => Some(m),
         _ => None,
     }
+}
+
+/// A projection without the time of the last change, which every write moves.
+fn unstamped(mut m: patch::Map) -> patch::Map {
+    m.remove(merge::STAMP);
+    m
 }
 
 fn decode(cx: &Cx, o: &RemoteObject, index: ingest::Index) -> Option<CanonicalJson> {

@@ -11,10 +11,15 @@
 //! The answer is kept meanwhile as a new durable `Sent` that names the
 //! provider's key ([`Sent::answered`]): `locate` finds a create by its
 //! content and would miss the edited object, and the create would go out twice.
+//!
+//! Until then, while the create's answer is lost, that search is all there
+//! is: edits and deletes of an item that still is what such a create sent
+//! wait for it ([`Engine::may_be_unlocated`]).
 
 use std::sync::Arc;
 
-use musubi_model::remote::RemoteRef;
+use musubi_model::patch;
+use musubi_model::remote::{CollectionRef, RemoteRef};
 use musubi_model::store::{DeliveryState, DueDelivery, Include};
 use musubi_model::write::{WriteOp, WriteRequest};
 use musubi_model::{
@@ -23,9 +28,9 @@ use musubi_model::{
 };
 use serde_json::json;
 
-use super::{Ready, Seen, Sent, Step, Target, Worker, lock};
+use super::{Ready, Seen, Sent, SentWrite, Step, Target, Worker, lock, projected, unstamped};
 use crate::jobs::Cx;
-use crate::{Engine, EngineError, overlay};
+use crate::{Engine, EngineError, ingest, overlay};
 
 /// Stands for the version our create made when only a later one was seen;
 /// no provider's validator starts with `musubi:`.
@@ -121,6 +126,59 @@ fn find<T: TenantStore>(
 }
 
 impl<S: Storage + 'static> Engine<S> {
+    /// The item may be the object of a create of ours whose answer is lost,
+    /// at a provider that names objects itself: its content is what the
+    /// create sent. A write to it would hide the object from the create's
+    /// `locate`, which finds it by that content, so it waits until the create
+    /// is located or left to the application (`uncertain`).
+    pub(super) async fn may_be_unlocated(&self, r: &Ready<'_>) -> Result<bool, EngineError> {
+        let kind = r.item.kind;
+        let descriptor = r.provider.descriptor();
+        let named = descriptor.kinds.iter().find(|k| k.kind == kind);
+        if named.is_some_and(|k| k.client_id.is_some()) {
+            return Ok(false);
+        }
+        // `None` for a provisional item: nothing at the provider to hide.
+        let Some(content) = ingest::provider_state(r.item, &r.codecs, self.index())
+            .and_then(|doc| projected(&r.wf, &doc))
+            .map(unstamped)
+        else {
+            return Ok(false);
+        };
+        // All of them: one left out would let the write through.
+        let due = self.read(r.tenant, |s| s.due_deliveries(u32::MAX)).await?;
+        Ok(due
+            .iter()
+            .filter(|d| d.placement != r.p && d.kind == kind)
+            .filter(|d| self.unsure(r.tenant, d.placement, d))
+            .filter_map(|d| self.unanswered_create(r.tenant, d))
+            .any(|(col, target)| {
+                col == r.col.remote.remote && target.map(unstamped).as_ref() == Some(&content)
+            }))
+    }
+
+    /// Where the create last sent for `d` went and what it carried; `None`
+    /// for another write, an answered create, or one that cannot be read
+    /// (that delivery fails on it and sends nothing).
+    fn unanswered_create(
+        &self,
+        tenant: TenantId,
+        d: &DueDelivery,
+    ) -> Option<(CollectionRef, Option<patch::Map>)> {
+        if let Some(Seen::Sent { write: Some(w), .. }) =
+            lock(&self.inner.delivery.seen).get(&(tenant, d.mutation, d.placement))
+        {
+            return match &w.req.op {
+                WriteOp::Create { collection, .. } if w.answered.is_none() => {
+                    Some((collection.clone(), w.target.clone()))
+                }
+                _ => None,
+            };
+        }
+        let w: SentWrite = serde_json::from_str(d.sent.as_deref()?).ok()?;
+        (w.op == "create" && w.validator.is_none()).then_some((w.collection, w.target))
+    }
+
     /// Our create `t.rows` made the object at `key`, in version `made`, and
     /// an echo may hold that key or the object has changed since: recorded,
     /// and the rows wait, `sent`, for [`Engine::rejoin`].
