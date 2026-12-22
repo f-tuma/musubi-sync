@@ -84,3 +84,8 @@ refuses an incomplete backup before writing anything: one without `backup-comple
 every backup made before that file existed), with a file missing or not the one written (size and
 SHA-256), with a tenant
 of `control.db` without data, or with a tenant directory `control.db` does not name.
+
+A tenant whose `outbox.db` is missing is refused (`500 tenant_damaged`) while the others run on. If the
+file cannot be put back, either restore, or give up the tenant's undelivered changes with a one-off
+container and the node stopped: `accept-outbox-loss --config /etc/musubi-syncd/config.json --tenant
+<id>` (`docs/ops/pilot-a.md` section 9.4).

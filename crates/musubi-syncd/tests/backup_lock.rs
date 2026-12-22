@@ -72,7 +72,9 @@ async fn a_running_backup_keeps_its_tenants_and_its_directory() {
     .expect("an answer while the backup runs");
     assert_eq!((s, &v["error"]), (409, &json!("backup_running")), "{v}");
 
-    // A deletion and a second backup to the same directory wait.
+    // A deletion and a second backup to the same directory wait. "Not done
+    // within `NOT_WAITING`" can miss a broken wait on a slow machine; it never
+    // fails a correct one.
     let delete = admin(&w.api, "DELETE", &spare, None);
     let again = admin(&w.api, "POST", "/v1/admin/backup", Some(body.clone()));
     tokio::select! {

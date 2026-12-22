@@ -23,6 +23,16 @@ KEEP_S3=14 # "Keep Latest" of the Dokploy volume backup
 fail() { echo "$*" >&2; exit 1; }
 mountpoint() { docker volume inspect "$1" --format '{{.Mountpoint}}'; }
 
+# The files of a completion record (`backup.rs`) as `sha256sum --check` reads them.
+recorded_hashes() {
+  python3 -c 'import json, sys
+files = json.load(sys.stdin)["files"]
+print(files["control.db"]["sha256"] + "  control.db")
+for tenant, of in files["tenants"].items():
+    for name in ("main.db", "outbox.db"):
+        print(of[name]["sha256"] + "  tenants/" + tenant + "/" + name)'
+}
+
 make() {
   local cid dirs
   # What a killed run of this script left. A <day>.partial directory belongs to the node, which may
@@ -39,6 +49,10 @@ make() {
   fi
   # An image from before the record existed makes backups that restore refuses.
   [ -e "$vol/$day/backup-complete.json" ] || fail "$vol/$day has no backup-complete.json: not restorable"
+  # The record holds the SHA-256 of every file as the node wrote it. A file that was damaged or lost
+  # since then must not replace the good archive of an earlier day.
+  (cd "$vol/$day" && recorded_hashes <backup-complete.json | sha256sum --check --strict --quiet) ||
+    fail "$vol/$day is not what the node wrote"
   dirs=("$vol"/????-??-??)
   if [ "${#dirs[@]}" -gt "$KEEP_LOCAL" ]; then
     rm -rf -- "${dirs[@]:0:${#dirs[@]}-KEEP_LOCAL}"
