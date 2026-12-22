@@ -23,11 +23,16 @@ pub(super) fn zone_form<'z>(
         _ if date => Ok((";VALUE=DATE".into(), false, None)),
         "" => Ok((String::new(), false, None)),
         "Etc/UTC" => Ok((String::new(), true, None)),
-        z if !z.starts_with('/') => Ok((format!(";TZID={z}"), false, Some(z))),
-        _ => refuse_fields(
-            vec![field.into(), "timeZone".into()],
-            "custom time zones are not written",
-        ),
+        z => match z.strip_prefix('/') {
+            None => Ok((format!(";TZID={z}"), false, Some(z))),
+            Some(id) if !id.is_empty() => {
+                Ok((format!(";TZID={}", param_value(id)), false, Some(z)))
+            }
+            Some(_) => refuse_fields(
+                vec![field.into(), "timeZone".into()],
+                "a custom zone without a name",
+            ),
+        },
     }
 }
 
@@ -125,22 +130,4 @@ pub(super) fn alarms(new: &Map) -> Res<Vec<Vec<String>>> {
         ]);
     }
     Ok(out)
-}
-
-/// The `ORGANIZER` line of participant `p` (an e-mail and a name).
-pub(super) fn organizer(id: &str, p: &Value) -> Res<String> {
-    let email = str_of(p.get("email"));
-    if email.is_empty() {
-        return refuse_fields(
-            vec![format!("participants/{id}")],
-            "an organizer is written with an e-mail",
-        );
-    }
-    let cn = str_of(p.get("name"));
-    let cn = if cn.is_empty() {
-        String::new()
-    } else {
-        format!(";CN={}", param_value(cn))
-    };
-    Ok(format!("ORGANIZER{cn}:mailto:{email}"))
 }

@@ -42,7 +42,7 @@ use musubi_model::event::{
     AlertAction, AlertTrigger, EventStatus, FreeBusyStatus, ParticipantRole, ParticipationStatus,
     PatchObject, Privacy, RelativeTo,
 };
-use musubi_model::patch::{self, Map};
+use musubi_model::patch::{self, Lost, Map};
 use musubi_model::remote::MediaType;
 use musubi_model::task::TaskProgress;
 use musubi_model::write::{CodecWrite, ContactPatch, EventPatch, TaskPatch, Unsupported};
@@ -63,7 +63,7 @@ struct Spec<T> {
     /// What a client can store (without the members the server sets, never
     /// written and never compared), and the pointers of what Google does
     /// not store ([`crate::project`]).
-    project: fn(&T) -> (T, Vec<String>),
+    project: fn(&T) -> (T, Lost),
     /// Those members, which `project` leaves empty: never written, and out
     /// of the comparable view.
     server: &'static [&'static str],
@@ -213,47 +213,27 @@ fn differing(a: &Map, b: &Map) -> BTreeSet<String> {
         .collect()
 }
 
-/// The value at JSON pointer `pointer` (without its leading `/`) of `doc`.
-fn at<'a>(doc: &'a Map, pointer: &str) -> Option<&'a Value> {
-    let mut steps = pointer
-        .split('/')
-        .map(|t| t.replace("~1", "/").replace("~0", "~"));
-    let mut v = doc.get(&steps.next()?)?;
-    for t in steps {
-        v = match v {
-            Value::Object(m) => m.get(&t)?,
-            Value::Array(a) => a.get(t.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
-    }
-    Some(v)
-}
-
 fn encode<T: Serialize + DeserializeOwned>(
     spec: &Spec<T>,
     base: Option<&Raw>,
     p: &PatchObject,
 ) -> Res<Raw> {
-    let (mut raw, old, mut lost) = match base {
+    let (mut raw, old, before) = match base {
         Some(b) => {
             let raw = json_object(b)?;
             let item = (spec.decode)(b).map_err(Unsupported::new)?;
             (raw, obj(&item)?, (spec.project)(&item).1)
         }
-        None => (Map::new(), Map::new(), Vec::new()),
+        None => (Map::new(), Map::new(), Lost::default()),
     };
     let mut doc = Value::Object(old.clone());
     patch::apply(&mut doc, p)?;
     let new: T = serde_json::from_value(doc)
         .map_err(|e| Unsupported::new(format!("patched item is invalid: {e}")))?;
     let patched = obj(&new)?;
-    let (new, dropped) = (spec.project)(&new);
-    // What Google does not store may stay as it is, never be set or changed.
-    lost.extend(dropped);
-    lost.retain(|f| at(&old, f) != at(&patched, f));
+    let (new, lost) = (spec.project)(&new);
+    let lost = lost.refused(&before, &old, &patched);
     if !lost.is_empty() {
-        lost.sort();
-        lost.dedup();
         return refuse(lost, "not stored by Google");
     }
     let mut want = obj(&new)?;

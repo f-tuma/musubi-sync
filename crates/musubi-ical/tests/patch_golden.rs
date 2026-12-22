@@ -186,15 +186,14 @@ fn refused(path: &str, patch: Value) -> Unsupported {
 
 #[test]
 fn unwritable_fields_are_refused_with_their_names() {
-    let e = refused("events/timed.ics", json!({"alerts": null}));
-    assert_eq!(e.fields, ["alerts"]);
-    let e = refused("events/timed.ics", json!({"timeZone": "Europe/Berlin"}));
-    assert!(e.fields.contains(&"timeZone".to_owned()), "{e:?}");
-    let e = refused(
-        "events/timed.ics",
-        json!({"participants/blake@example.com/name": "B."}),
-    );
-    assert_eq!(e.fields, ["participants/blake@example.com"]);
+    // A new e-mail alarm would need a recipient the alert does not carry.
+    let mail = json!({"trigger": {"@type": "OffsetTrigger", "offset": "-PT5M"}, "action": "email"});
+    let e = refused("events/timed.ics", json!({"alerts/4": mail}));
+    assert_eq!(e.fields, ["alerts/4"]);
+    // A participant without an address has no line to stand on.
+    let nobody = json!({"name": "N. N.", "roles": {"attendee": true}});
+    let e = refused("events/timed.ics", json!({"participants/x": nobody}));
+    assert_eq!(e.fields, ["participants/x"]);
     let e = refused("contacts/vcard3_apple.vcf", json!({"photos": null}));
     assert_eq!(e.fields, ["photos"]);
     let e = refused(
@@ -202,6 +201,66 @@ fn unwritable_fields_are_refused_with_their_names() {
         json!({"emails/0/contexts": ["home"]}),
     );
     assert_eq!(e.fields, ["emails/0"]);
+}
+
+/// Shapes `project` keeps that an edit in place did not reach
+/// (`project_proptest.rs` found each refused): alarms removed or changed,
+/// a participant renamed, added or removed, another zone.
+#[test]
+fn alarms_participants_and_the_zone_are_rewritten_in_place() {
+    let written = |patch: Value| text_of(encode("events/timed.ics", patch).expect("written"));
+    let base = text_of(raw("events/timed.ics"));
+    let lines = |t: &str, start: &str| t.lines().filter(|l| l.starts_with(start)).count();
+
+    let out = written(json!({"alerts": null}));
+    assert_eq!(
+        (lines(&base, "BEGIN:VALARM"), lines(&out, "BEGIN:VALARM")),
+        (3, 0)
+    );
+    // One trigger changes; the alarms keep their other lines.
+    let quarter =
+        json!({"trigger": {"@type": "OffsetTrigger", "offset": "-PT15M"}, "action": "display"});
+    let out = written(json!({"alerts/1/trigger/offset": "-PT45M"}));
+    assert_eq!(lines(&out, "BEGIN:VALARM"), 3);
+    assert!(
+        out.contains("TRIGGER:-PT45M") && out.contains("ACTION:EMAIL"),
+        "{out}"
+    );
+    let out = written(json!({"alerts/4": quarter}));
+    assert_eq!(lines(&out, "BEGIN:VALARM"), 4);
+
+    let out = written(json!({"participants/blake@example.com/name": "B."}));
+    assert!(
+        out.contains("ATTENDEE;CN=B.;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:Blake@Example.com"),
+        "{out}"
+    );
+    let dana = json!({"email": "dana@example.com", "name": "Dana", "roles": {"optional": true},
+        "participationStatus": "needs-action", "expectReply": true});
+    let out = written(
+        json!({"participants/dana@example.com": dana, "participants/casey@example.org": null}),
+    );
+    assert!(
+        out.contains("ATTENDEE;CN=Dana;ROLE=OPT-PARTICIPANT;RSVP=TRUE:mailto:dana@example.com"),
+        "{out}"
+    );
+    assert_eq!(
+        (lines(&out, "ATTENDEE;"), out.contains("casey")),
+        (3, false)
+    );
+
+    let out = written(json!({"timeZone": "Europe/Berlin"}));
+    assert!(
+        out.contains("DTSTART;TZID=Europe/Berlin:20261110T170000"),
+        "{out}"
+    );
+    assert!(
+        out.contains("TZID:Europe/Berlin") && !out.contains("Europe/Prague"),
+        "{out}"
+    );
+    assert!(
+        out.contains("SUMMARY:") && lines(&out, "BEGIN:VALARM") == 3,
+        "{out}"
+    );
 }
 
 #[test]

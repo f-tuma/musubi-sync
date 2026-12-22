@@ -72,6 +72,73 @@ pub fn apply(doc: &mut Value, patch: &PatchObject) -> Result<(), Unsupported> {
     Ok(())
 }
 
+/// The value at JSON pointer `pointer` (without its leading `/`) of `doc`;
+/// `None` when a part of the path is missing.
+pub fn at<'a>(doc: &'a Map, pointer: &str) -> Option<&'a Value> {
+    let mut steps = pointer
+        .split('/')
+        .map(|t| t.replace("~1", "/").replace("~0", "~"));
+    let mut v = doc.get(&steps.next()?)?;
+    for t in steps {
+        v = match v {
+            Value::Object(m) => m.get(&t)?,
+            Value::Array(a) => a.get(t.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+/// What a provider does not store of a document as it is, as JSON pointers
+/// into the document (without the leading `/`): the by-product of a
+/// codec's `project`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lost {
+    /// Values the projection holds in another form (a due time as its
+    /// date): a change of one shows in the projection, unless only the
+    /// part the provider lacks changed.
+    pub changed: Vec<String>,
+    /// Values the projection leaves out: no change of one shows in it.
+    pub dropped: Vec<String>,
+}
+
+impl Lost {
+    /// Records `pointer` as held in another form.
+    pub fn change(&mut self, pointer: impl Into<String>) {
+        self.changed.push(pointer.into());
+    }
+
+    /// Records `pointer` as left out.
+    pub fn drop(&mut self, pointer: impl Into<String>) {
+        self.dropped.push(pointer.into());
+    }
+
+    /// Nothing is lost.
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.dropped.is_empty()
+    }
+
+    /// The pointers a patch from document `old` (which loses `before`) to
+    /// `new` (which loses `self`) must be refused for, sorted: a value the
+    /// patch sets that the provider would not store as it is, and a value
+    /// it changes or removes that the projection of `old` left out, since
+    /// the provider would never see that edit. A lost value that stays as
+    /// it is, is not listed, nor is the removal of one held in another form.
+    pub fn refused(&self, before: &Lost, old: &Map, new: &Map) -> Vec<String> {
+        let differs = |f: &&String| at(old, f) != at(new, f);
+        let set = self.changed.iter().chain(&self.dropped).filter(differs);
+        let unseen = before.dropped.iter().filter(differs);
+        let replaced = before
+            .changed
+            .iter()
+            .filter(|f| differs(f) && at(new, f).is_some());
+        let mut out: Vec<String> = set.chain(unseen).chain(replaced).cloned().collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
 /// Members whose entries [`diff`] patches one by one: maps keyed by id.
 /// Contact lists are arrays without ids, so they are patched whole.
 const DEEP: &[&str] = &["recurrenceOverrides", "participants", "alerts"];

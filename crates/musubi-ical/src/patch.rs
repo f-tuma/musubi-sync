@@ -577,7 +577,8 @@ fn with_param(line: &str, name: &str, value: Option<&str>) -> Res<String> {
 /// A parameter value, RFC 6868 caret-encoded and quoted when it has to be.
 pub(crate) fn param_value(v: &str) -> String {
     let v = v.replace('^', "^^").replace('\n', "^n").replace('"', "^'");
-    if v.contains([':', ';', ',']) {
+    // Unquoted, calcard reads a run of blanks as one.
+    if v.contains([':', ';', ',']) || v.contains("  ") || v.contains('\t') {
         format!("\"{v}\"")
     } else {
         v

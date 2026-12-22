@@ -42,6 +42,7 @@ use serde_json::Value;
 
 use crate::tz::{self, Zone};
 
+mod project;
 mod write;
 
 /// `Codec<Event>` (VEVENT) and `Codec<Task>` (VTODO) for CalDAV resources.

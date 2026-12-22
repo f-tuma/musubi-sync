@@ -58,15 +58,12 @@ impl CodecWrite<Event> for IcalCodec {
         encode::<CalendarEvent>(base, &patch.0).map_err(|e| naming(e, || members(&patch.0)))
     }
 
-    /// Everything but `useDefaultAlerts` (Google only).
     fn project(canonical: &CalendarEvent) -> CalendarEvent {
-        let mut c = canonical.clone();
-        c.use_default_alerts = false;
-        c
+        super::project::event(canonical).0
     }
 
     fn lift(base: &CalendarEvent, current: &Raw) -> Result<EventPatch, Unsupported> {
-        lift(&<Self as CodecWrite<Event>>::project(base), current).map(EventPatch)
+        lift(&super::project::event(base).0, current).map(EventPatch)
     }
 }
 
@@ -75,15 +72,12 @@ impl CodecWrite<Task> for IcalCodec {
         encode::<CalendarTask>(base, &patch.0).map_err(|e| naming(e, || members(&patch.0)))
     }
 
-    /// Everything but `hidden` (Google only).
     fn project(canonical: &CalendarTask) -> CalendarTask {
-        let mut c = canonical.clone();
-        c.hidden = false;
-        c
+        super::project::task(canonical).0
     }
 
     fn lift(base: &CalendarTask, current: &Raw) -> Result<TaskPatch, Unsupported> {
-        lift(&<Self as CodecWrite<Task>>::project(base), current).map(TaskPatch)
+        lift(&super::project::task(base).0, current).map(TaskPatch)
     }
 }
 
@@ -93,10 +87,15 @@ trait Writable: Item + DeserializeOwned {
     const FIELDS: &'static [&'static str];
     /// Component name and the members written into the template of a create.
     const TEMPLATE: (&'static str, &'static [(&'static str, &'static str)]);
+    /// The other properties that hold or hang on the item's times.
+    const TIMED: &'static [&'static str];
     /// Edits `b` from the members `old` to `new` (only `FIELDS` differ).
     fn edit(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) -> Res<()>;
     /// Sets the member `STATUS` maps to as a component without `STATUS` reads.
     fn without_status(m: &mut Map) -> Res<()>;
+    /// What an iCalendar object stores of the item, and the pointers of
+    /// what it does not ([`super::project`]).
+    fn project(&self) -> (Self, musubi_model::patch::Lost);
 }
 
 /// How the times of one component are written.
@@ -109,7 +108,7 @@ struct Form {
 
 fn lift<T: Writable>(base: &T, current: &Raw) -> Res<PatchObject> {
     let current: T = super::decode(current).map_err(Unsupported::new)?;
-    Ok(patch::diff(&obj(base)?, &obj(&current)?))
+    Ok(patch::diff(&obj(base)?, &obj(&current.project().0)?))
 }
 
 fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
@@ -120,34 +119,76 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     };
     let doc = Doc::<ICalendar>::parse(&body)?;
     let old: T = fold(&doc.ast).map_err(Unsupported::new)?;
-    let old_json = obj(&old)?;
-    let mut new_json = Value::Object(old_json.clone());
-    patch::apply(&mut new_json, patch)?;
-    let expected: T = serde_json::from_value(new_json)
+    let read = obj(&old)?;
+    let mut patched = Value::Object(read.clone());
+    patch::apply(&mut patched, patch)?;
+    let expected: T = serde_json::from_value(patched)
         .map_err(|e| Unsupported::new(format!("patched item is invalid: {e}")))?;
-    let mut new_json = obj(&expected)?;
-    let raw = |body: Vec<u8>| Raw {
-        media_type: MediaType::Calendar,
-        body,
-    };
-    if new_json == old_json {
-        return Ok(raw(body));
+    let patched = obj(&expected)?;
+    // What the object does not store may stay as it is, never be set or changed.
+    let (old, before) = old.project();
+    let (expected, lost) = expected.project();
+    let lost = lost.refused(&before, &read, &patched);
+    if !lost.is_empty() {
+        return refuse_fields(lost, "not stored in iCalendar");
     }
-    let (out, kept) = edit::<T>(&doc, &old_json, &new_json)
-        .map_err(|e| naming(e, || differing(&old_json, &new_json)))?;
+    let old_json = obj(&old)?;
+    let new_json = obj(&expected)?;
+    if new_json == old_json {
+        return Ok(Raw {
+            media_type: MediaType::Calendar,
+            body,
+        });
+    }
+    let refused = match written::<T>(&doc, &old_json, &new_json) {
+        Ok(out) => return Ok(out),
+        Err(e) => e,
+    };
+    // What an edit in place does not reach: another zone or date form, a
+    // first time of a task, a moved series whose patch says what becomes of
+    // its overrides. There the item's time lines are written anew. A moved
+    // series whose overrides stay as they were is refused: they are keyed
+    // by the old occurrence times.
+    let differs = |k: &str| changed(&old_json, &new_json, k);
+    let overrides = old_json.get("recurrenceOverrides");
+    let moved = ["start", "due", "timeZone", "recurrenceRules"]
+        .into_iter()
+        .any(differs);
+    let frame = differs("timeZone") || differs("showWithoutTime");
+    let timeless = !old_json.contains_key("start") && !old_json.contains_key("due");
+    let stale = moved && overrides.is_some() && !differs("recurrenceOverrides");
+    if base.is_none() || stale || !(frame || timeless || (moved && overrides.is_some())) {
+        return Err(refused);
+    }
+    let again = || -> Res<Raw> {
+        let doc = Doc::<ICalendar>::parse(reframed::<T>(&doc, &new_json)?.as_bytes())?;
+        let old: T = fold(&doc.ast).map_err(Unsupported::new)?;
+        written::<T>(&doc, &obj(&old.project().0)?, &new_json)
+    };
+    again().map_err(|_| refused)
+}
+
+/// The body of `doc` edited from `old` to `new`, accepted only when it
+/// decodes to `new`.
+fn written<T: Writable>(doc: &Doc<ICalendar>, old: &Map, new: &Map) -> Res<Raw> {
+    let mut new = new.clone();
+    let (out, kept) = edit::<T>(doc, old, &new).map_err(|e| naming(e, || differing(old, &new)))?;
     // A restored exception keeps its own SEQUENCE.
     for (key, sequence) in kept {
-        if let Some(Value::Object(o)) = new_json
+        if let Some(Value::Object(o)) = new
             .get_mut("recurrenceOverrides")
             .and_then(|m| m.get_mut(&key))
         {
             o.insert("sequence".into(), sequence);
         }
     }
-    let out = raw(out.into_bytes());
-    let got: T = super::decode(&out)
-        .map_err(|e| naming(Unsupported::new(e), || differing(&old_json, &new_json)))?;
-    let wrong = differing(&obj(&got)?, &new_json);
+    let out = Raw {
+        media_type: MediaType::Calendar,
+        body: out.into_bytes(),
+    };
+    let got: T =
+        super::decode(&out).map_err(|e| naming(Unsupported::new(e), || differing(old, &new)))?;
+    let wrong = differing(&obj(&got.project().0)?, &new);
     if !wrong.is_empty() {
         return refuse_fields(
             wrong,
@@ -155,6 +196,82 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
         );
     }
     Ok(out)
+}
+
+/// The body of `doc` with the master's times as `new` has them and nothing
+/// that hangs on the old ones: its time lines are replaced by new ones in
+/// the zone and form of `new`, its `EXDATE` and `RDATE` lines and its
+/// exception components go (an edit from this body adds those of `new`
+/// again, as copies of the master), and so does every VTIMEZONE but the one
+/// of the new zone, which is added when missing. The master's other lines
+/// stay as they are.
+fn reframed<T: Writable>(doc: &Doc<ICalendar>, new: &Map) -> Res<String> {
+    let mut cx = Cx {
+        cal: &doc.ast,
+        zones: HashMap::new(),
+    };
+    let (parts, base) = parts::<T>(&mut cx).map_err(Unsupported::new)?;
+    if parts[base].1.rid.is_some() {
+        return refuse("the item has no master component");
+    }
+    let comp = |ast: usize| {
+        doc.comp_of_ast(ast)
+            .ok_or_else(|| Unsupported::new("component not aligned"))
+    };
+    let mut changes = Vec::new();
+    for (j, (ast, _)) in parts.iter().enumerate() {
+        if j != base {
+            let c = &doc.comps[comp(*ast)?];
+            changes.push((c.begin, c.end + 1, Vec::new()));
+        }
+    }
+    let master_comp = comp(parts[base].0)?;
+    let mut master = doc.block(master_comp);
+    let times = T::TEMPLATE.1;
+    for name in times.iter().map(|t| t.1).chain(T::TIMED.iter().copied()) {
+        for i in master.all(name) {
+            master.remove(i);
+        }
+    }
+    let (date, zone) = (
+        flag(new, "showWithoutTime"),
+        crate::patch::str_of(new.get("timeZone")),
+    );
+    let mut tzid = None;
+    for (k, prop) in times {
+        if let Some(at) = member::<DateTime>(new, k)? {
+            let (form, utc, id) = create::zone_form(zone, date, k)?;
+            tzid = tzid.or(id);
+            master.insert(format!("{prop}{form}:{}", moment(at, date, utc)));
+        }
+    }
+    let wanted = tzid.map(|z| z.strip_prefix('/').unwrap_or(z));
+    let mut found = false;
+    for c in doc.comps.iter().filter(|c| c.name == "VTIMEZONE") {
+        let named = doc.lines[c.begin..=c.end].iter().any(|l| {
+            crate::patch::head(&l.text).eq_ignore_ascii_case("TZID")
+                && Some(raw_value(&l.text)) == wanted
+        });
+        if named && !found {
+            found = true;
+        } else {
+            changes.push((c.begin, c.end + 1, Vec::new()));
+        }
+    }
+    let mut lines = Vec::new();
+    if let (Some(zone), false) = (tzid, found) {
+        let fresh = zone::zone_lines(zone, new, times, None)?.unwrap_or_default();
+        lines.extend(fresh.into_iter().map(|text| PLine {
+            text,
+            orig: None,
+            own: true,
+            entry: None,
+        }));
+    }
+    lines.extend(master.lines);
+    let m = &doc.comps[master_comp];
+    changes.push((m.begin, m.end + 1, lines));
+    doc.render(changes)
 }
 
 /// The edited body, and the `SEQUENCE` of each restored exception by
@@ -223,6 +340,7 @@ fn edit<T: Writable>(
         let (o, n) = (old_ov.get(&at), new_ov.get(&at));
         let field = format!("recurrenceOverrides/{}", key(at)?);
         let mut add_exdate = false;
+        let mut add_rdate = false;
         let mut add_component = false;
         match exceptions.get(&at) {
             Some(&j) => {
@@ -266,35 +384,37 @@ fn edit<T: Writable>(
             None => {
                 match o {
                     Some(_) if excluded(o) => {
-                        remove_exdate(&mut master, &mut cx, at, base_zone.as_ref(), new)?;
+                        remove_date(&mut master, &mut cx, "EXDATE", at, base_zone.as_ref(), new)?;
                     }
-                    Some(_) => return refuse_fields(vec![field], "RDATE changes are not written"),
+                    Some(m) if m.is_empty() => {
+                        remove_date(&mut master, &mut cx, "RDATE", at, base_zone.as_ref(), new)?;
+                    }
+                    Some(_) => {
+                        return refuse_fields(vec![field], "the override has no component");
+                    }
                     None => {}
                 }
                 add_exdate = excluded(n);
-                match n {
-                    Some(m) if m.is_empty() => {
-                        return refuse_fields(vec![field], "RDATE changes are not written");
-                    }
-                    Some(_) => add_component = !add_exdate,
-                    None => {}
-                }
+                add_rdate = n.is_some_and(Map::is_empty);
+                add_component = n.is_some() && !add_exdate && !add_rdate;
             }
         }
-        if (add_exdate || add_component) && !is_master {
+        if (add_exdate || add_rdate || add_component) && !is_master {
             // shortcut: an item of exceptions only (an invitation to some occurrences)
             // has no rule to exclude from or copy; upgrade if such writes are needed.
             return refuse_fields(vec![field], "the item has no master component");
         }
-        if add_exdate {
-            let Some(ds) = master.first("DTSTART") else {
-                return refuse_fields(vec![field], "the master has no DTSTART to exclude from");
+        if add_exdate || add_rdate {
+            // In the form of the time the series repeats from.
+            let Some(ds) = master.first("DTSTART").or_else(|| master.first("DUE")) else {
+                return refuse_fields(vec![field], "the master has no time to repeat from");
             };
+            let name = if add_exdate { "EXDATE" } else { "RDATE" };
             let date = flag(new, "showWithoutTime");
             let line = master.text(ds);
             let value = moment(at, date, is_utc(line));
-            let line = format!("EXDATE{}:{value}", params(line));
-            match master.all("EXDATE").last() {
+            let line = format!("{name}{}:{value}", params(line));
+            match master.all(name).last() {
                 Some(&i) => master.insert_after(i, line),
                 None => master.insert(line),
             }
@@ -454,17 +574,18 @@ fn exception_from(
     Ok(b.fresh())
 }
 
-/// Removes the `EXDATE` value that excludes `at`.
-fn remove_exdate(
+/// Removes the `EXDATE` or `RDATE` (`prop`) value for `at`.
+fn remove_date(
     b: &mut Block<ICalendarEntry>,
     cx: &mut Cx<'_>,
+    prop: &str,
     at: DateTime,
     zone: Option<&Zone>,
     item: &Map,
 ) -> Res<()> {
     let start: Option<DateTime> = member(item, "start")?;
     let start = start.or(member(item, "due")?).unwrap_or_default();
-    for i in b.all("EXDATE") {
+    for i in b.all(prop) {
         let Some(e) = b.lines[i].entry.clone() else {
             continue;
         };
@@ -472,12 +593,17 @@ fn remove_exdate(
         if raw.len() != e.values.len() {
             return refuse_fields(
                 vec![format!("recurrenceOverrides/{}", key(at)?)],
-                "EXDATE values do not match calcard",
+                "the dates do not match calcard",
             );
         }
         for (n, v) in e.values.iter().enumerate() {
-            let ICalendarValue::PartialDateTime(d) = v else {
-                continue;
+            let d = match v {
+                ICalendarValue::PartialDateTime(d) => d.as_ref(),
+                ICalendarValue::Period(
+                    calcard::icalendar::ICalendarPeriod::Range { start, .. }
+                    | calcard::icalendar::ICalendarPeriod::Duration { start, .. },
+                ) => start,
+                _ => continue,
             };
             let m = cx.read_moment(&e, d).map_err(Unsupported::new)?;
             let key = if m.date {
@@ -498,5 +624,5 @@ fn remove_exdate(
         }
     }
     let field = format!("recurrenceOverrides/{}", key(at)?);
-    refuse_fields(vec![field], "no EXDATE value for the override")
+    refuse_fields(vec![field], "no date line for the override")
 }

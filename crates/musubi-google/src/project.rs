@@ -31,7 +31,7 @@ use musubi_model::event::{
     Alert, AlertAction, AlertTrigger, Duration, EventStatus, ParticipantRole, ParticipationStatus,
     PatchObject, Privacy, RelativeTo,
 };
-use musubi_model::patch::{self, Map};
+use musubi_model::patch::{self, Lost, Map};
 use musubi_model::task::TaskProgress;
 use musubi_model::{CalendarEvent, CalendarTask, ContactCard};
 use serde_json::Value;
@@ -73,8 +73,8 @@ fn object<T: serde::Serialize>(t: &T) -> Map {
 /// - attendees with an e-mail address, required or optional, in one of
 ///   Google's four reply states (`delegated` reads as no reply);
 /// - changed occurrences as far as an occurrence of their own stores them.
-pub(crate) fn event(c: &CalendarEvent) -> (CalendarEvent, Vec<String>) {
-    let mut lost = Vec::new();
+pub(crate) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
+    let mut lost = Lost::default();
     let mut c = single(c, &mut lost);
     let series = c.clone();
     c.recurrence_overrides = std::mem::take(&mut c.recurrence_overrides)
@@ -87,27 +87,25 @@ pub(crate) fn event(c: &CalendarEvent) -> (CalendarEvent, Vec<String>) {
             }
             if excluded {
                 // Cancelled wins over what else the override says.
-                lost.push(field);
+                lost.change(field);
                 let only = PatchObject::from_iter([("excluded".to_owned(), true.into())]);
                 return Some((at, only));
             }
             match occurrence(&series, at, &o) {
                 Some((p, exact)) if !p.is_empty() => {
                     if !exact {
-                        lost.push(field);
+                        lost.change(field);
                     }
                     Some((at, p))
                 }
                 // Nothing of the change is stored: the occurrence is the series'.
                 _ => {
-                    lost.push(field);
+                    lost.drop(field);
                     None
                 }
             }
         })
         .collect();
-    lost.sort();
-    lost.dedup();
     (c, lost)
 }
 
@@ -141,8 +139,11 @@ fn occurrence(
     let mut doc = Value::Object(object(&plain));
     patch::apply(&mut doc, o).ok()?;
     let changed: CalendarEvent = serde_json::from_value(doc).ok()?;
-    let mut lost = Vec::new();
-    let (before, after) = (single(&plain, &mut Vec::new()), single(&changed, &mut lost));
+    let mut lost = Lost::default();
+    let (before, after) = (
+        single(&plain, &mut Lost::default()),
+        single(&changed, &mut lost),
+    );
     let mut p = patch::diff(&object(&before), &object(&after));
     let own = p.len();
     p.retain(|k, _| !SERIES_ONLY.contains(&k.split('/').next().unwrap_or_default()));
@@ -151,12 +152,12 @@ fn occurrence(
 }
 
 /// [`event`] without the changed occurrences.
-fn single(c: &CalendarEvent, lost: &mut Vec<String>) -> CalendarEvent {
+fn single(c: &CalendarEvent, lost: &mut Lost) -> CalendarEvent {
     let mut c = c.clone();
     // Set by the server.
     (c.created, c.updated, c.sequence) = (None, None, 0);
     if c.locations.len() > 1 {
-        lost.push("locations".to_owned());
+        lost.change("locations".to_owned());
     }
     c.locations = std::mem::take(&mut c.locations)
         .into_values()
@@ -166,11 +167,11 @@ fn single(c: &CalendarEvent, lost: &mut Vec<String>) -> CalendarEvent {
     times(&mut c, lost);
     if c.status == EventStatus::Cancelled && c.recurrence_id.is_none() {
         c.status = EventStatus::Confirmed;
-        lost.push("status".to_owned());
+        lost.change("status".to_owned());
     }
     if c.privacy == Privacy::Secret {
         c.privacy = Privacy::Private;
-        lost.push("privacy".to_owned());
+        lost.change("privacy".to_owned());
     }
     alerts(&mut c, lost);
     participants(&mut c, lost);
@@ -178,7 +179,7 @@ fn single(c: &CalendarEvent, lost: &mut Vec<String>) -> CalendarEvent {
 }
 
 /// Start, zone and length as Google keeps them; override keys move along.
-fn times(c: &mut CalendarEvent, lost: &mut Vec<String>) {
+fn times(c: &mut CalendarEvent, lost: &mut Lost) {
     let moved = |c: &mut CalendarEvent, f: &dyn Fn(DateTime) -> DateTime| {
         c.start = f(c.start);
         c.recurrence_id = c.recurrence_id.map(f);
@@ -195,10 +196,10 @@ fn times(c: &mut CalendarEvent, lost: &mut Vec<String>) {
     let custom = std::mem::take(&mut c.time_zones);
     if c.show_without_time {
         if c.time_zone.take().is_some() {
-            lost.push("timeZone".to_owned());
+            lost.change("timeZone".to_owned());
         }
         if c.start.time() != Time::midnight() {
-            lost.push("start".to_owned());
+            lost.change("start".to_owned());
         }
         let end = c.start.checked_add(c.duration.0).unwrap_or(c.start);
         moved(c, &|at| at.date().to_datetime(Time::midnight()));
@@ -213,11 +214,11 @@ fn times(c: &mut CalendarEvent, lost: &mut Vec<String>) {
             .checked_add(exact)
             .is_ok_and(|e| e == end && days >= 1);
         if !same {
-            lost.push("duration".to_owned());
+            lost.change("duration".to_owned());
         }
         c.duration = Duration(exact);
         if !custom.is_empty() {
-            lost.push("timeZones".to_owned());
+            lost.change("timeZones".to_owned());
         }
         return;
     }
@@ -225,14 +226,14 @@ fn times(c: &mut CalendarEvent, lost: &mut Vec<String>) {
     let tz = match TimeZone::get(&name) {
         Ok(tz) => {
             if !custom.is_empty() {
-                lost.push("timeZones".to_owned());
+                lost.change("timeZones".to_owned());
             }
             tz
         }
         Err(_) => {
             // A custom zone: the same instants in UTC, as far as its rule is
             // known; else the wall time.
-            lost.push("timeZone".to_owned());
+            lost.change("timeZone".to_owned());
             if let Some(src) = custom.get(&name).and_then(|p| TimeZone::posix(p).ok()) {
                 moved(c, &|at| {
                     at.to_zoned(src.clone())
@@ -255,7 +256,7 @@ fn times(c: &mut CalendarEvent, lost: &mut Vec<String>) {
         .keys()
         .filter(|at| real(**at) != **at)
     {
-        lost.push(format!("recurrenceOverrides/{at}"));
+        lost.change(format!("recurrenceOverrides/{at}"));
     }
     c.recurrence_overrides = std::mem::take(&mut c.recurrence_overrides)
         .into_iter()
@@ -265,7 +266,7 @@ fn times(c: &mut CalendarEvent, lost: &mut Vec<String>) {
         return;
     };
     if begin.datetime() != c.start {
-        lost.push("start".to_owned());
+        lost.change("start".to_owned());
         c.start = begin.datetime();
     }
     match begin
@@ -274,7 +275,7 @@ fn times(c: &mut CalendarEvent, lost: &mut Vec<String>) {
     {
         Ok(span) if !span.is_negative() => c.duration = Duration(span),
         _ => {
-            lost.push("duration".to_owned());
+            lost.change("duration".to_owned());
             c.duration = Duration(Span::new());
         }
     }
@@ -289,7 +290,7 @@ fn length(c: &CalendarEvent) -> Option<i64> {
     d.total(Unit::Second).ok().map(|s| s as i64)
 }
 
-fn alerts(c: &mut CalendarEvent, lost: &mut Vec<String>) {
+fn alerts(c: &mut CalendarEvent, lost: &mut Lost) {
     let length = length(c);
     let once = c.recurrence_rules.is_empty() && c.recurrence_overrides.is_empty();
     let begin = c
@@ -319,7 +320,7 @@ fn alerts(c: &mut CalendarEvent, lost: &mut Vec<String>) {
             from_start.filter(|o| !o.is_positive()),
             matches!(a.action, AlertAction::Display | AlertAction::Email),
         ) else {
-            lost.push(field);
+            lost.drop(field);
             continue;
         };
         // Whole minutes before the start, rounded to the earlier one.
@@ -330,10 +331,14 @@ fn alerts(c: &mut CalendarEvent, lost: &mut Vec<String>) {
             offset: SignedDuration::from_mins(-minutes),
             relative_to: RelativeTo::Start,
         };
-        if kept.len() == MAX_ALERTS || trigger != a.trigger {
-            lost.push(field);
+        if kept.len() == MAX_ALERTS {
+            lost.drop(field);
+            continue;
         }
-        if kept.len() < MAX_ALERTS {
+        if trigger != a.trigger {
+            lost.change(field);
+        }
+        {
             let mut alert = Alert::new(trigger);
             alert.action = a.action;
             kept.push(alert);
@@ -341,7 +346,7 @@ fn alerts(c: &mut CalendarEvent, lost: &mut Vec<String>) {
     }
     if c.use_default_alerts && !kept.is_empty() {
         c.use_default_alerts = false;
-        lost.push("useDefaultAlerts".to_owned());
+        lost.change("useDefaultAlerts".to_owned());
     }
     c.alerts = kept
         .into_iter()
@@ -352,7 +357,7 @@ fn alerts(c: &mut CalendarEvent, lost: &mut Vec<String>) {
 
 /// No organizer-only participant and no `Owner` role (the server sets the
 /// organizer); the rest keyed by e-mail.
-fn participants(c: &mut CalendarEvent, lost: &mut Vec<String>) {
+fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
     let mut out = BTreeMap::new();
     for (k, mut p) in std::mem::take(&mut c.participants) {
         let field = format!("participants/{}", step(&k));
@@ -361,7 +366,7 @@ fn participants(c: &mut CalendarEvent, lost: &mut Vec<String>) {
             continue;
         }
         let Some(email) = p.email.clone() else {
-            lost.push(field);
+            lost.drop(field);
             continue;
         };
         let optional = p.roles.contains_key(&ParticipantRole::Optional);
@@ -386,7 +391,7 @@ fn participants(c: &mut CalendarEvent, lost: &mut Vec<String>) {
             p.participation_status = ParticipationStatus::NeedsAction;
         }
         if !plain || !known {
-            lost.push(field);
+            lost.change(field);
         }
         p.expect_reply = false;
         out.insert(email, p);
@@ -401,8 +406,8 @@ fn participants(c: &mut CalendarEvent, lost: &mut Vec<String>) {
 /// time of day and zone of `due`, a length, other states of progress, a
 /// priority, the parent (Google moves a task under its parent by a call of
 /// its own), rules, alerts, locations and keywords.
-pub(crate) fn task(c: &CalendarTask) -> (CalendarTask, Vec<String>) {
-    let mut lost: Vec<&str> = Vec::new();
+pub(crate) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
+    let mut lost = Lost::default();
     let mut c = c.clone();
     // Google keeps only dates.
     c.show_without_time = true;
@@ -412,11 +417,11 @@ pub(crate) fn task(c: &CalendarTask) -> (CalendarTask, Vec<String>) {
     (c.created, c.updated, c.sequence, c.hidden) = (None, None, 0, false);
     if let Some(due) = c.due.filter(|d| d.time() != Time::midnight()) {
         c.due = Some(due.date().to_datetime(Time::midnight()));
-        lost.push("due");
+        lost.change("due");
     }
-    let mut drop = |gone: bool, field: &'static str| {
+    let mut drop = |gone: bool, field: &str| {
         if gone {
-            lost.push(field);
+            lost.drop(field);
         }
     };
     drop(c.recurrence_id.take().is_some(), "recurrenceId");
@@ -438,20 +443,20 @@ pub(crate) fn task(c: &CalendarTask) -> (CalendarTask, Vec<String>) {
     drop(!std::mem::take(&mut c.alerts).is_empty(), "alerts");
     drop(!std::mem::take(&mut c.locations).is_empty(), "locations");
     drop(!std::mem::take(&mut c.keywords).is_empty(), "keywords");
-    if !matches!(
-        c.progress,
-        TaskProgress::NeedsAction | TaskProgress::Completed
-    ) {
-        c.progress = TaskProgress::NeedsAction;
-        drop(true, "progress");
-    }
     // Google keeps the time a task was done, not of other progress.
     let done = c.progress == TaskProgress::Completed;
     drop(
         !done && c.progress_updated.take().is_some(),
         "progressUpdated",
     );
-    (c, lost.into_iter().map(str::to_owned).collect())
+    if !matches!(
+        c.progress,
+        TaskProgress::NeedsAction | TaskProgress::Completed
+    ) {
+        c.progress = TaskProgress::NeedsAction;
+        lost.change("progress");
+    }
+    (c, lost)
 }
 
 // -------------------------------------------------------------- contacts
@@ -480,15 +485,15 @@ fn typed(contexts: &mut Vec<String>, features: &mut Vec<String>) -> bool {
 /// one department, entries with one of Google's types or a label, one note
 /// (several are joined) and one birthday. Other anniversaries, online
 /// services and photos (uploaded by a call of their own) are dropped.
-pub(crate) fn contact(c: &ContactCard) -> (ContactCard, Vec<String>) {
-    let mut lost = Vec::new();
+pub(crate) fn contact(c: &ContactCard) -> (ContactCard, Lost) {
+    let mut lost = Lost::default();
     let mut c = c.clone();
     // Set by the server (`resourceName`, `metadata.sources[].updateTime`).
     c.uid.clear();
     c.updated = None;
     if c.kind != CardKind::Individual {
         c.kind = CardKind::Individual;
-        lost.push("kind".to_owned());
+        lost.change("kind".to_owned());
     }
     if let Some(n) = &mut c.name {
         let mut parts = Vec::new();
@@ -512,7 +517,7 @@ pub(crate) fn contact(c: &ContactCard) -> (ContactCard, Vec<String>) {
             .iter()
             .all(|p| !p.value.is_empty() && NAME_FIELDS.iter().any(|(k, _)| *k == p.kind));
         if !exact {
-            lost.push("name/components".to_owned());
+            lost.change("name/components".to_owned());
         }
         n.components = parts;
     }
@@ -520,7 +525,7 @@ pub(crate) fn contact(c: &ContactCard) -> (ContactCard, Vec<String>) {
     for (i, mut o) in std::mem::take(&mut c.organizations).into_iter().enumerate() {
         let named = o.name.as_ref().is_some_and(|n| !n.is_empty());
         if o.units.len() > 1 || !(named || o.units.len() == 1) {
-            lost.push(format!("organizations/{i}"));
+            lost.change(format!("organizations/{i}"));
         }
         o.units.truncate(1);
         // An entry without a name and a department reads as none.
@@ -539,7 +544,7 @@ pub(crate) fn contact(c: &ContactCard) -> (ContactCard, Vec<String>) {
             false => typed(&mut e.contexts, &mut none),
         };
         if !plain {
-            lost.push(format!("emails/{i}"));
+            lost.change(format!("emails/{i}"));
         }
     }
     for (i, p) in c.phones.iter_mut().enumerate() {
@@ -552,13 +557,13 @@ pub(crate) fn contact(c: &ContactCard) -> (ContactCard, Vec<String>) {
             false => typed(&mut p.contexts, &mut p.features),
         };
         if !plain {
-            lost.push(format!("phones/{i}"));
+            lost.change(format!("phones/{i}"));
         }
     }
     for (i, a) in c.addresses.iter_mut().enumerate() {
         a.pref = None;
         if !typed(&mut a.contexts, &mut Vec::new()) {
-            lost.push(format!("addresses/{i}"));
+            lost.change(format!("addresses/{i}"));
         }
     }
     // An address without any part reads as none.
@@ -573,7 +578,7 @@ pub(crate) fn contact(c: &ContactCard) -> (ContactCard, Vec<String>) {
     // twice reads as one.
     if c.notes.len() > 1 {
         c.notes = vec![c.notes.join("\n")];
-        lost.push("notes".to_owned());
+        lost.change("notes".to_owned());
     }
     let mut birthday: Option<Anniversary> = None;
     for (i, a) in std::mem::take(&mut c.anniversaries).into_iter().enumerate() {
@@ -581,15 +586,15 @@ pub(crate) fn contact(c: &ContactCard) -> (ContactCard, Vec<String>) {
         match &birthday {
             Some(first) if known && *first == a => {}
             None if known => birthday = Some(a),
-            _ => lost.push(format!("anniversaries/{i}")),
+            _ => lost.drop(format!("anniversaries/{i}")),
         }
     }
     c.anniversaries = birthday.into_iter().collect();
     if !std::mem::take(&mut c.online_services).is_empty() {
-        lost.push("onlineServices".to_owned());
+        lost.drop("onlineServices");
     }
     if !std::mem::take(&mut c.photos).is_empty() {
-        lost.push("photos".to_owned());
+        lost.drop("photos");
     }
     (c, lost)
 }

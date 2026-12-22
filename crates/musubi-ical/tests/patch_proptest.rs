@@ -55,6 +55,8 @@ struct Edit {
     value: Value,
     targets: &'static [&'static str],
     master_only: bool,
+    /// Component types the edit adds, removes or rewrites whole.
+    skip: &'static [&'static str],
 }
 
 impl Edit {
@@ -64,6 +66,7 @@ impl Edit {
             value,
             targets,
             master_only: false,
+            skip: &[],
         }
     }
 }
@@ -94,6 +97,8 @@ fn text_edit() -> impl Strategy<Value = Edit> {
 }
 
 const TIMES: &[&str] = &["DTSTART", "DTEND", "DURATION", "DUE"];
+const FRAME: &[&str] = &["DTSTART", "DTEND", "DURATION", "DUE", "EXDATE", "RDATE"];
+const ZONES: &[&str] = &["VTimezone", "Standard", "Daylight"];
 
 fn event_edit() -> impl Strategy<Value = Edit> {
     prop_oneof![
@@ -101,11 +106,17 @@ fn event_edit() -> impl Strategy<Value = Edit> {
         text().prop_map(|v| Edit::new("description", v, &["DESCRIPTION"])),
         time().prop_map(|v| Edit::new("start", v, TIMES)),
         duration().prop_map(|v| Edit::new("duration", v, TIMES)),
-        prop::sample::select(vec!["confirmed", "tentative", "cancelled"]).prop_map(|v| Edit::new(
+        prop::sample::select(vec!["confirmed", "tentative"]).prop_map(|v| Edit::new(
             "status",
             v.into(),
             &["STATUS"]
         )),
+        // A cancelled series has no live occurrence: its exceptions go,
+        // each for an EXDATE.
+        Just(Edit {
+            master_only: true,
+            ..Edit::new("status", "cancelled".into(), &["STATUS", "EXDATE"])
+        }),
         prop::sample::select(vec!["public", "private", "secret"]).prop_map(|v| Edit::new(
             "privacy",
             v.into(),
@@ -117,8 +128,15 @@ fn event_edit() -> impl Strategy<Value = Edit> {
             v.into(),
             &["ATTENDEE"]
         )),
-        Just(Edit::new("alerts", Value::Null, &[])),
-        Just(Edit::new("timeZone", "Asia/Tokyo".into(), &[])),
+        Just(Edit {
+            skip: &["VAlarm"],
+            ..Edit::new("alerts", Value::Null, &[])
+        }),
+        // Another zone: the times are written anew, with its VTIMEZONE.
+        Just(Edit {
+            skip: ZONES,
+            ..Edit::new("timeZone", "Asia/Tokyo".into(), FRAME)
+        }),
     ]
 }
 
@@ -149,6 +167,7 @@ fn override_edit() -> impl Strategy<Value = Edit> {
             value,
             targets: &["EXDATE"],
             master_only: true,
+            skip: &[],
         }
     })
 }
@@ -163,7 +182,7 @@ fn task_edit() -> impl Strategy<Value = Edit> {
         (0..101u64).prop_map(|v| Edit::new("percentComplete", v.into(), &["PERCENT-COMPLETE"])),
         prop::sample::select(vec!["needs-action", "in-process", "completed", "cancelled"])
             .prop_map(|v| Edit::new("progress", v.into(), &["STATUS"])),
-        Just(Edit::new("relatedTo", Value::Null, &[])),
+        Just(Edit::new("relatedTo", Value::Null, &["RELATED-TO"])),
     ]
 }
 
@@ -201,6 +220,11 @@ fn untouched(body: &[u8], card: bool, edit: &Edit) -> Vec<(String, Vec<String>)>
     let cal = ICalendar::parse(&*text).expect("iCalendar");
     cal.components
         .iter()
+        .filter(|c| {
+            !edit
+                .skip
+                .contains(&format!("{:?}", c.component_type).as_str())
+        })
         .filter(|c| {
             !edit.master_only
                 || c.entries.iter().any(|e| {
@@ -312,9 +336,11 @@ where
         v => v[last] = edit.value.clone(),
     }
     let expected: K::Canonical = serde_json::from_value(expected).expect("patched item");
+    // As far as the format holds it: an override that repeats its base's
+    // value reads back without it.
     prop_assert_eq!(
-        serde_json::to_value(&after).expect("json"),
-        serde_json::to_value(&expected).expect("json"),
+        serde_json::to_value(C::project(&after)).expect("json"),
+        serde_json::to_value(C::project(&expected)).expect("json"),
         "{} {:?}: the result is not the patched item",
         path,
         edit
@@ -326,12 +352,18 @@ where
 trait Patching<K: musubi_model::Kind> {
     type Patch;
     fn encode(base: Option<&Raw>, patch: &Self::Patch) -> Result<Raw, Unsupported>;
+    fn project(item: &K::Canonical) -> K::Canonical;
 }
 
 impl Patching<Event> for IcalCodec {
     type Patch = EventPatch;
     fn encode(base: Option<&Raw>, patch: &EventPatch) -> Result<Raw, Unsupported> {
         <IcalCodec as CodecWrite<Event>>::encode(base, patch)
+    }
+    fn project(
+        item: &<Event as musubi_model::Kind>::Canonical,
+    ) -> <Event as musubi_model::Kind>::Canonical {
+        <IcalCodec as CodecWrite<Event>>::project(item)
     }
 }
 
@@ -340,12 +372,22 @@ impl Patching<Task> for IcalCodec {
     fn encode(base: Option<&Raw>, patch: &TaskPatch) -> Result<Raw, Unsupported> {
         <IcalCodec as CodecWrite<Task>>::encode(base, patch)
     }
+    fn project(
+        item: &<Task as musubi_model::Kind>::Canonical,
+    ) -> <Task as musubi_model::Kind>::Canonical {
+        <IcalCodec as CodecWrite<Task>>::project(item)
+    }
 }
 
 impl Patching<Contact> for VCardCodec {
     type Patch = ContactPatch;
     fn encode(base: Option<&Raw>, patch: &ContactPatch) -> Result<Raw, Unsupported> {
         <VCardCodec as CodecWrite<Contact>>::encode(base, patch)
+    }
+    fn project(
+        item: &<Contact as musubi_model::Kind>::Canonical,
+    ) -> <Contact as musubi_model::Kind>::Canonical {
+        <VCardCodec as CodecWrite<Contact>>::project(item)
     }
 }
 

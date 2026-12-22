@@ -5,3 +5,7 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 08d9cb73733aa9af0218d49cdcc71280b6bcc4f7900a219c2fa0275096cc569f # shrinks to (name, edit) = ("dst_crossing", Edit { pointer: "start", value: String("2026-10-24T14:00:00"), targets: ["DTSTART", "DTEND", "DURATION", "DUE"], master_only: false })
+cc 781230d79bad0224cde1f26b629af93d62b4a7db9db07e78b2c6d33a61fe8360 # shrinks to name = "recurring", crlf = false, edit = Edit { pointer: "progress", value: String("completed"), targets: ["STATUS"], master_only: false }
+cc 14e2621f2fd9d1a4127e940d6416666e8f1a3b37da8fe4d055a26b2f014fdcae # shrinks to name = "series", crlf = false, edit = Edit { pointer: "status", value: String("cancelled"), targets: ["STATUS"], master_only: false }
+cc 051b9df955dc81d8bfc15819522bcc082ae089e30f4338c5fb7f50ee51fc9977 # shrinks to name = "recurring", crlf = false, edit = Edit { pointer: "start", value: String("2026-01-01T00:00:00"), targets: ["DTSTART", "DTEND", "DURATION", "DUE"], master_only: false }
+cc 78e8e8f796af9b9ebfe38cfafdfb5db34d7df2d8d9d0aa74097f7c42bdb6b8ed # shrinks to name = "child", crlf = false, edit = Edit { pointer: "relatedTo", value: Null, targets: [], master_only: false }
