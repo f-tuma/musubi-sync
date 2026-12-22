@@ -58,7 +58,7 @@ impl Codec<Event> for IcalCodec {
 }
 
 impl Codec<Task> for IcalCodec {
-    const MAPPING_VERSION: u32 = 1;
+    const MAPPING_VERSION: u32 = 2;
 
     fn decode(raw: &Raw) -> Decoded<CalendarTask> {
         decoded(decode::<CalendarTask>(raw))
@@ -885,6 +885,12 @@ impl Item for CalendarTask {
     }
 
     fn rebase(&mut self, from: Option<&Zone>, to: Option<&Zone>, base: &Self) -> Res<()> {
+        if self.start.is_none() && self.due.is_none() {
+            // Without a time it says nothing of a zone or of whole days.
+            self.time_zone.clone_from(&base.time_zone);
+            self.show_without_time = base.show_without_time;
+            return Ok(());
+        }
         if self.show_without_time
             || from.and_then(|z| z.tz.as_ref()).is_none()
             || to.and_then(|z| z.tz.as_ref()).is_none()

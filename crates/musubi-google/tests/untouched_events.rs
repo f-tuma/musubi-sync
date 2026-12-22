@@ -1,7 +1,9 @@
 //! The untouched law on events and tasks as Google returns them: this
 //! repo's fixtures (synthetic and live captures) and one event and one task
 //! with the members the Calendar and Tasks resources document and the
-//! canonical form does not hold (see [`documented_event`]).
+//! canonical form does not hold (`fixtures/documented`, written after the
+//! API reference, not captured: conference data, attachments, extended
+//! properties, guest flags, attendees with a comment and guests).
 //!
 //! One patch makes up to three edits (a member, a reply, an attendee added
 //! or removed, a reminder added or removed, a date excluded). An accepted
@@ -20,64 +22,12 @@ use proptest::prelude::*;
 use proptest::sample::Index;
 use serde_json::{Value, json};
 
-/// An event with what the Calendar API's `Event` resource documents beyond
-/// the canonical form (written here after the reference, not captured):
-/// conference data, attachments, extended properties, a source, gadget-era
-/// and guest flags, a working-location-free `eventType`, attendees with
-/// `comment`, `additionalGuests`, `resource`, `self` and `organizer`, an
-/// `sms`-free set of reminder overrides, and a series with an excluded date.
-fn documented_event() -> Value {
-    json!({
-        "kind": "calendar#event", "etag": "\"3588992401973630\"", "id": "docevent1",
-        "status": "confirmed", "htmlLink": "https://www.google.com/calendar/event?eid=x",
-        "created": "2026-11-01T08:00:00.000Z", "updated": "2026-11-02T08:00:00.000Z",
-        "summary": "Planning", "description": "<b>Agenda</b>", "location": "Room 1",
-        "colorId": "5",
-        "creator": {"email": "jan@example.com", "displayName": "Jan", "self": true},
-        "organizer": {"email": "jan@example.com", "displayName": "Jan", "self": true},
-        "start": {"dateTime": "2026-11-02T09:00:00+01:00", "timeZone": "Europe/Prague"},
-        "end": {"dateTime": "2026-11-02T10:00:00+01:00", "timeZone": "Europe/Prague"},
-        "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=10", "EXDATE;TZID=Europe/Prague:20261116T090000"],
-        "transparency": "opaque", "visibility": "default", "iCalUID": "docevent1@google.com", "sequence": 2,
-        "attendees": [
-            {"email": "jan@example.com", "displayName": "Jan", "organizer": true, "self": true, "responseStatus": "accepted"},
-            {"email": "eva@example.org", "displayName": "Eva", "responseStatus": "needsAction", "comment": "Maybe",
-             "additionalGuests": 2, "optional": true},
-            {"email": "room1@resource.calendar.google.com", "displayName": "Room 1", "resource": true,
-             "responseStatus": "accepted"},
-        ],
-        "attendeesOmitted": false,
-        "extendedProperties": {"private": {"app": "1"}, "shared": {"team": "a"}},
-        "hangoutLink": "https://meet.google.com/abc-defg-hij",
-        "conferenceData": {
-            "conferenceId": "abc-defg-hij",
-            "conferenceSolution": {"key": {"type": "hangoutsMeet"}, "name": "Google Meet"},
-            "entryPoints": [{"entryPointType": "video", "uri": "https://meet.google.com/abc-defg-hij"}],
-        },
-        "anyoneCanAddSelf": false, "guestsCanInviteOthers": true, "guestsCanModify": false,
-        "guestsCanSeeOtherGuests": true, "privateCopy": false, "locked": false,
-        "reminders": {"useDefault": false, "overrides": [{"method": "popup", "minutes": 15}, {"method": "email", "minutes": 60}]},
-        "source": {"url": "https://example.com/plan", "title": "Plan"},
-        "attachments": [{"fileUrl": "https://drive.google.com/file/d/1", "title": "Agenda", "mimeType": "application/pdf", "fileId": "1"}],
-        "eventType": "default",
-    })
-}
-
-/// A task with every member of the Tasks API's `Task` resource.
-fn documented_task() -> Value {
-    json!({
-        "kind": "tasks#task", "id": "doctask1", "etag": "\"LTE\"", "title": "Pay the invoice",
-        "updated": "2026-11-12T10:00:00.000Z", "selfLink": "https://www.googleapis.com/tasks/v1/lists/l/tasks/doctask1",
-        "parent": "parent1", "position": "00000000000000000001", "notes": "Before the end of the month",
-        "status": "needsAction", "due": "2026-11-30T00:00:00.000Z", "deleted": false, "hidden": false,
-        "links": [{"type": "email", "description": "Invoice", "link": "https://mail.google.com/mail/#all/abc"}],
-        "webViewLink": "https://tasks.google.com/task/doctask1",
-        "assignmentInfo": {"linkToTask": "https://docs.google.com/document/d/1", "surfaceType": "DOCUMENT"},
-    })
-}
-
-fn objects(dirs: &[&str], extra: Value) -> Vec<Map> {
-    let mut out = vec![extra.as_object().cloned().unwrap_or_default()];
+/// The object `fixtures/documented/<documented>.json` first, then every
+/// object of `dirs`.
+fn objects(dirs: &[&str], documented: &str) -> Vec<Map> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/documented");
+    let text = std::fs::read_to_string(format!("{root}/{documented}.json")).expect("a fixture");
+    let mut out = vec![serde_json::from_str(&text).expect("an object")];
     for dir in dirs {
         let dir = format!("{}/tests/fixtures/{dir}", env!("CARGO_MANIFEST_DIR"));
         let mut files: Vec<_> = std::fs::read_dir(&dir)
@@ -341,7 +291,7 @@ proptest! {
         documented in any::<bool>(),
         edits in prop::collection::vec(edit(), 1..4),
     ) {
-        let all = objects(&["events", "live"], documented_event());
+        let all = objects(&["events", "live"], "event");
         let object = if documented { &all[0] } else { &all[which.index(all.len())] };
         run(object, &edits, false)?;
     }
@@ -351,7 +301,7 @@ proptest! {
         which in any::<Index>(),
         edits in prop::collection::vec(edit(), 1..3),
     ) {
-        let all = objects(&["tasks"], documented_task());
+        let all = objects(&["tasks"], "task");
         run(&all[which.index(all.len())], &edits, true)?;
     }
 }
@@ -362,8 +312,8 @@ fn edits_of_every_kind_are_accepted_somewhere() {
     use proptest::strategy::ValueTree;
     use proptest::test_runner::TestRunner;
     let mut runner = TestRunner::deterministic();
-    let events = objects(&["events", "live"], documented_event());
-    let tasks = objects(&["tasks"], documented_task());
+    let events = objects(&["events", "live"], "event");
+    let tasks = objects(&["tasks"], "task");
     let mut accepted = std::collections::BTreeSet::new();
     for n in 0..3000 {
         let e = edit().new_tree(&mut runner).expect("an edit").current();

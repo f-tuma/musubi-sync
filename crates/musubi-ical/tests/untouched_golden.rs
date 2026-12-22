@@ -117,9 +117,14 @@ fn an_exception_keeps_its_own_lines_or_the_edit_is_refused() {
     ] {
         assert!(moved.contains(kept), "{kept}\n{moved}");
     }
-    // Cancelling the series would turn the exception into an EXDATE.
-    let cancelled = patched(&base, json!({"status": "cancelled"}));
-    assert_eq!(cancelled, Err(vec![at.to_owned()]));
+    // The exception of a cancelled series is cancelled with it.
+    let cancelled = patched(&base, json!({"status": "cancelled"})).expect("written");
+    let kept = "ATTACH:https://example.org/agenda.pdf\r\nX-KEEP:1\r\nSTATUS:CANCELLED\r\n";
+    assert_eq!(cancelled.matches("STATUS:CANCELLED").count(), 2);
+    assert!(
+        cancelled.contains(kept) && !cancelled.contains("EXDATE"),
+        "{cancelled}"
+    );
     // Named, the occurrence goes; an edit of it keeps every other line.
     let out = patched(&base, json!({(at): {"excluded": true}})).expect("written");
     assert!(

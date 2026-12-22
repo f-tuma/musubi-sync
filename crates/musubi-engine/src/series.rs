@@ -45,7 +45,7 @@ pub(crate) const TIMES: &[&str] = &[
 /// goes, and a changed one there is refused with its pointer, as is one
 /// whose own time the edited series cannot hold (a time of day in an
 /// all-day series).
-pub(crate) fn follow(
+pub fn follow(
     kind: EntityKind,
     doc: &CanonicalJson,
     patch: &PatchObject,

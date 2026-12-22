@@ -97,6 +97,8 @@ fn text_edit() -> impl Strategy<Value = Edit> {
 }
 
 const TIMES: &[&str] = &["DTSTART", "DTEND", "DURATION", "DUE"];
+/// Those, and an added date written with its own length (`VALUE=PERIOD`).
+const LENGTH: &[&str] = &["DTSTART", "DTEND", "DURATION", "DUE", "RDATE"];
 const FRAME: &[&str] = &[
     "DTSTART",
     "DTEND",
@@ -113,7 +115,7 @@ fn event_edit() -> impl Strategy<Value = Edit> {
         text().prop_map(|v| Edit::new("title", v, &["SUMMARY"])),
         text().prop_map(|v| Edit::new("description", v, &["DESCRIPTION"])),
         time().prop_map(|v| Edit::new("start", v, TIMES)),
-        duration().prop_map(|v| Edit::new("duration", v, TIMES)),
+        duration().prop_map(|v| Edit::new("duration", v, LENGTH)),
         prop::sample::select(vec!["confirmed", "tentative", "cancelled"]).prop_map(|v| Edit::new(
             "status",
             v.into(),

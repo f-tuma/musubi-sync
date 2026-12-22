@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use super::{Res, done, opt, to_raw};
 use crate::people::{FieldMetadata, NAME_FIELDS, SINGLES, chosen, metadata};
 
+mod jobs;
+
 /// The list members of a contact and the People field each is read from.
 const LISTS: [(&str, &str); 8] = [
     ("nicknames", "nicknames"),
@@ -54,38 +56,19 @@ pub(super) fn write_contact(
             let card = crate::project::contact(&card).0;
             pictures(&card, field, &mut Vec::new()).into_iter().next()
         };
-        if field == "organizations" && repaired(raw, &items, &picture) {
-            bad.push(member.to_owned());
-            continue;
-        }
         if SINGLES.contains(&field) {
             single(raw, field, items.first(), &picture);
-        } else if !list(raw, field, items, &picture) {
+            continue;
+        }
+        let written = match field {
+            "organizations" => jobs::write(raw, c, items, &picture),
+            _ => list(raw, field, items, &picture),
+        };
+        if !written {
             bad.push(member.to_owned());
         }
     }
     done(bad, "Google People")
-}
-
-/// An organization and a title are one People entry, and the canonical
-/// form pairs them by their places in two lists: an edit of one list that
-/// moves an organization away from the title of its entry (a new
-/// organization put before it) would hand that title to another
-/// organization. `true` for such an edit: the documents do not say the
-/// titles should move.
-fn repaired(raw: &Map, items: &[Value], picture: &dyn Fn(&Value) -> Option<Value>) -> bool {
-    let org = |v: &Value| (v["name"].clone(), v["department"].clone());
-    let named = |v: &Value| !v["name"].is_null() || !v["department"].is_null();
-    let old = raw.get("organizations").and_then(Value::as_array);
-    old.into_iter().flatten().filter_map(picture).any(|was| {
-        let title = &was["title"];
-        named(&was)
-            && !title.is_null()
-            && items
-                .iter()
-                .any(|now| org(now) == org(&was) && now["title"] != *title)
-            && items.iter().any(|now| now["title"] == *title)
-    })
 }
 
 /// The entries of People `field` for the contact `c`, each with the fields

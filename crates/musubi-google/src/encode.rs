@@ -312,7 +312,7 @@ fn write_event(
     let mut bad = Vec::new();
     let (mut times, mut recurrence, mut reminders) = (create, false, false);
     // The series as Google has it: an instance starts from its occurrence.
-    let old = changed.contains("recurrenceOverrides").then(|| raw.clone());
+    let old = raw.clone();
     for &k in changed {
         match k {
             "title" => text(raw, "summary", &e.title),
@@ -326,7 +326,12 @@ fn write_event(
                 }
                 _ => bad.push(k.to_owned()),
             },
-            "start" | "timeZone" | "duration" | "showWithoutTime" => times = true,
+            "start" | "duration" => times = true,
+            "timeZone" | "showWithoutTime" => {
+                times = true;
+                // The excluded and added dates are in the form of the start.
+                recurrence |= !e.recurrence_overrides.is_empty();
+            }
             "status" => {
                 let v = match e.status {
                     EventStatus::Confirmed => "confirmed",
@@ -378,7 +383,7 @@ fn write_event(
     }
     // Last: a changed occurrence starts from the rest of the series as written.
     if recurrence {
-        bad.extend(write_recurrence(raw, old.as_ref(), e));
+        bad.extend(write_recurrence(raw, (!create).then_some(&old), e));
     }
     done(bad, "Google Calendar")
 }

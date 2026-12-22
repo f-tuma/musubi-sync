@@ -26,7 +26,7 @@ use proptest::sample::Index;
 use serde_json::{Value, json};
 
 /// Bodies after the documented output of clients no fixture covers, written
-/// for this test (not captured from a device):
+/// for these laws (`fixtures/shapes`, not captured from a device):
 ///
 /// - DAVx5 with a Google-style meeting: a series in a foreign VTIMEZONE
 ///   (`X-LIC-LOCATION`, as ical4j writes it), folded and quoted `ATTENDEE`
@@ -37,56 +37,15 @@ use serde_json::{Value, json};
 /// - Tasks.org / OpenTasks: a VTODO with `X-APPLE-SORT-ORDER`,
 ///   `RELATED-TO;RELTYPE=PARENT`, a relative and an absolute alarm with
 ///   `X-WR-ALARMUID`.
-const SHAPES: [&str; 2] = [
-    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:+//IDN bitfire.at//DAVx5/4.4 ical4j/3.2.19\r\nX-WR-CALNAME:Work\r\n\
-BEGIN:VTIMEZONE\r\nTZID:Europe/Prague\r\nX-LIC-LOCATION:Europe/Prague\r\nBEGIN:DAYLIGHT\r\nTZOFFSETFROM:+0100\r\n\
-TZOFFSETTO:+0200\r\nTZNAME:CEST\r\nDTSTART:19700329T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\n\
-BEGIN:STANDARD\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nTZNAME:CET\r\nDTSTART:19701025T030000\r\n\
-RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
-BEGIN:VEVENT\r\nDTSTAMP:20261101T080000Z\r\nUID:shape-1@example.com\r\nSEQUENCE:2\r\nX-MOZ-GENERATION:3\r\n\
-SUMMARY:Planning\\, weekly\r\nDESCRIPTION:Agenda:\\n- budget\\n- a very long line that a client folds at seventy-fi\r\n ve octets and continues here\r\n\
-DTSTART;TZID=Europe/Prague:20261102T090000\r\nDTEND;TZID=Europe/Prague:20261102T100000\r\n\
-RRULE:FREQ=WEEKLY;COUNT=10\r\nEXDATE;TZID=Europe/Prague:20261116T090000\r\nLOCATION:Room 1\r\nSTATUS:CONFIRMED\r\n\
-ORGANIZER;CN=\"Novak, Jan\";X-ORG=1:mailto:jan@example.com\r\n\
-ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=\"Novak, Jan\";X-NUM-GUESTS=0:mailto:\r\n jan@example.com\r\n\
-ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Eva;X-NUM-GUESTS=2:mailt\r\n o:eva@example.org\r\n\
-ATTENDEE;CUTYPE=ROOM;ROLE=NON-PARTICIPANT;PARTSTAT=ACCEPTED;CN=Room 1:mailto:room1@example.com\r\n\
-X-GOOGLE-CONFERENCE:https://meet.example/abc\r\nATTACH;FMTTYPE=application/pdf:https://example.com/a.pdf\r\n\
-BEGIN:VALARM\r\nACTION:NONE\r\nTRIGGER;VALUE=DATE-TIME:19760401T005545Z\r\nX-APPLE-DEFAULT-ALARM:TRUE\r\nEND:VALARM\r\n\
-BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Planning\r\nTRIGGER:-PT15M\r\nX-WR-ALARMUID:alarm-1\r\nEND:VALARM\r\n\
-BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:Planning\r\nDESCRIPTION:Soon\r\nATTENDEE:mailto:jan@example.com\r\n\
-TRIGGER;RELATED=START:-PT1H\r\nX-KEEP:mail\r\nEND:VALARM\r\n\
-BEGIN:VALARM\r\nACTION:AUDIO\r\nATTACH;VALUE=URI:Basso\r\nTRIGGER;VALUE=DATE-TIME:20261102T070000Z\r\nEND:VALARM\r\n\
-END:VEVENT\r\n\
-BEGIN:VEVENT\r\nDTSTAMP:20261101T080000Z\r\nUID:shape-1@example.com\r\nRECURRENCE-ID;TZID=Europe/Prague:20261109T090000\r\n\
-SUMMARY:Planning (moved)\r\nDTSTART;TZID=Europe/Prague:20261109T110000\r\nDTEND;TZID=Europe/Prague:20261109T120000\r\n\
-LOCATION:Room 1\r\nSTATUS:CONFIRMED\r\nSEQUENCE:2\r\n\
-ORGANIZER;CN=\"Novak, Jan\";X-ORG=1:mailto:jan@example.com\r\n\
-ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=\"Novak, Jan\";X-NUM-GUESTS=0:mailto:\r\n jan@example.com\r\n\
-ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=DECLINED;RSVP=TRUE;CN=Eva;X-NUM-GUESTS=2:mailt\r\n o:eva@example.org\r\n\
-ATTENDEE;CUTYPE=ROOM;ROLE=NON-PARTICIPANT;PARTSTAT=ACCEPTED;CN=Room 1:mailto:room1@example.com\r\n\
-ATTACH:https://example.com/moved.pdf\r\nX-EXCEPTION:own\r\n\
-BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Moved\r\nTRIGGER:-PT5M\r\nX-KEEP:exception alarm\r\nEND:VALARM\r\n\
-END:VEVENT\r\n\
-BEGIN:VEVENT\r\nDTSTAMP:20261101T080000Z\r\nUID:shape-1@example.com\r\nRECURRENCE-ID;TZID=Europe/Prague:20261123T090000\r\n\
-SUMMARY:Planning\\, weekly\r\nDTSTART;TZID=Europe/Prague:20261123T090000\r\nDTEND;TZID=Europe/Prague:20261123T100000\r\n\
-STATUS:CANCELLED\r\nX-EXCEPTION:cancelled\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:+//IDN tasks.org//android-130000//EN\r\n\
-BEGIN:VTODO\r\nDTSTAMP:20261101T080000Z\r\nUID:shape-task-1\r\nCREATED:20261001T080000Z\r\nLAST-MODIFIED:20261101T080000Z\r\n\
-SUMMARY:Pay the invoice\r\nDESCRIPTION:Before the end of the month\r\nPRIORITY:5\r\nSTATUS:NEEDS-ACTION\r\n\
-DUE;VALUE=DATE:20261130\r\nDTSTART;VALUE=DATE:20261125\r\nCATEGORIES:money,home\r\nRELATED-TO;RELTYPE=PARENT:shape-task-0\r\n\
-X-APPLE-SORT-ORDER:123456\r\nX-OC-HIDESUBTASKS:1\r\n\
-BEGIN:VALARM\r\nTRIGGER;RELATED=END:-PT2H\r\nACTION:DISPLAY\r\nDESCRIPTION:Default Tasks.org description\r\n\
-X-WR-ALARMUID:t-1\r\nEND:VALARM\r\n\
-BEGIN:VALARM\r\nTRIGGER;VALUE=DATE-TIME:20261129T080000Z\r\nACTION:DISPLAY\r\nDESCRIPTION:Default Tasks.org description\r\n\
-X-WR-ALARMUID:t-2\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
-];
+const SHAPES: usize = 2;
 
-/// Every calendar object of the fixtures and the corpus, with CRLF ends.
+/// Every calendar object of the fixtures and the corpus, with CRLF ends;
+/// the [`SHAPES`] first.
 fn bodies() -> Vec<String> {
     let root = env!("CARGO_MANIFEST_DIR");
-    let mut out: Vec<String> = SHAPES.iter().map(|s| (*s).to_owned()).collect();
+    let mut out = Vec::new();
     for dir in [
+        "tests/fixtures/shapes",
         "tests/fixtures/events",
         "tests/fixtures/tasks",
         "../../spikes/calcard-fidelity/corpus/synth",
@@ -103,6 +62,7 @@ fn bodies() -> Vec<String> {
             let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap_or_default()).into_owned();
             out.push(text.replace("\r\n", "\n").replace('\n', "\r\n"));
         }
+        assert!(out.len() >= SHAPES, "the written shapes come first");
     }
     out
 }
@@ -624,11 +584,11 @@ proptest! {
     #[test]
     fn an_edit_on_a_real_calendar_object_leaves_the_rest_alone(
         // The written shapes as often as the whole corpus.
-        which in prop_oneof![1 => 0..SHAPES.len(), 1 => any::<Index>().prop_map(|i| SHAPES.len() + i.index(1000))],
+        which in prop_oneof![1 => 0..SHAPES, 1 => any::<Index>().prop_map(|i| SHAPES + i.index(1000))],
         edits in prop::collection::vec(edit(), 1..4),
     ) {
         let all = bodies();
-        let body = &all[which.min(SHAPES.len() + (which - SHAPES.len().min(which)) % (all.len() - SHAPES.len()))];
+        let body = &all[which.min(SHAPES + (which - SHAPES.min(which)) % (all.len() - SHAPES))];
         let task = !body.contains("BEGIN:VEVENT");
         run(body, &edits, task)?;
     }

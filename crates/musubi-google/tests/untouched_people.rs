@@ -15,68 +15,23 @@ use proptest::prelude::*;
 use proptest::sample::Index;
 use serde_json::{Value, json};
 
+/// The last one holds what the People API documents for a contact source and
+/// the canonical form does not: a PO box and an extended address, a country
+/// code, types `other`, `main` and `googleVoice`, an organization's dates
+/// and description, per-entry `metadata` (written after the reference, not
+/// captured).
 const FIXTURES: &[&str] = &[
-    "full",
-    "email_only",
-    "unknown_field",
-    "birthday_without_year",
-    "two_sources",
+    "people/full",
+    "people/email_only",
+    "people/unknown_field",
+    "people/birthday_without_year",
+    "people/two_sources",
+    "documented/person",
 ];
 
-/// A person with what the People API documents for a contact source and
-/// the canonical form does not hold: a PO box and an extended address, a
-/// country code, types `other`, `main` and `googleVoice`, an organization's
-/// dates and description, per-entry `metadata`.
-fn documented() -> Value {
-    let meta = |id: u8| json!({"source": {"type": "CONTACT", "id": format!("c{id}")}});
-    json!({
-        "resourceName": "people/c2",
-        "etag": "%EgUBAgMuNz0=",
-        "metadata": {"sources": [{"type": "CONTACT", "id": "c2", "etag": "#x"}], "objectType": "PERSON"},
-        "names": [{"metadata": meta(0), "givenName": "Petr", "familyName": "Dvořák", "displayName": "Petr Dvořák"}],
-        "addresses": [
-            {"metadata": meta(1), "type": "home", "formattedType": "Home", "poBox": "12", "streetAddress": "Dlouha 1",
-             "extendedAddress": "Apt 3", "city": "Praha", "postalCode": "110 00", "country": "CZ", "countryCode": "CZ",
-             "formattedValue": "12\nDlouha 1\nApt 3\nPraha 110 00\nCZ"},
-            {"metadata": meta(2), "type": "work", "formattedType": "Work", "streetAddress": "Kratka 2", "city": "Brno",
-             "country": "CZ", "countryCode": "CZ"},
-            {"metadata": meta(3), "type": "other", "formattedType": "Other", "city": "Ostrava"},
-        ],
-        "phoneNumbers": [
-            {"metadata": meta(4), "value": "+420 111", "canonicalForm": "+420111", "type": "googleVoice", "formattedType": "Google Voice"},
-            {"metadata": meta(5), "value": "+420 222", "canonicalForm": "+420222", "type": "main", "formattedType": "Main"},
-            {"metadata": meta(6), "value": "+420 333", "type": "workMobile", "formattedType": "Work Mobile"},
-        ],
-        "emailAddresses": [
-            {"metadata": meta(7), "value": "petr@example.cz", "type": "other", "formattedType": "Other", "displayName": "Petr D."},
-            {"metadata": meta(8), "value": "pd@example.com", "type": "work", "formattedType": "Work"},
-        ],
-        "organizations": [
-            {"metadata": meta(9), "name": "Acme", "department": "R&D", "title": "Engineer", "jobDescription": "Builds",
-             "startDate": {"year": 2020, "month": 1, "day": 1}, "current": true, "type": "work"},
-            {"metadata": meta(10), "name": "Globex", "title": "Advisor", "endDate": {"year": 2019, "month": 12, "day": 31}},
-        ],
-        "urls": [
-            {"metadata": meta(11), "value": "https://example.cz", "type": "homePage", "formattedType": "Home Page"},
-            {"metadata": meta(12), "value": "https://blog.example.cz", "type": "blog", "formattedType": "Blog"},
-        ],
-        "nicknames": [{"metadata": meta(13), "value": "Péťa", "type": "DEFAULT"}],
-        "biographies": [{"metadata": meta(14), "value": "Poznámka", "contentType": "TEXT_PLAIN"}],
-        "birthdays": [{"metadata": meta(15), "date": {"year": 1980, "month": 2, "day": 3}, "text": "3. 2. 1980"}],
-        "events": [{"metadata": meta(16), "date": {"month": 6, "day": 1}, "type": "anniversary"}],
-        "imClients": [{"metadata": meta(17), "username": "petr", "protocol": "jabber"}],
-        "relations": [{"metadata": meta(18), "person": "Jana", "type": "spouse"}],
-        "userDefined": [{"metadata": meta(19), "key": "k", "value": "v"}],
-        "memberships": [{"metadata": meta(20), "contactGroupMembership": {"contactGroupId": "myContacts"}}],
-    })
-}
-
 fn person(i: usize) -> Map {
-    if i == FIXTURES.len() {
-        return documented().as_object().cloned().unwrap_or_default();
-    }
     let path = format!(
-        "{}/tests/fixtures/people/{}.json",
+        "{}/tests/fixtures/{}.json",
         env!("CARGO_MANIFEST_DIR"),
         FIXTURES[i]
     );
@@ -144,7 +99,7 @@ enum Fate {
 proptest! {
     #[test]
     fn a_list_edit_on_a_real_person_leaves_the_rest_alone(
-        which in 0..=FIXTURES.len(),
+        which in 0..FIXTURES.len(),
         list in 0..LISTS.len(),
         fates in prop::collection::vec(prop_oneof![4 => Just(Fate::Keep), 2 => Just(Fate::Value), 2 => Just(Fate::Remove)], 4),
         adds in prop::collection::vec(any::<Index>(), 0..3),
@@ -280,7 +235,7 @@ fn edited(member: &str, old: Option<&Value>) -> Value {
 /// profile has too is refused: the person would still show it.
 #[test]
 fn a_single_value_is_edited_in_the_contacts_own_entry() {
-    for which in 0..=FIXTURES.len() {
+    for which in 0..FIXTURES.len() {
         let before = person(which);
         let d = decode(&before).expect("a contact");
         for (member, field, held) in SINGLES {
@@ -349,7 +304,7 @@ fn a_single_value_is_edited_in_the_contacts_own_entry() {
 fn the_contacts_own_value_is_read_before_the_profiles() {
     let i = FIXTURES
         .iter()
-        .position(|f| *f == "two_sources")
+        .position(|f| *f == "people/two_sources")
         .expect("listed");
     let d = decode(&person(i)).expect("a contact");
     assert_eq!(d["name"]["full"], "Jana Nová");

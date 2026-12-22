@@ -185,10 +185,11 @@ fn single(c: &CalendarEvent, lost: &mut Lost) -> CalendarEvent {
 }
 
 /// Start, zone and length as Google keeps them; override keys move along.
+/// The occurrence an exception is of stays the one it is, whatever the
+/// exception's own date form.
 fn times(c: &mut CalendarEvent, lost: &mut Lost) {
     let moved = |c: &mut CalendarEvent, f: &dyn Fn(DateTime) -> DateTime| {
         c.start = f(c.start);
-        c.recurrence_id = c.recurrence_id.map(f);
         c.recurrence_overrides = std::mem::take(&mut c.recurrence_overrides)
             .into_iter()
             .map(|(at, mut o)| {
@@ -241,10 +242,12 @@ fn times(c: &mut CalendarEvent, lost: &mut Lost) {
             // known; else the wall time.
             lost.change("timeZone".to_owned());
             if let Some(src) = custom.get(&name).and_then(|p| TimeZone::posix(p).ok()) {
-                moved(c, &|at| {
+                let utc = |at: DateTime| {
                     at.to_zoned(src.clone())
                         .map_or(at, |z| z.with_time_zone(TimeZone::UTC).datetime())
-                });
+                };
+                moved(c, &utc);
+                c.recurrence_id = c.recurrence_id.map(utc);
             }
             c.recurrence_id_time_zone = c
                 .recurrence_id_time_zone

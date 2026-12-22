@@ -27,25 +27,13 @@ const CARDS: &[&str] = &[
     "../../spikes/calcard-fidelity/corpus/synth/rfc2426_v3_example.vcf",
     "../../spikes/calcard-fidelity/corpus/synth/rfc6350_v4_example.vcf",
     "../../spikes/calcard-fidelity/corpus/synth/rfc6350_v4_groups_related.vcf",
+    // Written for the shapes the files above lack: a foreign parameter on a
+    // note, a second address in an Apple group, a profile under a property
+    // of its own.
+    "tests/fixtures/shapes/card.vcf",
 ];
 
-/// Shapes the files above lack: a foreign parameter on a note, a second
-/// address in an Apple group, a profile under a property of its own.
-const SHAPES: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:shapes\r\nFN:Ann Shape\r\nN:Shape;Ann;;;\r\n\
-    EMAIL;X-A=1:a@example.com\r\nEMAIL;TYPE=INTERNET;TYPE=WORK:b@example.com\r\n\
-    item1.EMAIL;TYPE=INTERNET:c@example.com\r\nitem1.X-ABLabel:Club\r\n\
-    TEL;TYPE=CELL;X-SIM=2:+1 555 0100\r\nTEL;TYPE=WORK:+1 555 0101\r\n\
-    item2.ADR;TYPE=HOME:;;Long Street 1;Prague;;110 00;CZ\r\nitem2.X-ABADR:cz\r\n\
-    item3.ADR;TYPE=WORK:PO Box 5;Floor 2;Short Street 2;Brno;;602 00;CZ\r\nitem3.X-ABADR:cz\r\n\
-    NOTE;LANGUAGE=cs;X-A=1:ahoj\r\nNOTE:second\r\nTITLE:Engineer\r\nTITLE;LANGUAGE=en:Lead\r\n\
-    ORG:Acme;R&D\r\nORG;X-ID=7:Globex\r\nURL;X-KIND=blog:https://example.org/blog\r\nURL:https://example.org\r\n\
-    X-SOCIALPROFILE;TYPE=mastodon;X-USER=ann:https://example.social/@ann\r\nIMPP;X-SERVICE-TYPE=Jabber:xmpp:ann@example.org\r\n\
-    BDAY;X-B=1:19850412\r\nANNIVERSARY:20100506\r\nX-FOREIGN:keep\r\nEND:VCARD\r\n";
-
 fn card(i: usize) -> String {
-    if i == CARDS.len() {
-        return SHAPES.to_owned();
-    }
     let path = format!("{}/{}", env!("CARGO_MANIFEST_DIR"), CARDS[i]);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     text.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -201,7 +189,7 @@ fn changed(item: &Value, fate: &Fate, primary: &str, n: usize) -> Option<Value> 
 proptest! {
     #[test]
     fn a_list_edit_on_a_real_card_leaves_the_rest_alone(
-        which in 0..=CARDS.len(),
+        which in 0..CARDS.len(),
         list in 0..LISTS.len(),
         (fates, adds, swap) in fates(),
     ) {

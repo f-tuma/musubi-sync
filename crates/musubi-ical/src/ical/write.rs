@@ -89,6 +89,9 @@ impl CodecWrite<Task> for IcalCodec {
     }
 }
 
+/// The member with the zone of an item's times.
+const ZONE: &str = "timeZone";
+
 /// What [`encode`] needs beyond [`Item`].
 trait Writable: Item + DeserializeOwned {
     /// Members a patch may change on one component.
@@ -172,13 +175,18 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     // What the object does not store may stay as it is, never be set or changed.
     let (old, before) = old.project();
     let (expected, lost) = expected.project();
+    // Nor a zone the item leaves: all its times are written again.
+    let left = |f: &String| f == "timeZone" && !lost.changed.contains(f);
+    let zone_left = before.changed.iter().any(left) && read.get(ZONE) != patched.get(ZONE);
+    let mut before = before;
+    before.changed.retain(|f| !left(f));
     let lost = lost.refused(&before, &read, &patched);
     if !lost.is_empty() {
         return refuse_fields(lost, "not stored in iCalendar");
     }
     let old_json = obj(&old)?;
     let new_json = obj(&expected)?;
-    if new_json == old_json {
+    if new_json == old_json && !zone_left {
         return Ok(Raw {
             media_type: MediaType::Calendar,
             body,
@@ -189,7 +197,8 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
         patched: &patched,
     };
     let refused = match written::<T>(&doc, &old_json, &new_json, named) {
-        Ok(out) => return Ok(out),
+        Ok(out) if !zone_left => return Ok(out),
+        Ok(_) => Unsupported::new("the item leaves a zone without a rule"),
         Err(e) => e,
     };
     // What an edit in place does not reach: another zone or date form, a
@@ -203,7 +212,8 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
             .iter()
             .any(|f| f.starts_with("recurrenceOverrides/"));
     let timeless = !old_json.contains_key("start") && !old_json.contains_key("due");
-    let anew = differs("timeZone") || differs("showWithoutTime") || two_forms || timeless;
+    let anew =
+        zone_left || differs("timeZone") || differs("showWithoutTime") || two_forms || timeless;
     let moved = differs("start") || differs("due");
     let excepted = !overrides(&read)?.is_empty();
     if base.is_none() || !(anew || (moved && excepted)) {
@@ -349,21 +359,39 @@ fn edit<T: Writable>(
                 let range = (doc.comps[c].begin, doc.comps[c].end + 1);
                 // A component goes only when the patch says so of its own
                 // override: it may hold lines no member carries.
-                let goes = n.is_none() || (excluded(n) && !p.item.cancelled());
-                if goes && !named.names(&field) {
+                let named = named.names(&field);
+                let goes = n.is_none() || (excluded(n) && !p.item.cancelled() && named);
+                if goes && !named {
                     return refuse_fields(
                         vec![field],
                         "the patch does not name the occurrence whose component would go",
                     );
                 }
+                // A date line of the same occurrence says what became of it
+                // once the component does not.
+                let mut undated = |which| {
+                    remove_date(&mut master, &mut cx, which, at, base_zone.as_ref(), new).map(drop)
+                };
                 match (n, p.item.cancelled()) {
-                    (None, _) => changes.push((range.0, range.1, Vec::new())),
+                    (None, _) => {
+                        undated(Dates::Excluded)?;
+                        undated(Dates::Added)?;
+                        changes.push((range.0, range.1, Vec::new()));
+                    }
+                    // The whole series is cancelled, and with it an
+                    // exception that says nothing of its own status.
+                    (Some(_), false) if excluded(n) && !named => {
+                        let mut b = doc.block(c);
+                        b.put("STATUS", Some("CANCELLED"))?;
+                        changes.push((range.0, range.1, b.lines));
+                    }
                     (Some(_), false) if excluded(n) => {
                         changes.push((range.0, range.1, Vec::new()));
                         add_exdate = true;
                     }
                     (Some(_), true) if excluded(n) => {}
                     (Some(patch), true) => {
+                        undated(Dates::Excluded)?;
                         let mut b = doc.block(c);
                         b.put("STATUS", None)?;
                         let mut oe = own(&p.item)?;
@@ -401,23 +429,35 @@ fn edit<T: Writable>(
                     }
                 }
             }
-            None if o == n => {}
-            None => {
-                match o {
-                    Some(_) if excluded(o) => {
-                        remove_date(&mut master, &mut cx, "EXDATE", at, base_zone.as_ref(), new)?;
-                    }
-                    Some(m) if m.is_empty() => {
-                        remove_date(&mut master, &mut cx, "RDATE", at, base_zone.as_ref(), new)?;
-                    }
-                    Some(_) => {
-                        return refuse_fields(vec![field], "the override has no component");
-                    }
-                    None => {}
+            // The series has another length, and with it an added date that
+            // is written with its own (`VALUE=PERIOD`).
+            None if o == n => {
+                if added_date(n) && changed(old, new, "duration") {
+                    let zone = base_zone.as_ref();
+                    add_rdate =
+                        remove_date(&mut master, &mut cx, Dates::AddedPeriods, at, zone, new)?;
                 }
+            }
+            // The whole series is cancelled, and with it an added date.
+            None if excluded(n) && !named.names(&field) => {}
+            None => {
                 add_exdate = excluded(n);
-                add_rdate = n.is_some_and(Map::is_empty);
+                add_rdate = added_date(n);
                 add_component = n.is_some() && !add_exdate && !add_rdate;
+                if let Some(o) = o {
+                    let which = match excluded(Some(o)) {
+                        true => Dates::Excluded,
+                        false => Dates::Added,
+                    };
+                    // An added date with changes of its own is a period; its
+                    // line stays next to the component that says more.
+                    let stays = add_component && which == Dates::Added && !o.is_empty();
+                    let dated = stays
+                        || remove_date(&mut master, &mut cx, which, at, base_zone.as_ref(), new)?;
+                    if !dated {
+                        return refuse_fields(vec![field], "no date line for the override");
+                    }
+                }
             }
         }
         if (add_exdate || add_rdate || add_component) && !is_master {
@@ -553,6 +593,11 @@ fn overrides(item: &Map) -> Res<BTreeMap<DateTime, Map>> {
         .collect()
 }
 
+/// The override of an added date without changes.
+fn added_date(o: Option<&Map>) -> bool {
+    o.is_some_and(Map::is_empty)
+}
+
 fn excluded(o: Option<&Map>) -> bool {
     o.and_then(|m| m.get("excluded")) == Some(&Value::Bool(true))
 }
@@ -613,15 +658,29 @@ fn exception_from(
     Ok(b.fresh())
 }
 
-/// Removes the `EXDATE` or `RDATE` (`prop`) value for `at`.
+/// Which values of the date lines [`remove_date`] removes.
+#[derive(Clone, Copy, PartialEq)]
+enum Dates {
+    Excluded,
+    Added,
+    /// Added with a length of their own (`VALUE=PERIOD`).
+    AddedPeriods,
+}
+
+/// Removes the values `which` for `at`; `false` when there is none.
 fn remove_date(
     b: &mut Block<ICalendarEntry>,
     cx: &mut Cx<'_>,
-    prop: &str,
+    which: Dates,
     at: DateTime,
     zone: Option<&Zone>,
     item: &Map,
-) -> Res<()> {
+) -> Res<bool> {
+    let prop = match which {
+        Dates::Excluded => "EXDATE",
+        Dates::Added | Dates::AddedPeriods => "RDATE",
+    };
+    let mut removed = false;
     let start: Option<DateTime> = member(item, "start")?;
     let start = start.or(member(item, "due")?).unwrap_or_default();
     for i in b.all(prop) {
@@ -635,14 +694,18 @@ fn remove_date(
                 "the dates do not match calcard",
             );
         }
-        for (n, v) in e.values.iter().enumerate() {
+        let mut names = Vec::new();
+        for v in &e.values {
             let d = match v {
-                ICalendarValue::PartialDateTime(d) => d.as_ref(),
+                ICalendarValue::PartialDateTime(d) if which != Dates::AddedPeriods => d.as_ref(),
                 ICalendarValue::Period(
                     calcard::icalendar::ICalendarPeriod::Range { start, .. }
                     | calcard::icalendar::ICalendarPeriod::Duration { start, .. },
                 ) => start,
-                _ => continue,
+                _ => {
+                    names.push(false);
+                    continue;
+                }
             };
             let m = cx.read_moment(&e, d).map_err(Unsupported::new)?;
             let key = if m.date {
@@ -650,18 +713,25 @@ fn remove_date(
             } else {
                 local_in(&m, zone).map_err(Unsupported::new)?
             };
-            if key != at {
-                continue;
-            }
-            if raw.len() == 1 {
-                b.remove(i);
-            } else {
-                let rest: Vec<&str> = (0..raw.len()).filter(|&k| k != n).map(|k| raw[k]).collect();
-                b.set_value(i, &rest.join(","))?;
-            }
-            return Ok(());
+            names.push(key == at);
+        }
+        if !names.contains(&true) {
+            continue;
+        }
+        removed = true;
+        let stays = |k: &usize| !names[*k];
+        let rest: Vec<&str> = (0..raw.len()).filter(stays).map(|k| raw[k]).collect();
+        if rest.is_empty() {
+            b.remove(i);
+            continue;
+        }
+        let rest = rest.join(",");
+        b.set_value(i, &rest)?;
+        // The line may lose another of its values.
+        if let Some(e) = &mut b.lines[i].entry {
+            let mut names = names.iter();
+            e.values.retain(|_| names.next() == Some(&false));
         }
     }
-    let field = format!("recurrenceOverrides/{}", key(at)?);
-    refuse_fields(vec![field], "no date line for the override")
+    Ok(removed)
 }
