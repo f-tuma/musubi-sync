@@ -6,11 +6,11 @@
 //! writes the restore marker (docs/plan/phase3.md 3.5).
 //!
 //! Tenants are created, deleted and backed up under one lock
-//! ([`App::tenant_set`]), so every tenant a backup's `control.db` names has
+//! (`App::tenant_set`), so every tenant a backup's `control.db` names has
 //! its data in the backup.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, TryLockError};
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
@@ -30,12 +30,23 @@ use crate::{ApiError, App, Caller, lock_data_dir};
 
 type Created = Result<(StatusCode, Json<Value>), ApiError>;
 
-/// `POST /v1/admin/tenants`.
+/// `POST /v1/admin/tenants`. Refused while a backup runs: this request has a
+/// timeout, and one that waited would create the tenant after its `503`.
 pub(crate) async fn create_tenant(State(app): State<Arc<App>>, caller: Caller) -> Created {
     caller.admin()?;
     let id = TenantId::from_bytes(random());
     app.run(move |a| {
-        let _tenants = a.tenant_set();
+        let _tenants = match a.tenant_set.try_read() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "backup_running",
+                    "a backup is running; no tenant was created, retry after it",
+                ));
+            }
+        };
         // The data first: a crash in between leaves a directory no tenant
         // names, never a tenant without data.
         a.storage.create_tenant(id)?;
@@ -87,7 +98,7 @@ async fn remove_tenant(app: &Arc<App>, id: TenantId) -> Result<(), ApiError> {
             .map_err(|e| ApiError::internal(&e))?;
     }
     app.run(move |a| {
-        let _tenants = a.tenant_set();
+        let _tenants = a.tenant_set.read().unwrap_or_else(PoisonError::into_inner);
         // A tombstoned tenant whose files are still there: the deletion before
         // this one stopped halfway, and this one finishes it.
         let again = match a.control.delete_tenant(id) {
@@ -211,9 +222,11 @@ pub(crate) async fn backup_route(
 }
 
 fn backup_into(app: &App, to: &Path) -> Result<usize, ApiError> {
-    let _tenants = app.tenant_set();
+    let _tenants = app
+        .tenant_set
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     let copied = backup::copy(&app.data_dir, &app.storage, to)?;
-    // Read after the tenants, so every outbox copied has `meta.applied` at or below it.
     Ok(copied.finish(crate::write::acked_head(app)?)?)
 }
 

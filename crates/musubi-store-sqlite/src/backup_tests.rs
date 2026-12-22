@@ -58,6 +58,17 @@ fn tenant_dir(backup: &Path, t: TenantId) -> PathBuf {
     backup.join("tenants").join(t.to_string())
 }
 
+/// Sets a number in the `meta` table of the database at `db`.
+fn set_meta(db: &Path, key: &str, v: i64) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+            rusqlite::params![key, v],
+        )
+        .unwrap();
+}
+
 /// Blocker B1 of the audit of 2026-12-22: `control.db` names A and B, only
 /// A's `main.db` was copied. A restore brought B back without data and both
 /// without their pending mutations, and reported success.
@@ -127,7 +138,8 @@ fn a_backup_with_something_missing_is_refused() {
     read(&from).unwrap();
 }
 
-/// A copy cut short in the middle of a file, and one mixed from two backups.
+/// A copy cut short in the middle of a file, one mixed from two backups and
+/// one with a damaged byte.
 #[test]
 fn a_backup_that_is_not_what_its_record_says_is_refused() {
     let d = tempfile::TempDir::new().unwrap();
@@ -144,8 +156,28 @@ fn a_backup_that_is_not_what_its_record_says_is_refused() {
             matches!(&e, BackupError::Size { path, .. } if *path == file),
             "{e}"
         );
+        let mut flipped = whole.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        fs::write(&file, flipped).unwrap();
+        let e = refused(d.path(), &from);
+        assert!(matches!(&e, BackupError::Content(p) if *p == file), "{e}");
         fs::write(&file, whole).unwrap();
     }
+
+    // The same tenants a moment later, in files of the same size.
+    let data = d.path().join("node");
+    let storage = SqliteStorage::new(&data, 1).unwrap();
+    set_meta(&tenant_dir(&data, A).join("main.db"), "projected", 0);
+    let other = d.path().join("other");
+    copy(&data, &storage, &other).unwrap().finish(5).unwrap();
+    let main = tenant_dir(&from, A).join("main.db");
+    let whole = fs::read(&main).unwrap();
+    let mixed = fs::read(tenant_dir(&other, A).join("main.db")).unwrap();
+    assert_eq!(mixed.len(), whole.len());
+    fs::write(&main, mixed).unwrap();
+    let e = refused(d.path(), &from);
+    assert!(matches!(&e, BackupError::Content(p) if *p == main), "{e}");
+    fs::write(&main, whole).unwrap();
 
     let stray = tenant_dir(&from, TenantId::from_u128(0xC));
     fs::create_dir(&stray).unwrap();
@@ -183,27 +215,64 @@ fn a_backup_that_is_not_what_its_record_says_is_refused() {
 }
 
 /// Until it is finished a backup does not have its name, and what is there
-/// is refused; a second one does not mix with it.
+/// is refused. The next one to the same destination starts over.
 #[test]
 fn an_unfinished_backup_is_no_backup() {
     let d = tempfile::TempDir::new().unwrap();
     let (data, storage) = node(d.path());
     let to = d.path().join("backups/new");
     let partial = d.path().join("backups/new.partial");
-    let unfinished = copy(&data, &storage, &to).unwrap();
+    let _killed = copy(&data, &storage, &to).unwrap();
     assert!(!to.exists());
     let e = refused(d.path(), &partial);
     assert!(matches!(e, BackupError::NoRecord(_)), "{e}");
-    let e = copy(&data, &storage, &to).unwrap_err();
-    assert!(
-        matches!(&e, BackupError::PartialExists(p) if *p == partial),
-        "{e}"
-    );
-    unfinished.finish(0).unwrap();
-    assert!(to.exists() && !partial.exists());
+    fs::write(partial.join(RECORD), "{").unwrap();
+    copy(&data, &storage, &to).unwrap().finish(0).unwrap();
+    assert!(!partial.exists());
+    assert_eq!(read(&to).unwrap().tenants, [A, B]);
     let e = copy(&data, &storage, &to).unwrap_err();
     assert!(matches!(&e, BackupError::Exists(p) if *p == to), "{e}");
     assert!(!partial.exists());
+}
+
+/// What no backup wrote is not deleted, whatever its name.
+#[test]
+fn a_foreign_partial_directory_is_kept() {
+    let d = tempfile::TempDir::new().unwrap();
+    let (data, storage) = node(d.path());
+    let partial = d.path().join("backup.partial");
+    let refuse = || {
+        let e = copy(&data, &storage, &d.path().join("backup")).unwrap_err();
+        assert!(
+            matches!(&e, BackupError::PartialExists(p) if *p == partial),
+            "{e}"
+        );
+    };
+    fs::create_dir_all(partial.join("tenants")).unwrap();
+    fs::write(partial.join("notes"), "mine").unwrap();
+    refuse();
+    assert_eq!(fs::read(partial.join("notes")).unwrap(), b"mine");
+    fs::remove_dir_all(&partial).unwrap();
+    std::os::unix::fs::symlink(&data, &partial).unwrap();
+    refuse();
+    assert!(data.join("control.db").exists());
+}
+
+/// A batch is applied before it is acknowledged, so a copied outbox can be
+/// past the head read after it. The record covers it, and a restore without
+/// the log starts above both.
+#[test]
+fn an_outbox_past_the_acknowledged_head_raises_the_backups_head() {
+    let d = tempfile::TempDir::new().unwrap();
+    let (data, storage) = node(d.path());
+    set_meta(&tenant_dir(&data, B).join("outbox.db"), "applied", 9);
+    let to = d.path().join("backup");
+    copy(&data, &storage, &to).unwrap().finish(5).unwrap();
+    assert_eq!(read(&to).unwrap().backup_log_head, 9);
+    let restored = d.path().join("data");
+    fs::create_dir(&restored).unwrap();
+    let done = run_restore(&restored, &to).unwrap();
+    assert_eq!(done.marker.r.0, 9 + crate::acceptlog::RESTORE_GAP);
 }
 
 #[test]
@@ -253,19 +322,22 @@ fn a_missing_outbox_is_not_skipped() {
     let copied = Outbox::read_meta(&tenant_dir(&to, B).join("outbox.db")).unwrap();
     assert_eq!(copied.applied, 0);
 
-    rusqlite::Connection::open(tenant_dir(&data, B).join("main.db"))
-        .unwrap()
-        .execute("UPDATE meta SET v = 3 WHERE k = 'projected'", [])
-        .unwrap();
-    let e = copy(&data, &storage, &d.path().join("second")).unwrap_err();
-    assert!(
-        matches!(
-            &e,
-            BackupError::Store {
-                source: StoreError::Io(_),
-                ..
-            }
-        ) && e.to_string().contains("outbox.db is missing"),
-        "{e}"
-    );
+    set_meta(&tenant_dir(&data, B).join("main.db"), "projected", 3);
+    let lost = |name: &str| {
+        let e = copy(&data, &storage, &d.path().join(name)).unwrap_err();
+        assert!(
+            matches!(
+                &e,
+                BackupError::Store {
+                    source: StoreError::Corrupt(_),
+                    ..
+                }
+            ) && e.to_string().contains("outbox.db was lost"),
+            "{e}"
+        );
+    };
+    lost("missing");
+    // A node that opens the tenant makes an empty one; it is lost all the same.
+    drop(Outbox::open(&tenant_dir(&data, B).join("outbox.db")).unwrap());
+    lost("recreated");
 }

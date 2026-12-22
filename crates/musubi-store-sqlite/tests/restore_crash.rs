@@ -143,8 +143,8 @@ fn kill_at(dir: &Path, point: &str, flag: Option<&str>) {
 }
 
 /// Killed after `control.db` was copied and just before the rename, a backup
-/// does not have its name; the first one is refused under any name. Once the
-/// leftover is deleted the next run makes a backup that restores.
+/// does not have its name; the first one is refused under any name. The next
+/// run replaces the leftover by a backup that restores.
 #[test]
 fn a_killed_backup_does_not_get_its_name() {
     for point in ["backup", "backup-recorded"] {
@@ -164,10 +164,9 @@ fn a_killed_backup_does_not_get_its_name() {
             );
             std::fs::rename(&to, &partial).unwrap();
         }
-        let e = back_up(dir, &storage, 0).unwrap_err();
-        assert!(matches!(e, BackupError::PartialExists(_)), "{point}: {e}");
-        std::fs::remove_dir_all(&partial).unwrap();
+        assert!(partial.exists(), "{point}");
         back_up(dir, &storage, 0).unwrap();
+        assert!(!partial.exists(), "{point}");
         assert_eq!(restore(dir, false).unwrap().tenants, 1, "{point}");
         started(dir);
     }

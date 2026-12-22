@@ -12,8 +12,9 @@
 //! A backup is built in `<to>.partial`. Everything in it is synced, then the
 //! record is written and synced, and only then the directory gets its name
 //! `<to>`: a directory of that name is a complete backup, also after a crash
-//! or a power loss. A copy of it that was cut short (rsync, a full disk) lacks
-//! the record or a file, or a file has another size than the record says.
+//! or a power loss. The record holds the size and SHA-256 of every file, so a
+//! copy that was cut short, mixed from two backups or damaged on the way is
+//! told from the backup.
 //!
 //! The record is a file of its own and not a row of `control.db`: a restore
 //! brings `control.db` into the live node, and the next backup would start
@@ -23,15 +24,17 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use musubi_model::{Storage, StoreError, TenantId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use crate::control::live_tenants;
 use crate::datadir::{private_dir, private_dir_all, private_new_file, tenant_dirs};
+use crate::outbox::Outbox;
 use crate::schema::open_probe;
 use crate::{SqliteStorage, sync_dir};
 
@@ -40,6 +43,17 @@ pub const RECORD: &str = "backup-complete.json";
 
 /// What an unfinished backup's directory is called: `<to>` and this.
 const PARTIAL: &str = ".partial";
+
+/// Everything a backup that did not finish may hold; what SQLite keeps next to
+/// the `control.db` it is filling included.
+const PARTIAL_ENTRIES: [&str; 6] = [
+    "control.db",
+    "control.db-journal",
+    "control.db-wal",
+    "control.db-shm",
+    "tenants",
+    RECORD,
+];
 
 /// The only record version written and read.
 const VERSION: u32 = 1;
@@ -52,18 +66,20 @@ const CONTROL_BUSY: Duration = Duration::from_secs(10);
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u32,
-    /// The accept log's last acknowledged position, read after every outbox
-    /// was copied: no outbox in the backup is past it.
+    /// The highest accept-log position the backup knows of: the log's last
+    /// acknowledged one, read after every outbox was copied, or the
+    /// `meta.applied` of a copied outbox when that is higher (a batch is
+    /// applied before it is acknowledged). No outbox in the backup is past it.
     backup_log_head: u64,
     files: Files,
 }
 
-/// The size in bytes of every file of the backup.
+/// Every file of the backup.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Files {
     #[serde(rename = "control.db")]
-    control: u64,
+    control: FileRecord,
     tenants: BTreeMap<TenantId, TenantFiles>,
 }
 
@@ -71,9 +87,18 @@ struct Files {
 #[serde(deny_unknown_fields)]
 struct TenantFiles {
     #[serde(rename = "main.db")]
-    main: u64,
+    main: FileRecord,
     #[serde(rename = "outbox.db")]
-    outbox: u64,
+    outbox: FileRecord,
+}
+
+/// A file as the backup wrote it.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileRecord {
+    bytes: u64,
+    /// Lower-case hex.
+    sha256: String,
 }
 
 /// Why a backup was not made, or is not one to restore from.
@@ -90,8 +115,9 @@ pub enum BackupError {
     /// The destination exists.
     #[error("{} already exists; a backup never overwrites", .0.display())]
     Exists(PathBuf),
-    /// An earlier backup to the same destination did not finish.
-    #[error("{} is left from an unfinished backup; delete it and run the backup again", .0.display())]
+    /// The directory the backup is built in exists and holds something no
+    /// backup wrote; it is not deleted.
+    #[error("{} is in the way and is not an unfinished backup", .0.display())]
     PartialExists(PathBuf),
     /// The destination could not be created.
     #[error("{}: {source}", path.display())]
@@ -140,6 +166,9 @@ pub enum BackupError {
         /// Its size now.
         found: u64,
     },
+    /// A file of the backup has other content than the backup wrote.
+    #[error("{} is not what the backup wrote: its SHA-256 differs", .0.display())]
+    Content(PathBuf),
     /// File system.
     #[error("{}: {source}", path.display())]
     Io {
@@ -199,8 +228,10 @@ pub struct Unfinished {
 /// the tenants that copy names into `<to>.partial`. A tenant without data
 /// fails the backup.
 ///
-/// The caller keeps tenants from being created or deleted meanwhile. The node
-/// may run; everything else goes on.
+/// The caller keeps tenants from being created or deleted meanwhile, and runs
+/// one backup at a time: a `<to>.partial` an earlier one left is deleted, which
+/// must not be one still being written. The node may run; everything else goes
+/// on.
 pub fn copy(data: &Path, storage: &SqliteStorage, to: &Path) -> Result<Unfinished> {
     let bad = |why| BackupError::BadPath {
         path: to.to_owned(),
@@ -237,10 +268,10 @@ pub fn copy(data: &Path, storage: &SqliteStorage, to: &Path) -> Result<Unfinishe
         created.push(p.to_owned());
     }
     private_dir_all(parent).map_err(dest(parent))?;
-    private_dir(&partial).map_err(|e| match e.kind() {
-        io::ErrorKind::AlreadyExists => BackupError::PartialExists(partial.clone()),
-        _ => dest(&partial)(e),
-    })?;
+    if present(&partial).map_err(dest(&partial))? {
+        delete_unfinished(&partial)?;
+    }
+    private_dir(&partial).map_err(dest(&partial))?;
 
     let control = partial.join("control.db");
     copy_control(&data.join("control.db"), &control)?;
@@ -277,17 +308,26 @@ impl Unfinished {
     /// Syncs the copy, records it as complete and gives it its name. Returns
     /// the number of tenants in it.
     ///
-    /// `backup_log_head` is the accept log's last acknowledged position, read
-    /// after [`copy`] returned.
-    pub fn finish(self, backup_log_head: u64) -> Result<usize> {
+    /// `acked` is the accept log's last acknowledged position, read after
+    /// [`copy`] returned.
+    pub fn finish(self, acked: u64) -> Result<usize> {
         let partial = &self.partial;
         let dir = partial.join("tenants");
         let mut tenants = BTreeMap::new();
+        let mut backup_log_head = acked;
         for t in &self.tenants {
             let d = dir.join(t.to_string());
+            let outbox = d.join("outbox.db");
+            let applied = Outbox::read_meta(&outbox)
+                .map_err(|source| BackupError::Store {
+                    path: outbox.clone(),
+                    source,
+                })?
+                .applied;
+            backup_log_head = backup_log_head.max(applied);
             let files = TenantFiles {
                 main: sync_file(&d.join("main.db"))?,
-                outbox: sync_file(&d.join("outbox.db"))?,
+                outbox: sync_file(&outbox)?,
             };
             sync_dir(&d).map_err(io_at(&d))?;
             tenants.insert(*t, files);
@@ -308,12 +348,13 @@ impl Unfinished {
         .map_err(|e| io_at(&record)(e.into()))?;
         private_new_file(&record)
             .and_then(|()| fs::write(&record, json))
+            .and_then(|()| fs::File::open(&record)?.sync_all())
             .map_err(io_at(&record))?;
-        sync_file(&record)?;
         sync_dir(partial).map_err(io_at(partial))?;
         #[cfg(feature = "crash-points")]
         crate::crash::point("backup-recorded", true);
-        // `rename` would replace an empty directory made meanwhile.
+        // `rename` refuses a directory with something in it, made meanwhile;
+        // an empty one it would replace.
         if present(&self.to).map_err(io_at(&self.to))? {
             return Err(BackupError::Exists(self.to));
         }
@@ -337,7 +378,8 @@ pub(crate) struct Complete {
 
 /// Checks that `from` is a complete backup, changing nothing: it has the
 /// completion record, exactly the live tenants of its `control.db` have a
-/// directory, and every file is there in the size the record gives.
+/// directory, and every file is there with the size and SHA-256 the record
+/// gives.
 pub(crate) fn read(from: &Path) -> Result<Complete> {
     fs::read_dir(from).map_err(io_at(from))?;
     let path = from.join(RECORD);
@@ -366,14 +408,7 @@ pub(crate) fn read(from: &Path) -> Result<Complete> {
     let record: Record = serde_json::from_slice(&json).map_err(|e| bad(e.to_string()))?;
 
     let control = from.join("control.db");
-    let control_size = size(&control)?;
-    if control_size != record.files.control {
-        return Err(BackupError::Size {
-            path: control,
-            written: record.files.control,
-            found: control_size,
-        });
-    }
+    check(&control, &record.files.control)?;
     let tenants = tenants_of(&control)?;
     let dir = from.join("tenants");
     let dirs = tenant_dirs(&dir).map_err(io_at(&dir))?;
@@ -389,23 +424,14 @@ pub(crate) fn read(from: &Path) -> Result<Complete> {
             });
         }
         let (main, outbox) = (d.join("main.db"), d.join("outbox.db"));
-        let found = [size(&main)?, size(&outbox)?];
+        for p in [&main, &outbox] {
+            size(p)?;
+        }
         let Some(f) = record.files.tenants.get(t) else {
             return Err(bad(format!("does not list tenant {t} of control.db")));
         };
-        for ((path, found), written) in [main, outbox]
-            .into_iter()
-            .zip(found)
-            .zip([f.main, f.outbox])
-        {
-            if found != written {
-                return Err(BackupError::Size {
-                    path,
-                    written,
-                    found,
-                });
-            }
-        }
+        check(&main, &f.main)?;
+        check(&outbox, &f.outbox)?;
     }
     if record.files.tenants.len() != tenants.len() {
         return Err(bad("lists a tenant that is not in control.db".into()));
@@ -460,13 +486,64 @@ fn size(path: &Path) -> Result<u64> {
     }
 }
 
-/// Flushes the file at `path` to disk; its size.
-fn sync_file(path: &Path) -> Result<u64> {
-    let size = size(path)?;
+/// Deletes the unfinished backup at `partial`, and nothing else: anything no
+/// backup writes there is [`BackupError::PartialExists`].
+fn delete_unfinished(partial: &Path) -> Result<()> {
+    let foreign = || BackupError::PartialExists(partial.to_owned());
+    if !fs::symlink_metadata(partial)
+        .map_err(io_at(partial))?
+        .is_dir()
+    {
+        return Err(foreign());
+    }
+    for e in fs::read_dir(partial).map_err(io_at(partial))? {
+        let name = e.map_err(io_at(partial))?.file_name();
+        if !PARTIAL_ENTRIES.iter().any(|p| name == *p) {
+            return Err(foreign());
+        }
+    }
+    fs::remove_dir_all(partial).map_err(io_at(partial))
+}
+
+/// Flushes the file at `path` to disk; what it holds.
+fn sync_file(path: &Path) -> Result<FileRecord> {
+    let bytes = size(path)?;
     fs::File::open(path)
         .and_then(|f| f.sync_all())
         .map_err(io_at(path))?;
-    Ok(size)
+    Ok(FileRecord {
+        bytes,
+        sha256: sha256(path)?,
+    })
+}
+
+/// Fails unless the file at `path` is the one the backup recorded.
+fn check(path: &Path, written: &FileRecord) -> Result<()> {
+    let found = size(path)?;
+    if found != written.bytes {
+        return Err(BackupError::Size {
+            path: path.to_owned(),
+            written: written.bytes,
+            found,
+        });
+    }
+    if sha256(path)? != written.sha256 {
+        return Err(BackupError::Content(path.to_owned()));
+    }
+    Ok(())
+}
+
+/// The SHA-256 of the file at `path` in lower-case hex.
+fn sha256(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 1 << 20];
+    let mut f = fs::File::open(path).map_err(io_at(path))?;
+    loop {
+        match f.read(&mut buf).map_err(io_at(path))? {
+            0 => return Ok(format!("{:x}", hash.finalize())),
+            n => hash.update(&buf[..n]),
+        }
+    }
 }
 
 #[cfg(test)]

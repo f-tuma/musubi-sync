@@ -71,8 +71,8 @@ pub(crate) fn open_acceptor(
     Ok(acceptor)
 }
 
-/// The accept log's position of the last acknowledged record: a backup's
-/// `backup_log_head` (plan 3.5).
+/// The accept log's position of the last acknowledged record. An outbox can be
+/// past it: a batch is applied before it is acknowledged.
 pub(crate) fn acked_head(app: &App) -> Result<u64, ApiError> {
     Ok(app.acceptor.log().map_err(ApiError::from)?.acked().0)
 }

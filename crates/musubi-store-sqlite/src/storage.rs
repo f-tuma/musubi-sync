@@ -297,17 +297,6 @@ impl Storage for SqliteStorage {
             if name == "outbox.db" && !src.try_exists().map_err(StoreError::Io)? {
                 // A tenant from before phase 3 that was not opened since has
                 // none: nothing was accepted for it, which an empty one says.
-                // With anything projected from it, it was lost.
-                let projected = projected(&dest.join("main.db"))?;
-                if projected > 0 {
-                    return Err(StoreError::Io(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!(
-                            "{} is missing, but main.db holds its mutations up to position {projected}",
-                            src.display()
-                        ),
-                    )));
-                }
                 drop(Outbox::open(&out)?);
             } else {
                 let dst = snapshot(&src, &out)?;
@@ -318,19 +307,31 @@ impl Storage for SqliteStorage {
             info.bytes += fs::metadata(&out).map_err(StoreError::Io)?.len();
             info.files.push(out);
         }
+        // Projection reads the outbox, so main.db is never ahead of one that
+        // was not lost: here it is missing, or an open made an empty one.
+        let projected = projected(&dest.join("main.db"))?;
+        let applied = Outbox::read_meta(&dest.join("outbox.db"))?.applied;
+        if projected > applied {
+            return Err(StoreError::Corrupt(format!(
+                "{} was lost: main.db holds mutations up to position {projected}, the outbox up \
+                 to {applied}",
+                dir.join("outbox.db").display()
+            )));
+        }
         Ok(info)
     }
 }
 
 /// `meta.projected` of the `main.db` at `path`; 0 before schema 4 brought it.
-fn projected(path: &Path) -> Result<i64> {
+fn projected(path: &Path) -> Result<u64> {
     use rusqlite::OptionalExtension as _;
     let c = open_existing(path)?;
-    Ok(
-        c.query_row("SELECT v FROM meta WHERE k = 'projected'", [], |r| r.get(0))
-            .optional()?
-            .unwrap_or(0),
-    )
+    let v: i64 = c
+        .query_row("SELECT v FROM meta WHERE k = 'projected'", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0);
+    Ok(u64::try_from(v)
+        .map_err(|_| StoreError::Corrupt(format!("{}: meta.projected = {v}", path.display())))?)
 }
 
 /// Copies `src` to `out` through the backup API in one step: the source read

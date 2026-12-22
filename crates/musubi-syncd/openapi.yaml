@@ -655,6 +655,8 @@ paths:
   /v1/admin/tenants:
     post:
       summary: Create a tenant (instance admin)
+      description: |
+        While a backup runs the answer is `409 backup_running`: nothing was created, retry after it.
       responses:
         "201":
           description: The tenant.
@@ -666,6 +668,7 @@ paths:
                   id: { $ref: "#/components/schemas/Id" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
   /v1/admin/tenants/{id}:
     delete:
       summary: Delete a tenant with its data, accounts, keys and jobs (instance admin)
@@ -674,7 +677,7 @@ paths:
         Google while its tokens still exist, then the tokens are deleted.
         Open streams of the tenant end. Sign-ins of the tenant that finish
         meanwhile are refused (`404`). The request has no timeout (one Google
-        call per channel), and the deletion completes even if the client
+        call per channel) and waits for a running backup; the deletion completes even if the client
         disconnects; a failed one (`500`) can be repeated.
       parameters:
         - $ref: "#/components/parameters/Id"
@@ -753,8 +756,12 @@ paths:
       description: |
         Used by `musubi-syncd backup`; restore with `musubi-syncd restore` on a stopped node.
         The backup is written to `<to>.partial` and renamed to `to` when it is complete, with
-        `backup-complete.json` as its last file; restore refuses a backup without it. A failed
-        backup leaves `<to>.partial`, which must be deleted before the next one to the same `to`.
+        `backup-complete.json` (size and SHA-256 of every file) as its last file; restore refuses
+        a backup without it or with other files. The backup completes even if the client
+        disconnects, and a second one waits for it. A failed backup leaves `<to>.partial`; the next
+        one to the same `to` replaces it, but refuses (`400`) to delete anything else of that name.
+        `500`: the data is damaged or cannot be read or written, the node's log says which file.
+        `503`: a database stayed locked; retry.
       requestBody:
         required: true
         content:
@@ -777,6 +784,8 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearer:
