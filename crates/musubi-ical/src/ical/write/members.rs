@@ -17,7 +17,7 @@ fn text_prop(b: &mut Block<ICalendarEntry>, new: &Map, k: &str, prop: &str) -> R
 }
 
 /// The members both kinds share.
-fn edit_common(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
+fn edit_common(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) -> Res<()> {
     if changed(old, new, "title") {
         text_prop(b, new, "title", "SUMMARY")?;
     }
@@ -88,21 +88,44 @@ fn edit_common(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
         b.put("SEQUENCE", Some(&format!("{n}")))?;
     }
     if changed(old, new, "alerts") {
-        alerts(b, old, new)?;
+        alerts(b, old, new, f.alerts.as_ref())?;
     }
     Ok(())
 }
 
-/// `VALARM`s by position, as the decoder keys them: a changed alert gets a
-/// new `TRIGGER` in its component (its other lines stay), a removed one
-/// loses its component, a new one is appended.
-fn alerts(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
-    let count = |m: &Map| {
-        m.get("alerts")
+/// `VALARM`s by key. The decoder keys an alert by the position of its
+/// component, and `project` numbers the alerts anew, so `keys` holds the
+/// keys of the item as read and as patched, each in the order of `old` and
+/// `new`: an alert the patch keeps is its own component, wherever the
+/// others go. A changed alert gets a new `TRIGGER` there (its other lines
+/// stay), a removed one loses its component, a new one is appended.
+fn alerts(
+    b: &mut Block<ICalendarEntry>,
+    old: &Map,
+    new: &Map,
+    keys: Option<&(Vec<String>, Vec<String>)>,
+) -> Res<()> {
+    let of = |m: &Map| -> Vec<Value> {
+        let mut all: Vec<(&String, &Value)> = m
+            .get("alerts")
             .and_then(Value::as_object)
-            .map_or(0, Map::len)
+            .into_iter()
+            .flatten()
+            .collect();
+        all.sort_by(|a, b| {
+            crate::ical::project::alert_order(a.0).cmp(&crate::ical::project::alert_order(b.0))
+        });
+        all.into_iter().map(|(_, v)| v.clone()).collect()
+    };
+    let (was, now) = (of(old), of(new));
+    let all = || refuse_fields(vec!["alerts".into()], "the alarms do not match the alerts");
+    let Some((old_keys, new_keys)) =
+        keys.filter(|k| k.0.len() == was.len() && k.1.len() == now.len())
+    else {
+        return all();
     };
     let is = |l: &str, what: &str| l.trim().eq_ignore_ascii_case(what);
+    // Every alarm component, read or not: a key is its position.
     let mut alarms = Vec::new();
     let mut begin = None;
     for (i, l) in b.lines.iter().enumerate().filter(|(_, l)| !l.own) {
@@ -110,50 +133,40 @@ fn alerts(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
             begin = Some(i);
         } else if let (true, Some(from)) = (is(&l.text, "END:VALARM"), begin) {
             begin = None;
-            // The alarms the decoder reads: shown or mailed, with a trigger.
-            let line = |name: &str| (from..i).find(|&k| property_name(&b.lines[k].text) == name);
-            let action =
-                line("ACTION").map(|k| raw_value(&b.lines[k].text).trim().to_ascii_uppercase());
-            let known = matches!(action.as_deref(), Some("DISPLAY" | "AUDIO" | "EMAIL"));
-            if known && line("TRIGGER").is_some() {
-                alarms.push((from, i));
-            }
+            alarms.push((from, i));
         }
     }
-    if alarms.len() != count(old) {
-        // An alarm the decoder skips (no trigger, an action of its own).
-        return refuse_fields(vec!["alerts".into()], "the alarms do not match the alerts");
-    }
-    let wanted = create::alarms(new)?;
-    for (k, &(from, to)) in alarms.iter().enumerate() {
-        let key = format!("{}", k + 1);
-        let entry = |m: &Map| m.get("alerts").and_then(|a| a.get(&key)).cloned();
-        match wanted.get(k) {
-            None => (from..=to).for_each(|i| b.remove(i)),
-            Some(_) if entry(old) == entry(new) => {}
-            Some(lines) => {
+    for (i, key) in old_keys.iter().enumerate() {
+        let field = format!("alerts/{key}");
+        let place = key
+            .parse::<usize>()
+            .ok()
+            .and_then(|p| alarms.get(p.checked_sub(1)?));
+        let Some(&(from, to)) = place else {
+            return refuse_fields(vec![field], "the alert has no alarm component");
+        };
+        match new_keys.iter().position(|k| k == key) {
+            None => (from..=to).for_each(|k| b.remove(k)),
+            Some(j) if was[i] == now[j] => {}
+            Some(j) => {
+                // An alert is shown or mailed; another action is the alarm's own.
+                if was[i].get("action") != now[j].get("action") {
+                    return refuse_fields(vec![field], "an alarm keeps its action");
+                }
+                let lines = create::alarm(&now[j], &field)?;
                 let trigger = lines.iter().find(|l| l.starts_with("TRIGGER"));
-                let at = (from..to).find(|&i| property_name(&b.lines[i].text) == "TRIGGER");
+                let at = (from..to).find(|&k| property_name(&b.lines[k].text) == "TRIGGER");
                 let (Some(trigger), Some(at)) = (trigger, at) else {
-                    return refuse_fields(
-                        vec![format!("alerts/{key}")],
-                        "an alarm without a trigger",
-                    );
+                    return refuse_fields(vec![field], "an alarm without a trigger");
                 };
                 b.lines[at].text.clone_from(trigger);
-                // An alert is shown or mailed; another action is the alarm's own.
-                let action = |m: &Map| entry(m).and_then(|a| a.get("action").cloned());
-                if action(old) != action(new) {
-                    return refuse_fields(
-                        vec![format!("alerts/{key}")],
-                        "an alarm keeps its action",
-                    );
-                }
             }
         }
     }
-    for alarm in wanted.into_iter().skip(alarms.len()) {
-        b.nest(alarm);
+    for (j, key) in new_keys.iter().enumerate() {
+        if !old_keys.contains(key) {
+            b.nest(create::alarm(&now[j], &format!("alerts/{key}"))?);
+        }
     }
     Ok(())
 }
@@ -208,7 +221,7 @@ impl Writable for CalendarEvent {
     }
 
     fn edit(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) -> Res<()> {
-        edit_common(b, old, new)?;
+        edit_common(b, f, old, new)?;
         if changed(old, new, "timeZone") || changed(old, new, "showWithoutTime") {
             return time_fields(&[("timeZone", true), ("showWithoutTime", true)]);
         }
@@ -449,7 +462,7 @@ impl Writable for CalendarTask {
     }
 
     fn edit(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) -> Res<()> {
-        edit_common(b, old, new)?;
+        edit_common(b, f, old, new)?;
         if changed(old, new, "timeZone") || changed(old, new, "showWithoutTime") {
             return time_fields(&[("timeZone", true), ("showWithoutTime", true)]);
         }

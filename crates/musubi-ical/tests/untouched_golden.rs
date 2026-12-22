@@ -1,0 +1,195 @@
+//! Edits that must not reach what they do not name: the cases a review of
+//! this codec found written wrongly (each is refused on the base branch),
+//! pinned next to the law of `untouched_proptest.rs`.
+
+use musubi_ical::{IcalCodec, VCardCodec};
+use musubi_model::remote::MediaType;
+use musubi_model::write::{CodecWrite, ContactPatch, EventPatch};
+use musubi_model::{Event, Raw};
+use serde_json::{Value, json};
+
+fn event(lines: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nBEGIN:VEVENT\r\nUID:e1\r\n\
+         DTSTAMP:20261101T000000Z\r\nDTSTART:20261112T100000Z\r\nDTEND:20261112T110000Z\r\n\
+         SUMMARY:Call\r\n{lines}"
+    )
+}
+
+fn patched(body: &str, patch: Value) -> Result<String, Vec<String>> {
+    let card = body.starts_with("BEGIN:VCARD");
+    let raw = Raw {
+        media_type: if card {
+            MediaType::VCard
+        } else {
+            MediaType::Calendar
+        },
+        body: body.as_bytes().to_vec(),
+    };
+    let patch = patch.as_object().cloned().expect("a patch");
+    let out = match card {
+        true => VCardCodec::encode(Some(&raw), &ContactPatch(patch)),
+        false => <IcalCodec as CodecWrite<Event>>::encode(Some(&raw), &EventPatch(patch)),
+    };
+    // Unfolded, to look for whole lines.
+    out.map(|r| {
+        String::from_utf8(r.body)
+            .expect("utf-8")
+            .replace("\r\n ", "")
+    })
+    .map_err(|e| e.fields)
+}
+
+const ALARMS: &str = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:one\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
+    BEGIN:VALARM\r\nACTION:EMAIL\r\nSUMMARY:two\r\nDESCRIPTION:two\r\nATTENDEE:mailto:a@example.com\r\n\
+    TRIGGER:-PT1H\r\nEND:VALARM\r\n\
+    BEGIN:VALARM\r\nACTION:AUDIO\r\nATTACH:Basso\r\nTRIGGER:-P1D\r\nEND:VALARM\r\n";
+
+/// An alert is its own alarm component, whatever the others do.
+#[test]
+fn removing_one_alarm_leaves_the_others_as_they_are() {
+    let base = event(&format!("{ALARMS}END:VEVENT\r\nEND:VCALENDAR\r\n"));
+    let out = patched(&base, json!({"alerts/1": null})).expect("written");
+    assert!(!out.contains("DESCRIPTION:one"), "{out}");
+    let rest = &ALARMS[ALARMS.find("BEGIN:VALARM\r\nACTION:EMAIL").expect("two")..];
+    assert!(out.contains(rest), "the other alarms byte for byte\n{out}");
+    // A new trigger for the third, a new alert after it.
+    let out = patched(&base, json!({
+        "alerts/3/trigger": {"@type": "OffsetTrigger", "offset": "-PT2H"},
+        "alerts/9": {"trigger": {"@type": "OffsetTrigger", "offset": "-PT3M"}, "action": "display"},
+    }))
+    .expect("written");
+    assert!(
+        out.contains("ACTION:AUDIO\r\nATTACH:Basso\r\nTRIGGER:-PT2H\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("TRIGGER:-PT1H") && out.contains("TRIGGER:-PT5M"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("TRIGGER:-PT3M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+        "{out}"
+    );
+}
+
+/// A name nobody edits does not stand in the way of a reply.
+#[test]
+fn a_reply_is_written_whatever_the_attendees_name() {
+    let base = event(
+        "ATTENDEE;CN=\"Joe ^'JJ^' Doe\";X-NUM=1;PARTSTAT=NEEDS-ACTION:mailto:jane@example.com\r\n\
+         END:VEVENT\r\nEND:VCALENDAR\r\n",
+    );
+    let patch = json!({"participants/jane@example.com/participationStatus": "accepted"});
+    let out = patched(&base, patch).expect("written");
+    assert!(
+        out.contains(
+            "ATTENDEE;CN=\"Joe ^'JJ^' Doe\";X-NUM=1;PARTSTAT=ACCEPTED:mailto:jane@example.com"
+        ),
+        "{out}"
+    );
+}
+
+const SERIES: &str = "RRULE:FREQ=DAILY;COUNT=5\r\nX-MASTER:1\r\nEND:VEVENT\r\n\
+    BEGIN:VEVENT\r\nUID:e1\r\nDTSTAMP:20261101T000000Z\r\nRECURRENCE-ID:20261113T100000Z\r\n\
+    DTSTART:20261113T120000Z\r\nDTEND:20261113T130000Z\r\nSUMMARY:Moved\r\n\
+    ATTACH:https://example.org/agenda.pdf\r\nX-KEEP:1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+/// An exception's own lines (an attachment, another client's property) are
+/// not rebuilt from the master, and its component does not go for an edit
+/// that does not name its occurrence.
+#[test]
+fn an_exception_keeps_its_own_lines_or_the_edit_is_refused() {
+    let base = event(SERIES);
+    let at = "recurrenceOverrides/2026-11-13T10:00:00";
+    // Another zone with the override changed too: the exception stays.
+    let moved = patched(
+        &base,
+        json!({"timeZone": "Europe/Prague", (format!("{at}/title")): "Later"}),
+    );
+    assert_eq!(moved, Err(vec![at.to_owned()]));
+    // Cancelling the series would turn the exception into an EXDATE.
+    let cancelled = patched(&base, json!({"status": "cancelled"}));
+    assert_eq!(cancelled, Err(vec![at.to_owned()]));
+    // Named, the occurrence goes; an edit of it keeps every other line.
+    let out = patched(&base, json!({(at): {"excluded": true}})).expect("written");
+    assert!(
+        out.contains("EXDATE:20261113T100000Z") && !out.contains("ATTACH"),
+        "{out}"
+    );
+    let out = patched(&base, json!({(format!("{at}/title")): "Later"})).expect("written");
+    assert!(
+        out.contains("SUMMARY:Later\r\nATTACH:https://example.org/agenda.pdf\r\nX-KEEP:1\r\n"),
+        "{out}"
+    );
+}
+
+fn card(lines: &str) -> String {
+    format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:c1\r\nFN:Ann\r\nN:;Ann;;;\r\n{lines}END:VCARD\r\n")
+}
+
+/// A date line is its anniversary: the others stay byte for byte, and a
+/// line no anniversary reads is not ours to place the others around.
+#[test]
+fn adding_an_anniversary_leaves_the_birthday_alone() {
+    let wedding = json!({"anniversaries/1": {"kind": "wedding", "date": {"year": 2010, "month": 5, "day": 6}}});
+    let kept = "BDAY;X-K=1;VALUE=date:19850412\r\n";
+    let out = patched(&card(kept), wedding.clone()).expect("written");
+    assert!(
+        out.contains(kept) && out.contains("ANNIVERSARY:20100506\r\n"),
+        "{out}"
+    );
+    let first = json!({"anniversaries": [{"kind": "wedding", "date": {"year": 2010, "month": 5, "day": 6}}]});
+    for unread in [
+        "BDAY;VALUE=text:circa 1800",
+        "BDAY:1985",
+        "BDAY:--04",
+        "BDAY:1985-04",
+    ] {
+        let refused = patched(&card(&format!("{unread}\r\n")), first.clone());
+        let named = refused.expect_err(unread);
+        assert!(
+            named.iter().all(|f| f.starts_with("anniversaries")),
+            "{unread}: {named:?}"
+        );
+    }
+}
+
+/// An item is its line: one removed or changed does not move another's
+/// parameters, and a line that holds more than the item is not written anew.
+#[test]
+fn a_list_edit_touches_the_lines_of_the_items_it_names() {
+    let base = card(
+        "EMAIL;X-A=1:a@example.com\r\nEMAIL;TYPE=work:b@example.com\r\nEMAIL;X-C=3:c@example.com\r\n\
+         X-SOCIALPROFILE;TYPE=twitter;X-USER=ann:https://twitter.com/ann\r\n",
+    );
+    let out = patched(&base, json!({"emails/0": null})).expect("written");
+    assert!(!out.contains("a@example.com"), "{out}");
+    assert!(
+        out.contains("EMAIL;TYPE=work:b@example.com\r\nEMAIL;X-C=3:c@example.com\r\n"),
+        "{out}"
+    );
+    // The first goes and the second gets a label: the third is not named.
+    let both = json!({"emails": [
+        {"address": "b@example.com", "contexts": ["work"], "label": "Club"},
+        {"address": "c@example.com"},
+    ]});
+    let out = patched(&base, both).expect("written");
+    assert!(
+        out.contains("item1.EMAIL;TYPE=work:b@example.com\r\nitem1.X-ABLabel:Club\r\n"),
+        "{out}"
+    );
+    assert!(out.contains("EMAIL;X-C=3:c@example.com\r\n"), "{out}");
+    // A new value keeps the line; anything else of a line with a parameter
+    // of another client's is refused.
+    let out = patched(&base, json!({"emails/2/address": "d@example.com"})).expect("written");
+    assert!(out.contains("EMAIL;X-C=3:d@example.com\r\n"), "{out}");
+    assert_eq!(
+        patched(&base, json!({"emails/2/pref": 1})),
+        Err(vec!["emails/2".to_owned()])
+    );
+    assert_eq!(
+        patched(&base, json!({"onlineServices/0/pref": 1})),
+        Err(vec!["onlineServices/0".to_owned()])
+    );
+}

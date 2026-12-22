@@ -106,17 +106,11 @@ fn event_edit() -> impl Strategy<Value = Edit> {
         text().prop_map(|v| Edit::new("description", v, &["DESCRIPTION"])),
         time().prop_map(|v| Edit::new("start", v, TIMES)),
         duration().prop_map(|v| Edit::new("duration", v, TIMES)),
-        prop::sample::select(vec!["confirmed", "tentative"]).prop_map(|v| Edit::new(
+        prop::sample::select(vec!["confirmed", "tentative", "cancelled"]).prop_map(|v| Edit::new(
             "status",
             v.into(),
             &["STATUS"]
         )),
-        // A cancelled series has no live occurrence: its exceptions go,
-        // each for an EXDATE.
-        Just(Edit {
-            master_only: true,
-            ..Edit::new("status", "cancelled".into(), &["STATUS", "EXDATE"])
-        }),
         prop::sample::select(vec!["public", "private", "secret"]).prop_map(|v| Edit::new(
             "privacy",
             v.into(),

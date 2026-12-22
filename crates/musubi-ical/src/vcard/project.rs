@@ -14,7 +14,7 @@ use musubi_model::contact::{AnniversaryKind, Photo};
 use musubi_model::patch::Lost;
 
 use super::{FEATURES, N_ORDER};
-use crate::patch::parameter_text;
+use crate::patch::{parameter_text, stored_text};
 
 fn trimmed(list: &mut Vec<String>) {
     *list = std::mem::take(list)
@@ -84,6 +84,8 @@ pub(super) fn contact(c: &ContactCard) -> (ContactCard, Lost) {
         .take()
         .filter(|n| n.full.is_some() || !n.components.is_empty());
     trimmed(&mut c.nicknames);
+    // The one comma-separated line.
+    c.nicknames = c.nicknames.iter().map(|n| stored_text(n)).collect();
     trimmed(&mut c.titles);
     trimmed(&mut c.notes);
     for o in &mut c.organizations {

@@ -139,6 +139,96 @@ impl Lost {
     }
 }
 
+/// How the items of a list without ids changed from `old` to `new`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aligned {
+    /// `old[.0]` is `new[.1]`, unchanged.
+    Kept(usize, usize),
+    /// `old[.0]` became `new[.1]`: the one item between the same unchanged
+    /// neighbours.
+    Changed(usize, usize),
+    /// `old[.0]` is gone.
+    Removed(usize),
+    /// `new[.0]` is new.
+    Added(usize),
+}
+
+/// Matches the items of `old` and `new` by what they are, never by where
+/// they stand: the longest common subsequence of `same` items is kept.
+/// Between two kept items, an old and a new item that are `like` each other
+/// (the same address with another label) are one changed item, as far as
+/// such pairs do not cross; without any, as many old items as new ones
+/// are changes in order (one value replaced by another); everything else
+/// is removed and added. The result is in the order of both lists.
+pub fn align<A, B>(
+    old: &[A],
+    new: &[B],
+    same: impl Fn(&A, &B) -> bool,
+    like: impl Fn(&A, &B) -> bool,
+) -> Vec<Aligned> {
+    let (n, m) = (old.len(), new.len());
+    let mut lcs = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if same(&old[i], &new[j]) {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let gap = |out: &mut Vec<Aligned>, i0: usize, i1: usize, j0: usize, j1: usize| {
+        // Alike items pair up without crossing, so the order of the old
+        // items and of the new ones is one order.
+        let mut partner: Vec<Option<usize>> = vec![None; j1 - j0];
+        let mut next = i0;
+        for (y, slot) in partner.iter_mut().enumerate() {
+            if let Some(x) = (next..i1).find(|&x| like(&old[x], &new[j0 + y])) {
+                *slot = Some(x);
+                next = x + 1;
+            }
+        }
+        let alike = partner.iter().flatten().count();
+        let (went, came) = (i1 - i0 - alike, j1 - j0 - alike);
+        if alike == 0 && went == came {
+            out.extend((0..went).map(|k| Aligned::Changed(i0 + k, j0 + k)));
+            return;
+        }
+        // In the order of both: an old item goes before the pair after it.
+        let mut x = i0;
+        for (y, slot) in partner.into_iter().enumerate() {
+            let upto = slot.unwrap_or(x);
+            out.extend((x..upto).map(Aligned::Removed));
+            x = upto;
+            match slot {
+                Some(p) => {
+                    out.push(Aligned::Changed(p, j0 + y));
+                    x = p + 1;
+                }
+                None => out.push(Aligned::Added(j0 + y)),
+            }
+        }
+        out.extend((x..i1).map(Aligned::Removed));
+    };
+    let (mut i0, mut j0) = (0, 0);
+    while i < n && j < m {
+        if same(&old[i], &new[j]) && lcs[i][j] == lcs[i + 1][j + 1] + 1 {
+            gap(&mut out, i0, i, j0, j);
+            out.push(Aligned::Kept(i, j));
+            (i, j) = (i + 1, j + 1);
+            (i0, j0) = (i, j);
+        } else if lcs[i + 1][j] >= lcs[i][j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    gap(&mut out, i0, n, j0, m);
+    out
+}
+
 /// Members whose entries [`diff`] patches one by one: maps keyed by id.
 /// Contact lists are arrays without ids, so they are patched whole.
 const DEEP: &[&str] = &["recurrenceOverrides", "participants", "alerts"];
@@ -213,5 +303,43 @@ mod tests {
             Value::Object(back),
             serde_json::json!({"title": null, "list": [1, 3, 4], "m/x~1y": {"excluded": true}})
         );
+    }
+
+    #[test]
+    fn items_are_aligned_by_what_they_are() {
+        use Aligned::{Added, Changed, Kept, Removed};
+        // Alike: the same first letter.
+        let of = |old: &[&str], new: &[&str]| {
+            align(
+                old,
+                new,
+                |a, b| a == b,
+                |a, b| a.as_bytes()[0] == b.as_bytes()[0],
+            )
+        };
+        assert_eq!(
+            of(&["a", "b", "c"], &["b", "c"]),
+            [Removed(0), Kept(1, 0), Kept(2, 1)]
+        );
+        assert_eq!(
+            of(&["a", "b", "c"], &["a", "x", "c"]),
+            [Kept(0, 0), Changed(1, 1), Kept(2, 2)]
+        );
+        assert_eq!(
+            of(&["a", "b"], &["x", "b", "y"]),
+            [Changed(0, 0), Kept(1, 1), Added(2)]
+        );
+        assert_eq!(of(&["a", "a"], &["a"]), [Kept(0, 0), Removed(1)]);
+        // One goes and another changes: the changed one is found by what it
+        // is like, not by its place.
+        assert_eq!(
+            of(&["a", "b", "c"], &["b2", "c"]),
+            [Removed(0), Changed(1, 0), Kept(2, 1)]
+        );
+        assert_eq!(
+            of(&["a", "b"], &["x", "y", "z"]),
+            [Added(0), Added(1), Added(2), Removed(0), Removed(1)]
+        );
+        assert_eq!(of(&[], &[]), []);
     }
 }

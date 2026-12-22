@@ -27,7 +27,7 @@ use musubi_model::{CalendarEvent, CalendarTask};
 use serde_json::Value;
 
 use super::NOT_PATCHED;
-use crate::patch::parameter_text;
+use crate::patch::{parameter_text, stored_text};
 
 /// One step of a JSON pointer.
 fn step(key: &str) -> String {
@@ -83,16 +83,27 @@ fn locations(l: &mut BTreeMap<String, Location>, lost: &mut Lost) {
     }
 }
 
+/// The order of alert keys: numbers by value (the decoder's keys are
+/// positions, and `10` comes after `9`), then any other key.
+pub(super) fn alert_order(key: &str) -> (bool, u64, &str) {
+    match key.parse::<u64>() {
+        Ok(n) => (false, n, ""),
+        Err(_) => (true, 0, key),
+    }
+}
+
 /// `VALARM`s by position. A new `EMAIL` alarm would need a recipient the
 /// alert does not carry: it is shown instead.
 fn alerts(a: &mut BTreeMap<String, Alert>, lost: &mut Lost) {
-    *a = std::mem::take(a)
+    let mut all: Vec<(String, Alert)> = std::mem::take(a).into_iter().collect();
+    all.sort_by(|a, b| alert_order(&a.0).cmp(&alert_order(&b.0)));
+    *a = all
         .into_iter()
         .enumerate()
         .map(|(i, (k, mut alert))| {
             if alert.action != AlertAction::Display {
                 alert.action = AlertAction::Display;
-                lost.change(format!("alerts/{}", step(&k)));
+                lost.change(format!("alerts/{}/action", step(&k)));
             }
             (format!("{}", i + 1), alert)
         })
@@ -146,16 +157,22 @@ fn length(start: DateTime, d: Span, date: bool, tz: Option<&TimeZone>) -> Option
     Some(if s.is_negative() { Span::new() } else { s })
 }
 
-/// One `ATTENDEE` per address and the `ORGANIZER`.
+/// One `ATTENDEE` per address and the `ORGANIZER`. What is held in another
+/// form is named by its own pointer (`…/name`, `…/roles`), so a reply of a
+/// participant whose name nobody edits is no loss.
 fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
     let mut out: BTreeMap<String, Participant> = BTreeMap::new();
     let mut owner = false;
     for (k, mut p) in std::mem::take(&mut c.participants) {
         let field = format!("participants/{}", step(&k));
         p.roles.retain(|_, on| *on);
-        let name = p.name.take().map(|n| (parameter_text(&n, false), n));
-        let renamed = name.as_ref().is_some_and(|(held, given)| held != given);
-        p.name = name.map(|(held, _)| held).filter(|n| !n.is_empty());
+        if let Some(given) = p.name.take() {
+            let held = parameter_text(&given, false);
+            if held != given {
+                lost.change(format!("{field}/name"));
+            }
+            p.name = Some(held).filter(|n| !n.is_empty());
+        }
         p.email = p.email.take().filter(|e| !e.is_empty());
         // Without an address the key is the calendar address (a URI).
         let key = match &p.email {
@@ -166,7 +183,6 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
                 continue;
             }
         };
-        let mut exact = !renamed;
         let owns = p.roles.remove(&ParticipantRole::Owner).is_some();
         // One `ROLE` per line.
         let role = [
@@ -177,7 +193,7 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
         ]
         .into_iter()
         .find(|r| p.roles.contains_key(r));
-        exact &= p.roles.len() <= 1;
+        let mut exact = p.roles.len() <= 1;
         p.roles = role.into_iter().map(|r| (r, true)).collect();
         if owns && !owner {
             owner = true;
@@ -194,10 +210,14 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
             lost.drop(field);
             continue;
         }
-        if !exact || out.contains_key(&key) {
-            lost.change(field);
+        if !exact {
+            lost.change(format!("{field}/roles"));
         }
-        out.entry(key).or_insert(p);
+        if out.contains_key(&key) {
+            lost.drop(field);
+            continue;
+        }
+        out.insert(key, p);
     }
     c.participants = out;
 }
@@ -354,7 +374,7 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
     }
     c.keywords = std::mem::take(&mut c.keywords)
         .into_iter()
-        .map(|k| k.trim().to_owned())
+        .map(|k| stored_text(k.trim()))
         .filter(|k| !k.is_empty())
         .collect();
     c.related_to = c.related_to.take().filter(|r| !r.is_empty());

@@ -189,7 +189,7 @@ fn unwritable_fields_are_refused_with_their_names() {
     // A new e-mail alarm would need a recipient the alert does not carry.
     let mail = json!({"trigger": {"@type": "OffsetTrigger", "offset": "-PT5M"}, "action": "email"});
     let e = refused("events/timed.ics", json!({"alerts/4": mail}));
-    assert_eq!(e.fields, ["alerts/4"]);
+    assert_eq!(e.fields, ["alerts/4/action"]);
     // A participant without an address has no line to stand on.
     let nobody = json!({"name": "N. N.", "roles": {"attendee": true}});
     let e = refused("events/timed.ics", json!({"participants/x": nobody}));

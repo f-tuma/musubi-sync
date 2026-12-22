@@ -110,6 +110,42 @@ struct Form {
     zone: Option<Zone>,
     /// Its zone is the base's, so effective times can be written as they are.
     same_zone: bool,
+    /// The keys of the item's alerts before and after the patch, each in
+    /// the order `project` numbers them: an alert is its `VALARM` by key,
+    /// whatever the others do. `None` for an exception, whose override
+    /// replaces its alerts whole.
+    alerts: Option<(Vec<String>, Vec<String>)>,
+}
+
+/// The item as read and as patched, before `project`: what the patch
+/// names, by the keys the body has.
+#[derive(Clone, Copy)]
+struct Named<'a> {
+    read: &'a Map,
+    patched: &'a Map,
+}
+
+impl Named<'_> {
+    /// The patch changes the value at `pointer`.
+    fn names(&self, pointer: &str) -> bool {
+        musubi_model::patch::at(self.read, pointer)
+            != musubi_model::patch::at(self.patched, pointer)
+    }
+
+    fn alert_keys(&self) -> (Vec<String>, Vec<String>) {
+        let keys = |m: &Map| {
+            let mut keys: Vec<String> = m
+                .get("alerts")
+                .and_then(Value::as_object)
+                .map(|a| a.keys().cloned().collect())
+                .unwrap_or_default();
+            keys.sort_by(|a, b| {
+                super::project::alert_order(a).cmp(&super::project::alert_order(b))
+            });
+            keys
+        };
+        (keys(self.read), keys(self.patched))
+    }
 }
 
 fn lift<T: Writable>(base: &T, current: &Raw) -> Res<PatchObject> {
@@ -146,7 +182,11 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
             body,
         });
     }
-    let refused = match written::<T>(&doc, &old_json, &new_json) {
+    let named = Named {
+        read: &read,
+        patched: &patched,
+    };
+    let refused = match written::<T>(&doc, &old_json, &new_json, named) {
         Ok(out) => return Ok(out),
         Err(e) => e,
     };
@@ -172,19 +212,27 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     if base.is_none() || stale || !(frame || timeless || (moved && overrides.is_some())) {
         return Err(refused);
     }
+    // A refusal to write the time lines anew says more than the first.
+    let body = reframed::<T>(&doc, &new_json)?;
     let again = || -> Res<Raw> {
-        let doc = Doc::<ICalendar>::parse(reframed::<T>(&doc, &new_json)?.as_bytes())?;
+        let doc = Doc::<ICalendar>::parse(body.as_bytes())?;
         let old: T = fold(&doc.ast).map_err(Unsupported::new)?;
-        written::<T>(&doc, &obj(&old.project().0)?, &new_json)
+        let read = obj(&old)?;
+        let named = Named {
+            read: &read,
+            patched: &patched,
+        };
+        written::<T>(&doc, &obj(&old.project().0)?, &new_json, named)
     };
     again().map_err(|_| refused)
 }
 
 /// The body of `doc` edited from `old` to `new`, accepted only when it
 /// decodes to `new`.
-fn written<T: Writable>(doc: &Doc<ICalendar>, old: &Map, new: &Map) -> Res<Raw> {
+fn written<T: Writable>(doc: &Doc<ICalendar>, old: &Map, new: &Map, named: Named) -> Res<Raw> {
     let mut new = new.clone();
-    let (out, kept) = edit::<T>(doc, old, &new).map_err(|e| naming(e, || differing(old, &new)))?;
+    let (out, kept) =
+        edit::<T>(doc, old, &new, named).map_err(|e| naming(e, || differing(old, &new)))?;
     // A restored exception keeps its own SEQUENCE.
     for (key, sequence) in kept {
         if let Some(Value::Object(o)) = new
@@ -210,6 +258,73 @@ fn written<T: Writable>(doc: &Doc<ICalendar>, old: &Map, new: &Map) -> Res<Raw> 
     Ok(out)
 }
 
+/// The properties of an exception component a member carries whole.
+const MODELLED: &[&str] = &[
+    "UID",
+    "DTSTAMP",
+    "RECURRENCE-ID",
+    "DTSTART",
+    "DTEND",
+    "DURATION",
+    "DUE",
+    "SUMMARY",
+    "DESCRIPTION",
+    "LOCATION",
+    "STATUS",
+    "TRANSP",
+    "CLASS",
+    "SEQUENCE",
+    "CREATED",
+    "LAST-MODIFIED",
+    "COMPLETED",
+    "PERCENT-COMPLETE",
+    "PRIORITY",
+    "CATEGORIES",
+    "RELATED-TO",
+];
+
+/// Every one of `lines` (a component without its `BEGIN` and `END`) is
+/// carried by a member: a property of [`MODELLED`], a participant's line
+/// with the parameters `participants` writes, or an alarm as `alerts`
+/// writes it. Anything else is the component's own: an attachment, another
+/// client's property or parameter, an alarm with a recipient or a sound.
+fn carried<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
+    let mut alarm = false;
+    lines.into_iter().all(|l| {
+        let name = crate::patch::property_name(l);
+        let params = || {
+            crate::patch::head_parts(crate::patch::head(l))
+                .into_iter()
+                .skip(1)
+                .map(|p| {
+                    p.split('=')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_uppercase()
+                })
+                .collect::<Vec<_>>()
+        };
+        match (alarm, name.as_str()) {
+            (false, "BEGIN") => {
+                alarm = raw_value(l).trim().eq_ignore_ascii_case("VALARM");
+                alarm
+            }
+            (true, "END") => {
+                alarm = false;
+                true
+            }
+            (true, "ACTION") => raw_value(l).trim().eq_ignore_ascii_case("DISPLAY"),
+            (true, "TRIGGER" | "DESCRIPTION") => true,
+            (true, _) => false,
+            (false, "ATTENDEE" | "ORGANIZER") => params()
+                .iter()
+                .all(|p| ["CN", "ROLE", "PARTSTAT", "RSVP"].contains(&p.as_str())),
+            (false, name) => MODELLED.contains(&name),
+        }
+    })
+}
+
 /// The body of `doc` with the master's times as `new` has them and nothing
 /// that hangs on the old ones: its time lines are replaced by new ones in
 /// the zone and form of `new`, its `EXDATE` and `RDATE` lines and its
@@ -231,11 +346,36 @@ fn reframed<T: Writable>(doc: &Doc<ICalendar>, new: &Map) -> Res<String> {
             .ok_or_else(|| Unsupported::new("component not aligned"))
     };
     let mut changes = Vec::new();
-    for (j, (ast, _)) in parts.iter().enumerate() {
-        if j != base {
-            let c = &doc.comps[comp(*ast)?];
-            changes.push((c.begin, c.end + 1, Vec::new()));
+    let base_zone = parts[base].1.zone.clone();
+    for (j, (ast, p)) in parts.iter().enumerate() {
+        if j == base {
+            continue;
         }
+        let c = &doc.comps[comp(*ast)?];
+        // An exception that stays would come back as a copy of the master:
+        // lines of its own that no member carries (an attachment, another
+        // client's property) would be gone.
+        let at = p.rid.as_ref().map(|r| local_in(r, base_zone.as_ref()));
+        let stays = match at {
+            Some(Ok(at)) => new
+                .get("recurrenceOverrides")
+                .and_then(|o| o.get(key(at).ok()?))
+                .is_some(),
+            _ => true,
+        };
+        let own = !carried(
+            doc.lines[c.begin + 1..c.end]
+                .iter()
+                .map(|l| l.text.as_str()),
+        );
+        if stays && own {
+            let field = at.and_then(Result::ok).and_then(|at| key(at).ok());
+            return refuse_fields(
+                vec![format!("recurrenceOverrides/{}", field.unwrap_or_default())],
+                "the occurrence has lines of its own that a rewrite would lose",
+            );
+        }
+        changes.push((c.begin, c.end + 1, Vec::new()));
     }
     let master_comp = comp(parts[base].0)?;
     let mut master = doc.block(master_comp);
@@ -292,6 +432,7 @@ fn edit<T: Writable>(
     doc: &Doc<ICalendar>,
     old: &Map,
     new: &Map,
+    named: Named,
 ) -> Res<(String, Vec<(String, Value)>)> {
     let mut cx = Cx {
         cal: &doc.ast,
@@ -307,8 +448,27 @@ fn edit<T: Writable>(
     let form = |zone: &Option<Zone>| Form {
         zone: zone.clone(),
         same_zone: zone_id(zone) == zone_id(&base_zone),
+        alerts: None,
     };
-    let base_form = form(&base_zone);
+    // The alerts of an exception by key: its override's, else the base's.
+    let alert_keys = |m: &Map, at: &str| -> Vec<String> {
+        let own = musubi_model::patch::at(m, &format!("recurrenceOverrides/{at}/alerts"));
+        let mut keys: Vec<String> = own
+            .or_else(|| m.get("alerts"))
+            .and_then(Value::as_object)
+            .map(|a| a.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort_by(|a, b| super::project::alert_order(a).cmp(&super::project::alert_order(b)));
+        keys
+    };
+    let exception_form = |zone: &Option<Zone>, at: &str| Form {
+        alerts: Some((alert_keys(named.read, at), alert_keys(named.patched, at))),
+        ..form(zone)
+    };
+    let base_form = Form {
+        alerts: Some(named.alert_keys()),
+        ..form(&base_zone)
+    };
     let mut exceptions = HashMap::new();
     for (j, (_, p)) in parts.iter().enumerate().filter(|(j, _)| *j != base) {
         let rid = p
@@ -359,6 +519,15 @@ fn edit<T: Writable>(
                 let (ast, p) = &parts[j];
                 let c = comp(*ast)?;
                 let range = (doc.comps[c].begin, doc.comps[c].end + 1);
+                // A component goes only when the patch says so of its own
+                // override: it may hold lines no member carries.
+                let goes = n.is_none() || (excluded(n) && !p.item.cancelled());
+                if goes && !named.names(&field) {
+                    return refuse_fields(
+                        vec![field],
+                        "the patch does not name the occurrence whose component would go",
+                    );
+                }
                 match (n, p.item.cancelled()) {
                     (None, _) => changes.push((range.0, range.1, Vec::new())),
                     (Some(_), false) if excluded(n) => {
@@ -379,14 +548,26 @@ fn edit<T: Writable>(
                             ne.insert("sequence".into(), sequence.clone());
                             kept.push((key(at)?, sequence));
                         }
-                        edit_checked::<T>(&mut b, &form(&p.zone), &oe, &ne, &field)?;
+                        edit_checked::<T>(
+                            &mut b,
+                            &exception_form(&p.zone, &key(at)?),
+                            &oe,
+                            &ne,
+                            &field,
+                        )?;
                         changes.push((range.0, range.1, b.lines));
                     }
                     (Some(_), false) => {
                         let (oe, ne) = (effective(old, o, at)?, effective(new, n, at)?);
                         if oe != ne {
                             let mut b = doc.block(c);
-                            edit_checked::<T>(&mut b, &form(&p.zone), &oe, &ne, &field)?;
+                            edit_checked::<T>(
+                                &mut b,
+                                &exception_form(&p.zone, &key(at)?),
+                                &oe,
+                                &ne,
+                                &field,
+                            )?;
                             changes.push((range.0, range.1, b.lines));
                         }
                     }
@@ -442,7 +623,21 @@ fn edit<T: Writable>(
             if new.get("start").is_none() {
                 copied.remove("start");
             }
-            edit_checked::<T>(&mut b, &base_form, &copied, &effective(new, n, at)?, &field)?;
+            // A copy of the master as written: its alarms are the item's
+            // new ones, in order.
+            let now = effective(new, n, at)?;
+            let numbered = |m: &Map| -> Vec<String> {
+                let n = m
+                    .get("alerts")
+                    .and_then(Value::as_object)
+                    .map_or(0, Map::len);
+                (1..=n).map(|k| format!("{k}")).collect()
+            };
+            let fresh = Form {
+                alerts: Some((numbered(&copied), numbered(&now))),
+                ..form(&base_zone)
+            };
+            edit_checked::<T>(&mut b, &fresh, &copied, &now, &field)?;
             added.extend(b.lines);
         }
     }

@@ -96,7 +96,7 @@ fn members_take_the_form_a_read_gives() {
     );
     assert_eq!(
         refused(doc),
-        ["alerts/late", "locations", "recurrenceRules"]
+        ["alerts/late/action", "locations", "recurrenceRules"]
     );
     created::<Event>(p);
 }
@@ -128,7 +128,12 @@ fn participants_are_one_line_each_under_their_address() {
     assert_eq!(got["cy@example.com"]["roles"], json!({"optional": true}));
     assert_eq!(
         refused(doc),
-        ["participants/a", "participants/c", "participants/d"]
+        [
+            "participants/a/name",
+            "participants/a/roles",
+            "participants/c/roles",
+            "participants/d"
+        ]
     );
     let body = created::<Event>(p);
     assert!(

@@ -605,6 +605,27 @@ pub(crate) fn parameter_text(text: &str, lines: bool) -> String {
     text.trim().to_owned()
 }
 
+/// One text of a comma-separated value (`NICKNAME`, `CATEGORIES`) as
+/// calcard reads its escaped form back: after the first escaped character
+/// (a backslash, `;`, `,` or a line break) it reads a run of the same blank
+/// inside the text as one; a run at its end stays.
+pub(crate) fn stored_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut escaped = false;
+    // The blanks of a run beyond its first, kept only at the end.
+    let mut run = String::new();
+    for c in text.chars().filter(|c| *c != '\r') {
+        if escaped && matches!(c, ' ' | '\t') && (out.ends_with(c) || run.ends_with(c)) {
+            run.push(c);
+            continue;
+        }
+        run.clear();
+        out.push(c);
+        escaped |= matches!(c, '\\' | ';' | ',' | '\n');
+    }
+    out + &run
+}
+
 /// A TEXT value escaped (RFC 5545 3.3.11, RFC 6350 3.4).
 pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
