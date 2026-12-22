@@ -161,7 +161,7 @@ L1 interfaces ──────┼─ L2 store ─┬─ L4 fan-out ─┬─ L
 L1 ─ L11 collection operations ──────────────────────────────────────────────────┘
 ```
 
-Every package runs only its own fast check while it is built; the project's full check runs once when it merges (locally, heavy runs through `/tmp/heavy-gate.lock`). One review per package by a different model than its author.
+Every package runs only its own fast check while it is built; the project's full check runs once when it merges (locally, through `heavy`). One review per package by a different model than its author.
 
 ### T2. Live test: moves between calendars (the owner starts it)
 
@@ -432,7 +432,7 @@ How to run it:
 
 ## 9. CI, benchmarks, risks
 
-Since 2026-12-22 the checks run locally, not on GitHub (owner decision); the job names below are the groups of `.github/workflows/ci.yml`, which the local command runs. Heavy groups run one at a time through `/tmp/heavy-gate.lock`.
+Since 2026-12-22 the checks run locally, not on GitHub (owner decision); the job names below are the groups of `.github/workflows/ci.yml`, which the local command runs. Builds and test suites run as `heavy <command>`, benchmarks as `heavy --measure <command>`.
 
 | Job | Change |
 | --- | --- |
