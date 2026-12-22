@@ -16,7 +16,7 @@ use musubi_model::store::{
     SentBody, StoredObject,
 };
 use musubi_model::{EntityId, EntityKind, ItemId, PlacementId, ReadId, RemoteKey, TenantStore};
-use musubi_store_sqlite::outbox::Outbox;
+use musubi_store_sqlite::outbox::{Outbox, OutboxStep};
 use musubi_store_sqlite::{SqliteStorage, SqliteTenant};
 
 const P1: PlacementId = PlacementId::from_u128(1);
@@ -928,8 +928,9 @@ fn a_later_failure_gives_the_reason() {
 }
 
 /// Mutations that ended in a conflict or a final failure go after the
-/// retention, unless one of their deliveries may still be sent or was sent
-/// within it. Those that ended well are the accept log's.
+/// retention, counted from the last end however old the write is, unless one of
+/// their deliveries may still be sent. Those that ended well are the accept
+/// log's.
 #[test]
 fn prune_removes_mutations_that_ended_badly() {
     use DeliveryState::*;
@@ -994,6 +995,7 @@ fn prune_removes_mutations_that_ended_badly() {
             true,
         ),
     ];
+    let start = jiff::Timestamp::now();
     let mut next = cases.len() as u64;
     for (i, (key, placements, ..)) in cases.iter().enumerate() {
         o.apply(&[(Pos(i as u64 + 1), &accept(key, placements.clone()))])
@@ -1013,15 +1015,43 @@ fn prune_removes_mutations_that_ended_badly() {
         let has = |k: &&str| w.idem_lookup(k).unwrap().is_some();
         cases.iter().map(|c| c.0).filter(has).collect()
     };
-    // Sent at the cut: still within the retention.
-    assert_eq!(prune(&mut tenant, t(1)).mutations, 0);
+    // Accepted and sent long before the cut, ended after it.
+    assert_eq!(prune(&mut tenant, start).mutations, 0);
     assert_eq!(left(&o).len(), cases.len());
 
     let gone = cases.iter().filter(|c| c.3).count() as u64;
-    assert_eq!(prune(&mut tenant, t(2)).mutations, gone);
+    assert_eq!(prune(&mut tenant, all()).mutations, gone);
     let kept: Vec<&str> = cases.iter().filter(|c| !c.3).map(|c| c.0).collect();
     assert_eq!(left(&o), kept);
-    assert_eq!(prune(&mut tenant, t(2)).mutations, 0);
+    assert_eq!(prune(&mut tenant, all()).mutations, 0);
+}
+
+/// A write that never reached the provider and was lost or cancelled by a
+/// merge ends then: it stays for the retention from there.
+#[test]
+fn prune_counts_from_the_end_a_merge_gave() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    o.apply(&[
+        (Pos(1), &accept("lost", vec![P1, P2])),
+        (Pos(2), &accept("half", vec![P1, P2])),
+        (Pos(3), &sent(Pos(2), P1)),
+        (Pos(4), &outcome(Pos(2), P1, DeliveryState::Conflict)),
+    ])
+    .unwrap();
+    let start = jiff::Timestamp::now();
+    o.0.lock()
+        .unwrap()
+        .step(OutboxStep::Deliveries {
+            recomputed: vec![Pos(2)],
+            deliveries: vec![],
+            stale: vec![Pos(1)],
+        })
+        .unwrap();
+    assert_eq!(o.state(Pos(1), P1), DeliveryState::Conflict);
+    assert_eq!(o.state(Pos(2), P2), DeliveryState::Cancelled);
+    assert_eq!(prune(&mut tenant, start).mutations, 0);
+    assert_eq!(prune(&mut tenant, all()).mutations, 2);
 }
 
 /// A resolved conflict goes with its links after the retention once its

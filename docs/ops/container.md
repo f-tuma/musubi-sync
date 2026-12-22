@@ -63,10 +63,12 @@ bodies replaced by newer ones go whatever their age:
   again. Set the retention longer than clients stay offline.
 - A deleted item with an unfinished write to the provider stays until the write
   is settled. So does a write that failed until the account signs in again.
+- A write counts from when it ended at the provider, not from when it was made.
 - A conflict nobody resolved is never removed.
 - A run is skipped once, with the warning `pruning skipped once`, when the clock
   is behind the newest entry or more than the retention ahead of the last run.
-  A node that was off that long prunes at its next run, a day later.
+  A node that was off that long prunes at its next run, a day later. A clock
+  that is still wrong then is believed: fix it when the warning appears.
 - `main.db` does not shrink; the freed space is reused. Each run logs
   `tenant pruned` with the counts at `info`.
 - Backups keep what they held when they were made. A node restored from one

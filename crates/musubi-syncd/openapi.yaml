@@ -422,6 +422,12 @@ paths:
   /v1/mutations/{id}:
     get:
       summary: A mutation and its delivery per placement
+      description: |
+        `404 not_found` also once the node removed the mutation: at least 24
+        hours after it was accepted when every delivery ended well, and its
+        retention (30 days by default) after the last delivery ended when one
+        ended in a conflict or failed for good. An open conflict may name
+        such a mutation.
       parameters:
         - { name: id, in: path, required: true, description: "The mutation's position", schema: { type: string } }
       responses:
@@ -511,7 +517,9 @@ paths:
         mutation that sets the field back to `ours` (needs `Idempotency-Key`;
         `202` with `mutation` and `position`; `422 not_restorable` for a
         whole-entity conflict). `409 resolved` once closed, a retry of a
-        restore that went through included.
+        restore that went through included. `404 not_found` when a closed
+        conflict was removed after the node's retention (30 days by default);
+        an open one is never removed.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: Idempotency-Key, in: header, description: "Required with restore", schema: { type: string, minLength: 1, maxLength: 255 } }

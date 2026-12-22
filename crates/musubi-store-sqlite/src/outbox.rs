@@ -233,7 +233,8 @@ fn revived(n: usize) -> String {
     )
 }
 
-/// [`Outbox::ended`]. A state not named here is not ended.
+/// [`Outbox::ended`]. A state not named here is not ended, nor is a delivery
+/// without the time it ended.
 fn ended(c: &Connection, before: Timestamp, limit: usize) -> Result<Vec<Pos>> {
     let mut st = c.prepare_cached(&format!(
         "SELECT pos FROM mutations m WHERE accepted_at < ?1
@@ -241,7 +242,7 @@ fn ended(c: &Connection, before: Timestamp, limit: usize) -> Result<Vec<Pos>> {
                          AND d.state IN ('conflict', 'failed'))
            AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = m.pos
                          AND (d.state NOT IN ('synced', 'cancelled', 'conflict', 'failed')
-                              OR d.sent_at >= ?1 OR {}))
+                              OR d.ended_at IS NULL OR d.ended_at >= ?1 OR {}))
          ORDER BY pos LIMIT ?3",
         revived(2)
     ))?;
@@ -356,14 +357,16 @@ fn outcome(tx: &Connection, pos: Pos, b: &OutcomeBody) -> Result<()> {
             "UPDATE deliveries SET state = ?3, outcome = CASE
                WHEN ?3 = 'uncertain' AND json_extract(CAST(outcome AS TEXT), '$.stale')
                  THEN CAST(json_set(COALESCE(CAST(?4 AS TEXT), '{}'), '$.stale', json('true')) AS BLOB)
-               ELSE ?4 END
+               ELSE ?4 END,
+               ended_at = CASE WHEN ?3 = 'uncertain' THEN NULL ELSE ?5 END
              WHERE mutation = ?1 AND placement = ?2",
         )?
         .execute(params![
             pos_sql(b.mutation.0)?,
             b.placement.to_bytes(),
             enum_text(&to)?,
-            b.outcome.as_ref().map(|o| o.get().as_bytes())
+            b.outcome.as_ref().map(|o| o.get().as_bytes()),
+            us(Timestamp::now())
         ])?;
         Ok(())
     })
@@ -771,7 +774,7 @@ impl Outbox {
                     }
                     // Nothing of these reached the provider: lost now.
                     let mut conflict = tx.prepare_cached(&format!(
-                        "UPDATE deliveries AS d SET state = 'conflict'
+                        "UPDATE deliveries AS d SET state = 'conflict', ended_at = ?3
                          WHERE d.mutation = ?1 AND (d.state = 'pending' OR {})",
                         revived(2)
                     ))?;
@@ -782,15 +785,17 @@ impl Outbox {
                          WHERE mutation = ?1 AND state IN ('sent', 'uncertain')",
                     )?;
                     let revivable = revivable_json()?;
+                    let now = us(Timestamp::now());
                     for &m in stale {
-                        conflict.execute(params![pos_sql(m.0)?, revivable])?;
+                        conflict.execute(params![pos_sql(m.0)?, revivable, now])?;
                         flag.execute([pos_sql(m.0)?])?;
                     }
                     let mut cancelled = tx.prepare_cached(
-                        "UPDATE deliveries SET state = 'cancelled' WHERE mutation = ?1 AND placement = ?2",
+                        "UPDATE deliveries SET state = 'cancelled', ended_at = ?3
+                         WHERE mutation = ?1 AND placement = ?2",
                     )?;
                     for (m, pl) in &cancel {
-                        cancelled.execute(params![pos_sql(m.0)?, pl.to_bytes()])?;
+                        cancelled.execute(params![pos_sql(m.0)?, pl.to_bytes(), now])?;
                     }
                 }
                 // Step 1 is written but not committed.
@@ -929,9 +934,8 @@ impl Outbox {
         Ok(r?)
     }
 
-    /// At most `limit` mutations accepted and last sent before `before` whose
-    /// deliveries all ended, at least one in a conflict or a failure no new
-    /// sign-in revives.
+    /// At most `limit` mutations whose deliveries all ended before `before`, at
+    /// least one in a conflict or a failure no new sign-in revives.
     pub fn ended(&self, before: Timestamp, limit: usize) -> Result<Vec<Pos>, StoreError> {
         Ok(ended(&self.c, before, limit)?)
     }

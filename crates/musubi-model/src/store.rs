@@ -312,9 +312,9 @@ pub trait TenantStore: Send {
     ///   them;
     /// - conflicts resolved before it, once no mutation they settle may still
     ///   reach the provider; an open conflict always stays;
-    /// - mutations accepted and last sent before it whose deliveries all ended,
-    ///   at least one in a conflict or a failure no new sign-in revives (the
-    ///   accept log prunes the others itself);
+    /// - mutations whose deliveries all ended before it, at least one in a
+    ///   conflict or a failure no new sign-in revives (the accept log prunes
+    ///   the others itself);
     ///
     /// and raw bodies no item refers to any more, whatever their age.
     fn prune(&mut self, older_than: Timestamp, step: PruneStep) -> Result<PruneInfo, StoreError>;
