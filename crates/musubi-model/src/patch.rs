@@ -124,19 +124,60 @@ impl Lost {
     /// it changes or removes that the projection of `old` left out, since
     /// the provider would never see that edit. A lost value that stays as
     /// it is, is not listed, nor is the removal of one held in another form.
+    /// An item of a list is the same item wherever it stands ([`align`]).
     pub fn refused(&self, before: &Lost, old: &Map, new: &Map) -> Vec<String> {
-        let differs = |f: &&String| at(old, f) != at(new, f);
-        let set = self.changed.iter().chain(&self.dropped).filter(differs);
-        let unseen = before.dropped.iter().filter(differs);
-        let replaced = before
-            .changed
-            .iter()
-            .filter(|f| differs(f) && at(new, f).is_some());
+        let was = |f: &str| counterpart(old, new, f, Side::New);
+        let now = |f: &str| counterpart(old, new, f, Side::Old);
+        let set = self.changed.iter().chain(&self.dropped);
+        let set = set.filter(|f| was(f) != at(new, f));
+        let unseen = before.dropped.iter().filter(|f| now(f) != at(old, f));
+        let replaced = before.changed.iter().filter(|f| {
+            let now = now(f);
+            now.is_some() && now != at(old, f)
+        });
         let mut out: Vec<String> = set.chain(unseen).chain(replaced).cloned().collect();
         out.sort();
         out.dedup();
         out
     }
+}
+
+/// The document a pointer is into.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Old,
+    New,
+}
+
+/// The value in the other document of what `pointer` names in `side`: the
+/// same members, and in a list the same item ([`align`]) at its own place
+/// there. `None`: the other document has none.
+fn counterpart<'a>(old: &'a Map, new: &'a Map, pointer: &str, side: Side) -> Option<&'a Value> {
+    let mut steps = pointer
+        .split('/')
+        .map(|t| t.replace("~1", "/").replace("~0", "~"));
+    let first = steps.next()?;
+    let (mut a, mut b) = (old.get(&first)?, new.get(&first)?);
+    for t in steps {
+        (a, b) = match (a, b) {
+            (Value::Object(a), Value::Object(b)) => (a.get(&t)?, b.get(&t)?),
+            (Value::Array(a), Value::Array(b)) => {
+                let i = t.parse::<usize>().ok()?;
+                let same = |a: &Value, b: &Value| a == b;
+                let ops = align(a, b, same, |_, _| false, one_member_apart);
+                let (x, y) = ops.into_iter().find_map(|op| match op {
+                    Aligned::Kept(x, y) | Aligned::Changed(x, y) | Aligned::Moved(x, y) => {
+                        let here = if side == Side::Old { x } else { y };
+                        (here == i).then_some((x, y))
+                    }
+                    _ => None,
+                })?;
+                (a.get(x)?, b.get(y)?)
+            }
+            _ => return None,
+        };
+    }
+    Some(if side == Side::Old { b } else { a })
 }
 
 /// Two items of a list differ in exactly one member (a text item: always):
@@ -455,6 +496,51 @@ mod tests {
             Value::Object(back),
             serde_json::json!({"title": null, "list": [1, 3, 4], "m/x~1y": {"excluded": true}})
         );
+    }
+
+    /// An item of a list the provider keeps in another form is not edited by
+    /// one that goes, comes or stands elsewhere; it is when it changes.
+    #[test]
+    fn a_lost_item_is_the_same_wherever_it_stands() {
+        let map = |v: Value| v.as_object().cloned().unwrap();
+        let mail = |a: &str, label: &str| serde_json::json!({"address": a, "label": label});
+        let (a, odd, c) = (mail("a", "home"), mail("b", "boat"), mail("c", "work"));
+        let doc = |items: Vec<&Value>| map(serde_json::json!({ "emails": items }));
+        let lost = |f: &str| Lost {
+            changed: vec![f.to_owned()],
+            dropped: Vec::new(),
+        };
+        let old = doc(vec![&a, &odd, &c]);
+        let before = lost("emails/1/label");
+        for (new, at) in [
+            (doc(vec![&odd, &a, &c]), 0),
+            (doc(vec![&odd, &c]), 0),
+            (doc(vec![&a, &c, &odd]), 2),
+            (doc(vec![&a, &mail("d", "home"), &odd, &c]), 2),
+        ] {
+            let after = lost(&format!("emails/{at}/label"));
+            assert_eq!(after.refused(&before, &old, &new), Vec::<String>::new());
+        }
+        // Another label the provider does not keep, at another place too.
+        let new = doc(vec![&mail("b", "raft"), &a, &c]);
+        let after = lost("emails/0/label");
+        assert_eq!(
+            after.refused(&before, &old, &new),
+            ["emails/0/label", "emails/1/label"]
+        );
+        // Such a label on an item that had another one, and on a new item.
+        let new = doc(vec![&mail("a", "boat"), &odd, &c]);
+        let both = Lost {
+            changed: vec!["emails/0/label".into(), "emails/1/label".into()],
+            dropped: Vec::new(),
+        };
+        assert_eq!(both.refused(&before, &old, &new), ["emails/0/label"]);
+        let new = doc(vec![&a, &odd, &c, &mail("d", "raft")]);
+        let both = Lost {
+            changed: vec!["emails/1/label".into(), "emails/3/label".into()],
+            dropped: Vec::new(),
+        };
+        assert_eq!(both.refused(&before, &old, &new), ["emails/3/label"]);
     }
 
     #[test]
