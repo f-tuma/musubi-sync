@@ -6,9 +6,10 @@
 //! A request of the account that works shows the provider is back: it brings
 //! [`EASE`] of the account's waiting placements due, and each delivery of
 //! theirs that works the next ones, so a recovered provider gets them as fast
-//! as it answers and never all at once. Each placement is brought forward
-//! once per outage, so one that fails while the provider works keeps its
-//! growing delay. A `Retry-After` still running holds them all.
+//! as it answers and never all at once. A placement brought forward is so
+//! again only when its own delay ran out and a read of the account failed
+//! after that, so a write the provider refuses keeps its growing delay however
+//! often reads fail and work. A `Retry-After` still running holds them all.
 //!
 //! In memory, like every runtime backoff of the engine: a restart tries each
 //! placement once more at once. A provider's own `Retry-After` replaces the
@@ -41,7 +42,8 @@ pub(super) struct Retry {
     failures: u32,
     /// `None`: the next pass may try, unless the account is blocked.
     until: Option<Timestamp>,
-    /// Already brought forward since a read of the account last failed.
+    /// Already brought forward; a failed read ends that once the placement's
+    /// own delay ran out.
     eased: bool,
 }
 
@@ -95,11 +97,14 @@ impl<S: Storage + 'static> Engine<S> {
         self.wake_delivery(tenant);
     }
 
-    /// A read of the account failed in passing: the next request that works
-    /// is news again to every waiting placement.
+    /// A read of the account failed in passing: the next request that works is
+    /// news again to the placements whose delay after their last attempt ran
+    /// out. For the others it is not: a write refused time after time would
+    /// follow the failures of the reads instead of its own delay.
     pub(crate) fn account_fails(&self, account: AccountId) {
+        let now = self.now();
         for r in lock(&self.inner.delivery.retries).values_mut() {
-            if r.account == account {
+            if r.account == account && r.until.is_some_and(|u| u <= now) {
                 r.eased = false;
             }
         }

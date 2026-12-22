@@ -51,9 +51,10 @@ pub fn config(listen: SocketAddr, data: &Path, g: &FakeGoogle) -> Value {
 /// An address for a server the caller starts, restarts included: no other
 /// call, test process or outgoing connection gets it meanwhile.
 ///
-/// The IP is this process's own (Linux answers on all of `127.0.0.0/8`), so a
-/// port the system hands out on `127.0.0.1` never collides with it. The port is
-/// below the range the system hands out, past those a server on `0.0.0.0` has.
+/// Linux only: the IP is this process's own, and only Linux answers on all of
+/// `127.0.0.0/8` without setup. A port the system hands out on `127.0.0.1`
+/// never collides with it. The port is below the range the system hands out,
+/// past those a server on `0.0.0.0` has.
 pub fn free_addr() -> SocketAddr {
     static PORT: AtomicU16 = AtomicU16::new(10_000);
     // A pid has at most 22 bits (`PID_MAX_LIMIT`).

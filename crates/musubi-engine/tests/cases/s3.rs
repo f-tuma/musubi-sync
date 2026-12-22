@@ -273,7 +273,7 @@ async fn a_read_that_works_wakes_the_worker() {
 
 /// The edits go out a few at a time, more only once those worked; one that
 /// fails while reads work is not sent again by each read, but is by the first
-/// one after a read failed too.
+/// one after its own delay ran out and a read failed too.
 #[tokio::test]
 async fn a_provider_that_is_back_gets_the_waiting_edits_gradually() {
     let (h, edits) = waiting(5).await;
@@ -281,14 +281,44 @@ async fn a_provider_that_is_back_gets_the_waiting_edits_gradually() {
         reads(&h).await;
         fails(&h, Op::Apply, n).await;
     }
+    // The delay after the fourth failure runs out in the next outage.
+    h.advance(Duration::from_secs(120));
     h.fake.fail(Op::Page, down());
     reads(&h).await;
+    fails(&h, Op::Apply, 5).await;
     waits(&h).await;
     reads(&h).await;
     h.engine.deliver(TENANT).await.unwrap();
     for m in edits {
         assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
     }
+}
+
+/// A write the provider refuses each time keeps its own delays while reads
+/// fail and work in turn: beyond the one early attempt, none is added.
+#[tokio::test]
+async fn reads_failing_now_and_then_do_not_speed_up_a_refused_write() {
+    let (h, edits) = waiting(1).await;
+    for _ in 0..100 {
+        h.fake.fail(Op::Apply, down());
+    }
+    let mut attempts = Vec::new();
+    let start = h.clock_now();
+    // An hour, a failed read and one that works every 20 s.
+    for _ in 0..180 {
+        h.fake.fail(Op::Page, down());
+        reads(&h).await;
+        reads(&h).await;
+        let before = h.fake.calls().apply;
+        h.engine.deliver(TENANT).await.unwrap();
+        for _ in before..h.fake.calls().apply {
+            attempts.push(h.clock_now().duration_since(start).as_secs());
+        }
+        h.advance(Duration::from_secs(20) - musubi_engine::COALESCE * 2);
+    }
+    // The early one, then after 120, 240, 480, 900, 900 and 900 s.
+    assert_eq!(attempts, [0, 120, 360, 840, 1740, 2640, 3540]);
+    assert_eq!(states(&h, edits[0]), vec![DeliveryState::Sent]);
 }
 
 /// A read that works does not shorten a `Retry-After`.
