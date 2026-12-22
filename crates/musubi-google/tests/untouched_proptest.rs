@@ -8,12 +8,12 @@
 //! name: entries are matched by what they are, never by position. A
 //! refusal is the other honest answer and names its fields.
 
-use musubi_google::{GoogleCodec, PeopleCodec};
+use musubi_google::{GoogleCodec, PeopleCodec, TasksCodec};
 use musubi_model::patch::Map;
 use musubi_model::provider::{Codec, Decoded};
 use musubi_model::remote::MediaType;
-use musubi_model::write::{CodecWrite, ContactPatch, EventPatch};
-use musubi_model::{Contact, Event, Raw};
+use musubi_model::write::{CodecWrite, ContactPatch, EventPatch, TaskPatch};
+use musubi_model::{Contact, Event, Raw, Task};
 use musubi_testkit::canonical::{self, object};
 use musubi_testkit::laws::Laws;
 use proptest::prelude::*;
@@ -310,6 +310,45 @@ proptest! {
                 if musubi_model::patch::at(patched.as_object().unwrap_or(&d), &pointer).is_some() {
                     prop_assert_eq!(now, Some(was), "an attendee the edit did not name changed");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_task_edit_leaves_the_rest_of_the_task_alone(
+        a in canonical::task(),
+        b in canonical::task(),
+        member in proptest::sample::select(vec!["title", "description", "due", "progress", "progressUpdated"]),
+    ) {
+        let laws: Laws<Task, TasksCodec> = Laws::new(|raw| {
+            let mut m = body(&raw);
+            m.insert("id".into(), json!("t1"));
+            self::raw(&m)
+        });
+        let mut before = body(&laws.created(&a)?);
+        // What Google keeps of a task besides what a member reads.
+        before.insert("position".into(), json!("00000000000000000001"));
+        before.insert("links".into(), json!([{"type": "email", "link": "https://mail.example/1"}]));
+        before.insert("parent".into(), json!("t0"));
+        let to = object(&<TasksCodec as CodecWrite<Task>>::project(&b));
+        let patch = Map::from_iter([(member.to_owned(), to.get(member).cloned().unwrap_or(Value::Null))]);
+        let field = match member {
+            "title" => "title",
+            "description" => "notes",
+            "due" => "due",
+            _ => "status",
+        };
+        match TasksCodec::encode(Some(&raw(&before)), &TaskPatch(patch)) {
+            Err(e) => prop_assert!(!e.fields.is_empty(), "a refusal names no field: {e}"),
+            Ok(out) => {
+                let (mut was, mut now) = (before, body(&out));
+                for m in [&mut was, &mut now] {
+                    m.remove(field);
+                    // `status` and `completed` are one member's two fields.
+                    m.remove("completed");
+                    m.remove("status");
+                }
+                prop_assert_eq!(was, now);
             }
         }
     }

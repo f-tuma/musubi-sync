@@ -12,8 +12,8 @@
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::patch::{Map, at};
 use musubi_model::provider::{Codec, Decoded};
-use musubi_model::write::{CodecWrite, ContactPatch, EventPatch};
-use musubi_model::{Contact, Event, Raw};
+use musubi_model::write::{CodecWrite, ContactPatch, EventPatch, TaskPatch};
+use musubi_model::{Contact, Event, Raw, Task};
 use musubi_testkit::canonical::{self, object};
 use musubi_testkit::laws::Laws;
 use proptest::prelude::*;
@@ -61,13 +61,15 @@ fn fail(what: impl Into<String>, out: &str) -> TestCaseError {
 /// every event component, a parameter on every attendee and the organizer,
 /// a line in every alarm of the master, and with `foreign` an alarm with an
 /// action of its own before the master's alarms.
-fn foreign_event(body: &str, foreign: bool) -> String {
+fn foreign_event(body: &str, foreign: bool, kind: &str) -> String {
     let (mut out, mut events, mut alarms, mut people) = (Vec::new(), 0, 0, 0);
     let mut stack: Vec<&str> = Vec::new();
     let mut master = false;
+    let kind_of_item = kind;
     for l in body.split("\r\n").filter(|l| !l.is_empty()) {
         let inside = stack.last().copied();
         if let Some(kind) = l.strip_prefix("BEGIN:") {
+            let item = kind_of_item;
             if kind == "VALARM" && master && alarms == 0 && foreign {
                 out.extend(
                     [
@@ -86,7 +88,7 @@ fn foreign_event(body: &str, foreign: bool) -> String {
                 alarms += 1;
                 out.push(format!("X-KEEP:alarm{alarms}"));
             }
-            if kind == "VEVENT" {
+            if kind == item {
                 master = events == 0;
                 out.push(format!("X-KEEP:event{events}"));
                 out.push(format!("ATTACH:https://example.org/event{events}.pdf"));
@@ -99,7 +101,7 @@ fn foreign_event(body: &str, foreign: bool) -> String {
         }
         let person = ["ATTENDEE", "ORGANIZER"]
             .into_iter()
-            .find(|p| inside == Some("VEVENT") && master && name(l) == *p);
+            .find(|p| inside == Some(kind_of_item) && master && name(l) == *p);
         match person {
             Some(p) => {
                 people += 1;
@@ -241,6 +243,14 @@ fn targets(member: &str) -> &'static [&'static str] {
         "recurrenceRules" => &["RRULE"],
         "recurrenceOverrides" => &["EXDATE", "RDATE"],
         "start" | "duration" | "timeZone" | "timeZones" | "showWithoutTime" => TIMES,
+        "due" => &["DUE"],
+        "progress" => &["STATUS"],
+        "progressUpdated" => &["COMPLETED"],
+        "percentComplete" => &["PERCENT-COMPLETE"],
+        "priority" => &["PRIORITY"],
+        "keywords" => &["CATEGORIES"],
+        "relatedTo" => &["RELATED-TO"],
+        "estimatedDuration" => &["DURATION"],
         _ => &[],
     }
 }
@@ -576,7 +586,7 @@ proptest! {
     ) {
         let laws: Laws<Event, IcalCodec> = Laws::new(|raw| raw);
         let created = laws.created(&a)?;
-        let before = foreign_event(&String::from_utf8_lossy(&created.body), foreign);
+        let before = foreign_event(&String::from_utf8_lossy(&created.body), foreign, "VEVENT");
         let raw = Raw { media_type: created.media_type, body: before.clone().into_bytes() };
         let d = decoded::<Event, IcalCodec>(&raw);
         prop_assume!(d.is_some());
@@ -588,6 +598,39 @@ proptest! {
             return Ok(());
         };
         match <IcalCodec as CodecWrite<Event>>::encode(Some(&raw), &EventPatch(patch.clone())) {
+            Err(e) => prop_assert!(!e.fields.is_empty(), "a refusal names no field: {e}"),
+            Ok(out) => check_event(&before, &String::from_utf8_lossy(&out.body), &d, &patch)?,
+        }
+    }
+
+    #[test]
+    fn a_task_edit_leaves_the_rest_of_the_object_alone(
+        a in canonical::task(),
+        b in canonical::task(),
+        foreign in any::<bool>(),
+        member in proptest::sample::select(vec![
+            "title", "description", "progress", "progressUpdated", "percentComplete", "priority",
+            "keywords", "relatedTo", "estimatedDuration", "locations", "alerts",
+        ]),
+        alert in proptest::option::of(any::<Index>()),
+    ) {
+        let laws: Laws<Task, IcalCodec> = Laws::new(|raw| raw);
+        let created = laws.created(&a)?;
+        let before = foreign_event(&String::from_utf8_lossy(&created.body), foreign, "VTODO");
+        let raw = Raw { media_type: created.media_type, body: before.clone().into_bytes() };
+        let Some(d) = decoded::<Task, IcalCodec>(&raw) else {
+            return Ok(());
+        };
+        let to = object(&<IcalCodec as CodecWrite<Task>>::project(&b));
+        // One alert goes, or one member takes another task's value.
+        let patch = match alert {
+            Some(i) => event_patch(&Edit::Remove("alerts", i), &d, &to),
+            None => event_patch(&Edit::Member(member), &d, &to),
+        };
+        let Some(patch) = patch else {
+            return Ok(());
+        };
+        match <IcalCodec as CodecWrite<Task>>::encode(Some(&raw), &TaskPatch(patch.clone())) {
             Err(e) => prop_assert!(!e.fields.is_empty(), "a refusal names no field: {e}"),
             Ok(out) => check_event(&before, &String::from_utf8_lossy(&out.body), &d, &patch)?,
         }
