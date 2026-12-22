@@ -210,7 +210,14 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
             .any(|f| f.starts_with("recurrenceOverrides/"));
     let frame = differs("timeZone") || differs("showWithoutTime") || two_forms;
     let timeless = !old_json.contains_key("start") && !old_json.contains_key("due");
-    let stale = moved && overrides.is_some() && !differs("recurrenceOverrides");
+    // A moved series keeps no override the patch does not name: each is
+    // keyed by an old occurrence time. By what the patch names, not by what
+    // the projection makes of it (a cancelled series reads with its
+    // occurrences excluded).
+    let kept = |k: &String| !named.names(&format!("recurrenceOverrides/{k}"));
+    let read_overrides = read.get("recurrenceOverrides").and_then(Value::as_object);
+    let stale =
+        (moved || differs("showWithoutTime")) && read_overrides.is_some_and(|o| o.keys().any(kept));
     if base.is_none() || stale || !(frame || timeless || (moved && overrides.is_some())) {
         return Err(refused);
     }

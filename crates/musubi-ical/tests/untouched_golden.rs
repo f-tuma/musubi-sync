@@ -236,3 +236,16 @@ fn a_change_next_to_an_addition_is_refused_where_a_line_holds_more() {
     let both = "EMAIL;X-A=1:a@example.com\r\nEMAIL:b@example.com\r\n";
     assert!(out.contains(both), "{out}");
 }
+
+/// A series moved and cancelled in one patch: its overrides are not named,
+/// so the exception components do not go for excluded dates on the way.
+#[test]
+fn a_moved_and_cancelled_series_keeps_its_exceptions_or_is_refused() {
+    let base = event(SERIES);
+    let patch = json!({"start": "2026-11-13T10:00:00", "status": "cancelled"});
+    let refused = patched(&base, patch).expect_err("refused");
+    assert!(
+        refused.contains(&"recurrenceOverrides".to_owned()),
+        "{refused:?}"
+    );
+}
