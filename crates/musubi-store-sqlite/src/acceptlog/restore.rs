@@ -44,6 +44,9 @@ pub struct RestoreMarker {
     /// The first position `lost` covers: the log's first record, `r + 1`
     /// without a record or a log. Below it, whose a position was is not known.
     pub known_from: Pos,
+    /// `lost` has every key accepted since the backup: the log reaches back to
+    /// what each restored outbox had applied.
+    pub keys_complete: bool,
     /// Where a log behind the backup went.
     pub discarded: Option<PathBuf>,
 }
@@ -140,11 +143,13 @@ pub fn restore_log(o: &Restore) -> Result<RestoreMarker, AcceptLogError> {
         Ok(Some((log_id, opening))) if opening.found.head >= needed => {
             let (log, rec) = opening.start(None)?;
             log.close()?;
+            let known_from = first.unwrap_or(Pos(rec.head + 1));
             return Ok(RestoreMarker {
                 r: Pos(rec.head),
                 log_id,
                 lost,
-                known_from: first.unwrap_or(Pos(rec.head + 1)),
+                known_from,
+                keys_complete: o.applied.iter().all(|&(_, a)| known_from.0 <= a + 1),
                 discarded: None,
             });
         }
@@ -187,6 +192,7 @@ pub fn restore_log(o: &Restore) -> Result<RestoreMarker, AcceptLogError> {
         log_id,
         lost: HashMap::new(),
         known_from: Pos(r + 1),
+        keys_complete: false,
         discarded,
     })
 }

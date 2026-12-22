@@ -85,6 +85,10 @@ every backup made before that file existed), with a file missing or not the one 
 SHA-256), with a tenant
 of `control.db` without data, or with a tenant directory `control.db` does not name.
 
+Restoring into a new volume, copy the old volume's `accept-log` directory into it first. Without it a
+retry with the `Idempotency-Key` of a change accepted after the backup is a new change, and a create
+that was already delivered is made twice (`docs/ops/pilot-a.md` section 10.1, steps 7 and 10).
+
 A tenant whose `outbox.db` is missing is refused (`500 tenant_damaged`) while the others run on. If the
 file cannot be put back, either restore, or give up the tenant's undelivered changes with a one-off
 container and the node stopped: `accept-outbox-loss --config /etc/musubi-syncd/config.json --tenant

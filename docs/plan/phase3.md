@@ -211,7 +211,7 @@ Po obnově nastane jeden ze tří případů:
   - start s hlavou logu pod `meta.restored_at_pos` zastaví.
 - `restore_older_backup` (K9, `musubi-syncd/tests/backup.rs` vedle `backup_during_sync_…`): záloha, potom přijaté a potvrzené mutace, z nichž některé odešly falešnému Googlu, a obnova zálohy do prázdného adresáře. Uzel nastartuje, `GET /v1/mutations/{id}` ztracených mutací vrátí `410 lost_in_restore`, žádná pozice se nezopakuje a doručené objekty se vrátí deltou jako příchozí změny (s novým id entity).
   - Varianta bez logu: opakovaný požadavek se starým klíčem vytvoří novou mutaci s pozicí > `R` a test zdokumentuje druhou kopii u falešného Googlu jako přiznané chování.
-  - Varianta s logem v `accept_log_dir` mimo datový adresář: opakovaný požadavek se starým klíčem vrátí `410 lost_in_restore` a u falešného Googlu druhá kopie nevznikne.
+  - Varianta s logem v `accept_log_dir` mimo datový adresář a varianta s logem zkopírovaným ze starého datového adresáře do nového: opakovaný požadavek se starým klíčem vrátí `410 lost_in_restore` a u falešného Googlu druhá kopie nevznikne.
 - Dnešní kontrola v `backup.rs`, že tenant má v záloze jen `main.db`, se v K3 změní na `main.db` a `outbox.db`.
 
 ## 4. Outbox, promítnutí a čtení vlastních zápisů

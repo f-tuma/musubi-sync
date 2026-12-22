@@ -337,8 +337,8 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
 **Rolling back a deploy** to the previous commit `R`: repeat steps 3 to 5 with `R`. If the schema
 changed between `R` and `C`, the older binary refuses the newer files (`SchemaTooNew`,
 `crates/musubi-store-sqlite/src/schema.rs`) and the task stops; then restore
-`/backup/pre-deploy-$C` (section 10.1) and deploy `R` on the restored volume. Mutations accepted
-after that backup answer `410 lost_in_restore` (plan section 6, phase 3 3.5).
+`/backup/pre-deploy-$C` (section 10.1) and deploy `R` on the restored volume. What clients see of the
+mutations accepted after that backup is in section 10.1 step 10.
 
 ## 8. Tenant and accounts
 
@@ -574,8 +574,9 @@ still running.
   1. **The original file still exists** (moved, renamed): put it back as `outbox.db`, with its `-wal`
      file if there is one, owned by `10001:10001`. If an empty `outbox.db` took its place, remove that
      one with its `-wal` and `-shm` first. Nothing is lost.
-  2. **Restore the whole node** from the last good backup (section 10.1). Changes accepted after it
-     answer `410 lost_in_restore`, for every tenant.
+  2. **Restore the whole node** from the last good backup (section 10.1, from step 5). The host still
+     has the accept log, so copy it as step 7 says. The changes accepted after the backup are lost for
+     every tenant; what a client sees is in step 10.
   3. **Accept the loss for this tenant only.** `<data volume>` is the one mounted at `/data`:
      ```sh
      docker run --rm -v "<data volume>:/data" \
@@ -584,11 +585,14 @@ still running.
      ```
      It prints what was given up and refuses a tenant that lost nothing. The changes that had not
      reached the provider are gone; the accounts stay connected and every collection is read again in
-     full, the last ones within about an hour. The ids and idempotency keys of the lost changes answer
-     `410 lost_in_restore`. An empty outbox is kept as `outbox.db.lost-<seconds>`.
+     full, the last ones within about an hour. The ids of the lost changes answer `410 lost_in_restore`,
+     and so do their idempotency keys that the accept log still has; for the others step 10 of section
+     10.1 applies. An empty outbox is kept as `outbox.db.lost-<seconds>`.
 
   Start the node (`docker service scale "$APP=1"`) and run `make`. A tenant in this state cannot be
-  deleted either; `DELETE /v1/admin/tenants/{id}` works again after one of the three.
+  deleted either; `DELETE /v1/admin/tenants/{id}` works again after one of the three. If option 3
+  refuses because the accept log is behind the tenant's `main.db`, the log was lost too: the tenant can
+  then be neither accepted nor deleted, and without the original file only option 2 helps.
 - `pre-deploy-*` directories are not dated: neither pruned nor sent to S3. Delete them by hand after
   30 days.
 
@@ -619,15 +623,16 @@ the AWS CLI and a key of the Hetzner project that owns the bucket (never on `$HO
    ```json
    {
      "Rules": [
-       { "ID": "pilot-a-old-versions", "Status": "Enabled", "Prefix": "pilot-a/",
+       { "ID": "pilot-a-old-versions", "Status": "Enabled", "Filter": { "Prefix": "pilot-a/" },
          "NoncurrentVersionExpiration": { "NoncurrentDays": 30 } },
-       { "ID": "pilot-a-delete-markers", "Status": "Enabled", "Prefix": "pilot-a/",
+       { "ID": "pilot-a-delete-markers", "Status": "Enabled", "Filter": { "Prefix": "pilot-a/" },
          "Expiration": { "ExpiredObjectDeleteMarker": true } }
      ]
    }
    ```
    ```sh
    aws s3api put-bucket-lifecycle-configuration --bucket musubi --lifecycle-configuration file://lifecycle.json
+   aws s3api get-bucket-lifecycle-configuration --bucket musubi   # both rules, "Enabled"
    ```
 3. Take the right to delete versions from Dokploy. A key of the project that owns the bucket can delete
    versions and turn versioning off, so versioning alone does not stop a thief. As in section 9.3 step
@@ -680,7 +685,9 @@ where its steps run. Set `HOST` there, and `APP` on `$HOST` as soon as step 4 ga
    and the bridge (section 6), and deploy (section 7 without its step 2). `C` is the commit that made
    the backup (pilot log) or a newer one. This builds the image and starts an empty node, which proves
    the config, the mounts and the routes. Dokploy gives a new App Name: use it as `$APP` from here on.
-5. *On `$HOST`*: stop the node, the empty one of step 4 as well.
+5. *On `$HOST`*: stop the canary first where it is installed (`musubi-pilot … canary stop`, section 12),
+   and every other client that writes; they stay stopped until step 10. Then stop the node, the empty
+   one of step 4 as well.
    ```sh
    docker service scale "$APP=0"
    ```
@@ -699,11 +706,24 @@ where its steps run. Set `HOST` there, and `APP` on `$HOST` as soon as step 4 ga
    ```sh
    name=<name>
    docker volume create musubi-pilot-data-r1
+   ```
+   **If the old data volume can still be read, copy its accept log first.** From it `restore` learns the
+   idempotency keys of the changes accepted after the backup, so that a retry is refused instead of
+   delivered a second time. `<old data volume>` is the one mounted at `/data` until now, not the empty
+   one of step 4:
+   ```sh
+   docker run --rm -v "<old data volume>:/old:ro" -v musubi-pilot-data-r1:/data \
+     --entrypoint cp "$APP" -a /old/accept-log /data/
+   ```
+   Then, with or without the log:
+   ```sh
    docker run --rm -v musubi-pilot-data-r1:/data -v musubi-pilot-backup:/backup:ro \
      -v /etc/musubi-pilot-a/config.json:/etc/musubi-syncd/config.json:ro \
      "$APP" restore --config /etc/musubi-syncd/config.json --from "/backup/$name"
    ```
-   It must print `restored control.db and N tenants … (restore marker M)`.
+   It must print `restored control.db and N tenants … (restore marker M)`, and then which lost changes
+   it knows by key: note that line for step 10. If it refuses the copied log as behind the backup or
+   damaged, add `--discard-log`; the restore then knows no keys, as without a log.
 8. *In Dokploy*: change the source of the `/data` mount to `musubi-pilot-data-r1` and **Deploy**. Then
    check the deploy as in section 7 step 5; exactly one task runs.
 9. Verify the content. *On the owner's computer*, from a checkout of the repository, what the backup
@@ -724,10 +744,40 @@ where its steps run. Set `HOST` there, and `APP` on `$HOST` as soon as step 4 ga
     ```sh
     curl -sS -H @/etc/musubi-pilot-a/tenant.h "$API/v1/accounts/<account>"
     ```
-    Changes accepted after the backup answer `410 lost_in_restore`.
-11. *New host only*: bring the daily backup back, section 9.3 from step 4 on (step 3 is done). If `<day>`
-    is today, first rename its directory in `musubi-pilot-backup` to `<day>.restored`, or `make` would
-    take it for today's backup of this node; delete it with the old volumes. The secret
+    Then let the clients write again. What they see of a change accepted after the backup:
+    - **Its id** (`GET /v1/mutations/{id}`) answers `410 lost_in_restore`, with or without the log.
+    - **A retry with its `Idempotency-Key`** answers `410 lost_in_restore` for 24 hours after the
+      restore if step 7 knew the key. It knew all of them if it printed `by id and by their N
+      idempotency keys`. If it printed `has only N of their idempotency keys`, which is always so
+      without the log, a retry with any other key is **accepted as a new change**. The old node may have
+      delivered the first one already; a create then exists twice at the provider.
+    - What the old node delivered comes back from the provider under a new entity id.
+
+    So if the keys are not all known, before a client may retry a create, look for its object at the
+    provider. If it is there, either drop the retry or delete the object at the provider first; the
+    retry then makes the only one. The canary retries only the operations its ledger has as planned and
+    not yet accepted. List them, treat each `create` that way (the object's title or name is the
+    marker), then run `canary resume`:
+    ```sh
+    python3 - "$(find /var/lib/musubi-pilot -name canary-ledger.jsonl)" <<'EOF'
+    import json, sys
+    ops = {}
+    for line in open(sys.argv[1]):
+        e = json.loads(line)
+        if e["ev"] in ("planned", "accepted", "rejected"):
+            ops[e["id"]] = e
+    for e in ops.values():
+        if e["ev"] == "planned":
+            print(e["op"], e["target"], e["marker"])
+    EOF
+    ```
+    On a lost host the ledger is gone too, and a canary with an empty one makes the objects of the
+    current hour and day again under the same keys: start it on the next UTC day.
+11. Back the restored node up. If `<day>` is today, first rename its directory in `musubi-pilot-backup`
+    to `<day>.restored`, or `make` would take it for today's backup of this node; delete it with the old
+    volumes. The same goes for a backup of today that was not the one restored: it is of the old node.
+    On the host that still ran, then run `make`, the volume backup in Dokploy and `verify` (section 9).
+    *On a new host*, bring the daily backup back, section 9.3 from step 4 on (step 3 is done). The secret
     of the read-only key was only on the lost host, so make a new key and delete the old one, and give
     the policy and `backup.env` the new App Name. The S3 destination in Dokploy has to be created again
     too. Then the monitor, verifier and canary (section 12). If somebody else may have the old host,

@@ -430,6 +430,47 @@ fn acceptlog_restore() {
     }
 }
 
+/// Plan 3.5: the restore says whether the kept log has every key lost since
+/// the backup. A node started since then deleted the segments before: a key
+/// that went with them is new again, those still in the log are lost.
+#[test]
+fn acceptlog_restore_knows_the_keys_still_in_the_log() {
+    for restarted in [false, true] {
+        let d = TempDir::new().unwrap();
+        let mut live = Node::new(&d.path().join("live"), &[A]);
+        live.segment_bytes = u64::MAX;
+        let mut a = live.open().unwrap();
+        put(&a, A, "a1", 1).unwrap();
+        applied(&a);
+        let head = a.log().unwrap().acked().0;
+        let backup = d.path().join("backup");
+        copy_dir(&live.tenant_dir(A), &backup.join(A.to_string()));
+        let (a2, _) = put(&a, A, "a2", 1).unwrap();
+        if restarted {
+            a.close().unwrap();
+            a = live.open().unwrap();
+        }
+        let (a3, _) = put(&a, A, "a3", 1).unwrap();
+        a.close().unwrap();
+
+        let to = d.path().join("restored");
+        let r = restore_into(&to, &backup, &live.log, head, false, true).unwrap();
+        assert_eq!(r.keys_complete, !restarted);
+        let acc = r.node.open().unwrap();
+        assert!(matches!(
+            put(&acc, A, "a3", 1),
+            Err(AcceptLogError::LostInRestore { pos }) if pos == a3
+        ));
+        match put(&acc, A, "a2", 1) {
+            Err(AcceptLogError::LostInRestore { pos }) => assert!(!restarted && pos == a2),
+            other => assert!(restarted && other.unwrap().1, "accepted again"),
+        }
+        acc.close().unwrap();
+        let outbox = Outbox::open_reader(&r.node.outbox(A)).unwrap();
+        assert!(outbox.lost_in_restore(a2).unwrap(), "its id either way");
+    }
+}
+
 /// Plan 3.5 without a log: `R` = max(backup_log_head, applied) + 2^40 and the
 /// first accept is `R + 1`.
 #[test]
@@ -447,6 +488,7 @@ fn acceptlog_restore_without_a_log() {
     )
     .unwrap();
     assert_eq!(r.r, RESTORE_GAP);
+    assert!(!r.keys_complete, "no key of a lost change is known");
     let m = r.node.meta(A);
     assert_eq!(
         (m.restored_from, m.applied, m.restored_at_pos),
@@ -600,6 +642,7 @@ fn empty_backup(backup: &Path) {
 struct Restored {
     node: Node,
     r: u64,
+    keys_complete: bool,
 }
 
 /// What `musubi-syncd restore` does (admin.rs): the marker from the log, then
@@ -664,7 +707,11 @@ fn restore_into(
         log: log_dir.to_owned(),
         ..node
     };
-    Ok(Restored { node, r: m.r.0 })
+    Ok(Restored {
+        node,
+        r: m.r.0,
+        keys_complete: m.keys_complete,
+    })
 }
 
 #[cfg(feature = "crash-points")]

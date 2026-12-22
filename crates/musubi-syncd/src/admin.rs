@@ -333,6 +333,19 @@ pub fn restore(c: &Config, from: &Path, discard_log: bool) -> Result<(), String>
         data.display(),
         done.marker.r.0
     );
+    let keys: usize = done.marker.lost.values().map(Vec::len).sum();
+    if done.marker.keys_complete {
+        println!(
+            "changes accepted after the backup answer lost_in_restore, by id and by their {keys} \
+             idempotency keys"
+        );
+    } else {
+        println!(
+            "changes accepted after the backup answer lost_in_restore by id; the accept log does \
+             not reach back to the backup and has only {keys} of their idempotency keys: a retry \
+             with another one is a new change"
+        );
+    }
     Ok(())
 }
 
