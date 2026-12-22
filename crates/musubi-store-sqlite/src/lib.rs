@@ -29,6 +29,7 @@ mod lockfile;
 mod lost;
 pub mod outbox;
 pub mod outbox_loss;
+mod prune;
 mod schema;
 mod storage;
 mod tenant;

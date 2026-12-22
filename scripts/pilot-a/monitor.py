@@ -30,10 +30,10 @@ API = "http://127.0.0.1:18080"
 ETC = "/etc/musubi-pilot-a"
 OUT = "/var/lib/musubi-pilot/monitor"
 VOLUME = "musubi-pilot-data"
-# The plan stops the pilot above 80 % (shortcuts.md, `jobs.rs:126`); the filesystem is shared
+# The plan stops the pilot above 80 % (shortcuts.md 2.1); the filesystem is shared
 # with the host's other applications.
 DISK_MAX = 0.80
-# The stop thresholds for the `Maintain` no-op (shortcuts.md, `jobs.rs:126`; gate G8):
+# The stop thresholds that show pruning fails (shortcuts.md 2.1; gate G8):
 # `main_bytes` above twice its value at the end of day 1 while `items` grew less than 20 %,
 # or `wal_bytes` above 64 MB.
 MAIN_GROWTH = 2

@@ -10,7 +10,8 @@
 //!   "token_key": "<base64 of 32 random bytes>",
 //!   "google": { "client_id": "...", "client_secret": "..." },
 //!   "dav": { "allow_private": false },
-//!   "sync": { "active": { "min": 15, "max": 60 }, "rediscover_every": 21600 },
+//!   "sync": { "active": { "min": 15, "max": 60 }, "rediscover_every": 21600,
+//!             "retention_days": 30 },
 //!   "sentry": { "dsn": "https://<key>@<host>/<project>", "environment": "production" }
 //! }
 //! ```
@@ -104,7 +105,8 @@ pub struct SentrySettings {
 }
 
 /// Adaptive polling bounds per interest level (plan 7.2) and the
-/// rediscovery interval, in seconds, and the page size asked of providers.
+/// rediscovery interval, in seconds, the page size asked of providers, and
+/// how long deleted items and the change journal are kept.
 /// A missing field keeps the engine's default (the plan's numbers).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +121,10 @@ pub struct SyncSettings {
     pub rediscover_every: Option<f64>,
     /// Items per page of a read (below the provider's own cap).
     pub page_size: Option<NonZeroU32>,
+    /// Days deleted items and the change journal are kept, 1 to 3650;
+    /// default 30. A client whose `since` is older gets `410` and needs a new
+    /// initial sync.
+    pub retention_days: Option<u32>,
 }
 
 /// Interval right after a change (`min`) and after many quiet reads (`max`).
@@ -159,6 +165,12 @@ impl SyncSettings {
         }
         if let Some(s) = self.rediscover_every {
             base.rediscover_every = secs("rediscover_every", s)?;
+        }
+        if let Some(d) = self.retention_days {
+            if !(1..=3650).contains(&d) {
+                return Err("sync.retention_days must be 1 to 3650 days".into());
+            }
+            base.retention = Duration::from_secs(u64::from(d) * 86_400);
         }
         base.page_size = self.page_size.or(base.page_size);
         Ok(base)
@@ -452,6 +464,16 @@ mod tests {
         assert_eq!(c.rediscover_every, Duration::from_secs(3));
         assert_eq!(c.page_size, NonZeroU32::new(20));
         assert_eq!(c.poll_normal, base.poll_normal);
+        assert_eq!(c.retention, Duration::from_secs(30 * 86_400), "default");
+        for days in [1, 3650] {
+            let kept = p(serde_json::json!({ "retention_days": days })).engine(base.clone());
+            let want = Duration::from_secs(days * 86_400);
+            assert_eq!(kept.expect("valid").retention, want);
+        }
+        for bad in ["-1", "1.5", "\"30\""] {
+            let v = format!(r#"{{"retention_days":{bad}}}"#);
+            assert!(serde_json::from_str::<SyncSettings>(&v).is_err(), "{bad}");
+        }
         let month = p(serde_json::json!({ "sleeping": { "min": 1, "max": 2_592_000 } }));
         assert!(month.engine(base.clone()).is_ok(), "30 days is allowed");
         for bad in [
@@ -461,6 +483,8 @@ mod tests {
             serde_json::json!({ "active": { "min": 1, "max": 1e300 } }),
             serde_json::json!({ "sleeping": { "min": 1, "max": 2_592_001 } }),
             serde_json::json!({ "rediscover_every": 1e20 }),
+            serde_json::json!({ "retention_days": 0 }),
+            serde_json::json!({ "retention_days": 3651 }),
         ] {
             assert!(p(bad.clone()).engine(base.clone()).is_err(), "{bad}");
         }

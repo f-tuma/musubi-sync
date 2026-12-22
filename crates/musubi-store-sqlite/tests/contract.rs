@@ -812,6 +812,35 @@ fn prune_removes_old_tombstones_and_orphaned_bodies() {
     );
 }
 
+/// `main.db` stops growing once a retention period is full: each period
+/// reuses the pages the prune before it freed.
+#[test]
+fn prune_bounds_the_file() {
+    let (d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let main = d.path().join(format!("tenants/{}/main.db", common::TENANT));
+    let pages = || -> i64 {
+        rusqlite::Connection::open(&main)
+            .unwrap()
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap()
+    };
+    let mut period = |n: usize| {
+        let start = jiff::Timestamp::now();
+        for v in 0..20 {
+            let version = format!("{n}-{v}");
+            let items = (0..50).map(|i| event(&format!("k{i}"), &version, i));
+            t.apply_page(&page(col, items.collect())).unwrap();
+        }
+        // Keeps this period, drops the one before.
+        let info = t.prune(start).unwrap();
+        assert!(info.changes > 0);
+        pages()
+    };
+    let sizes: Vec<i64> = (0..8).map(&mut period).collect();
+    assert_eq!(sizes[2..], [sizes[2]; 6], "{sizes:?}");
+}
+
 #[test]
 fn unseen_pages_by_key() {
     let (_d, _s, mut t) = setup();

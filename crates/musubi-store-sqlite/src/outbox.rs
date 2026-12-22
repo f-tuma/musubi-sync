@@ -499,6 +499,22 @@ impl Outbox {
         )?)
     }
 
+    /// The entities with an [`outstanding`](Self::outstanding) mutation.
+    pub fn unsettled_entities(&self) -> Result<Vec<EntityId>, StoreError> {
+        let r = (|| -> Result<Vec<EntityId>> {
+            let mut st = self.c.prepare_cached(&format!(
+                "SELECT DISTINCT m.entity FROM deliveries d JOIN mutations m ON m.pos = d.mutation
+                 WHERE d.state IN ('pending', 'sent', 'uncertain') OR {}",
+                revived(1)
+            ))?;
+            let rows = st.query_map(params![revivable_json()?], |r| r.get(0))?;
+            Ok(rows
+                .map(|id| id.map(EntityId::from_bytes))
+                .collect::<rusqlite::Result<_>>()?)
+        })();
+        Ok(r?)
+    }
+
     /// The mutation at `pos` ([`TenantStore::mutation`]).
     ///
     /// [`TenantStore::mutation`]: musubi_model::store::TenantStore::mutation

@@ -937,7 +937,8 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     CursorTooOld:
       description: |
-        `cursor_too_old`: the journal was pruned past the cursor;
+        `cursor_too_old`: the journal was pruned past the cursor (entries are
+        kept 30 days unless the node sets `sync.retention_days`);
         `cursor_ahead`: the cursor is beyond the head (the node was restored
         from an older backup). Either way a new initial sync is required (read
         everything again, then continue from the head).

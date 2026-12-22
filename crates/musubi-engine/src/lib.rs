@@ -314,6 +314,11 @@ pub struct Config {
     pub rediscover_every: Duration,
     /// Moving the occurrence index horizon.
     pub extend_every: Duration,
+    /// Pruning of a tenant's store.
+    pub maintain_every: Duration,
+    /// How long the change journal and deleted items are kept. A client whose
+    /// cursor is older needs a new initial sync ([`StoreError::CursorTooOld`]).
+    pub retention: Duration,
     /// Push callback; `None` disables push channels.
     pub callback: Option<Uri>,
     /// More items missing from a full read than this are verified one by one
@@ -371,6 +376,8 @@ impl Default for Config {
             poll_every_push: Duration::from_secs(3600),
             rediscover_every: Duration::from_secs(6 * 3600),
             extend_every: DAY,
+            maintain_every: DAY,
+            retention: 30 * DAY,
             callback: None,
             guard_threshold: 20,
             guard_batch: 50,
@@ -1033,6 +1040,28 @@ fn gone_ok(r: Result<(), EngineError>) -> Result<(), EngineError> {
     match r {
         Err(EngineError::Store(StoreError::NotFound)) => Ok(()),
         r => r,
+    }
+}
+
+/// The tenant's next move of the occurrence index horizon.
+fn extend_job(tenant: TenantId, due: Timestamp) -> JobSpec {
+    upkeep_job(tenant, JobKind::ExtendIndex, "extend", due)
+}
+
+/// The tenant's next pruning.
+fn maintain_job(tenant: TenantId, due: Timestamp) -> JobSpec {
+    upkeep_job(tenant, JobKind::Maintain, "maintain", due)
+}
+
+/// A periodic job of a tenant, queued at most once per `dedup`.
+fn upkeep_job(tenant: TenantId, kind: JobKind, dedup: &str, due: Timestamp) -> JobSpec {
+    JobSpec {
+        tenant,
+        lane: Lane::Background,
+        kind,
+        priority: -10,
+        due,
+        dedup: Some(dedup.into()),
     }
 }
 

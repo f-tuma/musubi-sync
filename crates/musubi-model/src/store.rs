@@ -292,12 +292,11 @@ pub trait TenantStore: Send {
     fn extend_occurrences(&mut self, w: &OccurrenceWrite) -> Result<(), StoreError>;
 
     /// Removes tombstones and journal entries older than `older_than`, and raw
-    /// bodies no item refers to any more, whatever their age. Never makes `Seq`
-    /// values reusable.
+    /// bodies no item refers to any more, whatever their age. A tombstone stays
+    /// while a delivery of its entity may still reach the provider
+    /// ([`TenantStore::outstanding`]) or a live row refers to it. Never makes
+    /// `Seq` values reusable.
     fn prune(&mut self, older_than: Timestamp) -> Result<PruneInfo, StoreError>;
-
-    /// Runs a WAL checkpoint (the store's own checkpointer, phase 0 condition 4).
-    fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError>;
 
     /// Where the projection of `outbox.db` into `main.db` stands.
     fn projection(&self) -> Result<ProjectionState, StoreError>;
@@ -1071,28 +1070,6 @@ pub struct StoreStats {
     pub items: u64,
     /// Live entities.
     pub entities: u64,
-}
-
-/// Checkpoint mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckpointMode {
-    /// Copy what is possible without blocking (background).
-    Passive,
-    /// Copy everything and reset the WAL; waits for readers at most briefly.
-    Truncate,
-}
-
-/// Result of [`TenantStore::checkpoint`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckpointInfo {
-    /// Mode that ran.
-    pub mode: CheckpointMode,
-    /// For `Truncate`: whether the WAL was reset.
-    pub reset: bool,
-    /// WAL size before, in bytes.
-    pub wal_bytes_before: u64,
-    /// Duration.
-    pub took: Duration,
 }
 
 /// Result of [`TenantStore::prune`].

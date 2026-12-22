@@ -47,6 +47,25 @@ Minimal config for the container (see `config.rs` for the rest):
 }
 ```
 
+## Retention
+
+Once a day the node removes, for each tenant, deleted items and change journal
+entries older than `sync.retention_days` (1 to 3650, default 30; the node
+refuses to start with another value), and provider bodies replaced by newer ones:
+
+```json
+"sync": { "retention_days": 30 }
+```
+
+- A client whose cursor is older gets `410 cursor_too_old` and reads everything
+  again. Set the retention longer than clients stay offline.
+- A deleted item with an unfinished write to the provider stays until the write
+  is settled.
+- `main.db` does not shrink; the freed space is reused. Each run logs
+  `tenant pruned` with the counts at `info`.
+- Backups keep what they held when they were made. A node restored from one
+  prunes it at the next run.
+
 ## Run
 
 ```sh

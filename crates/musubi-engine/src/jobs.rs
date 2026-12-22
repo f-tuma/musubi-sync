@@ -32,7 +32,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     AccountRt, Codecs, CollectionRt, Engine, EngineError, MISSING_SCOPE, after, blocking,
-    discover_job, gone_ok, ingest, project, sync_dedup,
+    discover_job, extend_job, gone_ok, ingest, maintain_job, project, sync_dedup,
 };
 
 /// An account's provider context: the adapter's [`AccountCx`] with the
@@ -132,9 +132,12 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(e) => self.retry(job, e),
                 };
             }
-            // shortcut: a no-op; pruning and WAL checkpoints come with the
-            // maintenance checkpoint, before tenants accumulate tombstones.
-            JobKind::Maintain => return Outcome::Done,
+            JobKind::Maintain => {
+                return match self.maintain(job.spec.tenant).await {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => self.retry(job, e),
+                };
+            }
         };
         self.account_job(job, account, work).await
     }
@@ -743,15 +746,10 @@ impl<S: Storage + 'static> Engine<S> {
         };
         self.enqueue(discover_job(tenant, account, after(now, every)))
             .await?;
-        self.enqueue(JobSpec {
-            tenant,
-            lane: Lane::Background,
-            kind: JobKind::ExtendIndex,
-            priority: -10,
-            due: after(now, c.extend_every),
-            dedup: Some("extend".into()),
-        })
-        .await
+        self.enqueue(extend_job(tenant, after(now, c.extend_every)))
+            .await?;
+        self.enqueue(maintain_job(tenant, after(now, c.maintain_every)))
+            .await
     }
 
     async fn drop_collection(
@@ -1614,15 +1612,31 @@ impl<S: Storage + 'static> Engine<S> {
                 break;
             }
         }
-        self.enqueue(JobSpec {
-            tenant,
-            lane: Lane::Background,
-            kind: JobKind::ExtendIndex,
-            priority: -10,
-            due: after(now, c.extend_every),
-            dedup: Some("extend".into()),
-        })
-        .await
+        self.enqueue(extend_job(tenant, after(now, c.extend_every)))
+            .await
+    }
+
+    /// Prunes what the tenant's store kept longer than [`Config::retention`]
+    /// and asks for the next pass. SQLite reuses the freed pages, so `main.db`
+    /// stops growing once a retention period is full; it never shrinks.
+    ///
+    /// [`Config::retention`]: crate::Config::retention
+    async fn maintain(&self, tenant: TenantId) -> Result<(), EngineError> {
+        let c = &self.inner.config;
+        let now = self.now();
+        // Out of range keeps everything.
+        let cut = now.saturating_sub(c.retention).unwrap_or(Timestamp::MIN);
+        let p = self.write(tenant, move |s| s.prune(cut)).await?;
+        tracing::info!(
+            %tenant,
+            changes = p.changes,
+            tombstones = p.tombstones,
+            raw = p.raw,
+            oldest = p.oldest.0,
+            "tenant pruned"
+        );
+        self.enqueue(maintain_job(tenant, after(now, c.maintain_every)))
+            .await
     }
 
     async fn set_status(

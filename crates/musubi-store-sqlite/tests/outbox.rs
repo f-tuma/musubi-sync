@@ -493,6 +493,41 @@ fn live(tenant: &SqliteTenant, e: EntityId) -> bool {
     !v.tombstone
 }
 
+/// A tombstoned entity stays while its live item refers to it (a delete the
+/// provider has not confirmed), however old it is.
+#[test]
+fn prune_keeps_a_tombstone_a_live_item_refers_to() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, _o) = open(&dir);
+    let (col, entity) = project_create(&mut tenant);
+    tenant
+        .project(&ProjectionWrite {
+            through: Some(Pos(2)),
+            entities: vec![EntityProjection {
+                entity,
+                kind: EntityKind::Event,
+                rev: 2,
+                canonical: None,
+                occurrences: Occurrences::default(),
+                created: None,
+            }],
+            conflicts: Vec::new(),
+            placements: Vec::new(),
+        })
+        .unwrap();
+    let all = || jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1);
+    assert_eq!(tenant.prune(all()).unwrap().tombstones, 0);
+    assert!(!live(&tenant, entity));
+
+    // The provider confirms: placement, item and entity go together.
+    let mut p = page(col, Vec::new());
+    p.removals = vec![RemoteKey("new".into())];
+    tenant.apply_page(&p).unwrap();
+    assert_eq!(tenant.prune(all()).unwrap().tombstones, 3);
+    let gone = tenant.entity(entity, Default::default()).unwrap();
+    assert!(gone.is_none());
+}
+
 /// A full read that never saw the projected create (the provider has not
 /// echoed it yet) does not tombstone it.
 #[test]
