@@ -43,6 +43,7 @@ mod merge;
 mod overlay;
 mod project;
 mod redecode;
+mod storable;
 mod task_index;
 mod writer;
 

@@ -359,6 +359,58 @@ async fn a_write_too_large_to_record_fails_unsupported() {
     assert_eq!(h.fake.calls().apply, 0, "nothing sent");
 }
 
+/// A field the codec's projection drops is refused before anything is
+/// logged. If a mutation accepted earlier (by a codec that kept the field)
+/// meets it only at delivery, the mutation fails visibly and the entity goes
+/// back to the provider's state: it never ends synced without the field.
+#[tokio::test]
+async fn a_field_the_projection_drops_is_refused_and_never_synced() {
+    let (mut h, e, rev, log) = delivering().await;
+    let described = |rev| Proposal {
+        entity: e,
+        kind: EntityKind::Event,
+        op: MutationOp::Update,
+        base_rev: Some(rev),
+        patch: patch(json!({ "description": "lost", "title": "kept" })),
+    };
+    let m = projected(&h, &log, described(rev)).await;
+    let canonical = musubi_engine::WriteFn::of::<Event, CanonicalCodec>();
+    let codecs = Codecs {
+        event: Some(DecodeFn::of::<CanonicalCodec>()),
+        event_write: Some(musubi_engine::WriteFn {
+            encode: canonical.encode,
+            project: |v| {
+                let mut v = v.clone();
+                v.as_object_mut()?.remove("description");
+                Some(v)
+            },
+        }),
+        ..Codecs::default()
+    };
+    h.engine = h.engine_codecs(h.vault.clone(), codecs);
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    assert_eq!(reason(&log, m).as_deref(), Some("unsupported"));
+    assert_eq!(h.fake.calls().apply, 0, "nothing sent");
+    let v = stored(&h, e);
+    assert_eq!(title(&v), "", "back to the provider's state");
+
+    let r = h
+        .engine
+        .accept(TENANT, described(v.rev), |body| -> Result<musubi_engine::Submitted<EngineError>, EngineError> {
+            body()?;
+            panic!("a body to log")
+        })
+        .await;
+    match r {
+        Err(EngineError::Mutation(MutationError::UnsupportedField { fields })) => {
+            assert_eq!(fields, ["description"]);
+        }
+        r => panic!("{r:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_rejected_delivery_compensates() {
     let (h, e, rev, log) = delivering().await;

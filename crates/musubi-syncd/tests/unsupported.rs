@@ -1,0 +1,330 @@
+//! A field the target provider cannot store is refused with
+//! `422 unsupported_field` naming it, before anything is logged or sent
+//! (docs/plan/phase3.md 5.4), for each kind of each provider.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::Node;
+use musubi_testkit::dav::{Config as DavConfig, FakeDav, Kind};
+use musubi_testkit::harness::Api;
+use serde_json::{Value, json};
+
+/// A node with its engine and deliveries running and one tenant.
+struct World {
+    n: Node,
+    api: Api,
+    admin: String,
+    read: String,
+    _running: (Box<dyn Send>, Box<dyn Send>),
+}
+
+impl World {
+    async fn start() -> Self {
+        let n = Node::start_with(|c| c["dav"] = json!({ "allow_private": true })).await;
+        let api = Api {
+            base: n.base.clone(),
+            http: n.http.clone(),
+        };
+        let running: (Box<dyn Send>, Box<dyn Send>) = (
+            Box::new(n.app.engine().start()),
+            Box::new(n.app.engine().start_delivery()),
+        );
+        let t = n.tenant().await;
+        let (admin, _) = n.key(t, "admin").await;
+        let (read, _) = n.key(t, "read").await;
+        Self {
+            n,
+            api,
+            admin,
+            read,
+            _running: running,
+        }
+    }
+
+    async fn dav() -> (Self, FakeDav) {
+        let d = FakeDav::start(DavConfig::default())
+            .await
+            .expect("fake dav");
+        d.add_collection(Kind::Calendar(&["VEVENT"]), "work", "Work");
+        d.add_collection(Kind::Calendar(&["VTODO"]), "todo", "Todo");
+        d.add_collection(Kind::AddressBook, "contacts", "Contacts");
+        let w = Self::start().await;
+        let connect = json!({ "profile": "generic", "server_url": d.server_url(),
+                              "username": "alice", "password": "secret" });
+        let (s, v) =
+            w.n.call("POST", "/v1/accounts/dav", Some(&w.admin), Some(connect))
+                .await;
+        assert_eq!(s, 200, "{v}");
+        (w, d)
+    }
+
+    async fn google() -> Self {
+        let w = Self::start().await;
+        w.n.google.put_task_list("todo");
+        w.api.connect(&w.admin).await;
+        w
+    }
+
+    /// The id of the first collection of `kind`, once discovered.
+    async fn collection(&self, kind: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, v) = self.get("/v1/collections").await;
+            let found = v["collections"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|c| c["remote"]["kind"] == kind);
+            if let Some(c) = found {
+                return c["id"].as_str().expect("id").to_owned();
+            }
+            assert!(Instant::now() < deadline, "no {kind} collection: {v}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let read = Some(self.read.as_str());
+        self.api.call("GET", path, read, None).await.expect("call")
+    }
+
+    /// Posts a mutation and waits for its deliveries.
+    async fn post(&self, key: &str, body: &Value) -> (u16, Value) {
+        let url = format!("{}/v1/mutations?wait=all&timeout_ms=20000", self.api.base);
+        let r = self.api.http.post(url).bearer_auth(&self.admin);
+        let r = r.header("Idempotency-Key", key).json(body).send().await;
+        let r = r.expect("send");
+        (r.status().as_u16(), r.json().await.expect("json"))
+    }
+
+    async fn head(&self) -> Value {
+        self.get("/v1/changes?since=0").await.1["next"].clone()
+    }
+
+    /// Every `cases` patch over `base` is refused, as a create and as an
+    /// update of a synced entity, naming exactly the given fields, and
+    /// leaves no trace; then `base` with `plain` still syncs.
+    async fn refuses(&self, kind: &str, base: Value, cases: &[(Value, &[&str])], plain: Value) {
+        let col = self.collection(kind).await;
+        let create = |patch: Value| json!({ "op": "create", "kind": kind, "collection": col, "patch": patch });
+        let with = |uid: &str, extra: &Value| {
+            let mut p = base.as_object().expect("base").clone();
+            p.insert("uid".into(), json!(uid));
+            p.extend(extra.as_object().expect("patch").clone());
+            Value::Object(p)
+        };
+        let (s, v) = self
+            .post(
+                &format!("{kind}-base"),
+                &create(with("base@musubi.test", &json!({}))),
+            )
+            .await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        let entity = v["entity"].as_str().expect("entity").to_owned();
+        let (_, e) = self.get(&format!("/v1/entities/{entity}")).await;
+        let update = |patch: &Value| json!({ "op": "update", "kind": kind, "entity": entity, "base_rev": e["rev"], "patch": patch });
+        let head = self.head().await;
+        let mut wrong = Vec::new();
+        for (i, (extra, fields)) in cases.iter().enumerate() {
+            let uid = format!("case-{i}@musubi.test");
+            for (op, body) in [
+                ("create", create(with(&uid, extra))),
+                ("update", update(extra)),
+            ] {
+                let key = format!("{kind}-{op}-{i}");
+                let (s, v) = self.post(&key, &body).await;
+                let refused =
+                    s == 422 && v["error"] == "unsupported_field" && v["fields"] == json!(fields);
+                if !refused {
+                    wrong.push(format!("{op} {extra}: {s} {v}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
+        assert_eq!(self.head().await, head, "a refusal left a change");
+        // A refused key is free: nothing of it was logged.
+        let (s, v) = self
+            .post(
+                &format!("{kind}-create-0"),
+                &create(with("plain@musubi.test", &plain)),
+            )
+            .await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        let (s, v) = self
+            .post(&format!("{kind}-update-0"), &update(&plain))
+            .await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    }
+}
+
+fn an_event() -> Value {
+    json!({ "title": "Lunch", "start": "2026-12-01T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H" })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn google_events() {
+    let w = World::google().await;
+    let guest = |more: Value| {
+        let mut p = json!({ "email": "bob@example.test", "roles": { "attendee": true } });
+        p.as_object_mut()
+            .expect("object")
+            .extend(more.as_object().expect("object").clone());
+        json!({ "participants": { "bob": p } })
+    };
+    w.refuses(
+        "event",
+        an_event(),
+        &[
+            // Refused by the codec: 202, then failed.
+            (
+                json!({ "locations": { "a": { "name": "A" }, "b": { "name": "B" } } }),
+                &["locations"],
+            ),
+            (json!({ "privacy": "secret" }), &["privacy"]),
+            // Dropped by the projection: 202, then synced without it.
+            (json!({ "sequence": 7 }), &["sequence"]),
+            (json!({ "created": "2026-01-01T00:00:00Z" }), &["created"]),
+            (guest(json!({ "expectReply": true })), &["participants/bob/expectReply"]),
+            (guest(json!({ "roles": { "attendee": true, "owner": true } })), &["participants/bob/roles/owner"]),
+        ],
+        // Rewritten by the projection, not lost: the key, the implied role,
+        // the spelling of the duration.
+        json!({ "participants": { "bob": { "email": "bob@example.test", "roles": { "attendee": true, "optional": true } } },
+                "duration": "PT60M" }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn google_tasks() {
+    let w = World::google().await;
+    w.refuses(
+        "task",
+        json!({ "title": "buy milk" }),
+        &[
+            (json!({ "due": "2026-12-01T10:30:00" }), &["due"]),
+            (json!({ "priority": 1 }), &["priority"]),
+            (json!({ "hidden": true }), &["hidden"]),
+            (json!({ "sequence": 7 }), &["sequence"]),
+        ],
+        json!({ "due": "2026-12-01T00:00:00", "showWithoutTime": true }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn google_contacts() {
+    let w = World::google().await;
+    w.refuses(
+        "contact",
+        json!({ "name": { "full": "Ada Lovelace", "components": [
+            { "kind": "given", "value": "Ada" }, { "kind": "surname", "value": "Lovelace" }] } }),
+        &[
+            (json!({ "emails": [{ "address": "a@example.test", "pref": 1 }] }), &["emails/0/pref"]),
+            (json!({ "phones": [{ "number": "+420123456789" }, { "number": "+420987654321", "pref": 2 }] }),
+             &["phones/1/pref"]),
+        ],
+        json!({ "emails": [{ "address": "a@example.test" }], "name": { "full": "Ada Lovelace", "components": [
+            { "kind": "surname", "value": "Lovelace" }, { "kind": "given", "value": "Ada" }] } }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caldav_events_and_tasks() {
+    let (w, _d) = World::dav().await;
+    w.refuses(
+        "event",
+        an_event(),
+        &[(json!({ "useDefaultAlerts": true }), &["useDefaultAlerts"])],
+        json!({ "privacy": "secret", "sequence": 3 }),
+    )
+    .await;
+    w.refuses(
+        "task",
+        json!({ "title": "buy milk" }),
+        &[(json!({ "hidden": true }), &["hidden"])],
+        json!({ "priority": 1 }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn carddav_contacts() {
+    let (w, _d) = World::dav().await;
+    w.refuses(
+        "contact",
+        json!({ "name": { "full": "Ada Lovelace" } }),
+        &[(
+            json!({ "anniversaries": [{ "kind": "wedding", "date": { "year": 1835, "month": 7, "day": 8 } }] }),
+            &["anniversaries"],
+        )],
+        json!({ "nicknames": ["Countess"] }),
+    )
+    .await;
+}
+
+/// What the patch leaves as it was is no change to refuse; a server-set value
+/// it changes or removes is, since the provider would keep its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn values_google_sets_itself() {
+    let w = World::google().await;
+    let col = w.collection("contact").await;
+    let name = json!({ "full": "Ada" });
+    let create = json!({ "op": "create", "kind": "contact", "collection": col,
+                         "patch": { "uid": "ada@musubi.test", "name": name } });
+    let (s, v) = w.post("ada", &create).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let (_, e) = w
+        .get(&format!(
+            "/v1/entities/{}",
+            v["entity"].as_str().expect("id")
+        ))
+        .await;
+    let update = |e: &Value, kind: &str, patch: Value| json!({ "op": "update", "kind": kind, "entity": e["id"], "base_rev": e["rev"], "patch": patch });
+    let (s, v) = w
+        .post("uid", &update(&e, "contact", json!({ "uid": "other" })))
+        .await;
+    assert_eq!((s, &v["fields"]), (422, &json!(["uid"])), "{v}");
+    let mut whole = e["canonical"].clone();
+    whole["nicknames"] = json!(["Countess"]);
+    let (s, v) = w.post("whole", &update(&e, "contact", whole)).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+
+    let calendar = w.n.google.primary();
+    w.n.google.put_event(
+        &calendar,
+        json!({ "id": "meeting1", "summary": "Meeting",
+                "start": { "dateTime": "2026-12-01T10:00:00Z", "timeZone": "Etc/UTC" },
+                "end": { "dateTime": "2026-12-01T11:00:00Z", "timeZone": "Etc/UTC" },
+                "organizer": { "email": "org@example.test" },
+                "attendees": [{ "email": "bob@example.test", "responseStatus": "accepted" }] }),
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let day = "/v1/entities?kind=event&from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z";
+    let id = loop {
+        let (s, v) = w.get(day).await;
+        assert_eq!(s, 200, "{v}");
+        if let Some(id) = v["occurrences"][0]["entity"].as_str() {
+            break id.to_owned();
+        }
+        assert!(Instant::now() < deadline, "the meeting is not read: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let (_, e) = w.get(&format!("/v1/entities/{id}")).await;
+    let mut people = e["canonical"]["participants"].clone();
+    let owner = people
+        .as_object()
+        .expect("participants")
+        .iter()
+        .find(|(_, p)| p["roles"]["owner"] == true)
+        .map(|(k, _)| k.clone())
+        .expect("the organizer");
+    people.as_object_mut().expect("participants").remove(&owner);
+    let patch = json!({ "participants": people });
+    let (s, v) = w.post("organizer", &update(&e, "event", patch)).await;
+    let field = format!("participants/{owner}");
+    assert_eq!((s, &v["fields"]), (422, &json!([field])), "{v}");
+}

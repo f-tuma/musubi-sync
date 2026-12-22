@@ -355,8 +355,18 @@ paths:
         read at (`409 stale_revision` with `current` when it moved on).
         `patch` is a JSON merge patch of top-level members: a member is
         replaced whole (lists and maps included), `null` removes it. A patch
-        whose pointer needs a missing parent, or a field the provider cannot
-        hold, answers `422 unsupported_field` with `fields`. A patched entity
+        whose pointer needs a missing parent, or a field that a provider the
+        entity is at cannot store, answers `422 unsupported_field` with
+        `fields`, pointers to exactly what is refused
+        (`participants/bob/expectReply`); nothing of it is kept. That
+        includes values the provider sets itself (Google: `created`,
+        `sequence`, the organizer). A value the patch leaves as it was, or
+        that the provider only writes differently (its own ids of
+        participants and alerts, another order), is not refused. `updated`
+        is set by the node with every write, whatever the patch says. A
+        field found unstorable only at delivery (the entity changed at the
+        provider meanwhile) fails the delivery with reason `unsupported`,
+        and the entity returns to the provider's state. A patched entity
         that is not a document of its kind (a create without `uid`, a value
         of the wrong type) answers `422 invalid_document`; `message` names
         the field.
@@ -902,7 +912,7 @@ components:
               placement: { $ref: "#/components/schemas/Id" }
               state: { $ref: "#/components/schemas/DeliveryState" }
               attempts: { type: integer, description: "Sends so far; a Conflict answered by the provider's write makes a second send" }
-              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported; or why a create is not sent yet: collection_not_listed, until its list was read once after a start" }
+              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported (`message` names what the provider cannot store); or why a create is not sent yet: collection_not_listed, until its list was read once after a start" }
               message: { type: [string, "null"] }
               candidates: { type: array, items: { type: string }, description: "Uncertain only: remote keys that may be the write" }
               deleted_candidates: { type: array, items: { type: string }, description: "Uncertain only: those of `candidates` that were deleted at the provider when they were found, so no entity shows them; adopting one deletes the entity" }
@@ -926,7 +936,7 @@ components:
         oldest: { type: integer, description: "cursor_too_old: the oldest cursor the journal still reaches; cursor_ahead: the head" }
         hint: { type: string, description: "unauthorized from POST /v1/accounts/dav with profile icloud: what the user should do" }
         current: { type: integer, description: "stale_revision: the entity's current revision" }
-        fields: { type: array, items: { type: string }, description: "unsupported_field, not_own_attendee: the fields refused" }
+        fields: { type: array, items: { type: string }, description: "unsupported_field, not_own_attendee: JSON pointers (without the leading `/`) to the fields refused" }
   responses:
     Error:
       description: Error.

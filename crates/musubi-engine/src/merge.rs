@@ -62,12 +62,40 @@ pub(crate) fn apply_patch(
         set(&mut v, path, value).ok_or_else(|| unsupported(vec![path.clone()]))?;
     }
     let all = || patch.keys().cloned().collect();
+    let dropped = |whole: &Value, part: &Value| {
+        let at = |v: &Value, path: &str| -> Option<Value> {
+            segments(path)
+                .iter()
+                .try_fold(v, |v, s| v.as_object()?.get(s))
+                .cloned()
+        };
+        let kept = |k: &String| match (at(whole, k), at(part, k)) {
+            (Some(w), Some(p)) => covers(&w, &p),
+            (None, Some(p)) => empty(&p),
+            (_, None) => true,
+        };
+        patch.keys().filter(|k| !kept(k)).cloned().collect()
+    };
     match kind {
-        EntityKind::Event => canonical::<CalendarEvent>(v, all),
-        EntityKind::Task => canonical::<CalendarTask>(v, all),
-        EntityKind::Contact => canonical::<ContactCard>(v, all),
+        EntityKind::Event => canonical::<CalendarEvent>(v, dropped),
+        EntityKind::Task => canonical::<CalendarTask>(v, dropped),
+        EntityKind::Contact => canonical::<ContactCard>(v, dropped),
         // Contact groups are not writable in phase 3 (plan 5.4).
         _ => Err(unsupported(all())),
+    }
+}
+
+/// `v` in the canonical form of `kind`, its defaults written out; `None` if
+/// it is no document of `kind`.
+pub(crate) fn normal(kind: EntityKind, v: Value) -> Option<Value> {
+    fn of<T: Serialize + DeserializeOwned>(v: Value) -> Option<Value> {
+        serde_json::to_value(serde_json::from_value::<T>(v).ok()?).ok()
+    }
+    match kind {
+        EntityKind::Event => of::<CalendarEvent>(v),
+        EntityKind::Task => of::<CalendarTask>(v),
+        EntityKind::Contact => of::<ContactCard>(v),
+        _ => None,
     }
 }
 
@@ -101,21 +129,25 @@ pub(crate) fn segments(path: &str) -> Vec<String> {
 
 /// `v` as canonical `T`. `InvalidDocument` naming the field if `v` is not
 /// one (a required field missing, a value of the wrong type);
-/// `UnsupportedField` with `all()` if `T` drops a part of it.
+/// `UnsupportedField` with what `dropped` finds missing in the canonical form
+/// (its first argument) of `v` if `T` drops a part of it.
 fn canonical<T: Serialize + DeserializeOwned>(
     v: Value,
-    all: impl Fn() -> Vec<String>,
+    dropped: impl Fn(&Value, &Value) -> Vec<String>,
 ) -> Result<CanonicalJson, MutationError> {
     let t: T =
         serde_path_to_error::deserialize(&v).map_err(|e| MutationError::InvalidDocument {
             reason: e.to_string(),
         })?;
-    let unsupported = || MutationError::UnsupportedField { fields: all() };
-    let back = serde_json::to_value(&t).map_err(|_| unsupported())?;
+    let invalid = |e: serde_json::Error| MutationError::InvalidDocument {
+        reason: e.to_string(),
+    };
+    let back = serde_json::to_value(&t).map_err(invalid)?;
     if !covers(&back, &v) {
-        return Err(unsupported());
+        let fields = dropped(&back, &v);
+        return Err(MutationError::UnsupportedField { fields });
     }
-    serde_json::value::to_raw_value(&t).map_err(|_| unsupported())
+    serde_json::value::to_raw_value(&t).map_err(invalid)
 }
 
 /// Every value of `part` is in `whole`, which may add defaults and leave out

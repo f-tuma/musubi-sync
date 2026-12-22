@@ -383,7 +383,7 @@ Profil zápisu je data v `musubi-dav::profile` (`WriteRules { caldav_create_star
 | změny organizátora (čas, účastníci, zrušení schůzky) | ano | kapitola 5.5 |
 | skupiny kontaktů, fotky, přesun mezi kolekcemi, založení a smazání kolekce | ne | kapitola 11.3 |
 
-API odmítne **před přijetím** typovanou chybou mutaci, kterou jediné umístění neunese (`unsupported_field` se seznamem polí; u Tasks třeba čas termínu, opakování a připomenutí, kapitola 2.6 návrhu). Tichá ztráta pole není dovolená.
+API odmítne **před přijetím** typovanou chybou mutaci, kterou jediné umístění neunese (`unsupported_field` se seznamem polí; u Tasks třeba čas termínu, opakování a připomenutí, kapitola 2.6 návrhu). Tichá ztráta pole není dovolená. Co umístění unese, ví jen kodek: engine v `prepare` pod zámkem přijetí porovná záplatu s jeho `project` (hodnota, po které v průmětu nic nezbylo, je ztracená; jiný klíč, pořadí nebo zápis téže hodnoty ne) a nanečisto spustí `encode` nad posledním surovým stavem položky, tedy stejný zápis, jaký by šel k poskytovateli. Má-li entita víc umístění, stačí k odmítnutí jedno, které pole neunese (roli `copy`, jejíž přibližná pole se jen vrátí, přidá fáze 4). Druh bez zapisovače se neposuzuje, jeho doručení čekají. Když se pole ukáže jako neuložitelné až při doručení (položka se u poskytovatele mezitím změnila), doručení skončí `failed` s důvodem `unsupported` a entita se vrátí do stavu poskytovatele; `synced` bez pole neskončí.
 
 ### 5.5 RSVP a změny organizátora
 

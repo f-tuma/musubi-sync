@@ -11,7 +11,7 @@ use musubi_model::{
 };
 
 use crate::overlay::Entry;
-use crate::{Engine, EngineError, attendee, blocking, merge, project};
+use crate::{Engine, EngineError, Inner, attendee, blocking, merge, project, storable};
 
 /// A mutation a client asks for.
 #[derive(Debug, Clone)]
@@ -69,7 +69,8 @@ impl<S: Storage + 'static> Engine<S> {
     /// mutation joins the overlay reserved; the lock is released before
     /// waiting for the log, and the mutation shows in reads once durable.
     ///
-    /// Refusals: `StaleRevision`, `UnsupportedField`, `NotOwnAttendee`
+    /// Refusals: `StaleRevision`, `UnsupportedField` (a field the canonical
+    /// form or a provider the entity is at cannot store), `NotOwnAttendee`
     /// (a reply other than the account's own, [`crate::Codecs::own_address`]),
     /// `NoSchedulingChannel` (a new attendee where nobody delivers invitations),
     /// `AcceptBackpressure`
@@ -101,8 +102,7 @@ impl<S: Storage + 'static> Engine<S> {
                 if st.len() >= cap {
                     return Err(MutationError::AcceptBackpressure.into());
                 }
-                let own = |cols: &[CollectionId]| inner.attendance(&store, cols);
-                let (entry, body) = prepare(&store, &st, tenant, &p, &own)?;
+                let (entry, body) = prepare(&inner, &store, &st, tenant, &p)?;
                 prepared = Some(entry);
                 Ok(body.encode()?)
             };
@@ -272,14 +272,12 @@ const PLACEMENTS: Include = Include {
 
 /// Checks `p` against the entity's current state (the overlay's last
 /// mutation, else `main.db`) and builds its overlay entry and record body.
-/// `own` gives what the account may write of participants in the entity's
-/// collections.
-fn prepare<T: TenantStore>(
-    store: &T,
+fn prepare<S: Storage>(
+    inner: &Inner<S>,
+    store: &S::Tenant,
     st: &crate::overlay::State,
     tenant: TenantId,
     p: &Proposal,
-    own: &dyn Fn(&[CollectionId]) -> Result<attendee::Attendance, StoreError>,
 ) -> Result<(Entry, AcceptBody), EngineError> {
     let main = store.entity(p.entity, PLACEMENTS)?;
     let last = st.last(p.entity);
@@ -288,7 +286,7 @@ fn prepare<T: TenantStore>(
         (None, Some(m)) => (m.rev, m.canonical.clone().filter(|_| !m.tombstone), true),
         (None, None) => (0, None, false),
     };
-    let (placements, cols) = match p.op {
+    let (placements, targets) = match p.op {
         MutationOp::Create { collection } => {
             if known {
                 return Err(StoreError::AlreadyExists.into());
@@ -303,7 +301,7 @@ fn prepare<T: TenantStore>(
             if p.base_rev.is_some() {
                 return Err(MutationError::StaleRevision { current: 0 }.into());
             }
-            (Vec::new(), vec![collection])
+            (Vec::new(), vec![(collection, None)])
         }
         MutationOp::Update | MutationOp::Delete => {
             let kind = last.map(|e| e.kind).or(main.as_ref().map(|m| m.kind));
@@ -317,7 +315,7 @@ fn prepare<T: TenantStore>(
                 Some(c) => match c.op {
                     MutationOp::Create { collection } => (
                         vec![created_placement(tenant, c.pos, collection)],
-                        vec![collection],
+                        vec![(collection, None)],
                     ),
                     _ => unreachable!("create_of finds creates"),
                 },
@@ -327,7 +325,7 @@ fn prepare<T: TenantStore>(
                         let pl = &m.placements;
                         (
                             pl.iter().map(|pl| pl.id).collect(),
-                            pl.iter().map(|pl| pl.collection).collect(),
+                            pl.iter().map(|pl| (pl.collection, Some(pl.item))).collect(),
                         )
                     })
                     .unwrap_or_default(),
@@ -344,7 +342,20 @@ fn prepare<T: TenantStore>(
         _ => merge::apply_op(p.kind, p.op, doc.as_ref(), &p.patch)?,
     };
     if attendee::touches(&p.patch) {
-        attendee::check(doc.as_ref(), canonical.as_ref(), &own(&cols)?)?;
+        let cols: Vec<CollectionId> = targets.iter().map(|(c, _)| *c).collect();
+        let own = inner.attendance(store, &cols)?;
+        attendee::check(doc.as_ref(), canonical.as_ref(), &own)?;
+    }
+    if let Some(after) = &canonical {
+        storable::check(
+            inner,
+            store,
+            p.kind,
+            &p.patch,
+            doc.as_ref(),
+            after,
+            &targets,
+        )?;
     }
     let patch =
         serde_json::value::to_raw_value(&p.patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
