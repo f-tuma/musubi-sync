@@ -4,7 +4,7 @@ Status: **partial**, 2026-12-22 · plan: [phase4.md](../../plan/phase4.md), chap
 
 | Half | State | What waits for it |
 | --- | --- | --- |
-| Google (Q1–Q7) | **run; Q6 and Q7 answered.** Q1–Q5 are not: Google refuses `events.move` under the scope the plan chose | L6 (`move_is_not_a_delete`, the pairing rule of plan 4.5), the fake Google's `events.move` in L0 |
+| Google (Q1–Q7) | **answered** (section 2). Not covered: a series moved by hand | L6 (`move_is_not_a_delete`, the pairing rule of plan 4.5), the fake Google's `events.move` in L0 |
 | iCloud (Q8–Q12) | **open**: no Apple account that is not Pilot A's; the script's list of DAV test accounts is empty | L6 for DAV, the fake DAV's `MOVE` in L0, whether the marker (C1) survives a move at iCloud |
 | Generic CalDAV (Q8–Q11) | answered **for Radicale 3.9.4 on localhost only** (section 3) | nothing; it is what the conformance target Radicale will show |
 
@@ -17,8 +17,8 @@ How does a move of an event between two calendars of one account show in the pro
 ### 2.1 Method and limits
 
 - 2026-12-22, the Google test account only, approved by the owner for this run. The refresh tokens kept from phase 3 answered `invalid_grant`; the owner gave a new consent for `calendar.app.created` and `calendar.readonly` with the existing K11 client. Before any write the script read the id of the token's primary calendar and continued only because it was the test account.
-- Four runs of the script, 268 recorded requests, at most one per second, no `429` or `503`. It wrote only into the eight calendars it created (`musubi-t2-<run>-a`, `-b`); events had no attendees and every call carried `sendUpdates=none`.
-- Run 1 stopped at the refused move. Runs 2 to 4 used the script as changed in this PR: a refused move is recorded and the run goes on; cleanup as in section 2.4; from run 4 on a `410` on a sync token is recorded and followed by a full read. In runs 3 and 4 the coordinator moved one event by hand in Google Calendar's web interface, signed in as the test account, while the script read both calendars (run 3 stopped at the `410`; run 4 repeated the step).
+- Five runs of the script, 374 recorded requests, at most one per second, no `429` or `503`. It wrote only into the ten calendars it created (`musubi-t2-<run>-a`, `-b`); events had no attendees and every call carried `sendUpdates=none`.
+- Run 1 stopped at the refused move. Runs 2 to 4 used the script as changed in this PR: a refused move is recorded and the run goes on; cleanup as in section 2.4; from run 4 on a `410` on a sync token is recorded and followed by a full read. In runs 3 and 4 the coordinator moved one event by hand in Google Calendar's web interface, signed in as the test account, while the script read both calendars (run 3 stopped at the `410`; run 4 repeated the step). Run 5 had a token with `calendar.events` added, which the owner approved for this run only; the script refuses any write outside the calendars in its journal whatever the scope allows, and the token was revoked after the run (`revoke` answered `200`, the next refresh `invalid_grant`).
 - Cleanup: every calendar was deleted and then read by its own id until Google answered `404`. Nothing of any run is left in the account.
 - Records: account → `owner@example.com`; tokens are not in them. Ids below belong to deleted test objects.
 
@@ -26,16 +26,29 @@ How does a move of an event between two calendars of one account show in the pro
 
 | # | Question | Answer |
 | --- | --- | --- |
-| Q1 | `events.move`: do id, `iCalUID`, private properties survive? | **Not answered: `403`.** `POST …/events/{id}/move?destination=…&sendUpdates=none` between two calendars the client itself created is refused with `PERMISSION_DENIED`, `ACCESS_TOKEN_SCOPE_INSUFFICIENT`, method `calendar.v3.Events.Move`. `insert`, `patch`, `delete`, `import`, `instances` and `list` in the same calendars work under `calendar.app.created` |
-| Q2, Q3 | deltas and `get` after a move | not answered (no move happened) |
-| Q4 | a series with one exception | the move of the series is refused the same way. Known from the setup: instances have ids `<series id>_<start in UTC>` (`…1_20270123T080000Z`), and a changed instance comes in the delta as its own item with `recurringEventId` |
-| Q5 | moving back | not asked |
+| Q1 | `events.move`: do id, `iCalUID`, private properties survive? | Under `calendar.app.created` alone: **`403`** `ACCESS_TOKEN_SCOPE_INSUFFICIENT`, even between two calendars the client created (`insert`, `patch`, `delete`, `import`, `list` work under it). With `calendar.events`: `200`. `id`, `iCalUID`, `created` and `sequence` survive. **The private extended properties do not arrive in the target**; they stay with the cancelled entry in the source. The answer's body is not the moved event: it has `status: cancelled`, the old etag and the target as organizer |
+| Q2 | both deltas after the move | in the first round, at once: the source lists the id as `cancelled`, the target lists it as `confirmed` with a new etag. Both sync tokens stay valid (three moves by API, no `410`) |
+| Q3 | `get` by the old id | source: `200` with `status: cancelled`, never `404`; target: `200`, `confirmed` |
+| Q4 | a series with one exception | the series moves whole: the source's delta lists the master and the changed instance as `cancelled`, the target's lists both as `confirmed`, the instance under the same id `<series id>_<start in UTC>` with `recurringEventId`. Moving one instance is refused: `400 cannotChangeOrganizerOfInstance` |
+| Q5 | moving back | `200`. The id is `confirmed` again in the first calendar, **with its private properties back**, and `cancelled` in the second. A returning id revives the entry; it does not make a second one |
 | Q6 | delete in A, then `import` of the same `iCalUID` into B | **answered.** The imported event gets **the same `id`** as the deleted one (`iCalUID` is `<id>@google.com`, and `import` derives the id from it). In the first round after it, A's delta has the id as `cancelled` and B's delta has the same id as `confirmed` with the same `iCalUID`, `sequence` 0 and **no `extendedProperties`** (the deleted event had `private["musubi.t2"]`) |
-| Q7 | the same move by hand in Google Calendar | **answered, twice the same.** The event keeps its `id`, `iCalUID`, `created` and `sequence`. The source keeps the id as `cancelled`; the target has it as `confirmed`, changed 1.1 to 1.2 s after the source. **The private extended properties are gone in the target.** The target's sync token stays valid and its next delta lists the event. **The source's sync token is invalid from the first read after the move: `410 fullSyncRequired`**; the same token had answered `200` 4 s earlier. A full read of the source lists the id as `cancelled` only with `showDeleted=true`. `get` by the old id in the source answers `200` with `status: cancelled`, never `404` |
+| Q7 | the same move by hand in Google Calendar | **answered, twice the same.** The event keeps its `id`, `iCalUID`, `created` and `sequence`. The source keeps the id as `cancelled`; the target has it as `confirmed`, changed 1.1 to 1.2 s after the source. **The private extended properties are gone in the target.** The target's sync token stays valid and its next delta lists the event. **The source's sync token is invalid from the first read after the move: `410 fullSyncRequired`** (both times; not after a move by API); the same token had answered `200` 4 s earlier. A full read of the source lists the id as `cancelled` only with `showDeleted=true`. `get` by the old id in the source answers `200` with `status: cancelled`, never `404` |
 
 ### 2.3 Evidence
 
 ```
+Run 5, with calendar.events:
+POST /calendars/<a>/events/musubit2a81f0cfc0/move?destination=<b>&sendUpdates=none   200
+  {"id": "musubit2a81f0cfc0", "status": "cancelled", "etag": <the etag before the move>,
+   "organizer": {"displayName": "musubi-t2-a81f0cfc-b"}, "extendedProperties": {"private": {…}}}
+GET <a>/events?syncToken=…   [{"id": "musubit2a81f0cfc0", "status": "cancelled"}]
+GET <b>/events?syncToken=…   [{"id": "musubit2a81f0cfc0", "status": "confirmed", "sequence": 0}]   (no extendedProperties)
+GET <a>/events/musubit2a81f0cfc0   200 cancelled        GET <b>/events/musubit2a81f0cfc0   200 confirmed, no extendedProperties
+series:  <a> delta  […1 cancelled, …1_20270123T080000Z cancelled]   <b> delta  […1 confirmed, …1_20270123T080000Z confirmed]
+POST <b>/events/musubit2a81f0cfc1_20270123T080000Z/move   400 cannotChangeOrganizerOfInstance
+move back:  <a> delta [{"id": …0, "status": "confirmed", "extendedProperties": {"private": {…}}}]   <b> delta [{"id": …0, "status": "cancelled"}]
+
+Runs 1 and 2, with calendar.app.created only:
 POST /calendars/<a>/events/musubit256bb54ef0/move?destination=<b>&sendUpdates=none
   403 {"error": {"code": 403, "message": "Request had insufficient authentication scopes.",
        "status": "PERMISSION_DENIED", "details": [{"reason": "ACCESS_TOKEN_SCOPE_INSUFFICIENT",
@@ -67,7 +80,7 @@ Run 4, the move by hand (times UTC; one line per request):
               GET <b>/events/musubit298c8a5473    200  confirmed, no extendedProperties
 ```
 
-What caused the `410`: the move, on the source side. The source's token was the only one that failed, both times at the first read after the move, after 9 (run 3) and 6 (run 4) reads with the same token had answered `200` over 36 and 24 s. The target's token, as old and of an equally new calendar, stayed valid. Runs 1 and 2 made no move, in calendars just as new and with a delete and an import in them, and saw no `410`. Not known: whether `events.move` by API does the same (Q1–Q5), and whether it depends on the size or age of the calendar.
+What caused the `410`: the move by hand, on the source side. The source's token was the only one that failed, both times at the first read after the move, after 9 (run 3) and 6 (run 4) reads with the same token had answered `200` over 36 and 24 s. The target's token, as old and of an equally new calendar, stayed valid. Runs 1 and 2 made no move, in calendars just as new and with a delete and an import in them, and saw no `410`. Three moves by API in run 5 (single, series, back) caused none: both tokens stayed valid. So Google Calendar's own interface does something `events.move` does not. Not known: what exactly, and whether it depends on the size or age of the calendar.
 
 ### 2.4 Deleting a calendar (found by the cleanup)
 
@@ -82,13 +95,14 @@ T13 saw the same lag once (26 s). The script now deletes a calendar once, rememb
 
 ### 2.5 What it changes in the plan
 
-- **Scope (plan chapter 8, package T2).** `calendar.app.created` does not allow `events.move`. Q1–Q5 need a wider scope on the test account (`calendar.events` is the next one; which narrower one Google accepts is **(not verified)**), which is the owner's decision.
-- **The source side of a move arrives as a full read (plan 4.5, package L6).** After a move by hand the source's token answers `410`, which the adapter turns into a full read (`musubi-google/src/provider.rs:204-209`), and that read does not ask for deleted events (no `showDeleted` in the adapter). So the engine learns of the source side only as **absence from a full read**, never as a tombstone in a delta. The plan assumed "`cancelled` in the source and the same `id` in the target" in the deltas. The pairing must therefore accept a disappearance seen by a full read, and the wait "for the end of the account's delta round" must include a full read forced by `410`. The target's delta can arrive first, so for a while the id is live in two calendars.
+- **Scope (plan chapter 8, package T2).** `calendar.app.created` does not allow `events.move`; `calendar.events` does. The engine never issues a move (plan chapter 6), so this changes only what T2 needs.
+- **A move by API matches the plan's assumption** (`cancelled` in the source's delta, the same `id` in the target's, at once). A move by hand does not:
+- **The source side of a move by hand arrives as a full read (plan 4.5, package L6).** After it the source's token answers `410`, which the adapter turns into a full read (`musubi-google/src/provider.rs:204-209`), and that read does not ask for deleted events (no `showDeleted` in the adapter). So the engine learns of the source side only as **absence from a full read**, never as a tombstone in a delta. The plan assumed "`cancelled` in the source and the same `id` in the target" in the deltas. The pairing must therefore accept a disappearance seen by a full read, and the wait "for the end of the account's delta round" must include a full read forced by `410`. The target's delta can arrive first, so for a while the id is live in two calendars.
 - **Direct read (package L6).** `get` by id of a moved event answers `200` with `status: cancelled`, not `404`. The deletion evidence "`404`/`410` on a direct read" must read `cancelled` as gone at Google.
 - **Pairing by id is not proof of a move (plan 4.5, package L6).** A delete followed by an import of the same `iCalUID` gives the same id in another calendar too. Both cases keep the record, so pairing by id stays the safe rule.
-- **The marker does not survive (chapter 7 C1, package L8).** After a move by hand and after delete and import, the event has no private extended properties. The link is kept only by the pairing in that round; L8 marks the paired item again. A link whose move happened after a backup is found again by the same pairing (the backup knows the id), not by the marker.
+- **The marker does not survive (chapter 7 C1, package L8).** After a move by API, a move by hand and a delete with import, the event in the target has no private extended properties (they stay with the cancelled entry and return if the event is moved back). The link is kept only by the pairing in that round; L8 marks the paired item again. A link whose move happened after a backup is found again by the same pairing (the backup knows the id), not by the marker.
 - **Collection delete (package L10).** After `calendars.delete`, `get` by id proves nothing for about a minute and a repeated delete is a `400`. The listing is right at once. So L10 settles a delete by discovery, as chapter 7 (C4) already says, and treats `400` on a repeated delete of a calendar it deleted as "already deleted", with a fake that reproduces both.
-- Whether `events.move` by API behaves like the move by hand (private properties, the `410`) is still open; it is Q1–Q5.
+- **A returning id revives the placement (package L6).** Moving back makes the id live again in the first calendar; the engine must take a `cancelled` item that turns `confirmed` as the same item, which is what one item per (collection, remote key) gives.
 
 ## 3. Generic CalDAV: Radicale 3.9.4
 
@@ -130,6 +144,6 @@ No assumption of the plan is contradicted by Radicale's answers. What Google's a
 
 ## 4. Open
 
-- **Google, Q1–Q5** (move by API, a series, moving back): waits for the owner's decision on a wider scope for the test account. A series was not moved by hand either.
+- **Google:** a series moved by hand, and why the interface's move invalidates the source's token. Neither blocks L6: the plan now takes the harder case (full read, no marker) as the rule.
 - **iCloud, Q8–Q12:** everything, including whether `MOVE` is accepted at all, whether iCloud rewrites the body or the name on a move, and what Calendar.app sends. Waits for an Apple account that is not Pilot A's, whose hash is then added to the script's list in a reviewed commit.
 - Until both are answered, L6 is not accepted (plan chapter 2, entry condition 5) and the pairing rule of plan 4.5 stays **(not verified)** for Google and iCloud.

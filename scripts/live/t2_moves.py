@@ -28,7 +28,8 @@ Input: one JSON file, mode 0600, never arguments or the environment:
    "dav":    {"url": "https://caldav.icloud.com/", "username": "...", "password": "<app password>"}}
 Google scopes: `calendar.app.created` (writes only to calendars this client created) and
 `calendar.readonly` (whose the token is, and the leftover scan). Google refuses `events.move`
-under these (docs/research/phase4/live-t2.md); the run records that and goes on.
+under these (docs/research/phase4/live-t2.md); the run records that and goes on. Q1-Q5 need
+`calendar.events` as well; the script still writes only into the calendars in its journal.
 
 Output directory (must not exist or be empty; created 0700): one JSON file per request and
 answer, `state.json`, and `summary.json` with the observations per question. Tokens, passwords,
@@ -276,6 +277,14 @@ class Google:
 
     def call(self, label: str, method: str, path: str, query: dict[str, str] | None = None,
              body: Any = None) -> Answer:
+        # Whatever the token's scope allows, a write goes only into a calendar this run created
+        # (its id is in the journal), or creates one of the run's two calendars.
+        ours = [f"/calendars/{urllib.parse.quote(c, safe='')}" for c in self.run.state["ids"].values() if c]
+        inside = any(path == o or path.startswith(o + "/") for o in ours)
+        target = (query or {}).get("destination")
+        if method != "GET" and not (inside or path == "/calendars") or (target and target not in
+                                                                         self.run.state["ids"].values()):
+            raise Abort(f"{label}: refusing to write outside this run's calendars")
         url = self.api + path + ("?" + urllib.parse.urlencode(query) if query else "")
         headers, data = {}, None
         if body is not None:
