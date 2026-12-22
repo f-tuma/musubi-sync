@@ -1583,6 +1583,10 @@ impl TenantStore for SqliteTenant {
         self.shared.outbox(|o| o.due_deliveries(projected, limit))
     }
 
+    fn sent_deliveries(&self, kind: EntityKind) -> Result<Vec<DueDelivery>, StoreError> {
+        self.shared.outbox(|o| o.sent_deliveries(kind))
+    }
+
     fn mutation(&self, pos: Pos) -> Result<Option<Mutation>, StoreError> {
         self.shared.outbox(|o| o.mutation(pos))
     }

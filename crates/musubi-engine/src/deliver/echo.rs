@@ -23,8 +23,8 @@ use musubi_model::remote::{CollectionRef, RemoteRef};
 use musubi_model::store::{DeliveryState, DueDelivery, Include};
 use musubi_model::write::{WriteOp, WriteRequest};
 use musubi_model::{
-    CollectionId, ItemId, PlacementId, RemoteKey, RemoteObject, Storage, StoreError, SyncError,
-    TenantId, TenantStore, Validator,
+    CollectionId, EntityKind, ItemId, PlacementId, RemoteKey, RemoteObject, Storage, StoreError,
+    SyncError, TenantId, TenantStore, Validator,
 };
 use serde_json::json;
 
@@ -107,22 +107,35 @@ fn find<T: TenantStore>(
         .entity(echo.entity, inc)?
         .map(|e| e.placements)
         .unwrap_or_default();
-    let due = s.outstanding(echo.entity)?;
-    let seen = lock(&worker.seen);
-    // An outcome recorded that the outbox does not show yet. A failed one
-    // may be revived: the outbox tells.
-    let settled = |m| {
-        placements.iter().any(|p| {
-            matches!(
-                seen.get(&(tenant, m, p.id)),
-                Some(Seen::Done(DeliveryState::Synced | DeliveryState::Conflict))
-            )
-        })
+    let p = placements.iter().find(|p| p.item == echo.item);
+    for m in s.outstanding(echo.entity)? {
+        let of = s.deliveries_of(m.pos)?;
+        let seen = lock(&worker.seen);
+        if !p.is_some_and(|p| settled(&of, p.id, |p| seen.get(&(tenant, m.pos, p)))) {
+            return Ok(Echo::Busy);
+        }
+    }
+    Ok(Echo::At(echo.validator))
+}
+
+/// Of the deliveries of a mutation, the one to `p` will not reach the
+/// provider any more; those to other placements write other objects. A
+/// failed one may be revived.
+fn settled<'a>(
+    of: &[DueDelivery],
+    p: PlacementId,
+    seen: impl Fn(PlacementId) -> Option<&'a Seen>,
+) -> bool {
+    let state = match seen(p) {
+        // Recorded; the outbox may not show it yet.
+        Some(Seen::Done(s)) => Some(*s),
+        Some(Seen::Sent { .. }) => None,
+        None => of.iter().find(|d| d.placement == p).map(|d| d.state),
     };
-    Ok(match due.iter().all(|m| settled(m.pos)) {
-        true => Echo::At(echo.validator),
-        false => Echo::Busy,
-    })
+    matches!(
+        state,
+        Some(DeliveryState::Synced | DeliveryState::Conflict | DeliveryState::Cancelled)
+    )
 }
 
 impl<S: Storage + 'static> Engine<S> {
@@ -145,38 +158,47 @@ impl<S: Storage + 'static> Engine<S> {
         else {
             return Ok(false);
         };
-        // All of them: one left out would let the write through.
-        let due = self.read(r.tenant, |s| s.due_deliveries(u32::MAX)).await?;
-        Ok(due
-            .iter()
-            .filter(|d| d.placement != r.p && d.kind == kind)
-            .filter(|d| self.unsure(r.tenant, d.placement, d))
-            .filter_map(|d| self.unanswered_create(r.tenant, d))
-            .any(|(col, target)| {
-                col == r.col.remote.remote && target.map(unstamped).as_ref() == Some(&content)
-            }))
+        let lost = self.lost_creates(r.tenant, r.p, kind).await?;
+        Ok(lost.into_iter().any(|(col, target)| {
+            col == r.col.remote.remote && target.map(unstamped).as_ref() == Some(&content)
+        }))
     }
 
-    /// Where the create last sent for `d` went and what it carried; `None`
-    /// for another write, an answered create, or one that cannot be read
-    /// (that delivery fails on it and sends nothing).
-    fn unanswered_create(
+    /// Where the creates of `kind` to other placements than `p` that may have
+    /// reached the provider without an answer went, and what they carried.
+    /// They are other entities', so nothing of `p`'s own leads to them: read
+    /// are what this process sent and the outbox's `sent` rows. One that
+    /// cannot be read is left out: its delivery fails on it and sends nothing.
+    async fn lost_creates(
         &self,
         tenant: TenantId,
-        d: &DueDelivery,
-    ) -> Option<(CollectionRef, Option<patch::Map>)> {
-        if let Some(Seen::Sent { write: Some(w), .. }) =
-            lock(&self.inner.delivery.seen).get(&(tenant, d.mutation, d.placement))
-        {
-            return match &w.req.op {
-                WriteOp::Create { collection, .. } if w.answered.is_none() => {
-                    Some((collection.clone(), w.target.clone()))
+        p: PlacementId,
+        kind: EntityKind,
+    ) -> Result<Vec<(CollectionRef, Option<patch::Map>)>, EngineError> {
+        // Before `seen`: what is sent meanwhile is there.
+        let sent = self.read(tenant, move |s| s.sent_deliveries(kind)).await?;
+        let seen = lock(&self.inner.delivery.seen);
+        let before = sent
+            .iter()
+            .filter(|d| d.placement != p && !seen.contains_key(&(tenant, d.mutation, d.placement)))
+            .filter_map(|d| serde_json::from_str::<SentWrite>(d.sent.as_deref()?).ok())
+            .filter(|w| w.op == "create" && w.validator.is_none())
+            .map(|w| (w.collection, w.target));
+        let here = seen.iter().filter_map(|((t, _, q), s)| match s {
+            Seen::Sent {
+                clean: false,
+                write: Some(w),
+            } if *t == tenant && *q != p && w.req.kind == kind && w.answered.is_none() => {
+                match &w.req.op {
+                    WriteOp::Create { collection, .. } => {
+                        Some((collection.clone(), w.target.clone()))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            };
-        }
-        let w: SentWrite = serde_json::from_str(d.sent.as_deref()?).ok()?;
-        (w.op == "create" && w.validator.is_none()).then_some((w.collection, w.target))
+            }
+            _ => None,
+        });
+        Ok(before.chain(here).collect())
     }
 
     /// Our create `t.rows` made the object at `key`, in version `made`, and
@@ -290,5 +312,48 @@ impl<S: Storage + 'static> Engine<S> {
                 .await?;
         }
         Ok(Step::Done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use musubi_model::EntityId;
+    use musubi_model::store::Pos;
+
+    /// An edit delivered to another placement is still on its way to `P`.
+    #[test]
+    fn a_mutation_is_settled_by_its_delivery_to_the_placement() {
+        let (p, q) = (PlacementId::from_u128(1), PlacementId::from_u128(2));
+        let row = |placement, state| DueDelivery {
+            id: 1,
+            mutation: Pos(1),
+            placement,
+            remote_key: None,
+            state,
+            sent: None,
+            outcome: None,
+            stale: false,
+            attempts: 0,
+            sent_at: None,
+            entity: EntityId::from_u128(3),
+            kind: EntityKind::Task,
+        };
+        use DeliveryState::{Failed, Pending, Synced};
+        let done = Seen::Done(Synced);
+        let none = |_| None;
+        assert!(!settled(&[row(p, Pending), row(q, Synced)], p, none));
+        assert!(settled(&[row(p, Synced), row(q, Pending)], p, none));
+        assert!(!settled(&[row(p, Failed)], p, none));
+        assert!(!settled(&[row(q, Synced)], p, none));
+        // What this process recorded goes before the outbox.
+        let of = [row(p, Pending), row(q, Pending)];
+        assert!(!settled(&of, p, |x| (x == q).then_some(&done)));
+        assert!(settled(&of, p, |x| (x == p).then_some(&done)));
+        let sent = Seen::Sent {
+            clean: false,
+            write: None,
+        };
+        assert!(!settled(&[row(p, Synced)], p, |_| Some(&sent)));
     }
 }

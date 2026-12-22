@@ -353,6 +353,11 @@ pub trait TenantStore: Send {
     /// `outbox.db`). Called by the delivery worker.
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError>;
 
+    /// Every delivery in state `sent` of an entity of `kind`, in position
+    /// order (reads `outbox.db`): what may have reached the provider without
+    /// a recorded answer.
+    fn sent_deliveries(&self, kind: EntityKind) -> Result<Vec<DueDelivery>, StoreError>;
+
     /// The accepted mutation at `pos`, `None` if the outbox does not have it
     /// (not applied yet, pruned, or another tenant's position; reads `outbox.db`).
     fn mutation(&self, pos: Pos) -> Result<Option<Mutation>, StoreError>;
