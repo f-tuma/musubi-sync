@@ -329,3 +329,109 @@ async fn a_create_located_after_its_echo_was_edited_is_ours() {
     assert_eq!(title(&stored(&c.h, c.id)), "echo edit");
     assert!(stored(&c.h, c.echo).tombstone);
 }
+
+/// A provider that names created objects itself and finds them by content
+/// (Google Tasks) stored our create `m` of `id` at `key`; the answer is lost,
+/// the first `locate` fails, and an ingest has made `echo` of the object.
+struct LostCreate {
+    h: H,
+    log: Log,
+    id: EntityId,
+    m: Pos,
+    key: RemoteKey,
+    echo: EntityId,
+}
+
+impl LostCreate {
+    async fn new() -> Self {
+        let (h, _, _, log) = delivering().await;
+        h.fake.name_objects();
+        let id = EntityId::from_u128(0x5302);
+        let create = Proposal {
+            entity: id,
+            kind: EntityKind::Event,
+            op: MutationOp::Create { collection: h.col("cal1") },
+            base_rev: None,
+            patch: patch(serde_json::to_value(single("new", h.clock_now())).unwrap()),
+        };
+        let m = projected(&h, &log, create).await;
+        h.fake.lose_apply_reply();
+        h.fake.fail(Op::Locate, down());
+        h.engine.deliver(TENANT).await.unwrap();
+        assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
+        let mut c = Self { h, log, id, m, key: RemoteKey(String::new()), echo: id };
+        let keys = c.created();
+        assert_eq!(keys.len(), 1);
+        c.key = keys[0].clone();
+        c.h.advance(c.h.config.poll_every_push + Duration::from_secs(1));
+        c.h.engine.run_until_idle().await.unwrap();
+        c.echo = c.h.item("cal1", &c.key.0).entity;
+        assert_ne!(c.echo, id, "the ingest made its own entity");
+        c
+    }
+
+    /// The keys of the objects our creates made.
+    fn created(&self) -> Vec<RemoteKey> {
+        let all = self.h.fake.keys(&cal("cal1"));
+        all.into_iter().filter(|k| k.0.starts_with("srv")).collect()
+    }
+
+    fn edit(&self) -> Proposal {
+        retitle(self.echo, stored(&self.h, self.echo).rev, "echo edit")
+    }
+
+    /// The provider answers no `locate` for one more pass, then again.
+    async fn settle(&self) {
+        self.h.fake.fail(Op::Locate, down());
+        self.h.engine.deliver(TENANT).await.unwrap();
+        self.h.advance(Duration::from_secs(30));
+        self.h.engine.deliver(TENANT).await.unwrap();
+    }
+}
+
+/// The edit does not land before the create is located: it would hide the
+/// object from the search by content, and the create would go out again.
+#[tokio::test]
+async fn an_edit_of_the_echo_of_a_lost_create_makes_no_second_object() {
+    let c = LostCreate::new().await;
+    let edit = projected(&c.h, &c.log, c.edit()).await;
+    c.settle().await;
+    assert_eq!(c.created(), vec![c.key.clone()], "one object");
+    assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced]);
+    assert_eq!(states(&c.h, edit), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&c.h, &c.key.0)["title"], "echo edit");
+    assert_eq!(c.h.item("cal1", &c.key.0).entity, c.id, "the key is ours");
+    assert_eq!(title(&stored(&c.h, c.id)), "echo edit");
+    assert!(stored(&c.h, c.echo).tombstone);
+}
+
+/// Nor does a delete: the create would bring the deleted object back.
+#[tokio::test]
+async fn a_delete_of_the_echo_of_a_lost_create_stays_a_delete() {
+    let c = LostCreate::new().await;
+    let mut p = c.edit();
+    p.op = MutationOp::Delete;
+    p.patch = serde_json::Map::new();
+    let del = projected(&c.h, &c.log, p).await;
+    c.settle().await;
+    assert_eq!(c.created(), vec![], "no object");
+    assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced]);
+    assert_eq!(states(&c.h, del), vec![DeliveryState::Synced]);
+    assert!(stored(&c.h, c.id).tombstone);
+}
+
+/// A new process knows of the lost create from the outbox alone.
+#[tokio::test]
+async fn a_restart_does_not_let_the_edit_of_a_lost_create_out() {
+    let mut c = LostCreate::new().await;
+    let edit = projected(&c.h, &c.log, c.edit()).await;
+    c.h.engine = c.h.restart();
+    c.h.engine.record_log(records(&c.log, &c.h));
+    c.settle().await;
+    // The restart forgot the first failure: one more delay is not needed.
+    c.h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(c.created(), vec![c.key.clone()], "one object");
+    assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced]);
+    assert_eq!(states(&c.h, edit), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&c.h, &c.key.0)["title"], "echo edit");
+}
