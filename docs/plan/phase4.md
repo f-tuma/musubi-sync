@@ -180,7 +180,7 @@ Loop guards beyond the first two (L5): normalisation is never a change, because 
 Default `detach`; `propagate` on the entity, else on the tenant (`PATCH /v1/settings`). The rule level of proposal 12.7 arrives with rules in phase 5. The seven safeguards of 12.7 are L6's done criteria. Fixed here:
 
 - Evidence is a delta tombstone, or `404`/`410` on a direct read of the item. Absence from a full read is never evidence.
-- Propagation waits for the end of the account's delta round and pairs a disappearance with an appearance of the same remote id or UID in another collection of the account. How each provider reports a move is what T2 measures (chapter 8); until it is answered, the pairing rule is **(not verified)**. Known from T2 so far (live-t2.md 2.2, Q6): on Google the same id in another calendar also follows a delete and an import of the same `iCalUID`, and the reappeared event has lost its private properties. Pairing by id keeps the record in both cases; L8 marks a paired item again when its marker is gone.
+- Propagation waits for the end of the account's delta round and pairs a disappearance with an appearance of the same remote id or UID in another collection of the account. How each provider reports a move is what T2 measures (chapter 8); until it is answered, the pairing rule is **(not verified)**. Known from T2 for Google (live-t2.md 2.2 and 2.5): a move by hand keeps the id, but the source's sync token then answers `410`, so the source side arrives as absence from a full read, not as a tombstone; the target's delta can arrive first; `get` by the old id answers `200` with `status: cancelled`; the moved event has lost its private properties; and a delete followed by an import of the same `iCalUID` gives the same picture. So the pairing accepts a disappearance seen by a full read, the round it waits for includes a full read forced by `410`, `cancelled` on a direct read counts as gone, and L8 marks a paired item again when its marker is gone.
 - Mass-delete hold: more than 20 deletes from one account within 5 minutes, or a tenth of a collection **(proposed)**, go to `held_deletes`; each is confirmed by a direct read before anything propagates, and the journal carries the hold.
 - Restore window: 30 days **(proposed)**. `POST /v1/entities/{id}/restore` places the entity again under new remote ids; an event with attendees comes back as a copy without them.
 
@@ -210,7 +210,7 @@ Every package runs only its own fast check while it is built; the project's full
 - **Tests:** none; it is the measurement. The script was run against a local Radicale and a stub of the Calendar API before it was committed, never against a provider: full runs, refusals (unlisted, empty and other account, foreign journal), a lost create answer, `kill -9` and Ctrl-C followed by cleanup.
 - **Files:** `scripts/live/t2_moves.py` (in this PR), `docs/research/phase4/live-t2.md`, fixtures under `crates/musubi-testkit/fixtures/`.
 - **Depends on:** test accounts from the owner (chapter 10, question 3).
-- **Status (2026-12-22):** partial, [live-t2.md](../research/phase4/live-t2.md). Google: Q6 answered; Q1–Q5 unanswered because `events.move` is refused under `calendar.app.created`; Q7 not made. Radicale answers Q8–Q11. iCloud open.
+- **Status (2026-12-22):** partial, [live-t2.md](../research/phase4/live-t2.md). Google: Q6 and Q7 answered; Q1–Q5 unanswered because `events.move` is refused under `calendar.app.created`. Radicale answers Q8–Q11. iCloud open.
 
 ### T15. Live check of the write paths fan-out multiplies (the coordinator runs it)
 
@@ -276,7 +276,7 @@ Every package runs only its own fast check while it is built; the project's full
 
 - **Goal:** chapter 4.5 and proposal 12.7.
 - **Done means:** policy on entity and tenant; the seven safeguards; a propagated delete as a state delivery of the tombstone revision; `suspended` for an account that needs sign-in, lost access or a vanished collection, with nothing deleted and nothing sent; removing an account detaches its placements and deletes nothing at the provider; `restore`.
-- **Tests:** `propagate_needs_explicit_evidence` (X7); `move_is_not_a_delete` (fixtures from T2); `mass_delete_is_held_until_confirmed`; `lost_access_deletes_nothing` (property: no sequence of read failures deletes anything at another provider); `edit_wins_over_propagated_delete`; `restore_places_again_without_attendees`.
+- **Tests:** `propagate_needs_explicit_evidence` (X7); `move_is_not_a_delete` (fixtures from T2; one case with the source's token answering `410` and the target's delta arriving first); `mass_delete_is_held_until_confirmed`; `lost_access_deletes_nothing` (property: no sequence of read failures deletes anything at another provider); `edit_wins_over_propagated_delete`; `restore_places_again_without_attendees`.
 - **Files:** `musubi-engine/src/{deletion,jobs}.rs`, `musubi-syncd/tests/links_delete.rs`.
 - **Depends on:** L5, T2.
 
@@ -389,6 +389,7 @@ Text for `v0.md` chapter 2: *A placement of an entity that lives in several plac
 - Why: without it, links of items the engine did not create are lost with the database or an older backup, and rules would later create duplicates (links study G6; proposal 12.10, 13.4; marker allowed by decision 9 of 12.14).
 - Both methods sit on `CodecWrite`, not `Codec` as the study sketched: a marker exists only where we write, and this keeps the change to one hashed module.
 - `mark(_, None)` is needed by `Detach … remote=keep`: a marker left behind would join the item to its former entity again after a restore.
+- A marker is not permanent: Google drops private extended properties when an event is moved to another calendar by hand (live-t2.md, Q7). The engine keeps the link by pairing the move and marks the item again (4.5, L8).
 - `ProviderDescriptor::hidden_marker` (in v0 already) stays the provider-level hint for applications. Per kind the answer is `mark`'s result: Google has the field for events and contacts and not for tasks.
 - Rejected: the entity id inside the `uid` of copies. It covers neither attached items nor Tasks, and it merges two identities the proposal keeps apart (2.4).
 
@@ -448,7 +449,7 @@ Rules of the script:
 
 | # | Question | Decides |
 | --- | --- | --- |
-| Q1 | Google `events.move`: do `id`, `iCalUID` and `extendedProperties.private` survive, and what happens to the etag? | pairing by remote id; marker (C1) survives a move |
+| Q1 | Google `events.move`: do `id`, `iCalUID` and `extendedProperties.private` survive, and what happens to the etag? | pairing by remote id; whether the marker (C1) survives a move by API (by hand it does not, Q7) |
 | Q2 | Which entries do the source's and the target's incremental sync return, in which round? Each round reads both and is timed | "wait for the end of the account's delta round" is enough, or a delay is needed |
 | Q3 | What does `get` by the old id answer in the source and in the target, in the same round the tombstone shows? | the direct read used as deletion evidence must not take a moved item for a deleted one |
 | Q4 | A series with one exception: what moves, what do the instance ids become, can one instance move? | pairing of series; `Split` (L11) |

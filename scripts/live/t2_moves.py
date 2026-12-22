@@ -288,14 +288,22 @@ class Google:
     def sync(self, label: str, cal: str, tokens: dict[str, str]) -> list[dict[str, Any]]:
         """One pass of `events.list` (all pages) from the calendar's sync token; keeps the new one."""
         items: list[dict[str, Any]] = []
+        lost: list[dict[str, Any]] = []
         query = {"maxResults": "250"} | ({"syncToken": tokens[cal]} if cal in tokens else {})
         while True:
-            page = need(self.call(label, "GET", self.events(cal), query), 200).json()
+            ans = need(self.call(label, "GET", self.events(cal), query), 200, 410)
+            if ans.status == 410:
+                # The token was invalidated (live, 2026-12-22: seconds after a move by hand). What a
+                # client then gets is a full read; deleted entries are asked for so they show.
+                lost = [{"id": None, "full_sync_required": True}]
+                query = {"maxResults": "250", "showDeleted": "true"}
+                continue
+            page = ans.json()
             items += page.get("items", [])
             if "nextPageToken" not in page:
                 tokens[cal] = page["nextSyncToken"]
-                return [{k: i.get(k) for k in ("id", "status", "iCalUID", "etag", "updated", "sequence",
-                                               "recurringEventId", "extendedProperties")} for i in items]
+                return lost + [{k: i.get(k) for k in ("id", "status", "iCalUID", "etag", "updated", "sequence",
+                                                      "recurringEventId", "extendedProperties")} for i in items]
             query["pageToken"] = page["nextPageToken"]
 
     def event(self, label: str, cal: str, eid: str) -> dict[str, Any]:
