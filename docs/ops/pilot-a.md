@@ -531,13 +531,22 @@ the node is stopped and `404` once the domains are gone.
 
 **Stats, account states, disk, failed units (E6).** `scripts/pilot-a/monitor.py`, installed as
 `/usr/local/sbin/musubi-pilot-monitor` (mode `0700`) with its inputs in
-`/etc/musubi-pilot-a/monitor.json` (`{"tenant": "<tenant>", "accounts": ["<id>", …]}`, `0600`),
+`/etc/musubi-pilot-a/monitor.json` (`{"tenant": "<tenant>", "accounts": ["<id>", …], "day1":
+"<YYYY-MM-DD>"}`, `0600`; `day1` is the pilot's first day in UTC and changes with every new run),
 runs hourly at `:05` from a `oneshot` service and timer (`musubi-pilot-monitor.service`,
 `OnCalendar=*-*-* *:05:00 UTC`, `Persistent=true`). It appends `stats`, account states, disk use
 of the volume's filesystem and failed `musubi-pilot*` units to
 `/var/lib/musubi-pilot/monitor/<day>.jsonl` and checks in to a Rustrak cron monitor
 `pilot-a-monitor` (interval 1 hour, margin 15 minutes, issue after 1 failure). A problem is an
 `error` check-in, a run that dies is a missed one; both open an issue.
+
+Problems are: `reset_failures` above 0, an account that is not `active`, disk use above 80 %, a
+failed unit, and the stop thresholds of gate G8 (`docs/research/pilot-a/shortcuts.md`,
+`jobs.rs:126`): `wal_bytes` above 64 MB, or `main_bytes` above twice its value in the last
+capture of `day1` while `items` grew less than 20 %. Only on `day1` itself there is nothing to
+compare. A missing or unreadable `day1`, a `day1` after today and a `day1` file without stats
+are problems too, so the growth is never left unjudged.
+The script's tests: `python3 -m unittest discover -s scripts/pilot-a`.
 
 **Verifier and canary (A4, A6).** They live outside the repository (`f-tuma/musubi-pilot`, plan
 Q10). On the pilot host: a `git archive` of a pinned commit in `/opt/musubi-pilot` (its commit in
