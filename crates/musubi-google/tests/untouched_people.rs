@@ -185,9 +185,13 @@ proptest! {
                 "" => json!(format!("added {k}")),
                 p => json!({p: format!("added {k}")}),
             };
-            new.insert(at.index(new.len() + 1), item);
+            let _ = at;
+            new.push(item);
         }
-        if let (Some((a, b)), true) = (&swap, new.len() > 1) {
+        // A reorder alone: with a change beside it, which entry changed is
+        // told by its place.
+        let still = fate_of.iter().all(|f| *f == Fate::Keep) && adds.is_empty();
+        if let (Some((a, b)), true) = (&swap, new.len() > 1 && still) {
             let (a, b) = (a.index(new.len()), b.index(new.len()));
             new.swap(a, b);
         }

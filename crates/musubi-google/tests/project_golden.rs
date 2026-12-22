@@ -513,11 +513,23 @@ fn a_list_edit_keeps_the_entries_google_gave_us() {
         out["phoneNumbers"][0],
         json!({"value": "+420 999", "type": "googleVoice", "metadata": {"source": {"id": "c"}}})
     );
-    // Renamed alone, the organization keeps its other fields; renamed while
-    // the other goes, nothing says which entry it was.
+    // Renamed, the organization keeps its other fields, also while the
+    // other one goes.
     let out = encode(json!({"organizations/0/name": "Acme s.r.o."})).expect("written");
     assert_eq!(out["organizations"][0]["jobDescription"], "Builds");
     assert_eq!(out["organizations"][1], person["organizations"][1]);
     let renamed = json!({"organizations": [{"name": "Acme s.r.o."}], "titles": ["Engineer"]});
-    assert_eq!(encode(renamed), Err(vec!["organizations".to_owned()]));
+    let out = encode(renamed).expect("written");
+    let acme = json!({"name": "Acme s.r.o.", "title": "Engineer", "jobDescription": "Builds", "startDate": {"year": 2020}});
+    assert_eq!(out["organizations"], json!([acme]));
+    // The street of an address with a PO box: the lines go back to their
+    // fields, and the rest of the entry stays.
+    let out = encode(json!({"addresses/0/street": "12\nDlouha 5\nApt 3"})).expect("written");
+    assert_eq!(out["addresses"][0]["streetAddress"], "Dlouha 5");
+    assert_eq!(out["addresses"][0]["poBox"], "12");
+    assert_eq!(out["addresses"][0]["countryCode"], "CZ");
+    let out = encode(json!({"addresses/0/street": "Nova 9"})).expect("written");
+    assert_eq!(out["addresses"][0]["streetAddress"], "Nova 9");
+    assert_eq!(out["addresses"][0].get("poBox"), None);
+    assert_eq!(out["addresses"][0]["countryCode"], "CZ");
 }

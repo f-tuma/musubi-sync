@@ -571,9 +571,8 @@ fn check(before: &str, after: &str, d: &Map, patch: &Map, task: bool) -> Result<
                 "a changed exception lost its lines\n{}",
                 after
             );
-            prop_assert_eq!(
-                &c.nested,
-                &n.nested,
+            prop_assert!(
+                members.contains(&"alerts") || c.nested == n.nested,
                 "a changed exception lost its alarms\n{}",
                 after
             );

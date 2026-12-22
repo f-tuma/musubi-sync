@@ -343,6 +343,7 @@ impl Lines<'_> {
             n,
             |a, b| a == b,
             |a, b| id(a).is_some() && id(a) == id(b),
+            musubi_model::patch::one_member_apart,
         );
         // An item that moved takes its lines along as they are.
         let whole: Vec<Vec<String>> = lines
@@ -363,7 +364,7 @@ impl Lines<'_> {
         // the member's first line), in the order of the items.
         let mut inserts: Vec<(Option<usize>, Vec<String>)> = Vec::new();
         let mut last: Option<usize> = None;
-        for op in &ops {
+        for (at, op) in ops.iter().enumerate() {
             match *op {
                 Aligned::Kept(i, _) => last = Some(ends[i]),
                 Aligned::Removed(i) => {
@@ -385,12 +386,30 @@ impl Lines<'_> {
                 }
                 Aligned::Changed(i, j) => {
                     let l = lines[i];
+                    // An edited item that also stands elsewhere now takes
+                    // its edited lines there.
+                    let stays = ops[..at].iter().all(
+                        |op| !matches!(op, Aligned::Kept(x, _) | Aligned::Changed(x, _) if *x > i),
+                    ) && ops[at + 1..].iter().all(
+                        |op| !matches!(op, Aligned::Kept(x, _) | Aligned::Changed(x, _) if *x < i),
+                    );
                     if self.rest(&o[i]) == self.rest(&n[j]) {
                         let value = self.value(raw_value(b.text(l)), &o[i], &n[j]);
                         b.set_value(l, &value)?;
+                        if !stays {
+                            let texts: Vec<String> =
+                                (l..=ends[i]).map(|x| b.text(x).to_owned()).collect();
+                            inserts.push((last, texts));
+                            remove_grouped(b, l);
+                            continue;
+                        }
                     } else if self.plain(b, l) {
-                        inserts.push((Some(ends[i]), self.fresh(v4, &n[j], groups)?));
+                        let place = if stays { Some(ends[i]) } else { last };
+                        inserts.push((place, self.fresh(v4, &n[j], groups)?));
                         remove_grouped(b, l);
+                        if !stays {
+                            continue;
+                        }
                     } else {
                         return refuse_fields(
                             vec![format!("{k}/{j}")],
@@ -463,7 +482,7 @@ pub(super) fn anniversaries(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new:
         })
     };
     // Alike: the same kind, one property.
-    let ops = align(o, n, |a, b| a == b, |a, b| kind(a) == kind(b));
+    let ops = align(o, n, |a, b| a == b, |a, b| kind(a) == kind(b), |_, _| false);
     // The line holds only what a date line of ours does.
     let ours = |text: &str| {
         head_parts(head(text)).into_iter().skip(1).all(|p| {
@@ -497,7 +516,22 @@ pub(super) fn anniversaries(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new:
             }
             Aligned::Changed(i, j) => {
                 if !ours(b.text(lines[i])) {
-                    return refuse("the date line holds more than the date");
+                    // Another client's parameters stay around a whole date.
+                    let dated = head_parts(head(b.text(lines[i])))
+                        .into_iter()
+                        .skip(1)
+                        .all(|p| {
+                            let name = p.split('=').next().unwrap_or("").to_ascii_uppercase();
+                            !["VALUE", "X-APPLE-OMIT-YEAR"].contains(&name.as_str())
+                        });
+                    let text = line(&n[j])?;
+                    let value = raw_value(&text).to_owned();
+                    if !dated || text.contains(';') {
+                        return refuse("the date line holds more than the date");
+                    }
+                    b.set_value(lines[i], &value)?;
+                    placed.push((j, b.text(lines[i]).to_owned()));
+                    continue;
                 }
                 let text = line(&n[j])?;
                 placed.push((j, text.clone()));

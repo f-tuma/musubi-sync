@@ -139,6 +139,18 @@ impl Lost {
     }
 }
 
+/// Two items of a list differ in exactly one member (a text item: always):
+/// one of them edited, for [`align`].
+pub fn one_member_apart(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            keys.into_iter().filter(|k| a.get(*k) != b.get(*k)).count() == 1
+        }
+        _ => true,
+    }
+}
+
 /// How the items of a list without ids changed from `old` to `new`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aligned {
@@ -165,25 +177,28 @@ pub enum Aligned {
 /// rest, between two kept items:
 ///
 /// - an old and a new item that are `like` each other (the same address
-///   with another label) are one changed item, as far as such pairs do not
-///   cross;
-/// - one old item and one new one, when they are all that is left of the
-///   whole list, are a change (a value replaced by another);
-/// - new items without a partner are added; old ones are removed when no
-///   item is added anywhere in the list;
-/// - anything else (several values replaced at once, an item that goes
-///   while another comes, here or elsewhere in the list) is not decidable
-///   from the two lists: the old items are [`Aligned::Unsure`].
+///   with another label) are one changed item, then those `near` each
+///   other (everything but one member the same), as far as such pairs do
+///   not cross;
+/// - of what is left, a single old item pairs with the first new one (an
+///   entry edited in place, others appended); the one old and one new item
+///   left of the whole list are one item edited wherever each stands;
+/// - what is left then is removed or added;
+/// - only several old items against new ones with nothing alike or singly
+///   near are not decidable (which of two entries went and which was
+///   edited): those old items are [`Aligned::Unsure`].
 ///
 /// The result is in the order of both lists. Limits: of two equal items a
-/// removal takes the later one, and the single change between two kept
-/// items is taken as a change of that item, not as its removal and a new
-/// item in its place; both read the same.
+/// removal takes the later one; a pairing in order is the likely reading,
+/// not a certain one (the first address removed, the second changed and a
+/// third added reads as the first changed), and gives the changed entry
+/// what the old one held besides the item.
 pub fn align<A, B>(
     old: &[A],
     new: &[B],
     same: impl Fn(&A, &B) -> bool,
     like: impl Fn(&A, &B) -> bool,
+    near: impl Fn(&A, &B) -> bool,
 ) -> Vec<Aligned> {
     let (n, m) = (old.len(), new.len());
     let mut lcs = vec![vec![0usize; m + 1]; n + 1];
@@ -231,11 +246,36 @@ pub fn align<A, B>(
         let olds: Vec<usize> = (i0..i1).filter(|&i| !moved[i]).collect();
         let news: Vec<usize> = (j0..j1).filter(|&j| from[j].is_none()).collect();
         let mut partner: Vec<Option<usize>> = vec![None; news.len()];
-        let mut next = 0;
-        for (y, slot) in partner.iter_mut().enumerate() {
-            if let Some(x) = (next..olds.len()).find(|&x| like(&old[olds[x]], &new[news[y]])) {
-                *slot = Some(x);
-                next = x + 1;
+        // First what is alike, then what is near: each without crossing a
+        // pair already made.
+        for tier in 0..2 {
+            for y in 0..news.len() {
+                if partner[y].is_some() {
+                    continue;
+                }
+                let low = partner[..y].iter().flatten().max().map_or(0, |p| p + 1);
+                let high = partner[y..]
+                    .iter()
+                    .flatten()
+                    .min()
+                    .copied()
+                    .unwrap_or(olds.len());
+                let fits = |x: &usize| {
+                    let (a, b) = (&old[olds[*x]], &new[news[y]]);
+                    !partner.contains(&Some(*x)) && if tier == 0 { like(a, b) } else { near(a, b) }
+                };
+                let mut found = (low..high).filter(fits);
+                let first = found.next();
+                // Near only when no other is: two phones without a type, one
+                // gone and one changed, do not say which is which.
+                let single = found.next().is_none()
+                    && first.is_some_and(|x| {
+                        let others = (0..news.len()).filter(|z| *z != y && partner[*z].is_none());
+                        !others
+                            .into_iter()
+                            .any(|z| near(&old[olds[x]], &new[news[z]]))
+                    });
+                partner[y] = first.filter(|_| tier == 0 || single);
             }
         }
         gaps.push((j0, j1, olds, news, partner));
@@ -248,26 +288,57 @@ pub fn align<A, B>(
         .iter()
         .map(lone)
         .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    // The one old and the one new item left of the whole list are one
+    // item edited, wherever each stands.
+    let mut across: Option<(usize, usize)> = None;
+    if (went, came) == (1, 1) {
+        let lone_old = gaps.iter().find_map(|g| {
+            (0..g.2.len())
+                .find(|x| !g.4.contains(&Some(*x)))
+                .map(|x| g.2[x])
+        });
+        let lone_new = gaps
+            .iter()
+            .find_map(|g| g.4.iter().position(Option::is_none).map(|y| g.3[y]));
+        across = lone_old.zip(lone_new);
+    }
     let mut out = Vec::new();
     for (g, gap) in gaps.iter_mut().enumerate() {
-        // The one value replaced by another in the whole list.
-        if (went, came) == (1, 1) && lone(gap) == (1, 1) {
-            let x = (0..gap.2.len()).find(|x| !gap.4.contains(&Some(*x)));
-            let y = gap.4.iter().position(Option::is_none);
-            if let (Some(x), Some(y)) = (x, y) {
-                // Only where it does not cross an alike pair.
-                let before = gap.4[..y].iter().flatten().all(|p| *p < x);
-                let after = gap.4[y..].iter().flatten().all(|p| *p > x);
-                if before && after {
-                    gap.4[y] = Some(x);
+        // Of what is left, a single item that went or came pairs with the
+        // first on the other side: the entry edited, as an application that
+        // edits in place and appends sends it.
+        let (lone_old, lone_new) = lone(gap);
+        if across.is_none() && lone_old == 1 {
+            let mut free = (0..gap.2.len())
+                .filter(|x| !gap.4.contains(&Some(*x)))
+                .collect::<Vec<_>>();
+            free.reverse();
+            let mut last = None;
+            for y in 0..gap.4.len() {
+                match gap.4[y] {
+                    Some(p) => last = Some(p),
+                    None => {
+                        // Only in the order of both lists.
+                        if let Some(&x) = free.last() {
+                            let after = gap.4[y..].iter().flatten().all(|p| *p > x);
+                            if last.is_none_or(|l| l < x) && after {
+                                gap.4[y] = Some(x);
+                                last = Some(x);
+                                free.pop();
+                            }
+                        }
+                    }
                 }
             }
         }
         let (j0, j1, olds, news, partner) = &*gap;
         // An old item that goes while a new one comes may be that one.
-        let gone = |x: usize| match came {
-            0 => Aligned::Removed(olds[x]),
-            _ => Aligned::Unsure(olds[x]),
+        // Several went and several others came, nothing in common: one
+        // that went may be any that came.
+        let unsure = lone_old >= 2 && lone_new >= 1;
+        let gone = |x: usize| match unsure {
+            false => Aligned::Removed(olds[x]),
+            true => Aligned::Unsure(olds[x]),
         };
         // In the order of both: an old item goes before the pair after it.
         let (mut x, mut y) = (0, 0);
@@ -276,10 +347,19 @@ pub fn align<A, B>(
                 out.push(Aligned::Moved(i, j));
                 continue;
             }
+            if let Some((i, _)) = across.filter(|a| a.1 == j) {
+                y += 1;
+                out.push(Aligned::Changed(i, j));
+                continue;
+            }
             let slot = partner[y];
             y += 1;
             let upto = slot.unwrap_or(x);
-            out.extend((x..upto).map(gone));
+            out.extend(
+                (x..upto)
+                    .filter(|x| across.is_none_or(|a| a.0 != olds[*x]))
+                    .map(gone),
+            );
             x = upto;
             match slot {
                 Some(p) => {
@@ -289,7 +369,11 @@ pub fn align<A, B>(
                 None => out.push(Aligned::Added(j)),
             }
         }
-        out.extend((x..olds.len()).map(gone));
+        out.extend(
+            (x..olds.len())
+                .filter(|x| across.is_none_or(|a| a.0 != olds[*x]))
+                .map(gone),
+        );
         if let Some(&(i, j)) = kept.get(g) {
             out.push(Aligned::Kept(i, j));
         }
@@ -383,6 +467,7 @@ mod tests {
                 new,
                 |a, b| a == b,
                 |a, b| a.as_bytes()[0] == b.as_bytes()[0],
+                |a, b| a.len() > 1 && a[1..] == b[1..],
             )
         };
         assert_eq!(
@@ -393,11 +478,6 @@ mod tests {
             of(&["a", "b", "c"], &["a", "x", "c"]),
             [Kept(0, 0), Changed(1, 1), Kept(2, 2)]
         );
-        // A value replaced while another item comes: not decidable.
-        assert_eq!(
-            of(&["a", "b"], &["x", "b", "y"]),
-            [Added(0), Unsure(0), Kept(1, 1), Added(2)]
-        );
         assert_eq!(of(&["a", "a"], &["a"]), [Kept(0, 0), Removed(1)]);
         // One goes and another changes: the changed one is found by what it
         // is like, not by its place.
@@ -405,11 +485,26 @@ mod tests {
             of(&["a", "b", "c"], &["b2", "c"]),
             [Removed(0), Changed(1, 0), Kept(2, 1)]
         );
-        // A value replaced while another item comes: not decidable.
-        assert_eq!(of(&["a"], &["x", "y"]), [Added(0), Added(1), Unsure(0)]);
+        // An entry edited while another is added: edited in place, the new
+        // one appended.
+        assert_eq!(
+            of(&["a", "b"], &["x", "b", "y"]),
+            [Changed(0, 0), Kept(1, 1), Added(2)]
+        );
+        assert_eq!(of(&["a"], &["x", "y"]), [Changed(0, 0), Added(1)]);
         assert_eq!(
             of(&["a", "b"], &["x", "y"]),
             [Added(0), Added(1), Unsure(0), Unsure(1)]
+        );
+        assert_eq!(of(&["a", "b"], &["x"]), [Added(0), Unsure(0), Unsure(1)]);
+        // Near: the same but for one part.
+        assert_eq!(of(&["ap", "bq"], &["cq"]), [Removed(0), Changed(1, 0)]);
+        // The one old and the one new item left over are one, wherever.
+        assert_eq!(of(&["a", "b"], &["b", "x"]), [Kept(1, 0), Changed(0, 1)]);
+        // Several against another number of several: not decidable.
+        assert_eq!(
+            of(&["a", "b", "c"], &["x", "y"]),
+            [Added(0), Added(1), Unsure(0), Unsure(1), Unsure(2)]
         );
         assert_eq!(of(&["a", "b"], &["b"]), [Removed(0), Kept(1, 0)]);
         // An item at another place is itself, whatever comes or goes.

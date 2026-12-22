@@ -210,6 +210,16 @@ fn write_name(raw: &mut Map, c: &ContactCard) -> Vec<String> {
     bad
 }
 
+/// Fields of an entry that Google manages itself (which source it came
+/// from, whether it is the primary one, its display forms): no data of the
+/// user, so never a reason to keep an entry or to refuse an edit.
+const MANAGED: [&str; 4] = [
+    "metadata",
+    "formattedType",
+    "canonicalForm",
+    "formattedValue",
+];
+
 /// Brings the entries of list `field` to `items`, on the entries Google
 /// gave us. `picture` says what an old entry reads as, in the form of an
 /// item. An entry that reads as an item is that item's entry and stays
@@ -241,12 +251,13 @@ fn list(
     let alike = |a: &(usize, Value), b: &Value| {
         a.1.get("value").is_some() && a.1.get("value") == b.get("value")
     };
-    let ops = patch::align(&read, &items, |a, b| a.1 == *b, alike);
+    let near = |a: &(usize, Value), b: &Value| patch::one_member_apart(&a.1, b);
+    let ops = patch::align(&read, &items, |a, b| a.1 == *b, alike, near);
     let plain = |(i, said): &(usize, Value)| {
         let entry = old[*i].as_object();
         entry.into_iter().flatten().all(|(k, v)| match said.get(k) {
             Some(s) => s == v,
-            None => false,
+            None => MANAGED.contains(&k.as_str()),
         })
     };
     let mut out: Vec<Value> = Vec::new();
@@ -274,6 +285,15 @@ fn list(
                         opt(&mut entry, k, (!v.is_null()).then(|| v.clone()));
                     }
                 }
+                if field == "addresses"
+                    && read[x].1.get("streetAddress") != items[j].get("streetAddress")
+                {
+                    street(
+                        &mut entry,
+                        &old[read[x].0],
+                        items[j]["streetAddress"].as_str(),
+                    );
+                }
                 out.push(entry);
             }
             // An entry that moved goes along as it is.
@@ -300,6 +320,29 @@ fn list(
         raw.insert(field.into(), out.into());
     }
     true
+}
+
+/// The street of an address entry that has a PO box or an extended address
+/// too. All three read as the lines of one street, so the new street goes
+/// back to the fields its lines came from where it has as many lines; a
+/// street with another number of lines is the whole street, and the other
+/// two fields go.
+fn street(entry: &mut Value, was: &Value, new: Option<&str>) {
+    const PARTS: [&str; 3] = ["poBox", "streetAddress", "extendedAddress"];
+    let held: Vec<&str> = PARTS
+        .into_iter()
+        .filter(|k| was[*k].as_str().is_some_and(|v| !v.is_empty()))
+        .collect();
+    let lines: Vec<&str> = new.map(|n| n.split('\n').collect()).unwrap_or_default();
+    if held.len() > 1 && lines.len() == held.len() {
+        for (k, line) in held.into_iter().zip(lines) {
+            opt(entry, k, Some(line.into()));
+        }
+    } else {
+        opt(entry, "poBox", None);
+        opt(entry, "extendedAddress", None);
+        opt(entry, "streetAddress", new.map(Value::from));
+    }
 }
 
 /// People `type` of an entry: the label, or `home`/`work` with `Mobile`,

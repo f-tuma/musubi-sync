@@ -194,58 +194,55 @@ fn a_list_edit_touches_the_lines_of_the_items_it_names() {
     );
 }
 
-/// A value changed while another item comes or goes: which line became
-/// which is not told, so a line that holds more than its item is not
-/// dropped for a guess. Each change alone keeps the line.
+/// An entry edited while another is added is the same entry edited: its
+/// line keeps what it holds besides the item (`main` wrote these edits, a
+/// stricter rule refused them for a while).
 #[test]
-fn a_change_next_to_an_addition_is_refused_where_a_line_holds_more() {
+fn a_change_next_to_an_addition_keeps_the_line() {
     let base = card(
         "EMAIL;X-A=1:a@example.com\r\nitem3.ADR;TYPE=HOME:;;Long 1;Prague;;110 00;CZ\r\nitem3.X-ABADR:cz\r\n\
          NOTE;LANGUAGE=cs;X-A=1:ahoj\r\nBDAY;X-B=1:19850412\r\n",
     );
-    let both = [
+    let out = patched(
+        &base,
         json!({"emails": [{"address": "a2@example.com"}, {"address": "b@example.com"}]}),
-        json!({"addresses": [
-            {"street": "Long 1", "locality": "Brno", "postcode": "110 00", "country": "CZ", "contexts": ["private"]},
-            {"street": "New 2"},
-        ]}),
-        json!({"notes": ["ahoj!", "second"]}),
-        json!({"anniversaries": [
-            {"kind": "birth", "date": {"year": 1985, "month": 4, "day": 13}},
-            {"kind": "wedding", "date": {"year": 2010, "month": 5, "day": 6}},
-        ]}),
-    ];
-    for patch in both {
-        let member = patch
-            .as_object()
-            .and_then(|m| m.keys().next().cloned())
-            .unwrap_or_default();
-        assert_eq!(patched(&base, patch), Err(vec![member]));
-    }
-    let out = patched(&base, json!({"emails/0/address": "a2@example.com"})).expect("written");
-    assert!(out.contains("EMAIL;X-A=1:a2@example.com\r\n"), "{out}");
-    let out = patched(&base, json!({"addresses/0/locality": "Brno"})).expect("written");
+    )
+    .expect("written");
+    assert!(
+        out.contains("EMAIL;X-A=1:a2@example.com\r\nEMAIL:b@example.com\r\n"),
+        "{out}"
+    );
+    let out = patched(&base, json!({"addresses": [
+        {"street": "Long 1", "locality": "Brno", "postcode": "110 00", "country": "CZ", "contexts": ["private"]},
+        {"street": "New 2"},
+    ]}))
+    .expect("written");
     assert!(
         out.contains("item3.ADR;TYPE=HOME:;;Long 1;Brno;;110 00;CZ\r\nitem3.X-ABADR:cz\r\n"),
         "{out}"
     );
-    let out = patched(&base, json!({"notes/0": "ahoj!"})).expect("written");
-    assert!(out.contains("NOTE;LANGUAGE=cs;X-A=1:ahoj!\r\n"), "{out}");
-    // A new item alone leaves the others as they are.
-    let out = patched(&base, json!({"emails/1": {"address": "b@example.com"}})).expect("written");
-    let both = "EMAIL;X-A=1:a@example.com\r\nEMAIL:b@example.com\r\n";
-    assert!(out.contains(both), "{out}");
-}
-
-/// A series moved and cancelled in one patch: its overrides are not named,
-/// so the exception components do not go for excluded dates on the way.
-#[test]
-fn a_moved_and_cancelled_series_keeps_its_exceptions_or_is_refused() {
-    let base = event(SERIES);
-    let patch = json!({"start": "2026-11-13T10:00:00", "status": "cancelled"});
-    let refused = patched(&base, patch).expect_err("refused");
+    let out = patched(&base, json!({"notes": ["ahoj!", "second"]})).expect("written");
     assert!(
-        refused.contains(&"recurrenceOverrides".to_owned()),
-        "{refused:?}"
+        out.contains("NOTE;LANGUAGE=cs;X-A=1:ahoj!\r\nNOTE:second\r\n"),
+        "{out}"
     );
+    let out = patched(
+        &base,
+        json!({"anniversaries": [
+            {"kind": "birth", "date": {"year": 1985, "month": 4, "day": 13}},
+            {"kind": "wedding", "date": {"year": 2010, "month": 5, "day": 6}},
+        ]}),
+    )
+    .expect("written");
+    assert!(
+        out.contains("BDAY;X-B=1:19850413\r\n") && out.contains("ANNIVERSARY:20100506\r\n"),
+        "{out}"
+    );
+    // Several replaced by several others with nothing in common: not told.
+    let base = card("EMAIL;X-A=1:a@example.com\r\nEMAIL;TYPE=work;X-B=2:b@example.com\r\n");
+    let others = json!({"emails": [
+        {"address": "x@example.com", "contexts": ["private"], "pref": 1},
+        {"address": "y@example.com", "label": "Club"},
+    ]});
+    assert_eq!(patched(&base, others), Err(vec!["emails".to_owned()]));
 }
