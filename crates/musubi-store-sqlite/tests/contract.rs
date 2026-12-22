@@ -8,12 +8,15 @@ use jiff::tz::TimeZone;
 use musubi_model::journal::{ChangeOp, ChangeTarget};
 use musubi_model::store::{
     CollectionError, CollectionStatus, Coverage, DiscoveryWrite, Include, OccurrenceWrite,
-    RangeQuery, SeriesExtension,
+    RangeQuery, SeriesExtension, Versions,
 };
 use musubi_model::store::{OccurrenceRow, Occurrences};
 use musubi_model::{
     Cursor, EntityKind, ReadId, RemoteKey, Seq, Storage, StoreError, TenantStore, TimeWindow,
+    Validator,
 };
+use musubi_store_sqlite::SqliteStorage;
+use rusqlite::Connection;
 
 fn setup() -> (
     TempDir,
@@ -1123,4 +1126,77 @@ fn channel_swap(d: &TempDir, col: musubi_model::CollectionId) {
     .unwrap();
     c.put_channel(&open("new")).unwrap();
     c.delete_channel(&ChannelId("old".into())).unwrap();
+}
+
+/// What a page or a delivery says of an item's versions is stored with it,
+/// survives a reopen and later pages that say nothing, and is found by the
+/// time of its check, for a tombstoned item too; a damaged value is an error.
+#[test]
+fn item_versions_are_stored_and_found_by_check() {
+    let d = TempDir::new();
+    let at = |s: i64| jiff::Timestamp::from_second(s).unwrap();
+    let marks = |past: &[&str], check: Option<i64>| Versions {
+        past: past.iter().map(|v| Validator((*v).into())).collect(),
+        confirmed: false,
+        checks: 2,
+        check_at: check.map(at),
+    };
+    let ks = keys(&["a", "b", "c"]);
+    let col;
+    {
+        let s = storage(d.path());
+        let mut tn = s.open(TENANT).unwrap();
+        col = collection(&mut tn, "col");
+        assert_eq!(tn.next_check(col).unwrap(), None);
+        let mut p = page(
+            col,
+            vec![event("a", "1", 1), event("b", "1", 1), event("c", "1", 1)],
+        );
+        p.versions = vec![
+            (ks[0].clone(), marks(&["0"], Some(20))),
+            (ks[1].clone(), marks(&["0", ""], Some(10))),
+            (RemoteKey("unknown".into()), marks(&[], Some(1))),
+        ];
+        tn.apply_page(&p).unwrap();
+        let mut p = page(col, vec![event("a", "2", 1)]);
+        p.removals = keys(&["b"]);
+        tn.apply_page(&p).unwrap();
+    }
+    let s = SqliteStorage::new(d.path(), 4).unwrap();
+    let mut tn = s.open(TENANT).unwrap();
+    let states = tn.items_by_remote(col, &ks).unwrap();
+    let versions: Vec<_> = states.iter().map(|s| s.versions.clone()).collect();
+    assert_eq!(
+        versions,
+        [
+            Some(marks(&["0"], Some(20))),
+            Some(marks(&["0", ""], Some(10))),
+            None
+        ]
+    );
+    let shown: Vec<_> = states.iter().map(|s| s.version().0).collect();
+    assert_eq!(shown, ["a@2", "", "c@1"]);
+    assert_eq!(tn.next_check(col).unwrap(), Some(at(10)));
+    assert!(tn.checks_due(col, at(9), 10).unwrap().is_empty());
+    assert_eq!(tn.checks_due(col, at(20), 10).unwrap(), keys(&["b", "a"]));
+    assert_eq!(tn.checks_due(col, at(20), 1).unwrap(), keys(&["b"]));
+
+    let mut p = page(col, Vec::new());
+    p.versions = vec![(ks[1].clone(), marks(&[], None))];
+    tn.apply_page(&p).unwrap();
+    assert_eq!(tn.next_check(col).unwrap(), Some(at(20)));
+
+    let main_db = d
+        .path()
+        .join("tenants")
+        .join(TENANT.to_string())
+        .join("main.db");
+    for damaged in ["versions = '{'", "versions = NULL"] {
+        Connection::open(&main_db)
+            .unwrap()
+            .execute_batch(&format!("UPDATE items SET {damaged} WHERE key = 'a'"))
+            .unwrap();
+        let err = tn.items_by_remote(col, &ks).unwrap_err();
+        assert!(matches!(err, StoreError::Corrupt(_)), "{damaged}: {err:?}");
+    }
 }

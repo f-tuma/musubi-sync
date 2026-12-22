@@ -173,25 +173,27 @@ async fn a_foreign_edit_after_a_stale_page_wins_over_our_delete() {
     assert_eq!(states(&h, d), vec![DeliveryState::Conflict]);
 }
 
-/// Our next write is recorded while the raced object is read again: that
-/// answer is stale too.
+/// Our next write is recorded while the last one, which no listing has
+/// shown, is read directly: that answer is stale too.
 #[tokio::test]
-async fn a_write_recorded_during_the_second_look_is_kept() {
+async fn a_write_recorded_during_the_direct_read_is_kept() {
     let (h, e, _, log) = delivering().await;
+    h.fake.lag(&cal("cal1"), false);
     edited(&h, &log, e, "first").await;
-    let mut page = page_listed_now(&h).await;
-    edited(&h, &log, e, "second").await;
     h.fake.hold(Op::Fetch);
-    h.fake.release(Op::Page);
+    h.advance(Duration::from_secs(11 * 60));
+    let engine = h.engine.clone();
+    let mut run = tokio::spawn(async move { engine.run_until_idle().await });
     tokio::select! {
         () = h.fake.reached(Op::Fetch, 1) => {}
-        r = &mut page => panic!("the raced object is not read again: {r:?}"),
+        r = &mut run => panic!("the write is not read directly: {r:?}"),
     }
-    edited(&h, &log, e, "third").await;
+    edited(&h, &log, e, "second").await;
     h.fake.release(Op::Fetch);
-    page.await.unwrap().unwrap();
-    assert_eq!(title(&stored(&h, e)), "third");
-    edited(&h, &log, e, "fourth").await;
+    run.await.unwrap().unwrap();
+    assert_eq!(title(&stored(&h, e)), "second");
+    edited(&h, &log, e, "third").await;
+    assert_eq!(h.fake.calls().apply, 3, "nothing refused");
     assert_eq!(conflicts(&h, e), 0);
 }
 
@@ -249,6 +251,7 @@ async fn an_answer_older_than_a_page_leaves_the_page_state() {
     sync(&h).await;
     h.fake.release(Op::Locate);
     run.await.unwrap().unwrap();
+    sync(&h).await;
     assert_eq!(h.item("cal1", "a").validator.0, "v7", "not moved back");
     // The next edit is over the foreign one, and keeps it.
     edited(&h, &log, e, "next").await;

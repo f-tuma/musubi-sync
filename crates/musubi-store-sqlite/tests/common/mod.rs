@@ -163,6 +163,7 @@ pub fn page(col: CollectionId, upserts: Vec<ItemWrite>) -> PageWrite {
         removals: Vec::new(),
         conflicts: Vec::new(),
         merged: Vec::new(),
+        versions: Vec::new(),
     }
 }
 

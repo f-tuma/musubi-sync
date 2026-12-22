@@ -34,7 +34,7 @@ use musubi_model::placement::Delivery;
 use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::store::{
     CanonicalJson, CollectionState, DeliveryState, DueDelivery, EntityView, Include, ItemView,
-    MAX_CMD_BODY, OutcomeBody, PageWrite, PlacementWrite, Pos, ProjectionWrite, SentBody,
+    MAX_CMD_BODY, MutationOp, OutcomeBody, PlacementWrite, Pos, ProjectionWrite, SentBody,
 };
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
@@ -53,7 +53,7 @@ pub mod resolve;
 mod retry;
 pub mod status;
 
-use crate::asof::AsOf;
+use crate::asof::{self, AsOf, page};
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, merge, project};
 
@@ -63,6 +63,12 @@ pub type RecordLog = Arc<dyn Fn(Cmd) -> Result<Pos, EngineError> + Send + Sync>;
 
 /// Conflict rounds of one placement before its deliveries are `conflict`.
 pub(crate) const ROUNDS: u32 = 3;
+
+/// Refusals in a row, each retried after the placement's delay (three
+/// quarters of an hour in all), of a write over the version the provider
+/// still shows. More than the direct reads take that settle a stale answer
+/// (`crate::asof`).
+const LAGS: u32 = 8;
 /// The recovery pass.
 const RECOVERY: Duration = Duration::from_secs(15);
 /// Due deliveries read per tenant pass.
@@ -435,10 +441,7 @@ impl<S: Storage + 'static> Engine<S> {
                 }
                 Step::Answered => answered = true,
                 Step::Again if conflicts + 1 >= ROUNDS => {
-                    let reason = json!({ "reason": "merge_rounds" });
-                    self.settle(tenant, p, &t.rows, DeliveryState::Conflict, Some(reason))
-                        .await?;
-                    self.mark(tenant, p, Delivery::Conflict).await?;
+                    self.merge_rounds(tenant, p, &t).await?;
                     return Ok(false);
                 }
                 Step::Again => conflicts += 1,
@@ -550,6 +553,17 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Step::Done);
         }
         let (Some(item), Some(col)) = (&t.item, &t.col) else {
+            // Our deletion whose answer was lost, seen by a sync first, or
+            // one the provider had already: it holds what we asked for.
+            let e = t.entity.id;
+            let last = self
+                .read(tenant, move |s| Ok(s.outstanding(e)?.pop()))
+                .await?;
+            if t.entity.tombstone && last.is_some_and(|m| m.op == MutationOp::Delete) {
+                self.settle(tenant, p, &t.rows, DeliveryState::Synced, None)
+                    .await?;
+                return Ok(Step::Done);
+            }
             return self.fail(tenant, p, t, "placement_gone", None).await;
         };
         if col.gone {
@@ -726,7 +740,8 @@ impl<S: Storage + 'static> Engine<S> {
                 let step = self.answered(tenant, p, &sub, o.key, o.validator);
                 return step.await.map(Some);
             }
-            self.incoming(tenant, cx, r.col, r.item, o).await?;
+            let asof = AsOf::wrote(version(r.item));
+            self.incoming(tenant, cx, r.col, o, asof).await?;
         }
         if !stale.is_empty() {
             let o = json!({ "reason": "merge" });
@@ -878,16 +893,23 @@ impl<S: Storage + 'static> Engine<S> {
             Some(o) if !refetch => o,
             _ => {
                 let key = object.map(|o| o.key).unwrap_or_else(|| r.item.key.clone());
-                let at = RemoteRef {
-                    collection: r.col.remote.remote.clone(),
-                    key,
+                // What the provider holds for certain: the body we sent, at
+                // the version it answered.
+                let wrote = match (&sent.req.op, &validator) {
+                    (WriteOp::Create { body, .. } | WriteOp::Update { body, .. }, Some(v)) => {
+                        let (kind, v) = (sent.req.kind, v.clone());
+                        Some(RemoteObject::new(key.clone(), kind, v, body.clone()))
+                    }
+                    _ => None,
                 };
-                let o = match self.read_applied(r, cx, vec![at]).await {
+                let at = asof::refs(r.col, [key]);
+                let o = match self.read_applied(r, cx, at).await {
                     Ok(mut v) => v.pop(),
-                    // The write is applied: delivered, its state read by the next sync.
+                    // The write is applied: delivered as sent, its state read
+                    // by a later sync.
                     Err(EngineError::Sync(SyncError::Permanent(m))) => {
-                        tracing::warn!(tenant = %tenant, placement = %p, error = %m, "an applied write cannot be read back; delivered without its state");
-                        return self.delivered(tenant, p, t, None, false, target, cx).await;
+                        tracing::warn!(tenant = %tenant, placement = %p, error = %m, "an applied write cannot be read back; delivered as sent");
+                        return self.delivered(tenant, p, t, wrote, false, target, cx).await;
                     }
                     Err(e) => return self.locate_error(r, t, e).await,
                 };
@@ -895,18 +917,31 @@ impl<S: Storage + 'static> Engine<S> {
                 let Some(o) = o else {
                     return Ok(Step::Wait);
                 };
-                // Changed by someone else since our write: an incoming change,
-                // over what we wrote.
-                if let Some(v) = validator.filter(|v| o.validator != *v) {
-                    if let WriteOp::Create { body, .. } = &sent.req.op {
-                        let ours = RemoteObject::new(o.key.clone(), t.entity.kind, v, body.clone());
-                        if !self.bind_created(r, cx, ours.clone(), None).await? {
-                            return self.answered(tenant, p, t, ours.key, ours.validator).await;
+                let was = version(r.item);
+                match wrote {
+                    // Another version than ours: a change of someone else over
+                    // what we wrote, or a read that lags behind it.
+                    Some(ours) if o.validator != ours.validator => {
+                        let v = ours.validator.clone();
+                        let mut lost = Vec::new();
+                        if was.0.is_empty() {
+                            if !self.bind_created(r, cx, ours.clone(), None).await? {
+                                return self.answered(tenant, p, t, ours.key, v).await;
+                            }
+                        } else {
+                            let asof = AsOf::wrote(was);
+                            lost = self.incoming(tenant, cx, r.col, ours, asof).await?;
                         }
+                        let asof = AsOf::over(o.key.clone(), v);
+                        lost.extend(self.incoming(tenant, cx, r.col, o, asof).await?);
+                        let t = &self.superseded(tenant, p, t, &lost).await?;
+                        return self.delivered(tenant, p, t, None, false, target, cx).await;
                     }
-                    let lost = self.incoming(tenant, cx, r.col, r.item, o).await?;
-                    let t = &self.superseded(tenant, p, t, &lost).await?;
-                    return self.delivered(tenant, p, t, None, false, target, cx).await;
+                    // The state our write replaced: the read lags behind it.
+                    None if o.validator == was && !self.matches(&r.wf, cx, &o, target) => {
+                        return Ok(Step::Wait);
+                    }
+                    _ => {}
                 }
                 o
             }
@@ -919,7 +954,8 @@ impl<S: Storage + 'static> Engine<S> {
         if matches!(sent.req.op, WriteOp::Update { .. })
             && !self.matches(&r.wf, cx, &object, target)
         {
-            let lost = self.incoming(tenant, cx, r.col, r.item, object).await?;
+            let asof = AsOf::wrote(version(r.item));
+            let lost = self.incoming(tenant, cx, r.col, object, asof).await?;
             let t = &self.superseded(tenant, p, t, &lost).await?;
             return self.delivered(tenant, p, t, None, false, target, cx).await;
         }
@@ -956,20 +992,13 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(None);
         }
         let keys: Vec<RemoteKey> = handed.iter().map(|(key, _)| key.clone()).collect();
-        let refs: Vec<RemoteRef> = keys
-            .iter()
-            .map(|key| RemoteRef {
-                collection: r.col.remote.remote.clone(),
-                key: key.clone(),
-            })
-            .collect();
+        let refs = asof::refs(r.col, keys.iter().cloned());
         let (tenant, id, e) = (r.tenant, r.col.id, r.t.entity.id);
         let ours: Vec<Pos> = t.rows.iter().map(|x| x.mutation).collect();
-        let mut edited = 0;
-        // Again when a sync recorded an exception since it was asked for, and
-        // once when an edit was accepted between the wait and the write; a
-        // second one leaves the delivery `sent` for the next round.
-        while edited < 2 {
+        // Once more when a sync recorded an exception since it was asked for,
+        // or an edit was accepted between the wait and the write; a second
+        // one leaves the delivery `sent` for the next round.
+        for _ in 0..2 {
             let at = keys.clone();
             let known = self
                 .read(tenant, move |s| s.items_by_remote(id, &at))
@@ -996,8 +1025,7 @@ impl<S: Storage + 'static> Engine<S> {
             let (codecs, index, now) = (cx.codecs, self.index(), self.now());
             let (upserts, unchanged) =
                 blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
-            let mut w = page(r.col, upserts, unchanged, Vec::new());
-            self.recording(id, keys.iter().cloned());
+            let mut w = page(r.col.id, upserts, unchanged, Vec::new());
             let ov = self.inner.overlays.of(tenant);
             let last = ov.lock().last(e).map(|x| x.pos);
             if let Some(pos) = last {
@@ -1009,23 +1037,25 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(e) => return Err(e),
                 }
             }
-            let (this, ours, flight) = (self.clone(), ours.clone(), self.in_flight(tenant));
+            let (ours, flight) = (ours.clone(), self.in_flight(tenant));
             let done = self
                 .write(tenant, move |s| {
-                    if !this.raced(s, &w, &asof)?.is_empty() {
+                    if !asof::judge(s, &mut w, &asof, now)?.is_empty() {
                         return Ok(None);
                     }
-                    project::hand_over(
+                    let done = project::hand_over(
                         s, tenant, e, &rids, &ours, &mut w, &codecs, &ov, &flight, now, index,
-                    )
-                    .map(Some)
+                    )?;
+                    Ok(done.then(|| asof::next_check(&w)))
                 })
                 .await?;
-            match done {
-                Some(true) => return Ok(None),
-                Some(false) => edited += 1,
-                None => {}
+            if let Some(check) = done {
+                if let Some(at) = check {
+                    self.check_at(tenant, cx, id, at).await?;
+                }
+                return Ok(None);
             }
+            tracing::debug!(%tenant, placement = %r.p, "changed while its exceptions were read");
         }
         Ok(Some(Step::Wait))
     }
@@ -1109,8 +1139,11 @@ impl<S: Storage + 'static> Engine<S> {
             },
         };
         let stale = match current {
-            Some(o) => self.incoming(tenant, cx, r.col, r.item, o).await?,
-            None => self.removed(tenant, cx, r.col, r.item).await?,
+            Some(o) => self.incoming(tenant, cx, r.col, o, since(r.item)).await?,
+            None => {
+                let asof = since(r.item);
+                self.removed(tenant, cx, r.col, r.item, asof).await?
+            }
         };
         // Known not applied: what is left goes out in a new `Sent`.
         self.forget(tenant, p, &t.rows);
@@ -1128,7 +1161,36 @@ impl<S: Storage + 'static> Engine<S> {
                 .await?;
             return Ok(Step::Done);
         }
-        Ok(Step::Again)
+        // Refused over the version that is still stored: what we read lags
+        // behind the refusal, and a round now would only repeat it.
+        let (id, sent) = (r.item.id, version(r.item));
+        let inc = Include {
+            placements: false,
+            raw: false,
+        };
+        let now = self.read(tenant, move |s| s.item(id, inc)).await?;
+        if !now.is_some_and(|i| version(&i) == sent) {
+            return Ok(Step::Again);
+        }
+        if self.failures(tenant, p) >= LAGS {
+            return self.merge_rounds(tenant, p, t).await;
+        }
+        let e = "the provider refused the write over the version it shows".into();
+        Ok(Step::Down(SyncError::Transient(e).into()))
+    }
+
+    /// The provider's state could not be merged with ours in any round.
+    async fn merge_rounds(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        t: &Target,
+    ) -> Result<Step, EngineError> {
+        let reason = json!({ "reason": "merge_rounds" });
+        self.settle(tenant, p, &t.rows, DeliveryState::Conflict, Some(reason))
+            .await?;
+        self.mark(tenant, p, Delivery::Conflict).await?;
+        Ok(Step::GivenUp)
     }
 
     /// An error of `locate`, or of the read after a write it may have made,
@@ -1405,26 +1467,21 @@ impl<S: Storage + 'static> Engine<S> {
         projected(wf, &doc).map(unstamped) == Some(unstamped(target.clone()))
     }
 
-    /// The provider's state `o`, asked for since `item` was read, as an
-    /// incoming change.
+    /// The provider's state `o`, an answer as `asof` says, as an incoming
+    /// change. Returns the mutations that lost to it.
     async fn incoming(
         &self,
         tenant: TenantId,
         cx: &Cx,
         col: &CollectionState,
-        item: &ItemView,
         o: RemoteObject,
+        asof: AsOf,
     ) -> Result<Vec<Pos>, EngineError> {
-        let keys = vec![o.key.clone()];
-        let id = col.id;
-        let known = self
-            .read(tenant, move |s| s.items_by_remote(id, &keys))
-            .await?;
         let (codecs, index) = (cx.codecs, self.index());
-        let (upserts, unchanged) =
-            blocking(move || Ok(ingest::prepare(vec![o], known, &codecs, index))).await?;
-        let w = page(col, upserts, unchanged, Vec::new());
-        let done = self.commit_page(tenant, cx, col, w, since(item)).await?;
+        let (upserts, _) =
+            blocking(move || Ok(ingest::prepare(vec![o], Vec::new(), &codecs, index))).await?;
+        let w = page(col.id, upserts, Vec::new(), Vec::new());
+        let done = self.commit_page(tenant, cx, col, w, asof).await?;
         Ok(done.1)
     }
 
@@ -1435,9 +1492,10 @@ impl<S: Storage + 'static> Engine<S> {
         cx: &Cx,
         col: &CollectionState,
         item: &ItemView,
+        asof: AsOf,
     ) -> Result<Vec<Pos>, EngineError> {
-        let w = page(col, Vec::new(), Vec::new(), vec![item.key.clone()]);
-        let done = self.commit_page(tenant, cx, col, w, since(item)).await?;
+        let w = page(col.id, Vec::new(), Vec::new(), vec![item.key.clone()]);
+        let done = self.commit_page(tenant, cx, col, w, asof).await?;
         Ok(done.1)
     }
 
@@ -1663,6 +1721,7 @@ impl<S: Storage + 'static> Engine<S> {
                     placement: p,
                     stored: None,
                     gone: false,
+                    versions: None,
                     delivered_hash: None,
                     delivery: Some(d),
                 }],
@@ -1682,9 +1741,17 @@ impl<S: Storage + 'static> Engine<S> {
     }
 }
 
-/// Answers asked for since `item` was read.
+/// The version of `item` ([`musubi_model::store::Versions`]).
+fn version(item: &ItemView) -> Validator {
+    match item.tombstone {
+        true => Validator(String::new()),
+        false => item.validator.clone(),
+    }
+}
+
+/// An answer about `item`, asked for since it was read.
 fn since(item: &ItemView) -> AsOf {
-    AsOf::answer([(item.key.clone(), (item.validator.clone(), item.tombstone))])
+    AsOf::over(item.key.clone(), version(item))
 }
 
 /// What `locate` found out.
@@ -1743,26 +1810,6 @@ fn unstamped(mut m: patch::Map) -> patch::Map {
 fn decode(cx: &Cx, o: &RemoteObject, index: ingest::Index) -> Option<CanonicalJson> {
     let (mut w, _) = ingest::prepare(vec![o.clone()], Vec::new(), &cx.codecs, index);
     w.pop()?.canonical
-}
-
-fn page(
-    col: &CollectionState,
-    upserts: Vec<musubi_model::store::ItemWrite>,
-    unchanged: Vec<musubi_model::RemoteKey>,
-    removals: Vec<musubi_model::RemoteKey>,
-) -> PageWrite {
-    PageWrite {
-        collection: col.id,
-        pass: musubi_model::provider::Pass::Delta,
-        read: None,
-        last: false,
-        cursor: None,
-        upserts,
-        unchanged,
-        removals,
-        conflicts: Vec::new(),
-        merged: Vec::new(),
-    }
 }
 
 #[cfg(test)]

@@ -166,11 +166,42 @@ async fn an_update_against_a_delete_is_a_conflict() {
 async fn conflicts_stop_after_three_rounds() {
     let (h, e, rev, log) = delivering().await;
     let m = projected(&h, &log, retitle(e, rev, "ours")).await;
-    for _ in 0..4 {
-        h.fake.script_apply(ApplyOutcome::conflict(None));
+    for round in 1..=4 {
+        let d = json!(format!("theirs {round}"));
+        change_remote(&h, "a", &format!("v1{round}"), |doc| doc["description"] = d);
+        let now = h.fake.object(&cal("cal1"), &RemoteKey("a".into()));
+        h.fake.script_apply(ApplyOutcome::conflict(now));
     }
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(h.fake.calls().apply, 3);
+    assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
+    assert_eq!(delivery(&h, e), Delivery::Conflict);
+}
+
+/// Refused over the very version the provider still shows, as beside a
+/// lagging answer: the write waits, and it ends once it never goes through.
+#[tokio::test]
+async fn a_write_refused_over_the_version_shown_is_tried_later() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    h.fake.script_apply(ApplyOutcome::conflict(None));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!((h.fake.calls().apply, delivery(&h, e)), (1, Delivery::Pending));
+    h.advance(Duration::from_secs(1000));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "ours");
+
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    for _ in 0..20 {
+        h.fake.script_apply(ApplyOutcome::conflict(None));
+    }
+    for _ in 0..20 {
+        h.engine.deliver(TENANT).await.unwrap();
+        h.advance(Duration::from_secs(1000));
+    }
+    assert_eq!(h.fake.calls().apply, 9, "bounded");
     assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
     assert_eq!(delivery(&h, e), Delivery::Conflict);
 }
@@ -590,6 +621,7 @@ async fn an_unauthorized_read_back_refreshes_the_token_and_delivers() {
     let (h, e, rev, log) = delivering().await;
     let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
     h.fake.script_apply(ApplyOutcome::applied_without_body(None));
+    change_remote(&h, "a", "v2", |d| d["title"] = json!("renamed"));
     h.fake.fail(Op::Fetch, SyncError::Unauthorized);
     let before = h.fake.calls().refresh;
     h.engine.deliver(TENANT).await.unwrap();

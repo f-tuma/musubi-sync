@@ -94,6 +94,34 @@ struct FakeCollection {
     hidden: BTreeSet<RemoteKey>,
     /// Keys still listed (stubs) but missing from `fetch`.
     unfetchable: BTreeSet<RemoteKey>,
+    /// What lagging reads show ([`FakeProvider::lag`]), `fetch` too if set.
+    lagging: Option<(BTreeMap<RemoteKey, FakeObject>, bool)>,
+    /// Every state each key went through, `None` for deleted.
+    history: BTreeMap<RemoteKey, Vec<Option<RemoteObject>>>,
+}
+
+impl FakeCollection {
+    /// Adds the state of `key` to its history if it changed.
+    fn note(&mut self, key: &RemoteKey) {
+        let now = self.objects.get(key).map(|o| o.object.clone());
+        let past = self.history.entry(key.clone()).or_default();
+        if past.last() != Some(&now) {
+            past.push(now);
+        }
+    }
+
+    /// The objects a listing shows.
+    fn listed(&self) -> &BTreeMap<RemoteKey, FakeObject> {
+        self.lagging.as_ref().map_or(&self.objects, |(o, _)| o)
+    }
+
+    /// The objects `fetch` shows.
+    fn fetched(&self) -> &BTreeMap<RemoteKey, FakeObject> {
+        match &self.lagging {
+            Some((o, true)) => o,
+            _ => &self.objects,
+        }
+    }
 }
 
 /// A provider call that [`FakeProvider::fail`] can make fail.
@@ -270,8 +298,10 @@ impl FakeProvider {
         s.version += 1;
         let v = s.version;
         let c = s.collections.entry(col.clone()).or_default();
-        c.log.insert(obj.object.key.clone(), v);
-        c.objects.insert(obj.object.key.clone(), obj);
+        let key = obj.object.key.clone();
+        c.log.insert(key.clone(), v);
+        c.objects.insert(key.clone(), obj);
+        c.note(&key);
     }
 
     /// The object at `key`, as the provider has it now.
@@ -299,7 +329,43 @@ impl FakeProvider {
         let c = s.collections.entry(col.clone()).or_default();
         if c.objects.remove(key).is_some() {
             c.log.insert(key.clone(), v);
+            c.note(key);
         }
+    }
+
+    /// From now on the pages of `col`, with `fetch` its `fetch` too, show the
+    /// collection as it is now, as reads of a replica that lags behind the
+    /// writes, until [`FakeProvider::catch_up`]. Writes and `locate` meet the
+    /// current state.
+    pub fn lag(&self, col: &CollectionRef, fetch: bool) {
+        self.catch_up(col);
+        let mut s = self.lock();
+        let c = s.collections.entry(col.clone()).or_default();
+        c.lagging = Some((c.objects.clone(), fetch));
+    }
+
+    /// Ends [`FakeProvider::lag`]: the next delta lists what it hid.
+    pub fn catch_up(&self, col: &CollectionRef) {
+        let mut s = self.lock();
+        s.version += 1;
+        let v = s.version;
+        let c = s.collections.entry(col.clone()).or_default();
+        let Some((old, _)) = c.lagging.take() else {
+            return;
+        };
+        let keys: BTreeSet<RemoteKey> = old.keys().chain(c.objects.keys()).cloned().collect();
+        for k in keys {
+            if old.get(&k) != c.objects.get(&k) {
+                c.log.insert(k, v);
+            }
+        }
+    }
+
+    /// Every state `key` went through at the provider, `None` for deleted.
+    pub fn history(&self, col: &CollectionRef, key: &RemoteKey) -> Vec<Option<RemoteObject>> {
+        let s = self.lock();
+        let past = s.collections.get(col).and_then(|c| c.history.get(key));
+        past.cloned().unwrap_or_default()
     }
 
     /// The next call of `op` fails with `err` instead of running (queued in order).
@@ -371,6 +437,14 @@ impl FakeProvider {
     pub async fn reached(&self, op: Op, n: u32) {
         let a = self.lock().arrived.get(&op).cloned().expect("held");
         a.acquire_many(n).await.expect("never closed").forget();
+    }
+
+    /// Forgets what was scripted and has not happened yet: failures and lost
+    /// `apply` replies.
+    pub fn unscript(&self) {
+        let mut s = self.lock();
+        s.failures.clear();
+        s.lost_apply = 0;
     }
 
     /// Lets held calls of `op` continue and stops holding new ones.
@@ -575,7 +649,7 @@ impl FakeProvider {
                 // Keyset paging: keys inserted behind `after` during the read are
                 // newer than `snapshot`, so the following delta delivers them.
                 let mut rest = c
-                    .objects
+                    .listed()
                     .range(past(&after))
                     .filter(|(k, _)| !c.hidden.contains(*k))
                     .map(|(_, o)| &o.object);
@@ -609,7 +683,7 @@ impl FakeProvider {
             }
             Pos::Window { window, after } => {
                 let mut rest = c
-                    .objects
+                    .listed()
                     .range(past(&after))
                     .filter(|(k, _)| !c.hidden.contains(*k))
                     .map(|(_, o)| o)
@@ -644,8 +718,10 @@ impl FakeProvider {
                 let mut upserts = Vec::new();
                 let mut removals = Vec::new();
                 for key in &changed {
-                    match c.objects.get(*key) {
+                    match c.listed().get(*key) {
                         Some(o) => upserts.push(o.object.clone()),
+                        // A lagging listing does not know a newer object.
+                        None if c.objects.contains_key(*key) => {}
                         None => removals.push((*key).clone()),
                     }
                 }
@@ -975,7 +1051,7 @@ impl Provider for FakeProvider {
             refs.iter()
                 .filter_map(|r| {
                     let c = s.collections.get(&r.collection)?;
-                    c.objects
+                    c.fetched()
                         .get(&r.key)
                         .filter(|_| !c.unfetchable.contains(&r.key))
                 })
@@ -1080,6 +1156,12 @@ impl ProviderWrite for FakeProvider {
             },
             op => ApplyOutcome::rejected(Rejection::Other(format!("unsupported write: {op:?}"))),
         };
+        let key = match &req.op {
+            WriteOp::Create { client_key, .. } => assigned.as_ref().unwrap_or(client_key),
+            WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => &target.key,
+            _ => return Ok(outcome),
+        };
+        c.note(key);
         Ok(if lost {
             ApplyOutcome::Uncertain
         } else {

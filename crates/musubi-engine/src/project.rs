@@ -391,6 +391,17 @@ pub(crate) fn rebase_page<T: TenantStore>(
         let on = f.placements.iter().filter(|p| p.item == st.item);
         let on: Vec<PlacementId> = on.map(|p| p.id).collect();
         let sent = flight.target(store, &on, &outs)?;
+        let sent = match sent {
+            Some((target, through)) => {
+                let n = outs.partition_point(|m| m.pos <= through);
+                Some(OurWrite {
+                    target,
+                    set: set_by(&outs[..n])?,
+                    since: set_by(&outs[n..])?,
+                })
+            }
+            None => None,
+        };
         let wf = codecs.writer(f.kind);
         let (doc, lost) = rebase(
             f.kind,
@@ -464,17 +475,48 @@ fn settled(
     Ok(out)
 }
 
+/// Our write on its way: what it makes of the object, and the patch keys our
+/// edits in it and those made since set.
+#[derive(Debug)]
+struct OurWrite {
+    target: patch::Map,
+    set: Vec<String>,
+    since: Vec<String>,
+}
+
+impl OurWrite {
+    /// Whether a value of `member` that is not `target`'s is an edit of ours
+    /// made since, and one that is `target`'s an edit of ours at all.
+    fn sets(&self, member: &str, sent: bool) -> bool {
+        let over = |keys: &[String]| keys.iter().any(|k| merge::overlaps(k, member));
+        over(&self.set) && (sent || over(&self.since))
+    }
+}
+
+/// The patch keys the mutations `outs` set: a create sets every one.
+fn set_by(outs: &[Mutation]) -> Result<Vec<String>, StoreError> {
+    let mut keys = Vec::new();
+    for m in outs {
+        match m.op {
+            MutationOp::Update => keys.extend(patch_of(m)?.keys().cloned()),
+            MutationOp::Create { .. } => keys.push(String::new()),
+            MutationOp::Delete => {}
+        }
+    }
+    Ok(keys)
+}
+
 fn value(d: &CanonicalJson) -> Option<serde_json::Value> {
     serde_json::from_str(d.get()).ok()
 }
 
 /// The three-way merge of an incoming page ([`merge::merge3`]) over the base
 /// [`echoed`] and [`uncarried`] adjust with the page's writer `wf`; `sent`
-/// is the target of our write on its way.
+/// is our write on its way.
 fn rebase(
     kind: EntityKind,
     wf: Option<crate::WriteFn>,
-    sent: Option<&patch::Map>,
+    sent: Option<&OurWrite>,
     base: Option<&CanonicalJson>,
     ours: Option<&CanonicalJson>,
     theirs: Option<&CanonicalJson>,
@@ -517,14 +559,15 @@ fn only_counted(wf: &crate::WriteFn, base: &CanonicalJson, theirs: &CanonicalJso
 }
 
 /// `base` with our write on its way in it, as far as `theirs` shows it: a
-/// top-level member that has the value we `sent` is no edit of theirs. Where
+/// top-level member our edits set that has the value we `sent` is no edit of
+/// theirs; any other the write only carried along. Where
 /// ours still is what we sent, theirs stands for it (the provider may have
 /// normalised it); an edit of ours made since is one over what we sent. Our
 /// deletion stands over theirs when that is our write and nothing more.
 /// `None` when theirs shows nothing of the write.
 fn echoed(
     wf: &crate::WriteFn,
-    sent: &patch::Map,
+    write: &OurWrite,
     base: &CanonicalJson,
     ours: Option<&CanonicalJson>,
     theirs: &CanonicalJson,
@@ -534,6 +577,7 @@ fn echoed(
         Value::Object(m) => Some(m),
         _ => None,
     };
+    let sent = &write.target;
     let (mut b, t) = (object(value(base)?)?, object(value(theirs)?)?);
     let project = |m: &patch::Map| object((wf.project)(&Value::Object(m.clone()))?);
     let (pb, pt) = (project(&b)?, project(&t)?);
@@ -549,7 +593,9 @@ fn echoed(
     let o = object(value(ours)?)?;
     let po = project(&o)?;
     let mut shown = false;
-    for k in members().filter(|k| pb.get(*k) != sent.get(*k) && pt.get(*k) == sent.get(*k)) {
+    let echo = |k: &str| pb.get(k) != sent.get(k) && pt.get(k) == sent.get(k);
+    let ours = |k: &str| write.sets(k, po.get(k) == sent.get(k));
+    for k in members().filter(|k| echo(k) && ours(k)) {
         let from = if po.get(k) == sent.get(k) { &o } else { &t };
         match from.get(k) {
             Some(v) => b.insert(k.clone(), v.clone()),
@@ -977,18 +1023,34 @@ mod tests {
         };
         assert_eq!(moved(wf), 0, "the provider's count is no edit");
         assert_eq!(moved(writer()), 1, "one the codec writes is");
-        let run = |ours: Option<&str>, theirs: &str| {
+        let run = |set: &[&str], since: &[&str], ours: Option<&str>, theirs: &str| {
             let (b, t) = (titled("base", 0), titled(theirs, 1));
             let o = ours.map(|o| titled(o, 0));
-            let (kind, sent) = (EntityKind::Event, sent.as_object());
-            let (m, lost) = rebase(kind, Some(wf), sent, Some(&b), o.as_ref(), Some(&t));
+            // Sent with the title "sent", which `ours` may have replaced since.
+            let write = OurWrite {
+                target: sent.as_object().unwrap().clone(),
+                set: set.iter().map(|s| s.to_string()).collect(),
+                since: since.iter().map(|s| s.to_string()).collect(),
+            };
+            let (kind, write) = (EntityKind::Event, Some(&write));
+            let (m, lost) = rebase(kind, Some(wf), write, Some(&b), o.as_ref(), Some(&t));
             let title = m.map(|m| value(&m).unwrap()["title"].as_str().unwrap().to_owned());
             (title, lost.len())
         };
-        assert_eq!(run(Some("newer"), "sent"), (Some("newer".into()), 0));
-        assert_eq!(run(None, "sent"), (None, 0), "our deletion stands");
-        assert_eq!(run(Some("newer"), "foreign"), (Some("foreign".into()), 1));
-        assert_eq!(run(None, "foreign"), (Some("foreign".into()), 1));
+        let t = &["title"][..];
+        assert_eq!(run(t, t, Some("newer"), "sent"), (Some("newer".into()), 0));
+        assert_eq!(run(t, &[], None, "sent"), (None, 0), "our deletion stands");
+        assert_eq!(
+            run(t, t, Some("newer"), "foreign"),
+            (Some("foreign".into()), 1)
+        );
+        assert_eq!(run(t, &[], None, "foreign"), (Some("foreign".into()), 1));
+        // The title was theirs when the write carried it along.
+        let along = run(&["description"], t, Some("newer"), "sent");
+        assert_eq!(along, (Some("sent".into()), 1));
+        // Another change replaced the sent title, and theirs is its undo.
+        let undone = run(t, &[], Some("base"), "sent");
+        assert_eq!(undone, (Some("sent".into()), 0));
     }
 
     #[test]

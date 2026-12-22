@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::Result;
 
 /// `MAIN_MIGRATIONS[i]` takes a tenant file from version `i` to `i + 1`.
-pub(crate) const MAIN_MIGRATIONS: &[&str] = &[MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4, MAIN_V5];
+pub(crate) const MAIN_MIGRATIONS: &[&str] = &[MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4, MAIN_V5, MAIN_V6];
 
 /// Schema version this binary writes.
 pub(crate) const MAIN_VERSION: u32 = MAIN_MIGRATIONS.len() as u32;
@@ -121,6 +121,17 @@ CREATE TABLE conflict_mutations(
   pos INTEGER NOT NULL, conflict INTEGER NOT NULL,
   PRIMARY KEY(pos, conflict)) WITHOUT ROWID;
 CREATE INDEX conflict_mutations_conflict ON conflict_mutations(conflict);
+"#;
+
+/// Version 6: what is known of the versions an item went through
+/// (`musubi_model::store::Versions`). `items.versions` is its JSON without
+/// `check_at`, which is a column of its own (µs since the epoch) so that the
+/// items due for a direct read are found by index. Both are NULL for an item
+/// whose state came only from listings, as every item of an older file.
+const MAIN_V6: &str = r#"
+ALTER TABLE items ADD COLUMN versions TEXT;
+ALTER TABLE items ADD COLUMN check_at INTEGER;
+CREATE INDEX items_check ON items(collection, check_at) WHERE check_at IS NOT NULL;
 "#;
 
 /// Occurrences longer than this (7 days, µs) are found through `occurrences_long`
@@ -456,10 +467,11 @@ mod tests {
             MAIN_V3,
             MAIN_V4,
             MAIN_V5,
+            MAIN_V6,
             "ALTER TABLE raw ADD COLUMN extra INTEGER NOT NULL DEFAULT 7",
         ];
         migrate(&mut c, &next).unwrap();
-        assert_eq!(main_version(&c).unwrap(), 6);
+        assert_eq!(main_version(&c).unwrap(), 7);
         let extra: i64 = c
             .query_row("SELECT extra FROM raw", [], |r| r.get(0))
             .unwrap();
@@ -469,8 +481,8 @@ mod tests {
         assert!(matches!(
             err.0,
             StoreError::SchemaTooNew {
-                found: 6,
-                supported: 5
+                found: 7,
+                supported: 6
             }
         ));
     }
@@ -529,7 +541,7 @@ mod tests {
             [],
         )
         .unwrap();
-        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..5]).unwrap();
         assert_eq!(main_version(&c).unwrap(), 5);
         let one = |q: &str| -> i64 { c.query_row(q, [], |r| r.get(0)).unwrap() };
         assert_eq!(
@@ -543,6 +555,40 @@ mod tests {
             StoreError::SchemaTooNew {
                 found: 5,
                 supported: 4
+            }
+        ));
+    }
+
+    /// `MAIN_V6` keeps every item of a `MAIN_V5` file and knows no version of
+    /// any. A binary that knows only `MAIN_V5` refuses the result.
+    #[test]
+    fn v6_adds_item_versions_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..5]).unwrap();
+        c.execute(
+            "INSERT INTO items(id, collection, key, entity, kind, validator, raw_hash,
+               schema_version, mapping_version) VALUES
+               (x'01', x'c0', 'e', x'e1', 'event', 'v', x'00', 2, 3)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 6);
+        let kept: i64 = c
+            .query_row(
+                "SELECT count(*) FROM items WHERE key = 'e' AND validator = 'v'
+                   AND versions IS NULL AND check_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+        let err = migrate(&mut c, &MAIN_MIGRATIONS[..5]).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 6,
+                supported: 5
             }
         ));
     }

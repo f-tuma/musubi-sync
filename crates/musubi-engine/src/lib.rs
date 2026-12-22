@@ -477,9 +477,6 @@ struct CollectionRt {
     /// When a read of it last asked for a rediscovery, with the account's
     /// [`AccountRt::discoveries`] then; cleared by a read that works.
     rediscovered: Option<(Timestamp, u64)>,
-    /// What the delivery worker recorded during the unfinished reads
-    /// ([`Engine::recording`]); `None` while no read is unfinished.
-    recorded: Option<asof::Recorded>,
 }
 
 /// The guard of [`Engine::account_writes`].

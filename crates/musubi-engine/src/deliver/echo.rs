@@ -29,6 +29,7 @@ use musubi_model::{
 use serde_json::json;
 
 use super::{Ready, Seen, Sent, SentWrite, Step, Target, Worker, lock, projected, unstamped};
+use crate::asof::AsOf;
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, ingest, overlay};
 
@@ -294,7 +295,8 @@ impl<S: Storage + 'static> Engine<S> {
                 return Ok(Step::Wait);
             }
             if !same {
-                self.incoming(tenant, cx, r.col, r.item, o).await?;
+                let asof = AsOf::over(o.key.clone(), made.clone());
+                self.incoming(tenant, cx, r.col, o, asof).await?;
             }
         }
         if !live.is_empty() {
