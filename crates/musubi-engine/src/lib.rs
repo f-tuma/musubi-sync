@@ -24,7 +24,7 @@ use musubi_model::control::{
 use musubi_model::event::PatchObject;
 use musubi_model::provider::{Clock, Limiter};
 use musubi_model::remote::{CollectionRef, Cursor, RemoteKey};
-use musubi_model::store::CollectionState;
+use musubi_model::store::{CollectionState, Include, PlacementView};
 use musubi_model::write::{CodecWrite, KindWrite, Unsupported, WriteRequest};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, EntityKind,
@@ -44,6 +44,7 @@ mod overlay;
 mod project;
 mod reapply;
 mod redecode;
+mod series;
 mod task_index;
 mod writer;
 
@@ -259,6 +260,37 @@ impl<S: Storage> Inner<S> {
             found.push((c.id, channel, own.and_then(|f| f(&c.remote.remote))));
         }
         Ok(attendee::Attendance::of(cols, found))
+    }
+
+    /// Whether a provider of the series at `placements` keeps its exceptions
+    /// as objects of their own ([`Codecs::exceptions`]), and has any.
+    fn exceptions_apart<T: TenantStore>(
+        &self,
+        store: &T,
+        placements: &[PlacementView],
+    ) -> Result<accept::Apart, StoreError> {
+        let cols = store.collections()?;
+        let mut apart = accept::Apart::No;
+        for p in placements {
+            let Some(c) = cols.iter().find(|c| c.id == p.collection) else {
+                continue;
+            };
+            let rec = self.control.account(c.account)?;
+            let codecs = rec.and_then(|r| self.providers.get(&r.provider).map(|(_, c)| *c));
+            if codecs.is_none_or(|c| c.exceptions.is_none()) {
+                continue;
+            }
+            let item = store.item(p.item, Include::default())?;
+            let held = match item {
+                Some(i) => !store.exceptions_of(c.id, &[i.key])?.is_empty(),
+                None => false,
+            };
+            if held {
+                return Ok(accept::Apart::Objects { held });
+            }
+            apart = accept::Apart::Objects { held };
+        }
+        Ok(apart)
     }
 }
 

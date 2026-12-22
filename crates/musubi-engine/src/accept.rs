@@ -5,13 +5,18 @@
 use std::time::Duration;
 
 use musubi_model::event::PatchObject;
-use musubi_model::store::{AcceptBody, EntityView, Include, MutationOp, Pos, created_placement};
+use musubi_model::store::{
+    AcceptBody, CanonicalJson, EntityView, Include, MutationOp, PlacementView, Pos,
+    created_placement,
+};
 use musubi_model::{
     CollectionId, EntityId, EntityKind, MutationError, Storage, StoreError, TenantId, TenantStore,
 };
 
+use serde_json::Value;
+
 use crate::overlay::Entry;
-use crate::{Engine, EngineError, attendee, blocking, merge, project};
+use crate::{Engine, EngineError, attendee, blocking, merge, project, series};
 
 /// A mutation a client asks for.
 #[derive(Debug, Clone)]
@@ -65,11 +70,15 @@ impl<S: Storage + 'static> Engine<S> {
     /// it calls `submit`, which runs the log's idempotency check and calls
     /// the body producer only for a new key: the producer checks the base
     /// revision against `main.db` and the overlay, applies the patch
-    /// (refusing what it cannot carry) and encodes the record. The new
+    /// (refusing what it cannot carry) and encodes the record. An edit that
+    /// moves a series takes its exceptions along ([`series::follow`]): the
+    /// accepted patch names them too. The new
     /// mutation joins the overlay reserved; the lock is released before
     /// waiting for the log, and the mutation shows in reads once durable.
     ///
-    /// Refusals: `StaleRevision`, `UnsupportedField`, `NotOwnAttendee`
+    /// Refusals: `StaleRevision`, `UnsupportedField` (also a move of a
+    /// series whose provider keeps its exceptions apart, `movable`),
+    /// `NotOwnAttendee`
     /// (a reply other than the account's own, [`crate::Codecs::own_address`]),
     /// `NoSchedulingChannel` (a new attendee where nobody delivers invitations),
     /// `AcceptBackpressure`
@@ -102,7 +111,8 @@ impl<S: Storage + 'static> Engine<S> {
                     return Err(MutationError::AcceptBackpressure.into());
                 }
                 let own = |cols: &[CollectionId]| inner.attendance(&store, cols);
-                let (entry, body) = prepare(&store, &st, tenant, &p, &own)?;
+                let apart = |at: &[PlacementView]| inner.exceptions_apart(&store, at);
+                let (entry, body) = prepare(&store, &st, tenant, &p, &own, &apart)?;
                 prepared = Some(entry);
                 Ok(body.encode()?)
             };
@@ -273,13 +283,15 @@ const PLACEMENTS: Include = Include {
 /// Checks `p` against the entity's current state (the overlay's last
 /// mutation, else `main.db`) and builds its overlay entry and record body.
 /// `own` gives what the account may write of participants in the entity's
-/// collections.
+/// collections, `apart` whether the provider holds exceptions of the series
+/// at these placements as objects of their own.
 fn prepare<T: TenantStore>(
     store: &T,
     st: &crate::overlay::State,
     tenant: TenantId,
     p: &Proposal,
     own: &dyn Fn(&[CollectionId]) -> Result<attendee::Attendance, StoreError>,
+    apart: &dyn Fn(&[PlacementView]) -> Result<Apart, StoreError>,
 ) -> Result<(Entry, AcceptBody), EngineError> {
     let main = store.entity(p.entity, PLACEMENTS)?;
     let last = st.last(p.entity);
@@ -334,6 +346,14 @@ fn prepare<T: TenantStore>(
             }
         }
     };
+    let patch = match (p.op, &doc) {
+        (MutationOp::Update, Some(doc)) => {
+            let at = main.as_ref().map_or(&[][..], |m| &m.placements);
+            movable(doc, &p.patch, || apart(at))?;
+            series::follow(p.kind, doc, &p.patch)?
+        }
+        _ => p.patch.clone(),
+    };
     let canonical = match p.op {
         MutationOp::Delete if !p.patch.is_empty() => {
             return Err(MutationError::UnsupportedField {
@@ -341,20 +361,20 @@ fn prepare<T: TenantStore>(
             }
             .into());
         }
-        _ => merge::apply_op(p.kind, p.op, doc.as_ref(), &p.patch)?,
+        _ => merge::apply_op(p.kind, p.op, doc.as_ref(), &patch)?,
     };
-    if attendee::touches(&p.patch) {
+    if attendee::touches(&patch) {
         attendee::check(doc.as_ref(), canonical.as_ref(), &own(&cols)?)?;
     }
-    let patch =
-        serde_json::value::to_raw_value(&p.patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
+    let raw =
+        serde_json::value::to_raw_value(&patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
     Ok((
         Entry {
             pos: Pos::default(),
             kind: p.kind,
             op: p.op,
             rev: rev + 1,
-            patch: p.patch.clone(),
+            patch,
             canonical,
             durable: false,
         },
@@ -363,9 +383,60 @@ fn prepare<T: TenantStore>(
             kind: p.kind,
             op: p.op,
             base_rev: p.base_rev,
-            patch,
+            patch: raw,
             placements,
             at: jiff::Timestamp::now(),
         },
     ))
+}
+
+/// Where the provider of a series keeps its exceptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Apart {
+    /// In the series itself.
+    No,
+    /// As objects of their own; `held`: this series has some.
+    Objects {
+        /// The series has exceptions of its own there.
+        held: bool,
+    },
+}
+
+/// Refuses an edit that moves a series (its `start`, `timeZone` or
+/// `showWithoutTime`) whose provider keeps changed and cancelled occurrences
+/// as objects of their own, where it has any: what the provider makes of
+/// them when their series moves is not known, so that the user's own
+/// changes of them stay cannot be promised. Names the moved members and
+/// `recurrenceOverrides`.
+fn movable(
+    doc: &CanonicalJson,
+    patch: &PatchObject,
+    apart: impl FnOnce() -> Result<Apart, StoreError>,
+) -> Result<(), EngineError> {
+    let was = series::object(doc)?;
+    let mut fields: Vec<String> = ["start", "timeZone", "showWithoutTime"]
+        .into_iter()
+        .filter(|k| {
+            // An all-day flag that is off is not stored.
+            let set = |v: Option<&Value>| {
+                v.filter(|v| !matches!(v, Value::Null | Value::Bool(false)))
+                    .cloned()
+            };
+            patch.contains_key(*k) && set(patch.get(*k)) != set(was.get(*k))
+        })
+        .map(str::to_owned)
+        .collect();
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let held = match apart()? {
+        Apart::No => false,
+        // An override with content is on its way to become such an object.
+        Apart::Objects { held } => held || series::changed(&was),
+    };
+    if !held {
+        return Ok(());
+    }
+    fields.push(series::OVERRIDES.to_owned());
+    Err(MutationError::UnsupportedField { fields }.into())
 }

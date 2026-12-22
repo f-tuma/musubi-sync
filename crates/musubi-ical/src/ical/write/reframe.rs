@@ -1,90 +1,83 @@
-//! The time lines of an item written anew: what an edit in place does not
-//! reach (another zone or date form, a task's first time, a moved series
-//! whose patch replaces its overrides).
+//! The times of an item and of its exceptions written for a move that an
+//! edit of single members does not reach: another zone or date form, a
+//! task's first time, a series that moves with its exceptions.
+//!
+//! An exception keeps its component with every line no member carries. Its
+//! `RECURRENCE-ID`, and each `EXDATE` and `RDATE` value, moves as far as
+//! the series does ([`SeriesMove`]), and its own times are written only
+//! where the patched item has other ones.
 
-use calcard::icalendar::ICalendar;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::value::{flag, member, moment};
-use super::{Cx, DateTime, HashMap, Writable, create, key, zone};
-use crate::ical::{local_in, parts};
-use crate::patch::{Doc, Map, PLine, Res, raw_value, refuse, refuse_fields};
+use calcard::icalendar::{ICalendar, ICalendarEntry, ICalendarPeriod, ICalendarValue};
+use musubi_model::series::{SeriesMove, anchor};
 use musubi_model::write::Unsupported;
 
-/// The properties of an exception component a member carries whole.
-const MODELLED: &[&str] = &[
-    "UID",
-    "DTSTAMP",
-    "RECURRENCE-ID",
-    "DTSTART",
-    "DTEND",
-    "DURATION",
-    "DUE",
-    "SUMMARY",
-    "DESCRIPTION",
-    "LOCATION",
-    "STATUS",
-    "TRANSP",
-    "CLASS",
-    "SEQUENCE",
-    "CREATED",
-    "LAST-MODIFIED",
-    "COMPLETED",
-    "PERCENT-COMPLETE",
-    "PRIORITY",
-    "CATEGORIES",
-    "RELATED-TO",
-];
+use super::value::{changed, flag, ical_duration, member, moment};
+use super::{
+    Cx, DateTime, Form, HashMap, Map, Named, Writable, Zone, create, effective, excluded, key,
+    overrides, own, zone,
+};
+use crate::ical::{Duration, Moment, local_in, parts, shift};
+use crate::patch::{
+    Block, Doc, PLine, Res, head, head_parts, raw_value, refuse, refuse_fields, str_of,
+};
 
-/// Every one of `lines` (a component without its `BEGIN` and `END`) is
-/// carried by a member: a property of [`MODELLED`], a participant's line
-/// with the parameters `participants` writes, or an alarm as `alerts`
-/// writes it. Anything else is the component's own: an attachment, another
-/// client's property or parameter, an alarm with a recipient or a sound.
-fn carried<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
-    let mut alarm = false;
-    lines.into_iter().all(|l| {
-        let name = crate::patch::property_name(l);
-        let params = || {
-            crate::patch::head_parts(crate::patch::head(l))
-                .into_iter()
-                .skip(1)
-                .map(|p| {
-                    p.split('=')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_uppercase()
-                })
-                .collect::<Vec<_>>()
-        };
-        match (alarm, name.as_str()) {
-            (false, "BEGIN") => {
-                alarm = raw_value(l).trim().eq_ignore_ascii_case("VALARM");
-                alarm
-            }
-            (true, "END") => {
-                alarm = false;
-                true
-            }
-            (true, "ACTION") => raw_value(l).trim().eq_ignore_ascii_case("DISPLAY"),
-            (true, "TRIGGER" | "DESCRIPTION") => true,
-            (true, _) => false,
-            (false, "ATTENDEE" | "ORGANIZER") => params()
-                .iter()
-                .all(|p| ["CN", "ROLE", "PARTSTAT", "RSVP"].contains(&p.as_str())),
-            (false, name) => MODELLED.contains(&name),
-        }
-    })
+/// The members that hold the times of one component.
+const TIMES: &[&str] = &["start", "due", "duration", "estimatedDuration"];
+
+/// How a time of the item is written: parameters, `Z`, date only.
+struct Frame {
+    params: String,
+    utc: bool,
+    date: bool,
 }
 
-/// The body of `doc` with the master's times as `new` has them and nothing
-/// that hangs on the old ones: its time lines are replaced by new ones in
-/// the zone and form of `new`, its `EXDATE` and `RDATE` lines and its
-/// exception components go (an edit from this body adds those of `new`
-/// again, as copies of the master), and so does every VTIMEZONE but the one
-/// of the new zone, which is added when missing. The master's other lines
-/// stay as they are.
-pub(super) fn reframed<T: Writable>(doc: &Doc<ICalendar>, new: &Map) -> Res<String> {
+impl Frame {
+    /// The form of the times of `item`, and the zone whose VTIMEZONE it
+    /// needs.
+    fn of(item: &Map) -> Res<(Self, Option<&str>)> {
+        let date = flag(item, "showWithoutTime");
+        let (params, utc, tzid) =
+            create::zone_form(str_of(item.get("timeZone")), date, "timeZone")?;
+        Ok((Self { params, utc, date }, tzid))
+    }
+
+    fn line(&self, prop: &str, at: DateTime) -> String {
+        format!("{prop}{}:{}", self.params, moment(at, self.date, self.utc))
+    }
+}
+
+/// The occurrences of the exceptions of a series, before and after its move.
+struct Moved<'a> {
+    /// Zone of the series before the move, which keys its occurrences.
+    zone: Option<Zone>,
+    /// The time the series repeated from.
+    from: DateTime,
+    new: &'a Map,
+    /// The form of every date line; `None` keeps each line's own.
+    frame: Option<Frame>,
+    /// Where each occurrence goes; `None`: its exception goes.
+    to: BTreeMap<DateTime, Option<DateTime>>,
+}
+
+/// The body of `doc` with the times of `new`: the master's, and those of
+/// its exceptions, which move along. What else the patch changes is a
+/// further edit of this body.
+///
+/// With `anew` (another zone or date form, a first time), or where an edit
+/// in place of the master's times does not write them, all time lines are
+/// written in the zone and form of `new`, with the VTIMEZONE of that zone;
+/// a VTIMEZONE nothing refers to any more goes. An exception that has no
+/// place in `new` goes when the patch names it, and refuses the edit when
+/// not.
+pub(super) fn reframed<T: Writable>(
+    doc: &Doc<ICalendar>,
+    old: &Map,
+    new: &Map,
+    named: Named,
+    anew: bool,
+) -> Res<String> {
     let mut cx = Cx {
         cal: &doc.ast,
         zones: HashMap::new(),
@@ -97,83 +90,369 @@ pub(super) fn reframed<T: Writable>(doc: &Doc<ICalendar>, new: &Map) -> Res<Stri
         doc.comp_of_ast(ast)
             .ok_or_else(|| Unsupported::new("component not aligned"))
     };
-    let mut changes = Vec::new();
     let base_zone = parts[base].1.zone.clone();
-    for (j, (ast, p)) in parts.iter().enumerate() {
-        if j == base {
-            continue;
-        }
-        let c = &doc.comps[comp(*ast)?];
-        // An exception that stays would come back as a copy of the master:
-        // lines of its own that no member carries (an attachment, another
-        // client's property) would be gone.
-        let at = p.rid.as_ref().map(|r| local_in(r, base_zone.as_ref()));
-        let stays = match at {
-            Some(Ok(at)) => new
-                .get("recurrenceOverrides")
-                .and_then(|o| o.get(key(at).ok()?))
-                .is_some(),
-            _ => true,
-        };
-        let own = !carried(
-            doc.lines[c.begin + 1..c.end]
-                .iter()
-                .map(|l| l.text.as_str()),
-        );
-        if stays && own {
-            let field = at.and_then(Result::ok).and_then(|at| key(at).ok());
-            return refuse_fields(
-                vec![format!("recurrenceOverrides/{}", field.unwrap_or_default())],
-                "the occurrence has lines of its own that a rewrite would lose",
-            );
-        }
-        changes.push((c.begin, c.end + 1, Vec::new()));
-    }
     let master_comp = comp(parts[base].0)?;
     let mut master = doc.block(master_comp);
-    let times = T::TEMPLATE.1;
-    for name in times.iter().map(|t| t.1).chain(T::TIMED.iter().copied()) {
-        for i in master.all(name) {
-            master.remove(i);
+    let form = |zone: &Option<Zone>| Form {
+        zone: zone.clone(),
+        same_zone: zone.as_ref().map(|z| &z.id) == base_zone.as_ref().map(|z| &z.id),
+        alerts: None,
+    };
+    let in_place = (!anew)
+        .then(|| timed::<T>(&master, &form(&base_zone), old, new))
+        .and_then(Result::ok);
+    let (frame, tzid) = Frame::of(new)?;
+    let anew = in_place.is_none();
+    if let Some(b) = in_place {
+        master = b;
+    }
+    let mut at = Vec::new();
+    for (_, p) in parts.iter().filter(|(_, p)| p.rid.is_some()) {
+        let rid = p.rid.as_ref().map(|r| local_in(r, base_zone.as_ref()));
+        at.push(
+            rid.transpose()
+                .map_err(Unsupported::new)?
+                .unwrap_or_default(),
+        );
+    }
+    let mut moved = Moved {
+        from: anchor(old).unwrap_or_default(),
+        zone: base_zone.clone(),
+        new,
+        frame: anew.then_some(frame),
+        to: BTreeMap::new(),
+    };
+    let mut keys: BTreeSet<DateTime> = at.iter().copied().collect();
+    let dates: Vec<usize> = ["EXDATE", "RDATE"]
+        .iter()
+        .flat_map(|p| master.all(p))
+        .collect();
+    for &i in &dates {
+        keys.extend(moved.read(&mut cx, &master, i)?.into_iter().map(|d| d.at));
+    }
+    moved.to = targets(&keys, old, new, named)?;
+    for i in dates {
+        moved.rewrite(&mut cx, &mut master, i)?;
+    }
+    if anew {
+        let (frame, _) = Frame::of(new)?;
+        rewrite_times::<T>(&mut master, &frame, new, false)?;
+    }
+
+    let old_ov = overrides(old)?;
+    let new_ov = overrides(new)?;
+    let mut blocks = vec![(master_comp, master)];
+    let mut changes = Vec::new();
+    let exceptions = parts.iter().filter(|(_, p)| p.rid.is_some());
+    for ((ast, p), k) in exceptions.zip(at) {
+        let c = comp(*ast)?;
+        let Some(Some(to)) = moved.to.get(&k).copied() else {
+            changes.push((doc.comps[c].begin, doc.comps[c].end + 1, Vec::new()));
+            continue;
+        };
+        let mut b = doc.block(c);
+        if let Some(i) = b.first("RECURRENCE-ID") {
+            moved.rewrite(&mut cx, &mut b, i)?;
         }
-    }
-    let (date, zone) = (
-        flag(new, "showWithoutTime"),
-        crate::patch::str_of(new.get("timeZone")),
-    );
-    let mut tzid = None;
-    for (k, prop) in times {
-        if let Some(at) = member::<DateTime>(new, k)? {
-            let (form, utc, id) = create::zone_form(zone, date, k)?;
-            tzid = tzid.or(id);
-            master.insert(format!("{prop}{form}:{}", moment(at, date, utc)));
+        // A cancelled occurrence has the times of the series.
+        let n = new_ov.get(&to).filter(|_| !excluded(new_ov.get(&to)));
+        let now = effective(new, n, to)?;
+        let was = match p.item.cancelled() {
+            true => own(&p.item)?,
+            false => effective(old, old_ov.get(&k), k)?,
+        };
+        if anew || TIMES.iter().any(|m| changed(&was, &now, m)) {
+            b = match timed::<T>(&b, &form(&p.zone), &was, &now) {
+                Ok(b) if !anew => b,
+                _ => {
+                    rewrite_times::<T>(&mut b, &Frame::of(&now)?.0, &now, true)?;
+                    b
+                }
+            };
         }
+        blocks.push((c, b));
     }
-    let wanted = tzid.map(|z| z.strip_prefix('/').unwrap_or(z));
-    let mut found = false;
-    for c in doc.comps.iter().filter(|c| c.name == "VTIMEZONE") {
-        let named = doc.lines[c.begin..=c.end].iter().any(|l| {
-            crate::patch::head(&l.text).eq_ignore_ascii_case("TZID")
-                && Some(raw_value(&l.text)) == wanted
-        });
-        if named && !found {
-            found = true;
-        } else {
-            changes.push((c.begin, c.end + 1, Vec::new()));
+
+    let mut fresh = Vec::new();
+    if anew {
+        let edited: BTreeSet<usize> = parts.iter().filter_map(|p| comp(p.0).ok()).collect();
+        let zones = unused_zones(doc, &edited, &blocks);
+        if let Some(z) = tzid.filter(|z| !zones.kept.contains(z.strip_prefix('/').unwrap_or(z))) {
+            fresh = zone::zone_lines(z, new, T::TEMPLATE.1, None)?.unwrap_or_default();
         }
+        changes.extend(zones.drops);
+    } else if let Some((begin, end, lines)) =
+        zone::regenerated(doc, master_comp, T::TEMPLATE.1, old, new)?
+    {
+        changes.push((begin, end + 1, new_lines(lines)));
     }
-    let mut lines = Vec::new();
-    if let (Some(zone), false) = (tzid, found) {
-        let fresh = zone::zone_lines(zone, new, times, None)?.unwrap_or_default();
-        lines.extend(fresh.into_iter().map(|text| PLine {
-            text,
-            orig: None,
-            own: true,
-            entry: None,
-        }));
+    for (c, b) in blocks {
+        let mut lines = b.lines;
+        if c == master_comp {
+            lines.splice(0..0, new_lines(std::mem::take(&mut fresh)));
+        }
+        changes.push((doc.comps[c].begin, doc.comps[c].end + 1, lines));
     }
-    lines.extend(master.lines);
-    let m = &doc.comps[master_comp];
-    changes.push((m.begin, m.end + 1, lines));
     doc.render(changes)
+}
+
+/// The VTIMEZONE components of a document whose items get other times.
+struct Zones {
+    /// The ids of those a line still refers to.
+    kept: BTreeSet<String>,
+    /// The others, dropped.
+    drops: Vec<(usize, usize, Vec<PLine<ICalendarEntry>>)>,
+}
+
+/// Which VTIMEZONE of `doc` a line refers to once `blocks` are all that is
+/// left of the components `edited`; the second of the same id goes too.
+fn unused_zones(
+    doc: &Doc<ICalendar>,
+    edited: &BTreeSet<usize>,
+    blocks: &[(usize, Block<ICalendarEntry>)],
+) -> Zones {
+    let others = doc.comps.iter().enumerate();
+    let others = others
+        .filter(|(i, c)| !edited.contains(i) && c.name.starts_with('V'))
+        .filter(|(_, c)| !["VTIMEZONE", "VCALENDAR", "VALARM"].contains(&c.name.as_str()))
+        .flat_map(|(_, c)| &doc.lines[c.begin..=c.end])
+        .map(|l| l.text.as_str());
+    let ours = blocks.iter().flat_map(|(_, b)| &b.lines);
+    let used: BTreeSet<String> = others
+        .chain(ours.map(|l| l.text.as_str()))
+        .filter_map(tzid_of)
+        .collect();
+    let (mut kept, mut drops) = (BTreeSet::new(), Vec::new());
+    for c in doc.comps.iter().filter(|c| c.name == "VTIMEZONE") {
+        let id = doc.lines[c.begin..=c.end]
+            .iter()
+            .find(|l| head(&l.text).eq_ignore_ascii_case("TZID"))
+            .map(|l| raw_value(&l.text).to_owned());
+        if !id.is_some_and(|id| used.contains(&id) && kept.insert(id)) {
+            drops.push((c.begin, c.end + 1, Vec::new()));
+        }
+    }
+    Zones { kept, drops }
+}
+
+/// Where each occurrence of `keys` with an exception goes: as far as the
+/// series moves, or where it was when the patch names what is there now.
+/// Without a place in the patched item it goes when the patch names it;
+/// else the edit would lose it and is refused.
+fn targets(
+    keys: &BTreeSet<DateTime>,
+    old: &Map,
+    new: &Map,
+    named: Named,
+) -> Res<BTreeMap<DateTime, Option<DateTime>>> {
+    let there = overrides(named.patched)?;
+    let by = SeriesMove::between(old, new);
+    let shifted = |k: DateTime| match by {
+        Some(by) => by.key(k).filter(|to| there.contains_key(to)),
+        None => Some(k).filter(|k| there.contains_key(k)),
+    };
+    let taken: BTreeSet<DateTime> = keys.iter().filter_map(|k| shifted(*k)).collect();
+    let mut out = BTreeMap::new();
+    for &k in keys {
+        let to = shifted(k);
+        if to.is_none() && !named.names(&format!("recurrenceOverrides/{}", key(k)?)) {
+            let mut fields: Vec<String> = ["start", "due", "timeZone", "showWithoutTime"]
+                .into_iter()
+                .filter(|m| changed(old, new, m))
+                .map(str::to_owned)
+                .collect();
+            fields.push("recurrenceOverrides".into());
+            return refuse_fields(
+                fields,
+                "the patch does not say what becomes of an exception",
+            );
+        }
+        let stays = Some(k).filter(|k| there.contains_key(k) && !taken.contains(k));
+        out.insert(k, to.or(stays));
+    }
+    Ok(out)
+}
+
+/// `b` with its times edited in place from those of `old` to those of `new`.
+fn timed<T: Writable>(
+    b: &Block<ICalendarEntry>,
+    f: &Form,
+    old: &Map,
+    new: &Map,
+) -> Res<Block<ICalendarEntry>> {
+    let mut to = old.clone();
+    for k in TIMES {
+        match new.get(*k) {
+            Some(v) => to.insert((*k).to_owned(), v.clone()),
+            None => to.remove(*k),
+        };
+    }
+    let mut b = b.clone();
+    T::edit(&mut b, f, old, &to)?;
+    Ok(b)
+}
+
+/// Replaces the lines of the component's times by those of `item`; its
+/// length too when `length` (the master's is a further edit).
+fn rewrite_times<T: Writable>(
+    b: &mut Block<ICalendarEntry>,
+    frame: &Frame,
+    item: &Map,
+    length: bool,
+) -> Res<()> {
+    let times = T::TEMPLATE.1;
+    let ends = T::TIMED.iter().filter(|p| !["EXDATE", "RDATE"].contains(p));
+    let mut had_length = false;
+    for name in times.iter().map(|t| t.1).chain(ends.copied()) {
+        for i in b.all(name) {
+            had_length |= ["DTEND", "DURATION"].contains(&name);
+            b.remove(i);
+        }
+    }
+    for (k, prop) in times {
+        if let Some(at) = member::<DateTime>(item, k)? {
+            b.insert(frame.line(prop, at));
+        }
+    }
+    if let (true, Some(d)) = (length && had_length, member::<Duration>(item, "duration")?) {
+        b.insert(format!("DURATION:{}", ical_duration(d.0)?));
+    }
+    Ok(())
+}
+
+/// One value of a date line.
+struct Date {
+    /// The occurrence it names.
+    at: DateTime,
+    read: Moment,
+    period: bool,
+}
+
+impl Moved<'_> {
+    /// The values of the date line `i` of `b`.
+    fn read(&self, cx: &mut Cx<'_>, b: &Block<ICalendarEntry>, i: usize) -> Res<Vec<Date>> {
+        let bad = || {
+            refuse_fields(
+                vec!["recurrenceOverrides".into()],
+                "a date line is not read",
+            )
+        };
+        let Some(e) = b.lines[i].entry.as_ref() else {
+            return bad();
+        };
+        if raw_value(b.text(i)).split(',').count() != e.values.len() {
+            return bad();
+        }
+        let mut out = Vec::new();
+        for v in &e.values {
+            let (d, period) = match v {
+                ICalendarValue::PartialDateTime(d) => (d.as_ref(), false),
+                ICalendarValue::Period(
+                    ICalendarPeriod::Range { start, .. } | ICalendarPeriod::Duration { start, .. },
+                ) => (start, true),
+                _ => return bad(),
+            };
+            let read = cx.read_moment(e, d).map_err(Unsupported::new)?;
+            // As the item is read: a date stands for the series' time of day,
+            // in a RECURRENCE-ID for its midnight.
+            let at = match read.date && b.lines[i].name() != "RECURRENCE-ID" {
+                true => read.local.date().to_datetime(self.from.time()),
+                false => local_in(&read, self.zone.as_ref()).map_err(Unsupported::new)?,
+            };
+            out.push(Date { at, read, period });
+        }
+        Ok(out)
+    }
+
+    /// Writes the values of the date line `i` where their occurrences go;
+    /// one that goes nowhere leaves the line.
+    fn rewrite(&self, cx: &mut Cx<'_>, b: &mut Block<ICalendarEntry>, i: usize) -> Res<()> {
+        let dates = self.read(cx, b, i)?;
+        let to = |d: &Date| self.to.get(&d.at).copied().flatten();
+        if self.frame.is_none() && dates.iter().all(|d| to(d) == Some(d.at)) {
+            return Ok(());
+        }
+        let raw: Vec<String> = raw_value(b.text(i)).split(',').map(str::to_owned).collect();
+        let time = anchor(self.new).unwrap_or_default().time();
+        let mut values = Vec::new();
+        // A date cannot name an occurrence at another time of day.
+        let own = Frame::of(self.new)?.0;
+        let frame = self.frame.as_ref().or_else(|| {
+            let off = |d: &Date| d.read.date && to(d).is_some_and(|t| t.time() != time);
+            dates.iter().any(off).then_some(&own)
+        });
+        let period = dates.iter().any(|d| d.period) && !frame.is_some_and(|f| f.date);
+        for (d, raw) in dates.iter().zip(raw) {
+            let Some(to) = to(d) else {
+                continue;
+            };
+            if frame.is_none() && to == d.at {
+                values.push(raw);
+                continue;
+            }
+            let start = match frame {
+                Some(f) => moment(to, f.date, f.utc),
+                None if d.read.date => moment(to, true, false),
+                None => {
+                    let zone = d.read.zone.as_ref();
+                    let there = match (zone, &self.zone) {
+                        (Some(z), Some(_)) => {
+                            shift(to, self.zone.as_ref(), Some(z)).map_err(Unsupported::new)?
+                        }
+                        _ => to,
+                    };
+                    moment(there, false, raw.split('/').next().is_some_and(utc))
+                }
+            };
+            values.push(match period {
+                true => format!("{start}/{}", self.length(to)?),
+                false => start,
+            });
+        }
+        if values.is_empty() {
+            b.remove(i);
+            return Ok(());
+        }
+        let values = values.join(",");
+        let Some(f) = frame else {
+            return b.set_value(i, &values);
+        };
+        b.set_param(i, "TZID", None)?;
+        b.set_param(i, "VALUE", None)?;
+        let value = if period { ";VALUE=PERIOD" } else { "" };
+        b.lines[i].text = format!("{}{value}{}:{values}", head(b.text(i)), f.params);
+        Ok(())
+    }
+
+    /// The length of the added occurrence at `to`, as a DURATION.
+    fn length(&self, to: DateTime) -> Res<String> {
+        let own = overrides(self.new)?;
+        let item = effective(self.new, own.get(&to), to)?;
+        let length = member::<Duration>(&item, "duration")?;
+        ical_duration(length.unwrap_or_default().0)
+    }
+}
+
+/// A date-time value that is UTC (`Z`).
+fn utc(value: &str) -> bool {
+    value.trim().to_ascii_uppercase().ends_with('Z')
+}
+
+/// The `TZID` parameter of `line`.
+fn tzid_of(line: &str) -> Option<String> {
+    head_parts(head(line)).into_iter().skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        let named = k.trim().eq_ignore_ascii_case("TZID");
+        named.then(|| v.trim_matches('"').to_owned())
+    })
+}
+
+fn new_lines(lines: Vec<String>) -> Vec<PLine<ICalendarEntry>> {
+    let line = |text| PLine {
+        text,
+        orig: None,
+        own: true,
+        entry: None,
+    };
+    lines.into_iter().map(line).collect()
 }

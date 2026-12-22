@@ -97,7 +97,15 @@ fn text_edit() -> impl Strategy<Value = Edit> {
 }
 
 const TIMES: &[&str] = &["DTSTART", "DTEND", "DURATION", "DUE"];
-const FRAME: &[&str] = &["DTSTART", "DTEND", "DURATION", "DUE", "EXDATE", "RDATE"];
+const FRAME: &[&str] = &[
+    "DTSTART",
+    "DTEND",
+    "DURATION",
+    "DUE",
+    "EXDATE",
+    "RDATE",
+    "RECURRENCE-ID",
+];
 const ZONES: &[&str] = &["VTimezone", "Standard", "Daylight"];
 
 fn event_edit() -> impl Strategy<Value = Edit> {

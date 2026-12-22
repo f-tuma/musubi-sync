@@ -14,6 +14,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::series;
+
 /// The stamp the provider (or the engine, on a create) sets on every
 /// write, never a mutation: theirs stands, never a conflict.
 pub(crate) const STAMP: &str = "updated";
@@ -209,7 +211,75 @@ fn same(a: &Option<Value>, b: &Option<Value>) -> bool {
 /// participant, one alert); a list both changed (a contact's emails) merges
 /// per element: theirs, without the elements ours removed, with those ours
 /// added. A change against a deletion loses the whole document (`""`).
+///
+/// Where ours moved a series with exceptions, the exceptions of theirs move
+/// with it ([`series::follow`]); where theirs moved it elsewhere, theirs
+/// wins the whole move with our changes of the exceptions.
 pub(crate) fn merge3(
+    kind: EntityKind,
+    base: Option<&CanonicalJson>,
+    ours: Option<&CanonicalJson>,
+    theirs: Option<&CanonicalJson>,
+) -> (Option<CanonicalJson>, Vec<Lost>) {
+    let moved = match (base, ours, theirs) {
+        (Some(b), Some(o), Some(t)) => merge_moved(kind, b, o, t),
+        _ => None,
+    };
+    moved.unwrap_or_else(|| merge_members(kind, base, ours, theirs))
+}
+
+/// [`merge3`] where ours moved a series that has exceptions in the base or
+/// in theirs; `None` where it did not.
+fn merge_moved(
+    kind: EntityKind,
+    base: &CanonicalJson,
+    ours: &CanonicalJson,
+    theirs: &CanonicalJson,
+) -> Option<(Option<CanonicalJson>, Vec<Lost>)> {
+    let (b, o, t) = (
+        series::object(base).ok()?,
+        series::object(ours).ok()?,
+        series::object(theirs).ok()?,
+    );
+    let times = series::times_of(&patch::diff(&b, &o));
+    if times.is_empty() || b == t || !(series::excepted(&b) || series::excepted(&t)) {
+        return None;
+    }
+    let theirs_times = series::times_of(&patch::diff(&b, &t));
+    let agreed = |(k, v): (&String, &Value)| theirs_times.get(k).is_none_or(|tv| tv == v);
+    let from = series::moved(kind, base, &times).ok();
+    if let (true, Some(from), Ok(to)) = (
+        times.iter().all(agreed),
+        &from,
+        series::moved(kind, theirs, &times),
+    ) {
+        return Some(merge_members(kind, Some(from), Some(ours), Some(&to)));
+    }
+    // Our own changes of the exceptions, without the keys that only moved.
+    let from = from.and_then(|f| series::object(&f).ok());
+    let edits = series::override_edits(from.as_ref().unwrap_or(&b), &o);
+    let lost = times.keys().chain(edits.keys()).map(|k| Lost {
+        field: k.clone(),
+        ours: patch::at(&o, k).cloned(),
+        theirs: patch::at(&t, k).cloned(),
+        base: patch::at(&b, k).cloned(),
+    });
+    let mut lost: Vec<Lost> = lost.collect();
+    let mut rest = o.clone();
+    for k in times.keys().map(String::as_str).chain([series::OVERRIDES]) {
+        match b.get(k) {
+            Some(v) => rest.insert(k.to_owned(), v.clone()),
+            None => rest.remove(k),
+        };
+    }
+    let rest = serde_json::value::to_raw_value(&rest).ok()?;
+    let (doc, more) = merge_members(kind, Some(base), Some(&rest), Some(theirs));
+    lost.extend(more);
+    Some((doc, lost))
+}
+
+/// The merge of [`merge3`] member by member.
+fn merge_members(
     kind: EntityKind,
     base: Option<&CanonicalJson>,
     ours: Option<&CanonicalJson>,
@@ -540,5 +610,63 @@ mod tests {
         assert_eq!(o["2026-12-02T09:00:00"]["title"], "Ours");
         assert_eq!(o["2026-12-03T09:00:00"]["title"], "Theirs");
         assert!(lost.is_empty());
+    }
+
+    /// The standup of [`event`] every day with 3 Dec renamed, after `edits`.
+    fn series(edits: Value) -> CanonicalJson {
+        let made = json!({
+            "recurrenceRules": ["FREQ=DAILY;COUNT=5"],
+            "recurrenceOverrides": { "2026-12-03T09:00:00": { "title": "Demo" } },
+        });
+        let doc = apply_patch(EntityKind::Event, Some(&event()), &patch(made)).expect("series");
+        series::moved(EntityKind::Event, &doc, &patch(edits)).expect("edit")
+    }
+
+    /// An exception the provider changed meanwhile moves with our series.
+    #[test]
+    fn exceptions_of_theirs_move_with_our_series() {
+        let base = series(json!({}));
+        let ours = series(json!({ "start": "2026-12-01T10:00:00" }));
+        let theirs = json!({
+            "recurrenceOverrides/2026-12-03T09:00:00/title": "Review",
+            "recurrenceOverrides/2026-12-04T09:00:00": { "excluded": true },
+        });
+        let theirs = apply_patch(EntityKind::Event, Some(&base), &patch(theirs)).expect("theirs");
+        let (doc, lost) = merge3(EntityKind::Event, Some(&base), Some(&ours), Some(&theirs));
+        assert!(lost.is_empty(), "{lost:?}");
+        let doc = json_of(&doc);
+        assert_eq!(doc["start"], "2026-12-01T10:00:00");
+        assert_eq!(
+            doc["recurrenceOverrides"],
+            json!({
+                "2026-12-03T10:00:00": { "title": "Review" },
+                "2026-12-04T10:00:00": { "excluded": true },
+            })
+        );
+    }
+
+    /// Moved on both sides: theirs stands whole, never their series with
+    /// exceptions at our times; our other edits stay.
+    #[test]
+    fn a_series_moved_on_both_sides_is_theirs() {
+        let base = series(json!({}));
+        let ours = series(json!({ "start": "2026-12-01T10:00:00" }));
+        let ours = apply_patch(
+            EntityKind::Event,
+            Some(&ours),
+            &patch(json!({ "description": "Room 2" })),
+        )
+        .expect("ours");
+        let theirs = series(json!({ "start": "2026-12-01T11:00:00" }));
+        let (doc, lost) = merge3(EntityKind::Event, Some(&base), Some(&ours), Some(&theirs));
+        let fields: Vec<_> = lost.iter().map(|l| l.field.as_str()).collect();
+        assert_eq!(fields, ["start"]);
+        let doc = json_of(&doc);
+        assert_eq!(doc["start"], "2026-12-01T11:00:00");
+        assert_eq!(doc["description"], "Room 2");
+        assert_eq!(
+            doc["recurrenceOverrides"],
+            json!({ "2026-12-03T11:00:00": { "title": "Demo" } })
+        );
     }
 }

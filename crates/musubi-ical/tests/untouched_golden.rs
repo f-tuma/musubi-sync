@@ -102,12 +102,21 @@ const SERIES: &str = "RRULE:FREQ=DAILY;COUNT=5\r\nX-MASTER:1\r\nEND:VEVENT\r\n\
 fn an_exception_keeps_its_own_lines_or_the_edit_is_refused() {
     let base = event(SERIES);
     let at = "recurrenceOverrides/2026-11-13T10:00:00";
-    // Another zone with the override changed too: the exception stays.
+    // Another zone with the override changed too: the exception goes along,
+    // each time where the patched item has it.
     let moved = patched(
         &base,
         json!({"timeZone": "Europe/Prague", (format!("{at}/title")): "Later"}),
-    );
-    assert_eq!(moved, Err(vec![at.to_owned()]));
+    )
+    .expect("written");
+    for kept in [
+        "RECURRENCE-ID;TZID=Europe/Prague:20261113T100000\r\n",
+        "DTSTART;TZID=Europe/Prague:20261113T120000\r\n",
+        "SUMMARY:Later\r\n",
+        "ATTACH:https://example.org/agenda.pdf\r\nX-KEEP:1\r\n",
+    ] {
+        assert!(moved.contains(kept), "{kept}\n{moved}");
+    }
     // Cancelling the series would turn the exception into an EXDATE.
     let cancelled = patched(&base, json!({"status": "cancelled"}));
     assert_eq!(cancelled, Err(vec![at.to_owned()]));

@@ -420,31 +420,31 @@ fn an_end_in_the_repeated_hour_is_written_as_a_duration() {
     assert_eq!(after.duration, base.duration);
 }
 
-/// A series with overrides or EXDATEs keeps its start, zone and rules: the
-/// overrides are keyed by the old occurrence times (H1).
+/// The overrides of a series that starts at another time are keyed by its
+/// new occurrences: a patch that leaves them keyed by the old ones is refused
+/// (`series_move.rs` has the moves that are written).
 #[test]
-fn moving_a_series_with_overrides_is_refused() {
-    for (patch, fields) in [
-        (
-            json!({"start": "2026-11-02T10:00:00"}),
-            vec!["start", "recurrenceOverrides"],
-        ),
-        (
-            json!({"recurrenceRules": ["FREQ=WEEKLY;COUNT=10;BYDAY=TU"]}),
-            vec!["recurrenceRules", "recurrenceOverrides"],
-        ),
-        (
-            json!({"timeZone": "Europe/London"}),
-            vec!["timeZone", "recurrenceOverrides"],
-        ),
-    ] {
-        let e = refused("events/series.ics", patch.clone());
-        assert_eq!(e.fields, fields, "{patch}");
-    }
-    let e = refused("tasks/recurring.ics", json!({"due": "2026-11-03T08:00:00"}));
-    assert!(
-        e.fields.contains(&"recurrenceOverrides".to_owned()),
-        "{e:?}"
+fn a_moved_series_with_overrides_at_the_old_times_is_refused() {
+    let e = refused("events/series.ics", json!({"start": "2026-11-02T10:00:00"}));
+    assert_eq!(e.fields, ["start", "recurrenceOverrides"]);
+    let e = refused(
+        "tasks/recurring.ics",
+        json!({"start": "2026-11-09T09:00:00"}),
+    );
+    assert_eq!(e.fields, ["start", "recurrenceOverrides"]);
+}
+
+/// The occurrences of another rule are at the same times: the overrides stay.
+#[test]
+fn another_rule_leaves_the_exceptions_alone() {
+    let path = "events/series.ics";
+    let out = encode(
+        path,
+        json!({"recurrenceRules": ["FREQ=WEEKLY;COUNT=12;BYDAY=MO"]}),
+    );
+    assert_eq!(
+        region(&raw(path).body, &out.expect("written").body),
+        "@25\n-RRULE:FREQ=WEEKLY;COUNT=10;BYDAY=MO\n+RRULE:FREQ=WEEKLY;COUNT=12;BYDAY=MO\n"
     );
 }
 

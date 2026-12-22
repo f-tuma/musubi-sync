@@ -29,12 +29,12 @@
 //! back is edited in place: its `STATUS` goes, its other lines and its
 //! `SEQUENCE` stay.
 //!
-//! Another zone or date form, a task's first time and a moved series whose
-//! patch replaces its overrides are not edits of single lines: the master's
-//! time lines are written anew ([`reframe::reframed`]) with the VTIMEZONE of the new
-//! zone ([`zone`]), and the overrides are added again as for a create. A
-//! moved series whose overrides stay as they were is refused: its
-//! recurrence ids would no longer match. What an iCalendar object does not
+//! Another zone or date form, a task's first time and a series that moves
+//! with its exceptions are not edits of single lines: the times are written
+//! first ([`reframe::reframed`]), the exceptions keeping their components
+//! with new recurrence ids, then the rest of the patch is an edit of that
+//! body. A series moved by a patch that leaves its overrides keyed by the
+//! old occurrence times is refused. What an iCalendar object does not
 //! store of an item ([`super::project`]) is [`Unsupported`] when a patch
 //! sets it, and so is any other change, naming its fields.
 
@@ -193,36 +193,24 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
         Err(e) => e,
     };
     // What an edit in place does not reach: another zone or date form, a
-    // first time of a task, a moved series whose patch says what becomes of
-    // its overrides. There the item's time lines are written anew. A moved
-    // series whose overrides stay as they were is refused: they are keyed
-    // by the old occurrence times.
+    // first time of a task, a series that moves with its exceptions. There
+    // the times of the item are written first.
     let differs = |k: &str| changed(&old_json, &new_json, k);
-    let overrides = old_json.get("recurrenceOverrides");
-    let moved = ["start", "due", "timeZone", "recurrenceRules"]
-        .into_iter()
-        .any(differs);
     // Also where the master's own time lines are in two zones.
     let two_forms = refused.reason == members::TWO_FORMS
         && !refused
             .fields
             .iter()
             .any(|f| f.starts_with("recurrenceOverrides/"));
-    let frame = differs("timeZone") || differs("showWithoutTime") || two_forms;
     let timeless = !old_json.contains_key("start") && !old_json.contains_key("due");
-    // A moved series keeps no override the patch does not name: each is
-    // keyed by an old occurrence time. By what the patch names, not by what
-    // the projection makes of it (a cancelled series reads with its
-    // occurrences excluded).
-    let kept = |k: &String| !named.names(&format!("recurrenceOverrides/{k}"));
-    let read_overrides = read.get("recurrenceOverrides").and_then(Value::as_object);
-    let stale =
-        (moved || differs("showWithoutTime")) && read_overrides.is_some_and(|o| o.keys().any(kept));
-    if base.is_none() || stale || !(frame || timeless || (moved && overrides.is_some())) {
+    let anew = differs("timeZone") || differs("showWithoutTime") || two_forms || timeless;
+    let moved = differs("start") || differs("due");
+    let excepted = !overrides(&read)?.is_empty();
+    if base.is_none() || !(anew || (moved && excepted)) {
         return Err(refused);
     }
-    // A refusal to write the time lines anew says more than the first.
-    let body = reframe::reframed::<T>(&doc, &new_json)?;
+    // A refusal to write the times says more than the first.
+    let body = reframe::reframed::<T>(&doc, &old_json, &new_json, named, anew)?;
     let again = || -> Res<Raw> {
         let doc = Doc::<ICalendar>::parse(body.as_bytes())?;
         let old: T = fold(&doc.ast).map_err(Unsupported::new)?;
@@ -320,7 +308,7 @@ fn edit<T: Writable>(
         exceptions.insert(at, j);
     }
     let (old_ov, new_ov) = (overrides(old)?, overrides(new)?);
-    let moved: Vec<String> = ["start", "due", "timeZone", "recurrenceRules"]
+    let moved: Vec<String> = ["start", "due", "timeZone"]
         .into_iter()
         .filter(|k| changed(old, new, k))
         .map(str::to_owned)
@@ -331,7 +319,7 @@ fn edit<T: Writable>(
         fields.push("recurrenceOverrides".into());
         return refuse_fields(
             fields,
-            "moving a series with overrides or excluded dates is not written",
+            "the exceptions of a moved series are not at the times of the edit",
         );
     }
     let master_comp = comp(parts[base].0)?;
@@ -347,7 +335,6 @@ fn edit<T: Writable>(
         .chain(exceptions.keys())
         .copied()
         .collect();
-    let excluded = |v: Option<&Map>| v.and_then(|m| m.get("excluded")) == Some(&Value::Bool(true));
     let is_master = parts[base].1.rid.is_none();
     for at in keys {
         let (o, n) = (old_ov.get(&at), new_ov.get(&at));
@@ -564,6 +551,10 @@ fn overrides(item: &Map) -> Res<BTreeMap<DateTime, Map>> {
             }
         })
         .collect()
+}
+
+fn excluded(o: Option<&Map>) -> bool {
+    o.and_then(|m| m.get("excluded")) == Some(&Value::Bool(true))
 }
 
 /// The members of exception `item` an override can patch.
