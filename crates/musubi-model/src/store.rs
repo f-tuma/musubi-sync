@@ -474,6 +474,12 @@ pub struct Mutation {
     /// The [`crate::write::KindWrite::Patch`] of `kind` as canonical JSON:
     /// its `serde_json` text, keys sorted. `{}` for a delete.
     pub patch: CanonicalJson,
+    /// The parts of the patch that changed the entity as the accept path saw
+    /// it, as JSON pointers into the entity after it (without the leading
+    /// `/`; one that ends in `/-` names a list that lost an item): what else
+    /// the patch holds only repeats a value. `None` when all of the patch is
+    /// a change, or when nobody recorded it (accepted by an older version).
+    pub edits: Option<Vec<String>>,
     /// When the accept path took it ([`AcceptBody::at`]).
     pub accepted_at: Timestamp,
 }
@@ -1352,6 +1358,9 @@ pub struct AcceptBody {
     pub base_rev: Option<u64>,
     /// [`Mutation::patch`].
     pub patch: CanonicalJson,
+    /// [`Mutation::edits`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<String>>,
     /// The entity's placements to deliver to. A create lists none: its one
     /// placement is [`created_placement`].
     pub placements: Vec<PlacementId>,

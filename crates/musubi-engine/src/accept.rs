@@ -375,6 +375,7 @@ fn prepare<S: Storage>(
             op: p.op,
             base_rev: p.base_rev,
             patch,
+            edits: None,
             placements,
             at: jiff::Timestamp::now(),
         },

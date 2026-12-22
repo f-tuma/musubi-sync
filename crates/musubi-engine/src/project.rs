@@ -1161,6 +1161,7 @@ mod tests {
                     op,
                     base_rev,
                     patch: serde_json::value::to_raw_value(&patch).unwrap(),
+                    edits: None,
                     placements,
                     at,
                 }
