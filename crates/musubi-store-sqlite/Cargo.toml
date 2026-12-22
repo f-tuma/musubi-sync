@@ -15,6 +15,7 @@ rusqlite.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -35,6 +36,11 @@ required-features = ["crash-points"]
 [[test]]
 name = "restore_crash"
 # kill -9 of a restore at its crash points, then the rerun (plan 3.5).
+required-features = ["crash-points"]
+
+[[test]]
+name = "prune_crash"
+# kill -9 of a prune before its commit.
 required-features = ["crash-points"]
 
 [[bench]]

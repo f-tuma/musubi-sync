@@ -22,7 +22,9 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, pa
 use serde_json::value::RawValue;
 
 use crate::schema::{OUTBOX_MIGRATIONS, main_version, migrate, open_probe};
-use crate::{Result, checkpoint_close, connect, corrupt, enum_text, parse_enum, sync_dir, us};
+use crate::{
+    Result, checkpoint_close, connect, connect_new, corrupt, enum_text, parse_enum, sync_dir, us,
+};
 
 /// The positions an outbox records (plan 3.5 and 4.2); a missing key is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -54,13 +56,32 @@ pub enum IdemHit {
     },
 }
 
-/// Projection step 1 through the outbox's one writer (plan 4.3):
-/// `(tenant, recomputed, deliveries, stale)` as [`Outbox::insert_deliveries`].
+/// What the tenant writer has the outbox's one writer do.
+#[derive(Debug, Clone)]
+pub enum OutboxStep {
+    /// Projection step 1 (plan 4.3): [`Outbox::insert_deliveries`].
+    Deliveries {
+        /// The mutations projected.
+        recomputed: Vec<Pos>,
+        /// Their deliveries.
+        deliveries: Vec<DeliveryWrite>,
+        /// The mutations that lost a conflict.
+        stale: Vec<Pos>,
+    },
+    /// [`Outbox::prune_ended`].
+    PruneEnded {
+        /// What is older goes.
+        before: Timestamp,
+        /// Mutations at most.
+        limit: usize,
+    },
+}
+
+/// Runs an [`OutboxStep`] of a tenant on its outbox ([`Outbox::step`]).
 /// [`crate::acceptlog::Acceptor::outbox_writer`] makes one; a
 /// [`crate::SqliteStorage`] gets it from
 /// [`crate::SqliteStorage::set_outbox_writer`].
-pub type OutboxWriter =
-    Arc<dyn Fn(TenantId, &[Pos], &[DeliveryWrite], &[Pos]) -> Result<(), StoreError> + Send + Sync>;
+pub type OutboxWriter = Arc<dyn Fn(TenantId, OutboxStep) -> Result<(), StoreError> + Send + Sync>;
 
 /// An open `outbox.db`.
 pub struct Outbox {
@@ -212,6 +233,25 @@ fn revived(n: usize) -> String {
     )
 }
 
+/// [`Outbox::ended`]. A state not named here is not ended, nor is a delivery
+/// without the time it ended.
+fn ended(c: &Connection, before: Timestamp, limit: usize) -> Result<Vec<Pos>> {
+    let mut st = c.prepare_cached(&format!(
+        "SELECT pos FROM mutations m WHERE accepted_at < ?1
+           AND EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = m.pos
+                         AND d.state IN ('conflict', 'failed'))
+           AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = m.pos
+                         AND (d.state NOT IN ('synced', 'cancelled', 'conflict', 'failed')
+                              OR d.ended_at IS NULL OR d.ended_at >= ?1 OR {}))
+         ORDER BY pos LIMIT ?3",
+        revived(2)
+    ))?;
+    let rows = st.query_map(params![us(before), revivable_json()?, limit as i64], |r| {
+        Ok(Pos(r.get::<_, i64>(0)? as u64))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn revivable_json() -> Result<String> {
     serde_json::to_string(REVIVABLE).map_err(corrupt)
 }
@@ -233,6 +273,8 @@ enum Move {
 ///   (refused before anything was sent: `reauth_required`, `missing_scope`,
 ///   a gone collection). Any other outcome of a `pending` delivery needs a
 ///   `Sent` before it, which the log orders first: it cannot be of this log.
+/// - A `failed` delivery takes the reason of a later failure: a revival that
+///   finds its placement or collection gone is final, sent or not.
 /// - Nothing moves `synced`, `conflict` or `cancelled`: a record that reaches
 ///   one was overtaken (by a cancel in step 1 or an earlier outcome).
 fn transition(from: DeliveryState, m: Move) -> Step {
@@ -240,7 +282,7 @@ fn transition(from: DeliveryState, m: Move) -> Step {
     match (from, m) {
         (Pending | Sent | Uncertain | Failed, Move::Sent) => Step::To(Sent),
         (Sent | Uncertain, Move::Outcome(to)) => Step::To(to),
-        (Pending, Move::Outcome(Failed)) => Step::To(Failed),
+        (Pending | Failed, Move::Outcome(Failed)) => Step::To(Failed),
         (Pending, Move::Outcome(_)) => Step::Impossible,
         _ => Step::Overtaken,
     }
@@ -315,60 +357,84 @@ fn outcome(tx: &Connection, pos: Pos, b: &OutcomeBody) -> Result<()> {
             "UPDATE deliveries SET state = ?3, outcome = CASE
                WHEN ?3 = 'uncertain' AND json_extract(CAST(outcome AS TEXT), '$.stale')
                  THEN CAST(json_set(COALESCE(CAST(?4 AS TEXT), '{}'), '$.stale', json('true')) AS BLOB)
-               ELSE ?4 END
+               ELSE ?4 END,
+               ended_at = CASE WHEN ?3 = 'uncertain' THEN NULL ELSE ?5 END
              WHERE mutation = ?1 AND placement = ?2",
         )?
         .execute(params![
             pos_sql(b.mutation.0)?,
             b.placement.to_bytes(),
             enum_text(&to)?,
-            b.outcome.as_ref().map(|o| o.get().as_bytes())
+            b.outcome.as_ref().map(|o| o.get().as_bytes()),
+            us(Timestamp::now())
         ])?;
         Ok(())
     })
 }
 
-/// Creates the missing outbox at `path`: built aside, then linked into place,
-/// so the file only ever appears with its schema and in WAL mode. `PRAGMA
-/// journal_mode=WAL` on a new file that another connection has open fails with
-/// `SQLITE_BUSY` at once, without the busy timeout; the applier, the accept
-/// lookup and the tenant's reader all open the outbox on first use and must
-/// never meet a new file. If another opener links first, its file is kept.
-fn create(path: &Path) -> Result<(), StoreError> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    name.push(format!(".{}.{n}.new", std::process::id()));
-    // shortcut: a crash between build and unlink leaves this hidden file behind; it goes with the tenant's directory.
-    let tmp = path.with_file_name(name);
-    let built = (|| -> Result<()> {
-        let mut c = connect(&tmp, "NORMAL", 1000)?;
-        migrate(&mut c, OUTBOX_MIGRATIONS)?;
-        checkpoint_close(c)?;
-        match std::fs::hard_link(&tmp, path) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
-            _ => {}
+/// Removes the outboxes in tenant directory `dir` that a crash left unfinished
+/// (see [`Outbox::create`]); no creation may run in it.
+pub(crate) fn remove_unfinished(dir: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        // With SQLite's `-wal` and `-shm` of one.
+        if name.starts_with("outbox.db.") && name.contains(".new") {
+            std::fs::remove_file(e.path())?;
         }
-        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-        let dir = dir.unwrap_or(Path::new("."));
-        sync_dir(dir)?;
-        Ok(())
-    })();
-    if let Err(e) = std::fs::remove_file(&tmp)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("removing {}: {e}", tmp.display());
     }
-    Ok(built?)
+    Ok(())
 }
 
 impl Outbox {
-    /// Opens (creating if missing) and migrates the outbox at `path`. A newer
-    /// file is `SchemaTooNew` before any pragma or write touches it.
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
-            create(path)?;
+    /// Creates an empty outbox at `path`, synced, unless one is there: only
+    /// for a tenant that never had one.
+    pub fn create(path: &Path) -> Result<(), StoreError> {
+        Outbox::create_with(path, |_| Ok(()))
+    }
+
+    /// [`Outbox::create`] with `finish` run on the file before it appears at
+    /// `path`: built aside, then linked into place, so the file only ever
+    /// appears complete and in WAL mode. `PRAGMA journal_mode=WAL` on a new
+    /// file that another connection has open fails with `SQLITE_BUSY` at once,
+    /// without the busy timeout. If another creator links first, its file is
+    /// kept. The storage clears what a crash leaves aside when it starts.
+    pub(crate) fn create_with(
+        path: &Path,
+        finish: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        name.push(format!(".{}.{n}.new", std::process::id()));
+        let tmp = path.with_file_name(name);
+        let built = (|| -> Result<()> {
+            let mut c = connect_new(&tmp, "NORMAL", 1000)?;
+            migrate(&mut c, OUTBOX_MIGRATIONS)?;
+            checkpoint_close(c)?;
+            finish(&tmp)?;
+            match std::fs::hard_link(&tmp, path) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+                _ => {}
+            }
+            let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+            sync_dir(dir.unwrap_or(Path::new(".")))?;
+            Ok(())
+        })();
+        if let Err(e) = std::fs::remove_file(&tmp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("removing {}: {e}", tmp.display());
         }
+        Ok(built?)
+    }
+
+    /// Opens and migrates the outbox at `path`. A missing file is an error,
+    /// never created: its mutations would be gone unseen. A newer file is
+    /// `SchemaTooNew` before any pragma or write touches it.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        std::fs::metadata(path).map_err(StoreError::Io)?;
         let found = crate::schema::probe_version(path)?;
         let supported = OUTBOX_MIGRATIONS.len() as u32;
         if found > supported {
@@ -473,6 +539,25 @@ impl Outbox {
             ),
             params![entity.to_bytes(), revivable_json()?],
         )?)
+    }
+
+    /// Every [`outstanding`](Self::outstanding) mutation with its entity.
+    pub fn unsettled(&self) -> Result<Vec<(EntityId, Pos)>, StoreError> {
+        let r = (|| -> Result<Vec<(EntityId, Pos)>> {
+            let mut st = self.c.prepare_cached(&format!(
+                "SELECT DISTINCT m.entity, m.pos FROM deliveries d JOIN mutations m ON m.pos = d.mutation
+                 WHERE d.state IN ('pending', 'sent', 'uncertain') OR {}",
+                revived(1)
+            ))?;
+            let rows = st.query_map(params![revivable_json()?], |r| {
+                Ok((
+                    EntityId::from_bytes(r.get(0)?),
+                    Pos(r.get::<_, i64>(1)? as u64),
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })();
+        Ok(r?)
     }
 
     /// The mutation at `pos` ([`TenantStore::mutation`]).
@@ -689,7 +774,7 @@ impl Outbox {
                     }
                     // Nothing of these reached the provider: lost now.
                     let mut conflict = tx.prepare_cached(&format!(
-                        "UPDATE deliveries AS d SET state = 'conflict'
+                        "UPDATE deliveries AS d SET state = 'conflict', ended_at = ?3
                          WHERE d.mutation = ?1 AND (d.state = 'pending' OR {})",
                         revived(2)
                     ))?;
@@ -700,15 +785,17 @@ impl Outbox {
                          WHERE mutation = ?1 AND state IN ('sent', 'uncertain')",
                     )?;
                     let revivable = revivable_json()?;
+                    let now = us(Timestamp::now());
                     for &m in stale {
-                        conflict.execute(params![pos_sql(m.0)?, revivable])?;
+                        conflict.execute(params![pos_sql(m.0)?, revivable, now])?;
                         flag.execute([pos_sql(m.0)?])?;
                     }
                     let mut cancelled = tx.prepare_cached(
-                        "UPDATE deliveries SET state = 'cancelled' WHERE mutation = ?1 AND placement = ?2",
+                        "UPDATE deliveries SET state = 'cancelled', ended_at = ?3
+                         WHERE mutation = ?1 AND placement = ?2",
                     )?;
                     for (m, pl) in &cancel {
-                        cancelled.execute(params![pos_sql(m.0)?, pl.to_bytes()])?;
+                        cancelled.execute(params![pos_sql(m.0)?, pl.to_bytes(), now])?;
                     }
                 }
                 // Step 1 is written but not committed.
@@ -819,17 +906,19 @@ impl Outbox {
     /// (their keys become free, plan 3.3), and `lost_in_restore` rows written
     /// before it. A mutation is settled once every delivery it has is `synced`
     /// or `cancelled`; one with none (an update of an entity without
-    /// placements) is settled from the start. Returns the mutations pruned.
-    // shortcut: `failed` counts as unsettled (key stays taken): a new login or consent revives a `reauth_required` or `missing_scope` delivery (plan 5.2); K7 tells those from final failures.
+    /// placements) is settled from the start. One that ended in a conflict or a
+    /// failure stays, its key taken, for the retention
+    /// ([`Self::prune_ended`]). Returns the mutations pruned.
     pub fn prune(&mut self, before: Timestamp) -> Result<usize, StoreError> {
         const SETTLED: &str = "accepted_at < ?1
             AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = mutations.pos
                             AND d.state NOT IN ('synced', 'cancelled'))";
         let at = us(before);
-        let r = (|| -> Result<usize> {
-            let tx = self
-                .c
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A freed key can be accepted again at once: the prune is durable
+        // before, or a power loss brings the old mutation back beside a
+        // new record with its key and the next start stops.
+        let r = self.with_synchronous(true, |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let settled: Vec<i64> = tx
                 .prepare(&format!("SELECT pos FROM mutations WHERE {SETTLED}"))?
                 .query_map([at], |r| r.get(0))?
@@ -841,12 +930,47 @@ impl Outbox {
             tx.execute("DELETE FROM lost_in_restore WHERE restored_at < ?1", [at])?;
             tx.commit()?;
             Ok(settled.len())
-        })();
+        });
         Ok(r?)
     }
 
-    /// Writes the restore marker into the outbox at `path` (plan 3.5), creating
-    /// an empty outbox of the latest version for a phase-2 backup:
+    /// At most `limit` mutations whose deliveries all ended before `before`, at
+    /// least one in a conflict or a failure no new sign-in revives.
+    pub fn ended(&self, before: Timestamp, limit: usize) -> Result<Vec<Pos>, StoreError> {
+        Ok(ended(&self.c, before, limit)?)
+    }
+
+    /// Removes the mutations [`Self::ended`] finds with their deliveries: the
+    /// user could see how they ended for the retention.
+    pub fn prune_ended(&mut self, before: Timestamp, limit: usize) -> Result<usize, StoreError> {
+        // Durable before the keys are free, as in `prune`.
+        let r = self.with_synchronous(true, |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let found = ended(&tx, before, limit)?;
+            for pos in &found {
+                let pos = pos_sql(pos.0)?;
+                tx.execute("DELETE FROM deliveries WHERE mutation = ?1", [pos])?;
+                tx.execute("DELETE FROM mutations WHERE pos = ?1", [pos])?;
+            }
+            tx.commit()?;
+            Ok(found.len())
+        });
+        Ok(r?)
+    }
+
+    /// Runs `step`, as the outbox's writer.
+    pub fn step(&mut self, step: OutboxStep) -> Result<(), StoreError> {
+        match step {
+            OutboxStep::Deliveries {
+                recomputed,
+                deliveries,
+                stale,
+            } => self.insert_deliveries(&recomputed, &deliveries, &stale),
+            OutboxStep::PruneEnded { before, limit } => self.prune_ended(before, limit).map(drop),
+        }
+    }
+
+    /// Writes the restore marker into the existing outbox at `path` (plan 3.5):
     /// `restored_from` = its `applied`, `restored_at_pos` = `applied` =
     /// `durable` = `r`, the keys the restore lost and `restored_keys_from` =
     /// `known_from`, the first position `lost` covers. The file is

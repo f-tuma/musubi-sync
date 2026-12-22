@@ -242,7 +242,7 @@ ALTER TABLE tenants ADD COLUMN deleted_at INTEGER;
 "#;
 
 /// `OUTBOX_MIGRATIONS[i]` takes a tenant's `outbox.db` from version `i` to `i + 1`.
-pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1, OUTBOX_V2];
+pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1, OUTBOX_V2, OUTBOX_V3];
 
 /// `outbox.db` (docs/plan/phase3.md 4.2). `meta` keys: `schema`, `applied`,
 /// `durable`, `restored_from`, `restored_at_pos`, `restored_keys_from`. A key in `mutations_idem`
@@ -275,6 +275,16 @@ CREATE TABLE lost_in_restore(
 /// ([`SentBody::write`](musubi_model::store::SentBody::write)), for `locate`.
 const OUTBOX_V2: &str = r#"
 ALTER TABLE deliveries ADD COLUMN sent BLOB;
+"#;
+
+/// `deliveries.ended_at`: when the applier wrote the delivery's end (`synced`,
+/// `conflict`, `failed` or `cancelled`); a replay after a crash may write it
+/// later, never earlier. The retention of a mutation counts from it. For a
+/// delivery that ended before this version it counts from the migration.
+const OUTBOX_V3: &str = r#"
+ALTER TABLE deliveries ADD COLUMN ended_at INTEGER;
+UPDATE deliveries SET ended_at = unixepoch() * 1000000
+  WHERE state IN ('synced', 'conflict', 'failed', 'cancelled');
 "#;
 
 /// Brings a `control.db` to the last of [`CONTROL_MIGRATIONS`]. A phase-1 file
@@ -593,11 +603,11 @@ mod tests {
         ));
     }
 
-    /// `OUTBOX_V2` keeps every row of an `OUTBOX_V1` file; existing
-    /// deliveries have no sent write. A binary that knows only `OUTBOX_V1`
-    /// refuses the result.
+    /// `OUTBOX_V2` and `V3` keep every row of an `OUTBOX_V1` file; existing
+    /// deliveries have no sent write, and one that ended did so at the
+    /// migration. A binary that knows only `OUTBOX_V1` refuses the result.
     #[test]
-    fn outbox_v2_adds_sent_and_keeps_rows() {
+    fn outbox_migrations_add_columns_and_keep_rows() {
         let mut c = Connection::open_in_memory().unwrap();
         migrate(&mut c, &OUTBOX_MIGRATIONS[..1]).unwrap();
         c.execute_batch(
@@ -612,8 +622,17 @@ mod tests {
              INSERT INTO lost_in_restore VALUES ('k1', 1, 50);",
         )
         .unwrap();
+        let before = crate::us(jiff::Timestamp::now()) - 1_000_000;
         migrate(&mut c, OUTBOX_MIGRATIONS).unwrap();
-        assert_eq!(main_version(&c).unwrap(), 2);
+        assert_eq!(main_version(&c).unwrap(), 3);
+        let ended: Vec<Option<i64>> = c
+            .prepare("SELECT ended_at FROM deliveries ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(ended[0].is_none() && ended[1] > Some(before), "{ended:?}");
         let rows: Vec<(String, i64, Option<i64>, bool, bool)> = c
             .prepare(
                 "SELECT state, attempts, sent_at, outcome IS NOT NULL, sent IS NULL
@@ -644,7 +663,7 @@ mod tests {
         assert!(matches!(
             err.0,
             StoreError::SchemaTooNew {
-                found: 2,
+                found: 3,
                 supported: 1
             }
         ));

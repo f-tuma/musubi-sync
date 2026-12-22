@@ -11,6 +11,7 @@ use musubi_model::store::DiscoveryWrite;
 use musubi_model::store::{
     Correlation, ItemWrite, OccurrenceRow, Occurrences, PageWrite, SeriesSpan,
 };
+use musubi_model::store::{PruneInfo, PruneStep};
 use musubi_model::{
     AccountId, CollectionId, CollectionRef, EntityKind, Raw, RemoteKey, Storage, TenantId,
     TenantStore, Validator,
@@ -67,6 +68,22 @@ pub fn remote(name: &str) -> RemoteCollection {
         name,
         Access::Owner,
     )
+}
+
+/// Every step of a prune of what is older than `cut`.
+pub fn prune(t: &mut SqliteTenant, cut: Timestamp) -> PruneInfo {
+    let mut all = PruneInfo::default();
+    let mut next = Some(PruneStep::default());
+    while let Some(step) = next {
+        all = all.and(t.prune(cut, step).unwrap());
+        next = all.next;
+    }
+    all
+}
+
+/// Everything stored so far is older.
+pub fn all() -> Timestamp {
+    Timestamp::now() + SignedDuration::from_secs(1)
 }
 
 /// Discovers one collection `name` and returns its id.

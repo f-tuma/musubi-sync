@@ -7,11 +7,12 @@ use std::path::Path;
 use std::process::{Child, Command, Output};
 use std::time::Duration;
 
-use common::whole::World;
-use common::{ADMIN_KEY, config_json, event};
+use common::whole::{World, open};
+use common::{ADMIN_KEY, config_json, event, page, write};
 use musubi_model::{AccountId, Storage, TenantId, TenantStore};
 use musubi_store_sqlite::SqliteStorage;
 use musubi_testkit::google::{Endpoint, FakeGoogle, Fault};
+use musubi_testkit::harness::{Api, Daemon, config, free_addr};
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_musubi-syncd");
@@ -140,14 +141,10 @@ async fn backup_of_a_running_node_restores_into_a_stopped_one() {
     // The node runs its accept log; the backup records its acknowledged head
     // (nothing accepted here: 0; `restore_older_backup` covers a real one).
     assert!(data.join("accept-log").is_dir());
-    let log_head: i64 = rusqlite::Connection::open(backup.join("control.db"))
-        .and_then(|c| {
-            c.query_row("SELECT v FROM meta WHERE k = 'backup_log_head'", [], |r| {
-                r.get(0)
-            })
-        })
-        .expect("backup_log_head");
-    assert_eq!(log_head, 0);
+    let record = std::fs::read(backup.join("backup-complete.json")).expect("record");
+    let record: Value = serde_json::from_slice(&record).expect("json");
+    assert_eq!(record["backup_log_head"], json!(0), "{record}");
+    assert!(!backup.with_extension("partial").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -155,6 +152,7 @@ async fn backup_of_a_running_node_restores_into_a_stopped_one() {
         assert_eq!(mode(&backup), 0o700, "a backup holds secrets");
         assert_eq!(mode(backup.parent().expect("parent")), 0o700);
         assert_eq!(mode(&backup.join("control.db")), 0o600);
+        assert_eq!(mode(&backup.join("backup-complete.json")), 0o600);
         assert_eq!(mode(&data), 0o700);
     }
     let out = run(&[
@@ -322,9 +320,84 @@ async fn a_permanent_provider_error_is_logged_once() {
     assert_eq!(log.matches(mark).count(), 1, "{log}");
 }
 
+/// The start of the node queues the pruning of every tenant: also of one whose
+/// discovery, which queues it otherwise, never succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_that_is_never_discovered_is_pruned_after_a_start() {
+    let google = FakeGoogle::start(Default::default()).await.expect("fake");
+    for e in [
+        Endpoint::CalendarList,
+        Endpoint::TaskLists,
+        Endpoint::PeopleConnections,
+    ] {
+        google.fail(e, Fault::backend_error(), u32::MAX);
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (addr, data) = (free_addr(), dir.path().join("data"));
+    let file = dir.path().join("config.json");
+    std::fs::write(&file, config(addr, &data, &google).to_string()).expect("config");
+    let serve = || tokio::task::block_in_place(|| Daemon::serve(Path::new(BIN), &file, &[]));
+
+    let mut node = serve();
+    let api = Api::new(addr);
+    let tenant = api.tenant().await;
+    let account = api.connect(&api.key(&tenant, "admin").await).await;
+    node.kill();
+    let maintain = r#"SELECT count(*) FROM jobs WHERE kind LIKE '%"maintain"%'"#;
+    let count = |db: &rusqlite::Connection, sql: &str| -> i64 {
+        db.query_row(sql, [], |r| r.get(0)).expect(sql)
+    };
+    let queued = count(&open(&data.join("control.db")), maintain);
+    assert_eq!(queued, 0, "no discovery succeeded");
+
+    // Two events, one deleted, all 40 days ago; and one seen now.
+    let t: TenantId = tenant.parse().expect("tenant");
+    let account: AccountId = account.parse().expect("account");
+    let main = data.join("tenants").join(&tenant).join("main.db");
+    {
+        let storage = SqliteStorage::new(&data, 1).expect("storage");
+        let old = vec![event("kept", "1", 1), event("deleted", "1", 2)];
+        let (col, _) = write(&storage, t, account, "cal", old);
+        let mut removal = page(col, Vec::new());
+        removal.removals = vec![musubi_model::RemoteKey("deleted".into())];
+        let mut s = storage.open(t).expect("open");
+        s.apply_page(&removal).expect("removal");
+        let db = open(&main);
+        for (table, at) in [
+            ("changes", "at"),
+            ("entities", "deleted_at"),
+            ("items", "deleted_at"),
+            ("placements", "deleted_at"),
+        ] {
+            db.execute(
+                &format!("UPDATE {table} SET {at} = {at} - 3456000000000"),
+                [],
+            )
+            .expect(table);
+        }
+        s.apply_page(&page(col, vec![event("new", "1", 3)]))
+            .expect("new event");
+    }
+
+    let node = serve();
+    let done = "tenant pruned";
+    let line = node.wait_any_async(&[done], Duration::from_secs(20)).await;
+    assert!(line.is_some(), "{}", node.tail(40));
+    let db = open(&main);
+    assert_eq!(count(&db, "SELECT count(*) FROM items"), 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM entities"), 2);
+    assert_eq!(count(&db, "SELECT count(*) FROM items WHERE tombstone"), 0);
+    let old = "SELECT count(*) FROM changes WHERE seq <= (SELECT v FROM meta WHERE k = 'oldest')";
+    assert_eq!(count(&db, old), 0);
+    assert!(count(&db, "SELECT v FROM meta WHERE k = 'oldest'") > 0);
+    assert!(
+        count(&db, "SELECT count(*) FROM changes") > 0,
+        "the new one stays"
+    );
+}
+
 /// `restore` writes the restore marker (docs/plan/phase3.md 3.5): into
-/// control.db's `meta.restored_at_pos` and every outbox (a phase-2 backup
-/// gets one). A kept log behind the backup refuses the restore with nothing
+/// control.db's `meta.restored_at_pos` and every outbox. A kept log behind the backup refuses the restore with nothing
 /// written; `--discard-log` sets it aside and restores as without a log.
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_writes_the_marker_and_guards_the_log() {
@@ -339,17 +412,17 @@ async fn restore_writes_the_marker_and_guards_the_log() {
         .expect("fake google");
     let dir = tempfile::tempdir().expect("tempdir");
     let t = TenantId::from_u128(0xA);
-    // A backup taken at log head 5, its tenant without an outbox.
+    // A backup taken at log head 5.
     let backup = dir.path().join("backup");
-    std::fs::create_dir_all(backup.join("tenants").join(t.to_string())).expect("backup");
     {
-        let c = SqliteControl::open(&backup.join("control.db")).expect("control");
+        let node = dir.path().join("node");
+        let storage = SqliteStorage::new(&node, 1).expect("storage");
+        storage.create_tenant(t).expect("tenant");
+        let c = SqliteControl::open(&node.join("control.db")).expect("control");
         c.insert_tenant(t).expect("tenant");
+        let copied = musubi_store_sqlite::backup::copy(&node, &storage, &backup).expect("copy");
+        copied.finish(5).expect("finish");
     }
-    rusqlite::Connection::open(backup.join("control.db"))
-        .expect("open")
-        .execute("INSERT INTO meta VALUES ('backup_log_head', 5)", [])
-        .expect("head");
     let restore = |data: &Path, discard: bool| {
         let cfg = data.with_extension("json");
         std::fs::write(&cfg, config_json("127.0.0.1:1", data, &google).to_string())

@@ -49,6 +49,7 @@ pub(crate) fn open_acceptor(
     let rt = tokio::runtime::Handle::try_current()
         .map_err(|e| format!("the accept log needs the async runtime: {e}"))?;
     let mut o = AcceptorOptions::new(c.accept_log_dir(), c.data_dir.join("tenants"));
+    o.lost = storage.lost_outboxes();
     let cue = engine.clone();
     o.on_applied = Some(Arc::new(move |tenant, _| {
         let e = cue.clone();
@@ -64,16 +65,15 @@ pub(crate) fn open_acceptor(
     let log = Arc::downgrade(&acceptor);
     engine.record_log(Arc::new(move |cmd| {
         let a = log.upgrade().ok_or(EngineError::Stopped)?;
-        a.log()
-            .and_then(|l| l.submit(cmd))
+        a.record(cmd)
             .and_then(Ticket::wait)
             .map_err(|e| StoreError::Backend(e.into()).into())
     }));
     Ok(acceptor)
 }
 
-/// The accept log's position of the last acknowledged record: a backup's
-/// `meta.backup_log_head` (plan 3.5).
+/// The accept log's position of the last acknowledged record. An outbox can be
+/// past it: a batch is applied before it is acknowledged.
 pub(crate) fn acked_head(app: &App) -> Result<u64, ApiError> {
     Ok(app.acceptor.log().map_err(ApiError::from)?.acked().0)
 }

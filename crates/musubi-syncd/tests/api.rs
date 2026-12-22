@@ -13,7 +13,7 @@ use musubi_model::control::{
     Lane, Scope,
 };
 use musubi_model::provider::{ChannelId, Subscription};
-use musubi_model::store::{ConflictRow, ProjectionWrite};
+use musubi_model::store::{ConflictRow, ProjectionWrite, PruneStep};
 use musubi_model::{
     AccountId, CollectionRef, ControlStore, EntityKind, Storage, StoreError, TenantId, TenantStore,
     TokenVault,
@@ -799,8 +799,11 @@ async fn a_pruned_cursor_needs_a_new_initial_sync() {
     assert_eq!(n.get("/v1/changes?since=0", &key).await.0, 200);
 
     let mut t = n.app.storage().open(a).expect("open");
-    t.prune(Timestamp::now() + SignedDuration::from_hours(1))
-        .expect("prune");
+    let cut = Timestamp::now() + SignedDuration::from_hours(1);
+    let mut next = Some(PruneStep::default());
+    while let Some(step) = next {
+        next = t.prune(cut, step).expect("prune").next;
+    }
     t.apply_page(&common::page(
         t.collections().expect("cols")[0].id,
         vec![event("e2", "1", 2)],

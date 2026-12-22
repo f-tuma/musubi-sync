@@ -393,7 +393,7 @@ pub enum JobKind {
     },
     /// Extend occurrence indexes of a tenant.
     ExtendIndex,
-    /// Prune and checkpoint a tenant.
+    /// Prune a tenant's expired journal, tombstones and unused raw bodies.
     Maintain,
 }
 

@@ -26,13 +26,14 @@ use std::time::{Duration, Instant};
 
 use musubi_model::error::StoreError;
 use musubi_model::id::{Seq, TenantId};
-use musubi_model::store::{BackupInfo, CheckpointInfo, CheckpointMode, Storage};
+use musubi_model::store::{BackupInfo, Storage};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
+use crate::lost::{LostOutboxes, never_had_outbox, projected};
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
-use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, sync_dir};
+use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, connect_new, sync_dir};
 
 const WAL_SOFT: u64 = 8 << 20;
 const WAL_HARD: u64 = 64 << 20;
@@ -50,7 +51,7 @@ const RESET_BACKOFF_GROWTH: u64 = 32 << 20;
 const SWEEP: Duration = Duration::from_millis(50);
 /// `wal_autocheckpoint` (pages) of tenant files: a 256 MB fuse behind the checkpointer.
 const TENANT_AUTOCHECKPOINT: u32 = 65536;
-/// Suffix of a tenant directory under construction.
+/// Suffix of a tenant directory under construction or deletion.
 const TMP_SUFFIX: &str = ".new";
 /// How long a backup retries a busy or locked source.
 const BACKUP_BUSY: Duration = Duration::from_secs(30);
@@ -69,6 +70,7 @@ struct Inner {
     open: Mutex<Open>,
     stop: AtomicBool,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
+    lost: LostOutboxes,
 }
 
 /// Open tenants. `lru` holds the cached ones; `live` every tenant that still
@@ -87,11 +89,15 @@ impl SqliteStorage {
     pub fn new(dir: &Path, capacity: usize) -> Result<Self, StoreError> {
         let tenants = dir.join("tenants");
         fs::create_dir_all(&tenants).map_err(StoreError::Io)?;
-        // Tenants whose creation was interrupted (see `create_tenant`).
+        // Tenants whose creation or deletion was interrupted, and outboxes
+        // whose creation was (see `create_tenant`, `delete_tenant` and
+        // `Outbox::create`).
         for e in fs::read_dir(&tenants).map_err(StoreError::Io)? {
             let e = e.map_err(StoreError::Io)?;
             if e.file_name().to_string_lossy().ends_with(TMP_SUFFIX) {
                 fs::remove_dir_all(e.path()).map_err(StoreError::Io)?;
+            } else if e.file_type().map_err(StoreError::Io)?.is_dir() {
+                crate::outbox::remove_unfinished(&e.path()).map_err(StoreError::Io)?;
             }
         }
         let inner = Arc::new(Inner {
@@ -100,6 +106,7 @@ impl SqliteStorage {
             open: Mutex::default(),
             stop: AtomicBool::new(false),
             outbox_writer: Arc::default(),
+            lost: LostOutboxes::default(),
         });
         let bg = inner.clone();
         let checkpointer = std::thread::Builder::new()
@@ -110,6 +117,17 @@ impl SqliteStorage {
             inner,
             checkpointer: Some(checkpointer),
         })
+    }
+
+    /// The tenants refused for a lost outbox, for the accept log
+    /// ([`crate::acceptlog::AcceptorOptions::lost`]).
+    pub fn lost_outboxes(&self) -> LostOutboxes {
+        self.inner.lost.clone()
+    }
+
+    /// `Corrupt` when tenant `t` is refused for a lost outbox, as opening it is.
+    pub fn check_outbox(&self, t: TenantId) -> Result<(), StoreError> {
+        self.inner.lost.check(t, &self.inner.dir(t))
     }
 
     /// Projection step 1 of every tenant, open handles included, goes through `w`,
@@ -145,6 +163,8 @@ impl Inner {
     }
 
     fn open(&self, t: TenantId) -> Result<Arc<Shared>> {
+        // A cached tenant too: its outbox may go under a running node.
+        self.lost.check(t, &self.dir(t))?;
         let mut o = self.open_mut();
         // Every cached tenant is also live.
         let shared = match o.live.get(&t).and_then(Weak::upgrade) {
@@ -238,11 +258,11 @@ impl Storage for SqliteStorage {
         let tmp = self.inner.tenants.join(format!(".{t}.{nanos}{TMP_SUFFIX}"));
         let built = (|| {
             fs::create_dir(&tmp)?;
-            let mut c = connect(&tmp.join("main.db"), "NORMAL", TENANT_AUTOCHECKPOINT)?;
+            let mut c = connect_new(&tmp.join("main.db"), "NORMAL", TENANT_AUTOCHECKPOINT)?;
             migrate(&mut c, MAIN_MIGRATIONS)?;
             checkpoint_close(c)?;
             // Synced inside.
-            drop(Outbox::open(&tmp.join("outbox.db"))?);
+            Outbox::create(&tmp.join("outbox.db"))?;
             sync_dir(&tmp)?;
             // Replaces a missing or empty directory; a non-empty one is a tenant.
             fs::rename(&tmp, &dir).map_err(|e| match e.kind() {
@@ -266,10 +286,33 @@ impl Storage for SqliteStorage {
             o.lru.remove(&t);
             o.live.remove(&t);
         }
-        // Handles still held elsewhere keep working on the unlinked files until dropped.
-        match fs::remove_dir_all(self.inner.dir(t)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StoreError::NotFound),
-            r => r.map_err(StoreError::Io),
+        // Renamed aside first, so the tenant goes at once: a half-deleted
+        // directory would look like a tenant that lost its outbox. `new`
+        // removes what a crash leaves. Handles still held elsewhere keep
+        // working on the unlinked files until dropped.
+        let tenants = &self.inner.tenants;
+        let nanos = jiff::Timestamp::now().as_nanosecond();
+        let tmp = tenants.join(format!(".{t}.{nanos}{TMP_SUFFIX}"));
+        match fs::rename(self.inner.dir(t), &tmp) {
+            Ok(()) => sync_dir(tenants).map_err(StoreError::Io)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+        // Also what an earlier call renamed and failed to remove.
+        let mut found = false;
+        for e in fs::read_dir(tenants).map_err(StoreError::Io)? {
+            let e = e.map_err(StoreError::Io)?;
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&format!(".{t}.")) && name.ends_with(TMP_SUFFIX) {
+                fs::remove_dir_all(e.path()).map_err(StoreError::Io)?;
+                found = true;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(StoreError::NotFound)
         }
     }
 
@@ -293,17 +336,36 @@ impl Storage for SqliteStorage {
         // Order is fixed (plan 3.2): main.db first, then outbox.db (phase 3).
         for name in ["main.db", "outbox.db"] {
             let src = dir.join(name);
-            if !src.exists() {
-                continue;
-            }
             let out = dest.join(name);
-            let dst = snapshot(&src, &out)?;
-            if name == "main.db" {
-                info.head = crate::tenant::head(&dst)?;
+            if name == "outbox.db" && !src.try_exists().map_err(StoreError::Io)? {
+                // A tenant from before phase 3 that was not opened since has
+                // none: nothing was accepted for it, which an empty one says.
+                if !never_had_outbox(&dest.join("main.db"))? {
+                    return Err(StoreError::Corrupt(format!(
+                        "{} was lost: it is missing",
+                        src.display()
+                    )));
+                }
+                Outbox::create(&out)?;
+            } else {
+                let dst = snapshot(&src, &out)?;
+                if name == "main.db" {
+                    info.head = crate::tenant::head(&dst)?;
+                }
             }
-            drop(dst);
             info.bytes += fs::metadata(&out).map_err(StoreError::Io)?.len();
             info.files.push(out);
+        }
+        // Projection reads the outbox, so main.db is never ahead of one that
+        // was not lost: an earlier version put an empty one in its place.
+        let projected = projected(&dest.join("main.db"))?;
+        let applied = Outbox::read_meta(&dest.join("outbox.db"))?.applied;
+        if projected > applied {
+            return Err(StoreError::Corrupt(format!(
+                "{} was lost: main.db holds mutations up to position {projected}, the outbox up \
+                 to {applied}",
+                dir.join("outbox.db").display()
+            )));
         }
         Ok(info)
     }
@@ -369,7 +431,7 @@ pub(crate) struct Shared {
     wal: PathBuf,
     writer: Mutex<Writer>,
     readers: Mutex<Vec<Connection>>,
-    /// `outbox.db` for reading, opened (and created) by the first read.
+    /// `outbox.db` for reading, opened by the first read.
     outbox: Mutex<Option<Outbox>>,
     gate: Gate,
     pub(crate) stats: Stats,
@@ -588,7 +650,7 @@ impl Shared {
         Ok(r)
     }
 
-    fn truncate(&self, w: &mut Writer, size: u64) -> Result<(bool, Duration)> {
+    fn truncate(&self, w: &mut Writer, size: u64) -> Result<()> {
         // Copy what readers allow while they still run; busy (a background
         // PASSIVE) only leaves more for the TRUNCATE.
         let _ = w
@@ -613,8 +675,7 @@ impl Shared {
             }
             None => Ok(1),
         };
-        let took = start.elapsed();
-        let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.stats
             .truncate_max_us
             .fetch_max(micros, Ordering::Relaxed);
@@ -638,7 +699,8 @@ impl Shared {
             self.stats.reset_failures.fetch_add(1, Ordering::Relaxed);
             w.next_reset = (Instant::now() + RESET_BACKOFF, size + RESET_BACKOFF_GROWTH);
         }
-        Ok((reset?, took))
+        reset?;
+        Ok(())
     }
 
     fn passive(&self) -> Result<()> {
@@ -647,26 +709,5 @@ impl Shared {
         let r = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
         self.put_reader(c);
         Ok(r?)
-    }
-
-    pub(crate) fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointInfo> {
-        let wal_bytes_before = self.wal_size();
-        let start = Instant::now();
-        let reset = match mode {
-            CheckpointMode::Passive => {
-                self.passive()?;
-                false
-            }
-            CheckpointMode::Truncate => {
-                let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
-                self.truncate(&mut w, wal_bytes_before)?.0
-            }
-        };
-        Ok(CheckpointInfo {
-            mode,
-            reset,
-            wal_bytes_before,
-            took: start.elapsed(),
-        })
     }
 }

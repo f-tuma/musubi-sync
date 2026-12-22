@@ -1,19 +1,16 @@
 //! Instance administration: tenants, API keys, storage statistics, and the
 //! `backup` (running node) / `restore` (stopped node) operations.
 //!
-//! A backup directory holds `control.db` (`VACUUM INTO`, a consistent online
-//! copy) and `tenants/<id>/main.db` (each through [`Storage::backup`]).
-//! `control.db` is copied first, so a tenant created during the backup is at
-//! worst an orphan directory without keys, never a key without data. After
-//! the tenants the copy gets `meta.backup_log_head`, and `restore` writes the
-//! restore marker from it (docs/plan/phase3.md 3.5).
+//! What a backup consists of and what makes it complete is
+//! [`musubi_store_sqlite::backup`]; `restore` accepts only a complete one and
+//! writes the restore marker (docs/plan/phase3.md 3.5).
 //!
-//! Backups, restored data and the data directory hold secrets: directories
-//! are created `0700`, copied database files set to `0600`.
+//! Tenants are created, deleted and backed up under one lock
+//! (`App::tenant_set`), so every tenant a backup's `control.db` names has
+//! its data in the backup.
 
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, TryLockError};
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
@@ -21,9 +18,10 @@ use axum::http::StatusCode;
 use jiff::Timestamp;
 use musubi_model::control::{ApiKeyHash, ApiKeyRecord, Scope};
 use musubi_model::{ControlStore, Storage, StoreError, TenantId, TenantStore};
-use musubi_store_sqlite::datadir::{
-    self, private_dir, private_dir_all, private_new_file, set_mode, tenant_dirs,
-};
+use musubi_store_sqlite::SqliteControl;
+use musubi_store_sqlite::backup::{self, BackupError};
+use musubi_store_sqlite::datadir::{self, private_dir_all, set_mode};
+use musubi_store_sqlite::outbox_loss;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -34,14 +32,30 @@ use crate::{ApiError, App, Caller, lock_data_dir};
 
 type Created = Result<(StatusCode, Json<Value>), ApiError>;
 
-/// `POST /v1/admin/tenants`.
+/// `POST /v1/admin/tenants`. Refused while a backup runs: this request has a
+/// timeout, and one that waited would create the tenant after its `503`.
 pub(crate) async fn create_tenant(State(app): State<Arc<App>>, caller: Caller) -> Created {
     caller.admin()?;
     let id = TenantId::from_bytes(random());
     app.run(move |a| {
-        a.control.insert_tenant(id)?;
-        if let Err(e) = a.storage.create_tenant(id) {
-            let _ = a.control.delete_tenant(id);
+        let _tenants = match a.tenant_set.try_read() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "backup_running",
+                    "a backup is running; no tenant was created, retry after it",
+                ));
+            }
+        };
+        // The data first: a crash in between leaves a directory no tenant
+        // names, never a tenant without data.
+        a.storage.create_tenant(id)?;
+        if let Err(e) = a.control.insert_tenant(id) {
+            if let Err(left) = a.storage.delete_tenant(id) {
+                tracing::error!(tenant = %id, error = %left, "data of a tenant not created");
+            }
             return Err(e.into());
         }
         Ok(())
@@ -66,6 +80,7 @@ pub(crate) async fn delete_tenant(
 ) -> Result<StatusCode, ApiError> {
     caller.admin()?;
     tokio::spawn(async move {
+        let _one = app.removing.lock().await;
         app.deleting().insert(id);
         let res = remove_tenant(&app, id).await;
         app.deleting().remove(&id);
@@ -77,7 +92,13 @@ pub(crate) async fn delete_tenant(
 }
 
 async fn remove_tenant(app: &Arc<App>, id: TenantId) -> Result<(), ApiError> {
-    let accounts = app.run(move |a| Ok(a.control.accounts(id)?)).await?;
+    // Removing the accounts needs the tenant's store: refused before anything goes.
+    let accounts = app
+        .run(move |a| {
+            a.usable(id)?;
+            Ok(a.control.accounts(id)?)
+        })
+        .await?;
     for acc in accounts {
         app.engine
             .remove_account(acc.id)
@@ -85,12 +106,21 @@ async fn remove_tenant(app: &Arc<App>, id: TenantId) -> Result<(), ApiError> {
             .map_err(|e| ApiError::internal(&e))?;
     }
     app.run(move |a| {
-        a.control.delete_tenant(id)?;
+        let _tenants = a.tenant_set.read().unwrap_or_else(PoisonError::into_inner);
+        // A tombstoned tenant whose files are still there: the deletion before
+        // this one stopped halfway, and this one finishes it.
+        let again = match a.control.delete_tenant(id) {
+            Ok(()) => false,
+            Err(StoreError::NotFound) if a.control.tombstones()?.contains(&id) => true,
+            Err(e) => return Err(e.into()),
+        };
         a.engine.forget_tenant(id);
         a.bus.remove(id);
+        // The files go only after the applies in flight (docs/plan/phase3.md 3.4).
+        a.acceptor.release(id);
         match a.storage.delete_tenant(id) {
-            Ok(()) | Err(StoreError::NotFound) => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(StoreError::NotFound) if !again => Ok(()),
+            r => Ok(r?),
         }
     })
     .await
@@ -115,6 +145,7 @@ pub(crate) async fn create_key(
     let hash = sha256(key.as_bytes());
     app.run(move |a| {
         // The control schema has no foreign keys: check the tenant here.
+        a.usable(tenant)?;
         a.storage.open(tenant)?;
         Ok(a.control.insert_api_key(&ApiKeyRecord {
             hash: ApiKeyHash(hash),
@@ -166,7 +197,10 @@ pub(crate) async fn stats(
 ) -> Result<Json<Value>, ApiError> {
     caller.admin()?;
     let s = app
-        .run(move |a| Ok(a.storage.open(tenant)?.stats()?))
+        .run(move |a| {
+            a.usable(tenant)?;
+            Ok(a.storage.open(tenant)?.stats()?)
+        })
         .await?;
     Ok(Json(json!({
         "head": s.head,
@@ -195,62 +229,34 @@ pub(crate) async fn backup_route(
     Json(req): Json<BackupRequest>,
 ) -> Created {
     caller.admin()?;
-    if !req.to.is_absolute() {
-        return Err(ApiError::bad_request("to must be an absolute path"));
-    }
     let tenants = app.run(move |a| backup_into(a, &req.to)).await?;
     Ok((StatusCode::CREATED, Json(json!({ "tenants": tenants }))))
 }
 
 fn backup_into(app: &App, to: &Path) -> Result<usize, ApiError> {
-    let io = |e: std::io::Error| ApiError::bad_request(format!("{}: {e}", to.display()));
-    // `create_dir` (not `_all`) refuses an existing destination.
-    if let Some(parent) = to.parent() {
-        private_dir_all(parent).map_err(io)?;
-    }
-    private_dir(to).map_err(io)?;
-    private_dir(&to.join("tenants")).map_err(io)?;
+    let _tenants = app
+        .tenant_set
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    let copied = backup::copy(&app.data_dir, &app.storage, to)?;
+    Ok(copied.finish(crate::write::acked_head(app)?)?)
+}
 
-    let conn = rusqlite::Connection::open(app.data_dir.join("control.db"))
-        .map_err(|e| ApiError::internal(&e))?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))
-        .map_err(|e| ApiError::internal(&e))?;
-    let dest = to.join("control.db");
-    let dest = dest
-        .to_str()
-        .ok_or_else(|| ApiError::bad_request("to must be valid UTF-8"))?;
-    // Created private and empty first: `VACUUM INTO` fills an empty file.
-    private_new_file(Path::new(dest)).map_err(io)?;
-    conn.execute("VACUUM INTO ?1", [dest])
-        .map_err(|e| ApiError::internal(&e))?;
-    // `control.db` copied, the tenants not yet.
-    #[cfg(feature = "crash-points")]
-    musubi_store_sqlite::crash::point("backup", true);
-
-    let mut n = 0;
-    for t in tenant_dirs(&app.data_dir.join("tenants")).map_err(|e| ApiError::internal(&e))? {
-        let out = to.join("tenants").join(t.to_string());
-        private_dir(&out).map_err(io)?;
-        match app.storage.backup(t, &out) {
-            // The store creates its files `0600`.
-            Ok(_) => n += 1,
-            // Deleted meanwhile.
-            Err(StoreError::NotFound) => fs::remove_dir(&out).map_err(io)?,
-            Err(e) => return Err(e.into()),
+impl From<BackupError> for ApiError {
+    fn from(e: BackupError) -> Self {
+        match e {
+            // About the path in the request.
+            BackupError::BadPath { .. }
+            | BackupError::Exists(_)
+            | BackupError::PartialExists(_)
+            | BackupError::Destination { .. } => Self::bad_request(e.to_string()),
+            BackupError::Store {
+                source: source @ StoreError::Busy,
+                ..
+            } => source.into(),
+            e => Self::internal(&e),
         }
     }
-    // Read after the tenants, so every outbox copied has `meta.applied` at or below it.
-    let backup_log_head =
-        i64::try_from(crate::write::acked_head(app)?).map_err(|e| ApiError::internal(&e))?;
-    rusqlite::Connection::open(dest)
-        .and_then(|c| {
-            c.execute(
-                "INSERT INTO meta VALUES ('backup_log_head', ?1) ON CONFLICT(k) DO UPDATE SET v = ?1",
-                [backup_log_head],
-            )
-        })
-        .map_err(|e| ApiError::internal(&e))?;
-    Ok(n)
 }
 
 /// `musubi-syncd backup`: asks the running node for a backup into `to`.
@@ -326,6 +332,49 @@ pub fn restore(c: &Config, from: &Path, discard_log: bool) -> Result<(), String>
         done.tenants,
         data.display(),
         done.marker.r.0
+    );
+    let keys: usize = done.marker.lost.values().map(Vec::len).sum();
+    if done.marker.keys_complete {
+        println!(
+            "changes accepted after the backup answer lost_in_restore, by id and by their {keys} \
+             idempotency keys"
+        );
+    } else {
+        println!(
+            "changes accepted after the backup answer lost_in_restore by id; the accept log does \
+             not reach back to the backup and has only {keys} of their idempotency keys: a retry \
+             with another one is a new change"
+        );
+    }
+    Ok(())
+}
+
+/// `musubi-syncd accept-outbox-loss`: a tenant refused for its lost
+/// `outbox.db` goes on without its undelivered changes
+/// ([`outbox_loss::accept_outbox_loss`]). Takes the data directory lock, so it
+/// fails while a node runs there.
+pub fn accept_outbox_loss(c: &Config, tenant: TenantId) -> Result<(), String> {
+    let data = &c.data_dir;
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let _lock = lock_data_dir(data)?;
+    datadir::check_start(data, &c.accept_log_dir()).map_err(|e| err(&e))?;
+    let control = SqliteControl::open(&data.join("control.db")).map_err(|e| err(&e))?;
+    let done = outbox_loss::accept_outbox_loss(
+        &control,
+        &data.join("tenants"),
+        &c.accept_log_dir(),
+        tenant,
+        Timestamp::now(),
+    )
+    .map_err(|e| err(&e))?;
+    if let Some(p) = &done.aside {
+        println!("the empty outbox was set aside as {}", p.display());
+    }
+    println!(
+        "tenant {tenant}: undelivered changes given up ({} placements were not synced, {} \
+         idempotency keys now answer lost_in_restore); its {} collections are read again in full \
+         after the start",
+        done.placements, done.keys, done.collections
     );
     Ok(())
 }

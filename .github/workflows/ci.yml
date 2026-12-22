@@ -68,7 +68,7 @@ jobs:
       # kill between the two projection steps (`crash_replay`); a conflict
       # row settles its delivery after a kill before the stale marks
       # (`crash_conflict`, R10).
-      - run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash_write --test crash_replay --test crash_conflict -- --nocapture
+      - run: cargo test -p musubi-syncd --features crash-points --release --locked --test backup_lock --test crash_write --test crash_replay --test crash_conflict -- --nocapture
       # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
       # (`accept_crash`), with named crash points; the accept path with a
       # held applier (`acceptlog`); a killed restore and its rerun (`restore_crash`).

@@ -8,7 +8,7 @@
 //! ```text
 //! control.db                        SqliteControl
 //! tenants/<tenant_id>/main.db       SqliteTenant (+ -wal, -shm)
-//! tenants/<tenant_id>/outbox.db     reserved for phase 3, backed up after main.db
+//! tenants/<tenant_id>/outbox.db     [`outbox`], backed up after main.db
 //! accept-log/                       the shared accept log, see [`acceptlog`] (phase 3)
 //! ```
 //!
@@ -20,12 +20,16 @@
 //! itself (see [`storage`]); `changes.seq` is `AUTOINCREMENT`.
 
 pub mod acceptlog;
+pub mod backup;
 mod control;
 #[cfg(feature = "crash-points")]
 pub mod crash;
 pub mod datadir;
 mod lockfile;
+mod lost;
 pub mod outbox;
+pub mod outbox_loss;
+mod prune;
 mod schema;
 mod storage;
 mod tenant;
@@ -35,12 +39,13 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use musubi_model::error::StoreError;
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 pub use control::SqliteControl;
 pub use lockfile::LockFile;
+pub use lost::LostOutboxes;
 pub use storage::{SqliteStorage, SqliteTenant};
 
 /// How long a statement waits for a lock before `Busy`.
@@ -96,8 +101,21 @@ fn corrupt(e: impl std::fmt::Display) -> Error {
 /// WAL back to 4 MB after a reset. `autocheckpoint` is in pages: tenant files
 /// pass 65536 (256 MB), only a fuse behind the store's own checkpointer;
 /// control.db, which has no checkpointer, keeps SQLite's default 1000.
+///
+/// A missing file is an error: an empty one in its place would hide the loss.
+/// [`connect_new`] is for the callers that create theirs.
 fn connect(path: &Path, synchronous: &str, autocheckpoint: u32) -> Result<Connection> {
-    let c = Connection::open(path)?;
+    let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+    let c = Connection::open_with_flags(path, flags)?;
+    configure(c, synchronous, autocheckpoint)
+}
+
+/// [`connect`] that creates a missing file.
+fn connect_new(path: &Path, synchronous: &str, autocheckpoint: u32) -> Result<Connection> {
+    configure(Connection::open(path)?, synchronous, autocheckpoint)
+}
+
+fn configure(c: Connection, synchronous: &str, autocheckpoint: u32) -> Result<Connection> {
     c.busy_timeout(BUSY_TIMEOUT)?;
     c.execute_batch(&format!(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous={synchronous}; PRAGMA temp_store=MEMORY;
@@ -155,6 +173,17 @@ fn parse_enum<T: DeserializeOwned>(s: String) -> Result<T> {
 mod tests {
     use super::*;
 
+    /// Only `connect_new` makes a file.
+    #[test]
+    fn connect_refuses_a_missing_file() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("outbox.db");
+        connect(&path, "NORMAL", 1000).unwrap_err();
+        assert!(!path.exists());
+        drop(connect_new(&path, "NORMAL", 1000).unwrap());
+        connect(&path, "NORMAL", 1000).unwrap();
+    }
+
     /// A reader holding the file blocks the checkpoint: the caller gets
     /// `Busy`, every committed row stays in the WAL, and the next
     /// `checkpoint_close` after the reader ends moves them into the file.
@@ -163,7 +192,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("main.db");
         let open = || {
-            let c = connect(&path, "NORMAL", 1000).unwrap();
+            let c = connect_new(&path, "NORMAL", 1000).unwrap();
             // The checkpoint would otherwise wait the whole BUSY_TIMEOUT for the reader.
             c.busy_timeout(Duration::ZERO).unwrap();
             c
