@@ -34,7 +34,7 @@ use musubi_model::placement::Delivery;
 use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::store::{
     CanonicalJson, CollectionState, DeliveryState, DueDelivery, EntityView, Include, ItemView,
-    MAX_CMD_BODY, OutcomeBody, PageWrite, PlacementWrite, Pos, ProjectionWrite, SentBody,
+    MAX_CMD_BODY, MutationOp, OutcomeBody, PlacementWrite, Pos, ProjectionWrite, SentBody,
 };
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
@@ -46,14 +46,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+mod candidates;
 mod echo;
+pub(crate) mod flight;
 mod record;
 pub mod resolve;
 mod retry;
 pub mod status;
+mod unlisted;
 
+use crate::asof::{self, AsOf, page};
 use crate::jobs::Cx;
-use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, merge, project};
+use crate::{
+    Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, merge, project,
+};
+use candidates::Since;
+
+/// Reason of a delivery refused because its account needs a sign-in; one of
+/// `musubi_model::store::REVIVABLE`.
+const REAUTH_REQUIRED: &str = "reauth_required";
 
 /// Appends a `Sent` or `Outcome` record to the accept log and returns once it
 /// is durable (`Ticket::wait` of `musubi-store-sqlite`). Blocking.
@@ -61,6 +72,12 @@ pub type RecordLog = Arc<dyn Fn(Cmd) -> Result<Pos, EngineError> + Send + Sync>;
 
 /// Conflict rounds of one placement before its deliveries are `conflict`.
 pub(crate) const ROUNDS: u32 = 3;
+
+/// Refusals in a row, each retried after the placement's delay (three
+/// quarters of an hour in all), of a write over the version the provider
+/// still shows. More than the direct reads take that settle a stale answer
+/// (`crate::asof`).
+const LAGS: u32 = 8;
 /// The recovery pass.
 const RECOVERY: Duration = Duration::from_secs(15);
 /// Due deliveries read per tenant pass.
@@ -79,8 +96,13 @@ pub(crate) struct Worker {
     seen: Mutex<HashMap<(TenantId, Pos, PlacementId), Seen>>,
     /// Placements whose last attempt failed in passing.
     retries: Mutex<retry::Retries>,
+    /// Placements whose create waits for its collection's first listing.
+    unlisted: Mutex<HashMap<(TenantId, PlacementId), unlisted::Unlisted>>,
     /// Contact deliveries of an account, one at a time.
     people: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Creates of an account that are found by content: shared by those being
+    /// sent, exclusive for one being located (`candidates`).
+    naming: Mutex<HashMap<AccountId, Arc<tokio::sync::RwLock<()>>>>,
     /// Woken after every outcome recorded ([`Engine::wait_delivered`]).
     settled: Notify,
 }
@@ -108,6 +130,8 @@ struct Sent {
     /// ([`echo`]): the version our create made, [`echo::UNKNOWN`] if only a
     /// later one was seen. Nothing is left to locate.
     answered: Option<Validator>,
+    /// Where the search for a create found by its content starts.
+    since: Option<Since>,
 }
 
 impl Worker {
@@ -180,6 +204,9 @@ struct Target {
     entity: EntityView,
     item: Option<ItemView>,
     col: Option<CollectionState>,
+    /// The version a write sent in an earlier attempt replaced, once it is
+    /// known applied: a page that showed the write since has moved `item` on.
+    replaced: Option<Validator>,
 }
 
 impl Target {
@@ -190,6 +217,7 @@ impl Target {
             entity: self.entity.clone(),
             item: self.item.clone(),
             col: self.col.clone(),
+            replaced: self.replaced.clone(),
         }
     }
 }
@@ -230,6 +258,9 @@ struct SentWrite {
     body: Option<String>,
     /// [`Sent::target`].
     target: Option<patch::Map>,
+    /// [`Sent::since`]; `None` as well in what older versions recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<Since>,
 }
 
 impl SentWrite {
@@ -274,6 +305,7 @@ impl SentWrite {
             media_type: body.map(|b| b.media_type),
             body: text,
             target: s.target.clone(),
+            since: s.since.clone(),
         })
     }
 }
@@ -382,6 +414,7 @@ impl<S: Storage + 'static> Engine<S> {
         forget_shown(&mut lock(&d.seen), tenant, &listed);
         if all {
             self.keep_retries(tenant, &listed);
+            self.keep_unlisted(tenant, &listed);
         }
         let mut placements: Vec<PlacementId> = Vec::new();
         for r in &listed {
@@ -431,10 +464,7 @@ impl<S: Storage + 'static> Engine<S> {
                 }
                 Step::Answered => answered = true,
                 Step::Again if conflicts + 1 >= ROUNDS => {
-                    let reason = json!({ "reason": "merge_rounds" });
-                    self.settle(tenant, p, &t.rows, DeliveryState::Conflict, Some(reason))
-                        .await?;
-                    self.mark(tenant, p, Delivery::Conflict).await?;
+                    self.merge_rounds(tenant, p, &t).await?;
                     return Ok(false);
                 }
                 Step::Again => conflicts += 1,
@@ -518,6 +548,7 @@ impl<S: Storage + 'static> Engine<S> {
                 entity,
                 item,
                 col,
+                replaced: None,
             }))
         })
         .await
@@ -546,6 +577,22 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Step::Done);
         }
         let (Some(item), Some(col)) = (&t.item, &t.col) else {
+            // First: whether the store dropped the collection because its
+            // objects are gone or because access to it is, nothing tells.
+            if self.read(tenant, move |s| s.collection_gone(p)).await? {
+                return self.fail(tenant, p, t, "collection_gone", None).await;
+            }
+            // Our deletion whose answer was lost, seen by a sync first, or
+            // one the provider had already: it holds what we asked for.
+            let e = t.entity.id;
+            let last = self
+                .read(tenant, move |s| Ok(s.outstanding(e)?.pop()))
+                .await?;
+            if t.entity.tombstone && last.is_some_and(|m| m.op == MutationOp::Delete) {
+                self.settle(tenant, p, &t.rows, DeliveryState::Synced, None)
+                    .await?;
+                return Ok(Step::Done);
+            }
             return self.fail(tenant, p, t, "placement_gone", None).await;
         };
         if col.gone {
@@ -554,6 +601,17 @@ impl<S: Storage + 'static> Engine<S> {
         let Some(rec) = self.account(col.account).await? else {
             return self.fail(tenant, p, t, "collection_gone", None).await;
         };
+        // Nothing goes out before a new sign-in, so what surely was not sent
+        // ends now, as if the credentials had failed it; the sign-in revives it.
+        if rec.state == AccountState::ReauthRequired {
+            let mut refused = t.rows.clone();
+            refused.retain(|r| r.state != DeliveryState::Failed && !self.unsure(tenant, p, r));
+            if refused.is_empty() {
+                return Ok(Step::Wait);
+            }
+            let sub = t.with(refused);
+            return self.fail(tenant, p, &sub, REAUTH_REQUIRED, None).await;
+        }
         let failed = t.rows.iter().any(|r| r.state == DeliveryState::Failed);
         let missing_scope = col
             .status
@@ -622,13 +680,22 @@ impl<S: Storage + 'static> Engine<S> {
         };
         // What may have reached the provider is resolved first, by `locate`
         // of the write that was sent; only then is the entity diffed again.
-        if let Some(step) = self.resolve_unsure(r, &mut cx).await? {
-            return Ok(step);
+        let step = match self.resolve_unsure(r, &mut cx).await {
+            Ok(Some(step)) => Ok(step),
+            Ok(None) if self.may_be_unlocated(r).await? => Ok(Step::Wait),
+            Ok(None) => self.send(r, cx).await,
+            Err(e) => Err(e),
+        };
+        match step {
+            // Reading an object again failed: what may have been written
+            // stays `sent`, resumed by `locate`, which refreshes the token.
+            Err(e @ EngineError::Sync(SyncError::Unauthorized)) => {
+                self.provider_error(r.tenant, r.p, r.t, &r.rec, r.rev, e, false)
+                    .await
+            }
+            Err(e @ EngineError::Sync(_)) => self.locate_error(r, r.t, e).await,
+            step => step,
         }
-        if self.may_be_unlocated(r).await? {
-            return Ok(Step::Wait);
-        }
-        self.send(r, cx).await
     }
 
     /// Resolves the rows that may have reached the provider by `locate` of
@@ -652,9 +719,10 @@ impl<S: Storage + 'static> Engine<S> {
         if let Some(v) = &sent.answered {
             return self.rejoin(r, cx, &sent, v, unsure).await.map(Some);
         }
-        let found = self
-            .locate(cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
+        let _turn = self
+            .locating(&*r.provider, r.rec.id, r.item.kind, &sent.req.op)
             .await;
+        let found = self.locate(r, cx, &sent).await;
         let (applied, object) = match found {
             Ok(Resume::Applied(o)) => (true, o),
             Ok(Resume::Deleted) => (true, None),
@@ -692,28 +760,31 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Some(Step::Done));
         }
         let gone = matches!(sent.req.op, WriteOp::Delete { .. });
+        let replaced = replaced(&sent.req.op);
         if !live.is_empty() {
             // The write's exceptions, rebuilt from it, are handed over
             // first, as after `apply`.
-            let sub = t.with(live);
+            let mut sub = t.with(live);
+            sub.replaced = Some(replaced);
             if let Some(step) = self.hand_over(r, cx, &sent.req, &sub).await? {
                 return Ok(Some(step));
             }
             let target = sent.target.as_ref();
             let step = self
-                .delivered(tenant, p, &sub, object, gone, target, &r.rec)
+                .delivered(tenant, p, &sub, object, gone, target, cx)
                 .await?;
             if !matches!(step, Step::Done) {
                 return Ok(Some(step));
             }
         } else if let Some(o) = object {
             // Applied after the entity moved on: the provider's state comes in.
-            if !self.bind_created(r, o.clone(), None).await? {
+            if !self.bind_created(r, cx, o.clone(), None).await? {
                 let sub = t.with(stale);
                 let step = self.answered(tenant, p, &sub, o.key, o.validator);
                 return step.await.map(Some);
             }
-            self.incoming(tenant, cx, r.col, o).await?;
+            let asof = AsOf::wrote(Some(replaced), version(r.item));
+            self.incoming(tenant, cx, r.col, o, asof).await?;
         }
         if !stale.is_empty() {
             let o = json!({ "reason": "merge" });
@@ -735,12 +806,22 @@ impl<S: Storage + 'static> Engine<S> {
         let Some((req, target)) = req else {
             // Nothing the provider does not have: settled without a write.
             let gone = t.entity.tombstone;
-            return self.delivered(tenant, p, t, None, gone, None, &r.rec).await;
+            return self.delivered(tenant, p, t, None, gone, None, &cx).await;
+        };
+        // Before `Sent`: a create that waits here is not lost to a search.
+        let turn = self.creating(r, &req.op).await;
+        let since = match turn {
+            Some(_) => match self.since(r).await? {
+                Some(since) => Some(since),
+                None => return self.await_listing(r).await,
+            },
+            None => None,
         };
         let sent = Arc::new(Sent {
             req,
             target,
             answered: None,
+            since,
         });
         if let Err(why) = self.sent(tenant, p, &t.rows, Some(sent.clone())).await? {
             return self.fail(tenant, p, t, "unsupported", Some(why)).await;
@@ -790,22 +871,17 @@ impl<S: Storage + 'static> Engine<S> {
             ApplyOutcome::Conflict { current, .. } => {
                 self.on_conflict(r, &cx, current, refreshed).await
             }
-            ApplyOutcome::KeyTaken { .. } => {
-                match self
-                    .locate(&mut cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
-                    .await
-                {
-                    Ok(Resume::Applied(object)) => {
-                        self.delivered(tenant, p, t, object, false, target, &r.rec)
-                            .await
-                    }
-                    Ok(Resume::Collision | Resume::Send) => {
-                        self.fail(tenant, p, t, "remote_id_collision", None).await
-                    }
-                    Err(e) => self.locate_error(r, t, e).await,
-                    Ok(_) => Ok(Step::Wait),
+            ApplyOutcome::KeyTaken { .. } => match self.locate(r, &mut cx, &sent).await {
+                Ok(Resume::Applied(object)) => {
+                    self.delivered(tenant, p, t, object, false, target, &cx)
+                        .await
                 }
-            }
+                Ok(Resume::Collision | Resume::Send) => {
+                    self.fail(tenant, p, t, "remote_id_collision", None).await
+                }
+                Err(e) => self.locate_error(r, t, e).await,
+                Ok(_) => Ok(Step::Wait),
+            },
             ApplyOutcome::Rejected { rejection, .. } => {
                 let (reason, msg) = match rejection {
                     Rejection::RemoteIdCollision => ("remote_id_collision", None),
@@ -816,19 +892,19 @@ impl<S: Storage + 'static> Engine<S> {
             }
             // The write may have gone through: find out, never apply again.
             ApplyOutcome::Uncertain | _ => {
-                match self
-                    .locate(&mut cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
-                    .await
-                {
+                drop(turn);
+                let _turn = self
+                    .locating(&*r.provider, r.rec.id, r.item.kind, &sent.req.op)
+                    .await;
+                match self.locate(r, &mut cx, &sent).await {
                     Ok(Resume::Applied(obj)) => {
                         if let Some(step) = self.hand_over(r, &mut cx, &sent.req, t).await? {
                             return Ok(step);
                         }
-                        self.delivered(tenant, p, t, obj, false, target, &r.rec)
-                            .await
+                        self.delivered(tenant, p, t, obj, false, target, &cx).await
                     }
                     Ok(Resume::Deleted) => {
-                        self.delivered(tenant, p, t, None, true, None, &r.rec).await
+                        self.delivered(tenant, p, t, None, true, None, &cx).await
                     }
                     Ok(Resume::Collision) => {
                         self.fail(tenant, p, t, "remote_id_collision", None).await
@@ -860,24 +936,29 @@ impl<S: Storage + 'static> Engine<S> {
         let (tenant, p, t) = (r.tenant, r.p, r.t);
         let target = sent.target.as_ref();
         if matches!(sent.req.op, WriteOp::Delete { .. }) {
-            return self.delivered(tenant, p, t, None, true, None, &r.rec).await;
+            return self.delivered(tenant, p, t, None, true, None, cx).await;
         }
         let object = match object {
             Some(o) if !refetch => o,
             _ => {
                 let key = object.map(|o| o.key).unwrap_or_else(|| r.item.key.clone());
-                let at = RemoteRef {
-                    collection: r.col.remote.remote.clone(),
-                    key,
+                // What the provider holds for certain: the body we sent, at
+                // the version it answered.
+                let wrote = match (&sent.req.op, &validator) {
+                    (WriteOp::Create { body, .. } | WriteOp::Update { body, .. }, Some(v)) => {
+                        let (kind, v) = (sent.req.kind, v.clone());
+                        Some(RemoteObject::new(key.clone(), kind, v, body.clone()))
+                    }
+                    _ => None,
                 };
-                let o = match self.read_applied(r, cx, vec![at]).await {
+                let at = asof::refs(r.col, [key]);
+                let o = match self.read_applied(r, cx, at).await {
                     Ok(mut v) => v.pop(),
-                    // The write is applied: delivered, its state read by the next sync.
+                    // The write is applied: delivered as sent, its state read
+                    // by a later sync.
                     Err(EngineError::Sync(SyncError::Permanent(m))) => {
-                        tracing::warn!(tenant = %tenant, placement = %p, error = %m, "an applied write cannot be read back; delivered without its state");
-                        return self
-                            .delivered(tenant, p, t, None, false, target, &r.rec)
-                            .await;
+                        tracing::warn!(tenant = %tenant, placement = %p, error = %m, "an applied write cannot be read back; delivered as sent");
+                        return self.delivered(tenant, p, t, wrote, false, target, cx).await;
                     }
                     Err(e) => return self.locate_error(r, t, e).await,
                 };
@@ -885,19 +966,31 @@ impl<S: Storage + 'static> Engine<S> {
                 let Some(o) = o else {
                     return Ok(Step::Wait);
                 };
-                // Changed by someone else since our write: an incoming change,
-                // over what we wrote.
-                if let Some(v) = validator.filter(|v| o.validator != *v) {
-                    if let WriteOp::Create { body, .. } = &sent.req.op {
-                        let ours = RemoteObject::new(o.key.clone(), t.entity.kind, v, body.clone());
-                        if !self.bind_created(r, ours.clone(), None).await? {
-                            return self.answered(tenant, p, t, ours.key, ours.validator).await;
+                let was = version(r.item);
+                match wrote {
+                    // Another version than ours: a change of someone else over
+                    // what we wrote, or a read that lags behind it.
+                    Some(ours) if o.validator != ours.validator => {
+                        let v = ours.validator.clone();
+                        let mut lost = Vec::new();
+                        if was.0.is_empty() {
+                            if !self.bind_created(r, cx, ours.clone(), None).await? {
+                                return self.answered(tenant, p, t, ours.key, v).await;
+                            }
+                        } else {
+                            let asof = AsOf::wrote(None, was);
+                            lost = self.incoming(tenant, cx, r.col, ours, asof).await?;
                         }
+                        let asof = AsOf::over(o.key.clone(), v);
+                        lost.extend(self.incoming(tenant, cx, r.col, o, asof).await?);
+                        let t = &self.superseded(tenant, p, t, &lost).await?;
+                        return self.delivered(tenant, p, t, None, false, target, cx).await;
                     }
-                    self.incoming(tenant, cx, r.col, o).await?;
-                    return self
-                        .delivered(tenant, p, t, None, false, target, &r.rec)
-                        .await;
+                    // The state our write replaced: the read lags behind it.
+                    None if o.validator == was && !self.matches(&r.wf, cx, &o, target) => {
+                        return Ok(Step::Wait);
+                    }
+                    _ => {}
                 }
                 o
             }
@@ -910,12 +1003,12 @@ impl<S: Storage + 'static> Engine<S> {
         if matches!(sent.req.op, WriteOp::Update { .. })
             && !self.matches(&r.wf, cx, &object, target)
         {
-            self.incoming(tenant, cx, r.col, object).await?;
-            return self
-                .delivered(tenant, p, t, None, false, target, &r.rec)
-                .await;
+            let asof = AsOf::wrote(None, version(r.item));
+            let lost = self.incoming(tenant, cx, r.col, object, asof).await?;
+            let t = &self.superseded(tenant, p, t, &lost).await?;
+            return self.delivered(tenant, p, t, None, false, target, cx).await;
         }
-        self.delivered(tenant, p, t, Some(object), false, target, &r.rec)
+        self.delivered(tenant, p, t, Some(object), false, target, cx)
             .await
     }
 
@@ -947,50 +1040,45 @@ impl<S: Storage + 'static> Engine<S> {
         if handed.is_empty() {
             return Ok(None);
         }
-        let refs: Vec<RemoteRef> = handed
-            .iter()
-            .map(|(key, _)| RemoteRef {
-                collection: r.col.remote.remote.clone(),
-                key: key.clone(),
-            })
-            .collect();
-        let objects = match self.read_applied(r, cx, refs).await {
-            Ok(v) => v,
-            // The write is applied: its occurrences stay in the series, as
-            // for an exception the provider does not have.
-            Err(EngineError::Sync(SyncError::Permanent(m))) => {
-                tracing::warn!(tenant = %r.tenant, placement = %r.p, error = %m, "the exceptions of an applied write cannot be read; they stay in the series");
+        let keys: Vec<RemoteKey> = handed.iter().map(|(key, _)| key.clone()).collect();
+        let refs = asof::refs(r.col, keys.iter().cloned());
+        let (tenant, id, e) = (r.tenant, r.col.id, r.t.entity.id);
+        let ours: Vec<Pos> = t.rows.iter().map(|x| x.mutation).collect();
+        // Once more when a sync recorded an exception since it was asked for,
+        // or an edit was accepted between the wait and the write; a second
+        // one leaves the delivery `sent` for the next round.
+        for _ in 0..2 {
+            let at = keys.clone();
+            let known = self
+                .read(tenant, move |s| s.items_by_remote(id, &at))
+                .await?;
+            let asof = AsOf::known(&known);
+            let objects = match self.read_applied(r, cx, refs.clone()).await {
+                Ok(v) => v,
+                // The write is applied: its occurrences stay in the series, as
+                // for an exception the provider does not have.
+                Err(EngineError::Sync(SyncError::Permanent(m))) => {
+                    tracing::warn!(%tenant, placement = %r.p, error = %m, "the exceptions of an applied write cannot be read; they stay in the series");
+                    return Ok(None);
+                }
+                Err(e) => return self.locate_error(r, t, e).await.map(Some),
+            };
+            let rids: Vec<String> = handed
+                .iter()
+                .filter(|(key, _)| objects.iter().any(|o| o.key == *key))
+                .map(|(_, rid)| rid.clone())
+                .collect();
+            if rids.is_empty() {
                 return Ok(None);
             }
-            Err(e) => return self.locate_error(r, t, e).await.map(Some),
-        };
-        let rids: Vec<String> = handed
-            .into_iter()
-            .filter(|(key, _)| objects.iter().any(|o| o.key == *key))
-            .map(|(_, rid)| rid)
-            .collect();
-        if rids.is_empty() {
-            return Ok(None);
-        }
-        let keys: Vec<RemoteKey> = objects.iter().map(|o| o.key.clone()).collect();
-        let id = r.col.id;
-        let known = self
-            .read(r.tenant, move |s| s.items_by_remote(id, &keys))
-            .await?;
-        let (codecs, index, now) = (cx.codecs, self.index(), self.now());
-        let (upserts, unchanged) =
-            blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
-        let w = page(r.col, upserts, unchanged, Vec::new());
-        self.recording(id);
-        let ov = self.inner.overlays.of(r.tenant);
-        let e = r.t.entity.id;
-        let ours: Vec<Pos> = t.rows.iter().map(|x| x.mutation).collect();
-        // Twice at most: an edit accepted between the wait and the write
-        // leaves the delivery `sent` for the next round.
-        for _ in 0..2 {
+            let (codecs, index, now) = (cx.codecs, self.index(), self.now());
+            let (upserts, unchanged) =
+                blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
+            let mut w = page(r.col.id, upserts, unchanged, Vec::new());
+            let ov = self.inner.overlays.of(tenant);
             let last = ov.lock().last(e).map(|x| x.pos);
             if let Some(pos) = last {
-                match self.wait_projected(r.tenant, pos).await {
+                match self.wait_projected(tenant, pos).await {
                     Ok(()) => {}
                     Err(EngineError::Mutation(MutationError::ProjectionLagging { .. })) => {
                         return Ok(Some(Step::Wait));
@@ -998,16 +1086,25 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(e) => return Err(e),
                 }
             }
-            let (mut w, ov, rids, ours) = (w.clone(), ov.clone(), rids.clone(), ours.clone());
-            let tenant = r.tenant;
+            let (ours, flight) = (ours.clone(), self.in_flight(tenant));
             let done = self
                 .write(tenant, move |s| {
-                    project::hand_over(s, tenant, e, &rids, &ours, &mut w, &codecs, &ov, now, index)
+                    if !asof::judge(s, &mut w, &asof, now)?.is_empty() {
+                        return Ok(None);
+                    }
+                    let done = project::hand_over(
+                        s, tenant, e, &rids, &ours, &mut w, &codecs, &ov, &flight, now, index,
+                    )?;
+                    Ok(done.then(|| asof::next_check(&w)))
                 })
                 .await?;
-            if done {
+            if let Some(check) = done {
+                if let Some(at) = check {
+                    self.check_at(tenant, cx, id, at).await?;
+                }
                 return Ok(None);
             }
+            tracing::debug!(%tenant, placement = %r.p, "changed while its exceptions were read");
         }
         Ok(Some(Step::Wait))
     }
@@ -1038,6 +1135,7 @@ impl<S: Storage + 'static> Engine<S> {
     async fn bind_created(
         &self,
         r: &Ready<'_>,
+        cx: &Cx,
         state: RemoteObject,
         known: Option<Validator>,
     ) -> Result<bool, EngineError> {
@@ -1046,6 +1144,7 @@ impl<S: Storage + 'static> Engine<S> {
         }
         // Never `synced`: the create's own answer is recorded after this.
         let none = r.t.with(Vec::new());
+        // A newer state it met stays: the caller brings in what it read.
         self.store_state(
             r.tenant,
             r.p,
@@ -1053,7 +1152,7 @@ impl<S: Storage + 'static> Engine<S> {
             Some(state),
             false,
             None,
-            &r.rec,
+            cx,
             false,
             known,
         )
@@ -1089,11 +1188,16 @@ impl<S: Storage + 'static> Engine<S> {
             },
         };
         let stale = match current {
-            Some(o) => self.incoming(tenant, cx, r.col, o).await?,
-            None => self.removed(tenant, cx, r.col, r.item).await?,
+            Some(o) => self.incoming(tenant, cx, r.col, o, since(r.item)).await?,
+            None => {
+                let asof = since(r.item);
+                self.removed(tenant, cx, r.col, r.item, asof).await?
+            }
         };
-        // Lost whole to the provider's state (a delete against an
-        // update): nothing left to send, the conflict rows have it.
+        // Known not applied: what is left goes out in a new `Sent`.
+        self.forget(tenant, p, &t.rows);
+        // Lost to the provider's state (a delete against an update, the same
+        // field): nothing left of it to send, the conflict rows have it.
         let lost: Vec<DueDelivery> = t
             .rows
             .iter()
@@ -1106,9 +1210,37 @@ impl<S: Storage + 'static> Engine<S> {
                 .await?;
             return Ok(Step::Done);
         }
-        // Known not applied: the next round writes a new `Sent`.
-        self.forget(tenant, p, &t.rows);
-        Ok(Step::Again)
+        // Refused over the version that is still stored: what we read lags
+        // behind the refusal, and a round now would only repeat it.
+        let (id, sent) = (r.item.id, version(r.item));
+        let inc = Include {
+            placements: false,
+            raw: false,
+        };
+        let now = self.read(tenant, move |s| s.item(id, inc)).await?;
+        if !now.is_some_and(|i| version(&i) == sent) {
+            return Ok(Step::Again);
+        }
+        if self.failures(tenant, p) >= LAGS {
+            return self.merge_rounds(tenant, p, t).await;
+        }
+        let e = "the provider refused the write over the version it shows".into();
+        Ok(Step::Down(SyncError::Transient(e).into()))
+    }
+
+    /// The provider's state could not be merged with ours in any round.
+    async fn merge_rounds(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        t: &Target,
+    ) -> Result<Step, EngineError> {
+        let reason = json!({ "reason": "merge_rounds" });
+        self.settle(tenant, p, &t.rows, DeliveryState::Conflict, Some(reason))
+            .await?;
+        // Settled, it may be pruned by now.
+        gone_ok(self.mark(tenant, p, Delivery::Conflict).await)?;
+        Ok(Step::GivenUp)
     }
 
     /// An error of `locate`, or of the read after a write it may have made,
@@ -1144,17 +1276,20 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(Step::GivenUp)
     }
 
-    /// `locate` found several objects that may be the write of `rows`: the
-    /// application picks one or sends again (K9).
+    /// `locate` found objects that may be the write of `rows`: the
+    /// application picks one or sends again (K9). It is told which of them
+    /// are deleted: of those it has nothing to show.
     async fn ambiguous(
         &self,
         tenant: TenantId,
         p: PlacementId,
         rows: &[DueDelivery],
-        candidates: &[RemoteRef],
+        candidates: &[Candidate],
     ) -> Result<Step, EngineError> {
-        let keys: Vec<&str> = candidates.iter().map(|c| c.key.0.as_str()).collect();
-        let o = json!({ "reason": "ambiguous", "candidates": keys });
+        let key = |c: &Candidate| c.key.0.clone();
+        let keys: Vec<String> = candidates.iter().map(key).collect();
+        let deleted: Vec<String> = candidates.iter().filter(|c| c.deleted).map(key).collect();
+        let o = json!({ "reason": "ambiguous", "candidates": keys, "deleted": deleted });
         self.uncertain(tenant, p, rows, o).await
     }
 
@@ -1235,27 +1370,8 @@ impl<S: Storage + 'static> Engine<S> {
             req: WriteRequest::new(t.entity.kind, op, at),
             target: w.target,
             answered,
+            since: w.since,
         })
-    }
-
-    /// `locate` of `sent` (plan 5.3), with one token refresh on
-    /// `Unauthorized` like `apply`.
-    async fn locate(
-        &self,
-        cx: &mut Cx,
-        rec: &AccountRecord,
-        rev: u64,
-        writer: &dyn musubi_model::write::ProviderWrite,
-        sent: &Sent,
-        wf: &WriteFn,
-    ) -> Result<Resume, EngineError> {
-        match self.resume(cx, writer, &sent.req, &sent.target, wf).await {
-            Err(SyncError::Unauthorized) if cx.provider.oauth().is_some() => {
-                *cx = self.cx(rec, rev, true).await?;
-                Ok(self.resume(cx, writer, &sent.req, &sent.target, wf).await?)
-            }
-            r => Ok(r?),
-        }
     }
 
     /// The deliveries failed for good: `reason`, and the entity goes back to
@@ -1271,8 +1387,8 @@ impl<S: Storage + 'static> Engine<S> {
         let step = self.fail(tenant, p, t, reason, msg).await?;
         if t.entity.placements.len() == 1 {
             let settled: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
-            self.compensate_settled(tenant, t.entity.id, settled)
-                .await?;
+            // Settled, an entity the provider deleted may be pruned by now.
+            gone_ok(self.compensate_settled(tenant, t.entity.id, settled).await)?;
         }
         Ok(step)
     }
@@ -1366,7 +1482,13 @@ impl<S: Storage + 'static> Engine<S> {
             // Someone else's object on our key; an update that did not go through.
             Located::Found { .. } if create => Resume::Collision,
             Located::Found { .. } | Located::Absent => Resume::Send,
-            Located::Ambiguous { candidates, .. } => Resume::Ambiguous(candidates),
+            Located::Ambiguous { candidates, .. } => {
+                let live = |c: RemoteRef| Candidate {
+                    key: c.key,
+                    deleted: false,
+                };
+                Resume::Ambiguous(candidates.into_iter().map(live).collect())
+            }
             _ => Resume::Later,
         })
     }
@@ -1385,25 +1507,22 @@ impl<S: Storage + 'static> Engine<S> {
         projected(wf, &doc).map(unstamped) == Some(unstamped(target.clone()))
     }
 
-    /// The provider's state `o` of an item, as an incoming change.
+    /// The provider's state `o`, an answer as `asof` says, as an incoming
+    /// change. Returns the mutations that lost to it.
     async fn incoming(
         &self,
         tenant: TenantId,
         cx: &Cx,
         col: &CollectionState,
         o: RemoteObject,
+        asof: AsOf,
     ) -> Result<Vec<Pos>, EngineError> {
-        let keys = vec![o.key.clone()];
-        let id = col.id;
-        let known = self
-            .read(tenant, move |s| s.items_by_remote(id, &keys))
-            .await?;
         let (codecs, index) = (cx.codecs, self.index());
-        let (upserts, unchanged) =
-            blocking(move || Ok(ingest::prepare(vec![o], known, &codecs, index))).await?;
-        let w = page(col, upserts, unchanged, Vec::new());
-        self.recording(id);
-        Ok(self.commit_page(tenant, codecs, w).await?.1)
+        let (upserts, _) =
+            blocking(move || Ok(ingest::prepare(vec![o], Vec::new(), &codecs, index))).await?;
+        let w = page(col.id, upserts, Vec::new(), Vec::new());
+        let done = self.commit_page(tenant, cx, col, w, asof).await?;
+        Ok(done.1)
     }
 
     /// The provider no longer has the item: an incoming deletion.
@@ -1413,9 +1532,29 @@ impl<S: Storage + 'static> Engine<S> {
         cx: &Cx,
         col: &CollectionState,
         item: &ItemView,
+        asof: AsOf,
     ) -> Result<Vec<Pos>, EngineError> {
-        let w = page(col, Vec::new(), Vec::new(), vec![item.key.clone()]);
-        Ok(self.commit_page(tenant, cx.codecs, w).await?.1)
+        let w = page(col.id, Vec::new(), Vec::new(), vec![item.key.clone()]);
+        let done = self.commit_page(tenant, cx, col, w, asof).await?;
+        Ok(done.1)
+    }
+
+    /// `t` without the rows of `lost`: applied, but the provider's state read
+    /// since has nothing of them. They end `conflict`, never `synced`.
+    async fn superseded(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        t: &Target,
+        lost: &[Pos],
+    ) -> Result<Target, EngineError> {
+        let rows = t.rows.iter().cloned();
+        let (lost, rest): (Vec<DueDelivery>, Vec<DueDelivery>) =
+            rows.partition(|r| lost.contains(&r.mutation));
+        let o = json!({ "reason": "merge" });
+        self.settle(tenant, p, &lost, DeliveryState::Conflict, Some(o))
+            .await?;
+        Ok(t.with(rest))
     }
 
     /// The deliveries failed with `reason` (plan 5.2).
@@ -1434,7 +1573,8 @@ impl<S: Storage + 'static> Engine<S> {
         self.settle(tenant, p, &t.rows, DeliveryState::Failed, Some(o))
             .await?;
         if t.item.is_some() {
-            self.mark(tenant, p, Delivery::Failed).await?;
+            // Settled, it may be pruned by now.
+            gone_ok(self.mark(tenant, p, Delivery::Failed).await)?;
         }
         Ok(Step::GivenUp)
     }
@@ -1466,7 +1606,7 @@ impl<S: Storage + 'static> Engine<S> {
             }
             EngineError::Sync(SyncError::Unauthorized | SyncError::ReauthRequired { .. }) => {
                 self.require_reauth(rec, rev, &e).await?;
-                fail("reauth_required").await
+                fail(REAUTH_REQUIRED).await
             }
             EngineError::Sync(SyncError::MissingScope { .. }) => {
                 if let Some(c) = &t.col {
@@ -1483,10 +1623,12 @@ impl<S: Storage + 'static> Engine<S> {
                 self.with_rt(rec, |rt| rt.blocked_until = Some(until));
                 Ok(Step::Limited)
             }
-            EngineError::Sync(SyncError::Rediscover) => {
+            // The discovery wakes the delivery. A collection it still lists,
+            // though it answers as gone, is asked again with a growing delay.
+            e @ EngineError::Sync(SyncError::Rediscover) => {
                 self.enqueue(crate::discover_job(tenant, rec.id, self.now()))
                     .await?;
-                Ok(Step::Wait)
+                Ok(Step::Down(e))
             }
             EngineError::Stopped => Ok(Step::Wait),
             e @ (EngineError::Sync(SyncError::Transient(_)) | EngineError::Store(_)) => {
@@ -1622,6 +1764,7 @@ impl<S: Storage + 'static> Engine<S> {
                     placement: p,
                     stored: None,
                     gone: false,
+                    versions: None,
                     delivered_hash: None,
                     delivery: Some(d),
                 }],
@@ -1641,6 +1784,28 @@ impl<S: Storage + 'static> Engine<S> {
     }
 }
 
+/// The version of `item` ([`musubi_model::store::Versions`]).
+fn version(item: &ItemView) -> Validator {
+    match item.tombstone {
+        true => Validator(String::new()),
+        false => item.validator.clone(),
+    }
+}
+
+/// The version the write `op` was sent over.
+fn replaced(op: &WriteOp) -> Validator {
+    match op {
+        WriteOp::Update { base, .. } => base.validator.clone(),
+        WriteOp::Delete { validator, .. } => validator.clone(),
+        _ => Validator(String::new()),
+    }
+}
+
+/// An answer about `item`, asked for since it was read.
+fn since(item: &ItemView) -> AsOf {
+    AsOf::over(item.key.clone(), version(item))
+}
+
 /// What `locate` found out.
 enum Resume {
     Applied(Option<RemoteObject>),
@@ -1648,9 +1813,16 @@ enum Resume {
     Changed(RemoteKey),
     Deleted,
     Collision,
-    Ambiguous(Vec<RemoteRef>),
+    Ambiguous(Vec<Candidate>),
     Send,
     Later,
+}
+
+/// An object that may be a write of ours.
+struct Candidate {
+    key: RemoteKey,
+    /// The provider no longer has it.
+    deleted: bool,
 }
 
 fn rec_oauth<S: Storage + 'static>(e: &Engine<S>, rec: &AccountRecord) -> bool {
@@ -1697,26 +1869,6 @@ fn unstamped(mut m: patch::Map) -> patch::Map {
 fn decode(cx: &Cx, o: &RemoteObject, index: ingest::Index) -> Option<CanonicalJson> {
     let (mut w, _) = ingest::prepare(vec![o.clone()], Vec::new(), &cx.codecs, index);
     w.pop()?.canonical
-}
-
-fn page(
-    col: &CollectionState,
-    upserts: Vec<musubi_model::store::ItemWrite>,
-    unchanged: Vec<musubi_model::RemoteKey>,
-    removals: Vec<musubi_model::RemoteKey>,
-) -> PageWrite {
-    PageWrite {
-        collection: col.id,
-        pass: musubi_model::provider::Pass::Delta,
-        read: None,
-        last: false,
-        cursor: None,
-        upserts,
-        unchanged,
-        removals,
-        conflicts: Vec::new(),
-        merged: Vec::new(),
-    }
 }
 
 #[cfg(test)]

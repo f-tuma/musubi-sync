@@ -24,6 +24,13 @@ info:
     `{"error": <code>, "message": <text>}`. Request bodies are limited to
     64 KiB. Requests other than `/v1/stream` and `/v1/admin/backup` share a
     concurrency limit and time out after 30 s with `503`.
+
+    `500` with `tenant_damaged` means that the node refuses the tenant because
+    its undelivered changes were lost with their file; `message` names the
+    state. Every request with a key or token of the tenant gets it, and so does
+    the instance admin for that tenant (its keys, stats and deletion), until the
+    operator recovers the tenant (docs/ops/pilot-a.md 9.4) and restarts the
+    node. Other tenants are not affected.
 servers:
   - url: /
 security:
@@ -415,6 +422,12 @@ paths:
   /v1/mutations/{id}:
     get:
       summary: A mutation and its delivery per placement
+      description: |
+        `404 not_found` also once the node removed the mutation: at least 24
+        hours after it was accepted when every delivery ended well, and its
+        retention (30 days by default) after the last delivery ended when one
+        ended in a conflict or failed for good. An open conflict may name
+        such a mutation.
       parameters:
         - { name: id, in: path, required: true, description: "The mutation's position", schema: { type: string } }
       responses:
@@ -504,7 +517,9 @@ paths:
         mutation that sets the field back to `ours` (needs `Idempotency-Key`;
         `202` with `mutation` and `position`; `422 not_restorable` for a
         whole-entity conflict). `409 resolved` once closed, a retry of a
-        restore that went through included.
+        restore that went through included. `404 not_found` when a closed
+        conflict was removed after the node's retention (30 days by default);
+        an open one is never removed.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: Idempotency-Key, in: header, description: "Required with restore", schema: { type: string, minLength: 1, maxLength: 255 } }
@@ -655,6 +670,8 @@ paths:
   /v1/admin/tenants:
     post:
       summary: Create a tenant (instance admin)
+      description: |
+        While a backup runs the answer is `409 backup_running`: nothing was created, retry after it.
       responses:
         "201":
           description: The tenant.
@@ -666,6 +683,7 @@ paths:
                   id: { $ref: "#/components/schemas/Id" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
   /v1/admin/tenants/{id}:
     delete:
       summary: Delete a tenant with its data, accounts, keys and jobs (instance admin)
@@ -674,7 +692,7 @@ paths:
         Google while its tokens still exist, then the tokens are deleted.
         Open streams of the tenant end. Sign-ins of the tenant that finish
         meanwhile are refused (`404`). The request has no timeout (one Google
-        call per channel), and the deletion completes even if the client
+        call per channel) and waits for a running backup; the deletion completes even if the client
         disconnects; a failed one (`500`) can be repeated.
       parameters:
         - $ref: "#/components/parameters/Id"
@@ -750,7 +768,15 @@ paths:
   /v1/admin/backup:
     post:
       summary: Online backup into a new directory on the node (instance admin)
-      description: Used by `musubi-syncd backup`; restore with `musubi-syncd restore` on a stopped node.
+      description: |
+        Used by `musubi-syncd backup`; restore with `musubi-syncd restore` on a stopped node.
+        The backup is written to `<to>.partial` and renamed to `to` when it is complete, with
+        `backup-complete.json` (size and SHA-256 of every file) as its last file; restore refuses
+        a backup without it or with other files. The backup completes even if the client
+        disconnects, and a second one waits for it. A failed backup leaves `<to>.partial`; the next
+        one to the same `to` replaces it, but refuses (`400`) to delete anything else of that name.
+        `500`: the data is damaged or cannot be read or written, the node's log says which file.
+        `503`: a database stayed locked; retry.
       requestBody:
         required: true
         content:
@@ -760,7 +786,7 @@ paths:
               required: [to]
               additionalProperties: false
               properties:
-                to: { type: string, description: Absolute path that does not exist yet }
+                to: { type: string, description: "Absolute path that does not exist yet, not ending in `.partial`" }
       responses:
         "201":
           description: Done.
@@ -773,6 +799,8 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearer:
@@ -874,9 +902,10 @@ components:
               placement: { $ref: "#/components/schemas/Id" }
               state: { $ref: "#/components/schemas/DeliveryState" }
               attempts: { type: integer, description: "Sends so far; a Conflict answered by the provider's write makes a second send" }
-              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported" }
+              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported; or why a create is not sent yet: collection_not_listed, until its list was read once after a start" }
               message: { type: [string, "null"] }
               candidates: { type: array, items: { type: string }, description: "Uncertain only: remote keys that may be the write" }
+              deleted_candidates: { type: array, items: { type: string }, description: "Uncertain only: those of `candidates` that were deleted at the provider when they were found, so no entity shows them; adopting one deletes the entity" }
     Conflict:
       type: object
       properties:
@@ -917,7 +946,8 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     CursorTooOld:
       description: |
-        `cursor_too_old`: the journal was pruned past the cursor;
+        `cursor_too_old`: the journal was pruned past the cursor (entries are
+        kept 30 days unless the node sets `sync.retention_days`);
         `cursor_ahead`: the cursor is beyond the head (the node was restored
         from an older backup). Either way a new initial sync is required (read
         everything again, then continue from the head).

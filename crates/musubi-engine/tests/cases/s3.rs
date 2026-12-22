@@ -210,6 +210,133 @@ async fn retry_after_wins_over_the_backoff() {
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
 }
 
+/// A sync of the collection now, as a push notification asks for it.
+async fn reads(h: &H) {
+    let col = h.collection("cal1").expect("synced").id;
+    let job = Engine::<SqliteStorage>::push_job(TENANT, ACCOUNT, col, h.clock_now());
+    h.control.enqueue(&job).unwrap();
+    h.advance(musubi_engine::COALESCE);
+    h.engine.run_until_idle().await.unwrap();
+}
+
+/// `n` events, each with an edit that failed three times: the next attempt of
+/// its own is 60 s away.
+async fn waiting(n: i64) -> (H, Vec<Pos>) {
+    let (h, _, _, log) = delivering().await;
+    let keys: Vec<String> = (0..n).map(|i| format!("w{i}")).collect();
+    for k in &keys {
+        h.put_at(k, 2);
+    }
+    reads(&h).await;
+    let mut edits = Vec::new();
+    for k in &keys {
+        let e = h.item("cal1", k).entity;
+        edits.push(projected(&h, &log, retitle(e, stored(&h, e).rev, "ours")).await);
+    }
+    for wait in [0, 0, 30] {
+        h.advance(Duration::from_secs(wait));
+        fails(&h, Op::Apply, n as u64).await;
+    }
+    waits(&h).await;
+    (h, edits)
+}
+
+/// The first read that works after an outage ends the delays of the
+/// account's edits, whatever is left of them.
+#[tokio::test]
+async fn a_read_that_works_sends_the_waiting_edits() {
+    let (h, edits) = waiting(5).await;
+    reads(&h).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    for m in edits {
+        assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    }
+}
+
+/// The read wakes the worker for an edit whose next attempt was to be the
+/// recovery pass's.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_works_wakes_the_worker() {
+    let (h, e, rev, log) = delivering().await;
+    let _worker = h.engine.start_delivery();
+    h.fake.fail(Op::Apply, down());
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    // Paused time moves only while nothing runs: the attempt ended, and the
+    // recovery pass (15 s) is not due.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.fake.calls().apply, 1);
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
+    reads(&h).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+}
+
+/// The edits go out a few at a time, more only once those worked; one that
+/// fails while reads work is not sent again by each read, but is by the first
+/// one after its own delay ran out and a read failed too.
+#[tokio::test]
+async fn a_provider_that_is_back_gets_the_waiting_edits_gradually() {
+    let (h, edits) = waiting(5).await;
+    for n in [2, 2, 1, 0] {
+        reads(&h).await;
+        fails(&h, Op::Apply, n).await;
+    }
+    // The delay after the fourth failure runs out in the next outage.
+    h.advance(Duration::from_secs(120));
+    h.fake.fail(Op::Page, down());
+    reads(&h).await;
+    fails(&h, Op::Apply, 5).await;
+    waits(&h).await;
+    reads(&h).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    for m in edits {
+        assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    }
+}
+
+/// A write the provider refuses each time keeps its own delays while reads
+/// fail and work in turn: beyond the one early attempt, none is added.
+#[tokio::test]
+async fn reads_failing_now_and_then_do_not_speed_up_a_refused_write() {
+    let (h, edits) = waiting(1).await;
+    for _ in 0..100 {
+        h.fake.fail(Op::Apply, down());
+    }
+    let mut attempts = Vec::new();
+    let start = h.clock_now();
+    // An hour, a failed read and one that works every 20 s.
+    for _ in 0..180 {
+        h.fake.fail(Op::Page, down());
+        reads(&h).await;
+        reads(&h).await;
+        let before = h.fake.calls().apply;
+        h.engine.deliver(TENANT).await.unwrap();
+        for _ in before..h.fake.calls().apply {
+            attempts.push(h.clock_now().duration_since(start).as_secs());
+        }
+        h.advance(Duration::from_secs(20) - musubi_engine::COALESCE * 2);
+    }
+    // The early one, then after 120, 240, 480, 900, 900 and 900 s.
+    assert_eq!(attempts, [0, 120, 360, 840, 1740, 2640, 3540]);
+    assert_eq!(states(&h, edits[0]), vec![DeliveryState::Sent]);
+}
+
+/// A read that works does not shorten a `Retry-After`.
+#[tokio::test]
+async fn retry_after_wins_over_a_read_that_works() {
+    let (h, edits) = waiting(1).await;
+    reads(&h).await;
+    let retry_after = Some(Duration::from_secs(5));
+    h.fake.fail(Op::Apply, SyncError::RateLimited { retry_after });
+    h.engine.deliver(TENANT).await.unwrap();
+    reads(&h).await;
+    h.advance(Duration::from_secs(4) - musubi_engine::COALESCE);
+    waits(&h).await;
+    h.advance(Duration::from_secs(1));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, edits[0]), vec![DeliveryState::Synced]);
+}
+
 /// A create `m` of `id` the provider stored as `srv`, its answer lost, and
 /// the entity an ingest made of that object before we knew it is ours.
 struct EchoCase {
@@ -383,7 +510,8 @@ async fn a_landed_edit_of_the_echo_moves_to_our_entity() {
 }
 
 /// `locate` finds our create by its marker (People) after an edit of its
-/// echo landed: it is our create, not someone else's object on our key.
+/// echo landed: it is our create, not someone else's object on our key. A
+/// provider without markers sends the create the user asked for again.
 #[tokio::test]
 async fn a_create_located_after_its_echo_was_edited_is_ours() {
     let c = EchoCase::new().await;
@@ -397,6 +525,14 @@ async fn a_create_located_after_its_echo_was_edited_is_ours() {
     c.settle().await;
     assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced]);
     assert_eq!(states(&c.h, edit), vec![DeliveryState::Synced]);
+    if SECOND {
+        // Without a marker the store tells: `srv` was there before the second
+        // send, and the user said it is not ours.
+        assert_eq!(c.h.item("cal1", "srv").entity, c.echo);
+        assert!(!stored(&c.h, c.echo).tombstone);
+        assert!(!stored(&c.h, c.id).tombstone);
+        return;
+    }
     assert_eq!(c.h.item("cal1", "srv").entity, c.id);
     assert_eq!(title(&stored(&c.h, c.id)), "echo edit");
     assert!(stored(&c.h, c.echo).tombstone);
@@ -515,7 +651,10 @@ async fn an_edit_of_another_object_does_not_wait_for_a_lost_create() {
     let other = c.h.item("cal1", "a").entity;
     let edit = retitle(other, stored(&c.h, other).rev, "renamed");
     let edit = projected(&c.h, &c.log, edit).await;
-    c.h.fake.fail(Op::Locate, down());
+    // The edit that works brings the create's `locate` forward once.
+    for _ in 0..2 {
+        c.h.fake.fail(Op::Locate, down());
+    }
     c.h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(states(&c.h, c.m), vec![DeliveryState::Sent]);
     assert_eq!(states(&c.h, edit), vec![DeliveryState::Synced]);

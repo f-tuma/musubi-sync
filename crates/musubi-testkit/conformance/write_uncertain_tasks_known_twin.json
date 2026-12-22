@@ -1,0 +1,20 @@
+{
+  "name": "write_uncertain_tasks_known_twin",
+  "description": "An identical task the node had read before it sent a create is not the create's: with its answer lost, the create is synced with the other one, and a later change goes to that one alone.",
+  "kinds": ["task"],
+  "skip": {
+    "dav-generic": "DAV objects have client-chosen names: a lost create is located by name, never ambiguous",
+    "dav-icloud": "DAV objects have client-chosen names: a lost create is located by name, never ambiguous",
+    "radicale": "DAV objects have client-chosen names: a lost create is located by name, never ambiguous"
+  },
+  "steps": [
+    {"op": "connect"},
+    {"op": "put", "ref": "twin", "object": {"kind": "task", "title": "Twin", "unknown": "of the user"}},
+    {"op": "expect", "converged": true},
+    {"op": "inject", "fault": {"type": "timeout_after_commit"}, "times": 1},
+    {"op": "write", "action": "create", "ref": "t", "object": {"kind": "task", "title": "Twin"}},
+    {"op": "expect", "mutations": {"t": {"state": "synced"}}, "remote": [{"ref": "t", "count": 2}], "converged": true, "max_requests": {"WRITE": 1}, "timeout_ms": 40000},
+    {"op": "write", "action": "update", "ref": "t", "patch": {"title": "Ours"}},
+    {"op": "expect", "mutations": {"t": {"state": "synced"}}, "remote": [{"ref": "t", "lacks": ["of the user"]}, {"ref": "twin", "contains": ["of the user"]}], "converged": true, "max_requests": {"WRITE": 1}}
+  ]
+}

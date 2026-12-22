@@ -94,6 +94,34 @@ struct FakeCollection {
     hidden: BTreeSet<RemoteKey>,
     /// Keys still listed (stubs) but missing from `fetch`.
     unfetchable: BTreeSet<RemoteKey>,
+    /// What lagging reads show ([`FakeProvider::lag`]), `fetch` too if set.
+    lagging: Option<(BTreeMap<RemoteKey, FakeObject>, bool)>,
+    /// Every state each key went through, `None` for deleted.
+    history: BTreeMap<RemoteKey, Vec<Option<RemoteObject>>>,
+}
+
+impl FakeCollection {
+    /// Adds the state of `key` to its history if it changed.
+    fn note(&mut self, key: &RemoteKey) {
+        let now = self.objects.get(key).map(|o| o.object.clone());
+        let past = self.history.entry(key.clone()).or_default();
+        if past.last() != Some(&now) {
+            past.push(now);
+        }
+    }
+
+    /// The objects a listing shows.
+    fn listed(&self) -> &BTreeMap<RemoteKey, FakeObject> {
+        self.lagging.as_ref().map_or(&self.objects, |(o, _)| o)
+    }
+
+    /// The objects `fetch` shows.
+    fn fetched(&self) -> &BTreeMap<RemoteKey, FakeObject> {
+        match &self.lagging {
+            Some((o, true)) => o,
+            _ => &self.objects,
+        }
+    }
 }
 
 /// A provider call that [`FakeProvider::fail`] can make fail.
@@ -148,8 +176,8 @@ pub struct Calls {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Scripted failures, consumed one per call of the op.
-    failures: BTreeMap<Op, VecDeque<SyncError>>,
+    /// Scripted failures, consumed one per call of the op; `None` lets it run.
+    failures: BTreeMap<Op, VecDeque<Option<SyncError>>>,
     calls: Calls,
     /// While set, full-read pages wait for a permit.
     full_gate: Option<Arc<tokio::sync::Semaphore>>,
@@ -270,8 +298,10 @@ impl FakeProvider {
         s.version += 1;
         let v = s.version;
         let c = s.collections.entry(col.clone()).or_default();
-        c.log.insert(obj.object.key.clone(), v);
-        c.objects.insert(obj.object.key.clone(), obj);
+        let key = obj.object.key.clone();
+        c.log.insert(key.clone(), v);
+        c.objects.insert(key.clone(), obj);
+        c.note(&key);
     }
 
     /// The object at `key`, as the provider has it now.
@@ -299,12 +329,77 @@ impl FakeProvider {
         let c = s.collections.entry(col.clone()).or_default();
         if c.objects.remove(key).is_some() {
             c.log.insert(key.clone(), v);
+            c.note(key);
         }
+    }
+
+    /// From now on the pages of `col`, with `fetch` its `fetch` too, show the
+    /// collection as it is now, as reads of a replica that lags behind the
+    /// writes, until [`FakeProvider::catch_up`]. Writes and `locate` meet the
+    /// current state.
+    pub fn lag(&self, col: &CollectionRef, fetch: bool) {
+        self.catch_up(col);
+        let mut s = self.lock();
+        let c = s.collections.entry(col.clone()).or_default();
+        c.lagging = Some((c.objects.clone(), fetch));
+    }
+
+    /// The listings of `col` go back: from now on they show `key` as it was
+    /// `n` changes ago and everything else as it is now, until
+    /// [`FakeProvider::catch_up`], and the next delta lists it. `fetch`,
+    /// writes and `locate` meet the current state.
+    pub fn relapse(&self, col: &CollectionRef, key: &RemoteKey, n: usize) {
+        self.lag(col, false);
+        let mut s = self.lock();
+        s.version += 1;
+        let v = s.version;
+        let c = s.collections.entry(col.clone()).or_default();
+        let past = c.history.get(key).and_then(|h| h.iter().rev().nth(n));
+        let old = past.expect("the key changed that often").clone();
+        let (listed, _) = c.lagging.as_mut().expect("lags");
+        let span = listed.remove(key).and_then(|o| o.span);
+        if let Some(object) = old {
+            listed.insert(key.clone(), FakeObject { object, span });
+        }
+        c.log.insert(key.clone(), v);
+    }
+
+    /// Ends [`FakeProvider::lag`]: the next delta lists what it hid.
+    pub fn catch_up(&self, col: &CollectionRef) {
+        let mut s = self.lock();
+        s.version += 1;
+        let v = s.version;
+        let c = s.collections.entry(col.clone()).or_default();
+        let Some((old, _)) = c.lagging.take() else {
+            return;
+        };
+        let keys: BTreeSet<RemoteKey> = old.keys().chain(c.objects.keys()).cloned().collect();
+        for k in keys {
+            if old.get(&k) != c.objects.get(&k) {
+                c.log.insert(k, v);
+            }
+        }
+    }
+
+    /// Every state `key` went through at the provider, `None` for deleted.
+    pub fn history(&self, col: &CollectionRef, key: &RemoteKey) -> Vec<Option<RemoteObject>> {
+        let s = self.lock();
+        let past = s.collections.get(col).and_then(|c| c.history.get(key));
+        past.cloned().unwrap_or_default()
     }
 
     /// The next call of `op` fails with `err` instead of running (queued in order).
     pub fn fail(&self, op: Op, err: SyncError) {
-        self.lock().failures.entry(op).or_default().push_back(err);
+        self.fail_after(op, 0, err);
+    }
+
+    /// Like [`FakeProvider::fail`], once `n` more calls of `op` ran: a read
+    /// that breaks off after its first pages.
+    pub fn fail_after(&self, op: Op, n: usize, err: SyncError) {
+        let mut s = self.lock();
+        let q = s.failures.entry(op).or_default();
+        q.extend(std::iter::repeat_with(|| None).take(n));
+        q.push_back(Some(err));
     }
 
     /// The next `subscribe` opens its channel, then fails with `err`: the reply
@@ -357,8 +452,9 @@ impl FakeProvider {
         }
     }
 
-    /// Calls of `op` (`Discover`, `Refresh`, `Subscribe`, `Unsubscribe` or `Apply`) from now on are counted, then
-    /// wait until [`FakeProvider::release`].
+    /// Calls of `op` from now on are counted, then wait until
+    /// [`FakeProvider::release`]. A held `Page`, `Fetch` or `Locate` has its
+    /// answer already: what changes meanwhile is not in it.
     pub fn hold(&self, op: Op) {
         let mut s = self.lock();
         s.gates.insert(op, Arc::new(tokio::sync::Semaphore::new(0)));
@@ -370,6 +466,14 @@ impl FakeProvider {
     pub async fn reached(&self, op: Op, n: u32) {
         let a = self.lock().arrived.get(&op).cloned().expect("held");
         a.acquire_many(n).await.expect("never closed").forget();
+    }
+
+    /// Forgets what was scripted and has not happened yet: failures and lost
+    /// `apply` replies.
+    pub fn unscript(&self) {
+        let mut s = self.lock();
+        s.failures.clear();
+        s.lost_apply = 0;
     }
 
     /// Lets held calls of `op` continue and stops holding new ones.
@@ -392,6 +496,50 @@ impl FakeProvider {
             // Closed by `release`; no permit is ever added.
             let _ = g.acquire().await;
         }
+    }
+
+    /// The answer to `locate` of `req`.
+    fn located(&self, req: &WriteRequest) -> Result<Located, SyncError> {
+        let mut s = self.lock();
+        if let Some(l) = s.scripted_locate.pop_front() {
+            return Ok(l);
+        }
+        let (collection, key) = match &req.op {
+            WriteOp::Create {
+                collection,
+                client_key,
+                ..
+            } => (collection, client_key),
+            WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => {
+                (&target.collection, &target.key)
+            }
+            op => {
+                return Err(SyncError::Permanent(
+                    format!("unsupported write: {op:?}").into(),
+                ));
+            }
+        };
+        let c = s.collections.get(collection).ok_or(SyncError::Rediscover)?;
+        if let (true, WriteOp::Create { body, .. }) = (s.names_objects, &req.op) {
+            let mut hits = c.objects.values().filter(|o| o.object.raw == *body);
+            return Ok(match (hits.next(), hits.next()) {
+                (None, _) => Located::Absent,
+                (Some(o), None) => Located::found(o.object.clone()),
+                (Some(a), Some(b)) => Located::ambiguous(
+                    [a, b]
+                        .into_iter()
+                        .chain(hits)
+                        .map(|o| RemoteRef {
+                            collection: collection.clone(),
+                            key: o.object.key.clone(),
+                        })
+                        .collect(),
+                ),
+            });
+        }
+        Ok(c.objects
+            .get(key)
+            .map_or(Located::Absent, |o| Located::found(o.object.clone())))
     }
 
     /// Removes a collection from `discover` (its objects stay readable).
@@ -477,8 +625,8 @@ impl FakeProvider {
             Op::Locate => c.locate += 1,
         }
         match s.failures.get_mut(&op).and_then(VecDeque::pop_front) {
-            Some(e) => Err(e),
-            None => Ok(()),
+            Some(Some(e)) => Err(e),
+            Some(None) | None => Ok(()),
         }
     }
 
@@ -530,7 +678,7 @@ impl FakeProvider {
                 // Keyset paging: keys inserted behind `after` during the read are
                 // newer than `snapshot`, so the following delta delivers them.
                 let mut rest = c
-                    .objects
+                    .listed()
                     .range(past(&after))
                     .filter(|(k, _)| !c.hidden.contains(*k))
                     .map(|(_, o)| &o.object);
@@ -564,7 +712,7 @@ impl FakeProvider {
             }
             Pos::Window { window, after } => {
                 let mut rest = c
-                    .objects
+                    .listed()
                     .range(past(&after))
                     .filter(|(k, _)| !c.hidden.contains(*k))
                     .map(|(_, o)| o)
@@ -599,8 +747,10 @@ impl FakeProvider {
                 let mut upserts = Vec::new();
                 let mut removals = Vec::new();
                 for key in &changed {
-                    match c.objects.get(*key) {
+                    match c.listed().get(*key) {
                         Some(o) => upserts.push(o.object.clone()),
+                        // A lagging listing does not know a newer object.
+                        None if c.objects.contains_key(*key) => {}
                         None => removals.push((*key).clone()),
                     }
                 }
@@ -763,6 +913,8 @@ struct Pages {
     done: bool,
     /// Wait of a held full-read page (see [`FakeProvider::hold_full_reads`]).
     held: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// A computed page waiting at the gate of [`Op::Page`].
+    answered: Option<Result<ChangePage, SyncError>>,
 }
 
 impl Drop for Pages {
@@ -776,8 +928,15 @@ impl Drop for Pages {
 impl Stream for Pages {
     type Item = Result<ChangePage, SyncError>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        if this.answered.is_some() {
+            if let Some(h) = &mut this.held {
+                std::task::ready!(h.as_mut().poll(cx));
+            }
+            this.held = None;
+            return Poll::Ready(this.answered.take());
+        }
         if this.done {
             return Poll::Ready(None);
         }
@@ -819,7 +978,10 @@ impl Stream for Pages {
             }
             Err(_) => this.done = true,
         }
-        Poll::Ready(Some(item.map(|(page, _)| page)))
+        this.answered = Some(item.map(|(page, _)| page));
+        let p = this.provider.clone();
+        this.held = Some(Box::pin(async move { p.gate(Op::Page).await }));
+        self.poll_next(cx)
     }
 }
 
@@ -903,6 +1065,7 @@ impl Provider for FakeProvider {
             emitted: 0,
             done: false,
             held: None,
+            answered: None,
         })
     }
 
@@ -912,17 +1075,20 @@ impl Provider for FakeProvider {
         refs: &[RemoteRef],
     ) -> Result<Vec<RemoteObject>, SyncError> {
         self.enter(Op::Fetch)?;
-        let s = self.lock();
-        Ok(refs
-            .iter()
-            .filter_map(|r| {
-                let c = s.collections.get(&r.collection)?;
-                c.objects
-                    .get(&r.key)
-                    .filter(|_| !c.unfetchable.contains(&r.key))
-            })
-            .map(|o| o.object.clone())
-            .collect())
+        let found = {
+            let s = self.lock();
+            refs.iter()
+                .filter_map(|r| {
+                    let c = s.collections.get(&r.collection)?;
+                    c.fetched()
+                        .get(&r.key)
+                        .filter(|_| !c.unfetchable.contains(&r.key))
+                })
+                .map(|o| o.object.clone())
+                .collect()
+        };
+        self.gate(Op::Fetch).await;
+        Ok(found)
     }
 
     fn oauth(&self) -> Option<&dyn TokenRefresh> {
@@ -1019,6 +1185,12 @@ impl ProviderWrite for FakeProvider {
             },
             op => ApplyOutcome::rejected(Rejection::Other(format!("unsupported write: {op:?}"))),
         };
+        let key = match &req.op {
+            WriteOp::Create { client_key, .. } => assigned.as_ref().unwrap_or(client_key),
+            WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => &target.key,
+            _ => return Ok(outcome),
+        };
+        c.note(key);
         Ok(if lost {
             ApplyOutcome::Uncertain
         } else {
@@ -1031,46 +1203,9 @@ impl ProviderWrite for FakeProvider {
     /// update or delete.
     async fn locate(&self, _cx: &AccountCx, req: &WriteRequest) -> Result<Located, SyncError> {
         self.enter(Op::Locate)?;
-        let mut s = self.lock();
-        if let Some(l) = s.scripted_locate.pop_front() {
-            return Ok(l);
-        }
-        let (collection, key) = match &req.op {
-            WriteOp::Create {
-                collection,
-                client_key,
-                ..
-            } => (collection, client_key),
-            WriteOp::Update { target, .. } | WriteOp::Delete { target, .. } => {
-                (&target.collection, &target.key)
-            }
-            op => {
-                return Err(SyncError::Permanent(
-                    format!("unsupported write: {op:?}").into(),
-                ));
-            }
-        };
-        let c = s.collections.get(collection).ok_or(SyncError::Rediscover)?;
-        if let (true, WriteOp::Create { body, .. }) = (s.names_objects, &req.op) {
-            let mut hits = c.objects.values().filter(|o| o.object.raw == *body);
-            return Ok(match (hits.next(), hits.next()) {
-                (None, _) => Located::Absent,
-                (Some(o), None) => Located::found(o.object.clone()),
-                (Some(a), Some(b)) => Located::ambiguous(
-                    [a, b]
-                        .into_iter()
-                        .chain(hits)
-                        .map(|o| RemoteRef {
-                            collection: collection.clone(),
-                            key: o.object.key.clone(),
-                        })
-                        .collect(),
-                ),
-            });
-        }
-        Ok(c.objects
-            .get(key)
-            .map_or(Located::Absent, |o| Located::found(o.object.clone())))
+        let found = self.located(req);
+        self.gate(Op::Locate).await;
+        found
     }
 }
 

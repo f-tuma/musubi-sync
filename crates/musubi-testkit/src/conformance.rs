@@ -355,7 +355,8 @@ pub struct Expect {
     /// The node shows exactly the live objects the steps left at the
     /// provider (by kind and [`Object::label`], from `/v1/changes` and
     /// `/v1/entities/{id}`), and every collection is fully read
-    /// (`coverage.type == "full"`) without an error.
+    /// (`coverage.type == "full"`) without an error. Not met before the
+    /// first collection is discovered.
     #[serde(default)]
     pub converged: bool,
     /// These refs entered the journal before every other ref (the window
@@ -429,6 +430,11 @@ pub struct Outcome {
     /// `remote_id_collision`, `ambiguous`, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The delivery names this many candidates, and they are exactly the
+    /// provider's live objects with the ref's label ([`Target::find`]),
+    /// compared by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<usize>,
 }
 
 /// See [`Expect::remote`]: the provider's live objects of the ref's kind

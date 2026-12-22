@@ -175,6 +175,32 @@ impl Lost {
     }
 }
 
+/// Whether the patch pointers `a` and `b` name the same value or one
+/// inside the other (`""` is the whole document).
+pub(crate) fn overlaps(a: &str, b: &str) -> bool {
+    let within = |x: &str, y: &str| {
+        x.is_empty()
+            || y.strip_prefix(x)
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    within(a, b) || within(b, a)
+}
+
+/// Whether two documents differ at most in the [`STAMP`].
+fn same(a: &Option<Value>, b: &Option<Value>) -> bool {
+    match (a, b) {
+        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            let rest = |m: &patch::Map| {
+                let mut m = m.clone();
+                m.remove(STAMP);
+                m
+            };
+            a == b || rest(a) == rest(b)
+        }
+        _ => a == b,
+    }
+}
+
 /// The three-way merge of docs/plan/phase3.md 5.2: `theirs` (an incoming
 /// change) with the changes of `ours` since `base` that do not overlap
 /// theirs. Where both changed the same field differently, theirs wins and
@@ -192,10 +218,11 @@ pub(crate) fn merge3(
     let val =
         |d: Option<&CanonicalJson>| d.and_then(|d| serde_json::from_str::<Value>(d.get()).ok());
     let (b, o, t) = (val(base), val(ours), val(theirs));
-    if o == b || o == t {
+    if same(&o, &b) || o == t {
         return (theirs.cloned(), Vec::new());
     }
-    if t == b {
+    // A stamp alone is no edit a deletion of ours would lose to.
+    if t == b || (o.is_none() && same(&t, &b)) {
         return (ours.cloned(), Vec::new());
     }
     let (Some(Value::Object(bm)), Some(Value::Object(om)), Some(Value::Object(tm))) = (&b, &o, &t)
@@ -223,9 +250,7 @@ pub(crate) fn merge3(
     let mut keep = PatchObject::new();
     let mut lost = Vec::new();
     for (k, ov) in op.into_iter().filter(|(k, _)| k != STAMP) {
-        let overlap = |tk: &String| {
-            tk == &k || tk.starts_with(&format!("{k}/")) || k.starts_with(&format!("{tk}/"))
-        };
+        let overlap = |tk: &String| overlaps(tk, &k);
         if tp.get(&k) == Some(&ov) {
             continue; // the same change on both sides
         }
@@ -296,6 +321,37 @@ mod tests {
             })),
         )
         .expect("create")
+    }
+
+    #[test]
+    fn a_stamp_alone_is_no_edit() {
+        let ev = event();
+        let with = |p: Value| apply_patch(EntityKind::Event, Some(&ev), &patch(p)).expect("patch");
+        let stamped = with(json!({ "updated": "2026-12-22T10:00:00Z" }));
+        let later = with(json!({ "updated": "2026-12-22T11:00:00Z" }));
+        let merge = |b, o, t| {
+            let (doc, lost) = merge3(EntityKind::Event, b, o, t);
+            (doc.map(|d| d.get().to_owned()), lost.len())
+        };
+        // Theirs: our deletion stands.
+        assert_eq!(merge(Some(&ev), None, Some(&stamped)), (None, 0));
+        // Ours: a deletion of theirs stands, and theirs' stamp.
+        assert_eq!(merge(Some(&ev), Some(&stamped), None), (None, 0));
+        let theirs = Some(later.get().to_owned());
+        assert_eq!(merge(Some(&ev), Some(&stamped), Some(&later)), (theirs, 0));
+        // An edit is one.
+        let edited = with(json!({ "title": "Retro" }));
+        assert_eq!(merge(Some(&ev), None, Some(&edited)).1, 1);
+    }
+
+    #[test]
+    fn overlapping_pointers_are_equal_or_nested() {
+        assert!(overlaps("title", "title"));
+        assert!(overlaps("alerts", "alerts/1/trigger"));
+        assert!(overlaps("alerts/1/trigger", "alerts"));
+        assert!(overlaps("", "title"));
+        assert!(!overlaps("title", "titles"));
+        assert!(!overlaps("alerts/1", "alerts/10"));
     }
 
     #[test]

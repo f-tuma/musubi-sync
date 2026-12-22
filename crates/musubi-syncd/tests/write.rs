@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use common::Node;
 use common::whole::World;
 use jiff::Timestamp;
-use musubi_model::store::{ConflictRow, ProjectionWrite};
+use musubi_model::store::{ConflictRow, ProjectionWrite, PruneStep};
 use musubi_model::{EntityId, Storage, TenantId, TenantStore};
 use musubi_testkit::dav::{Config as DavConfig, FakeDav, Host, Kind, Profile};
 use musubi_testkit::google::{self, Endpoint, Fault};
@@ -314,6 +314,52 @@ async fn a_created_event_keeps_its_uid_when_ingested_again() {
         .filter(|e| e["summary"] == "echo")
         .count();
     assert_eq!(echoes, 1);
+}
+
+/// Google counted the event up (`sequence`, `updated`, a new etag) without an
+/// edit since our last state of it: our delete meets the new etag, is no
+/// conflict and reaches Google.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_does_not_lose_to_googles_own_count() {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    let col = collection(&w.api, &w.read, "event").await;
+    let wait = "?wait=primary&timeout_ms=20000";
+    let (s, v) = post(&w.api, &w.admin, Some("c"), wait, &event(&col, "counted")).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let entity = v["entity"].as_str().expect("entity").to_owned();
+    let cal = w.fake.primary();
+    let snap = w.fake.snapshot(&cal);
+    let (key, ev) = snap
+        .iter()
+        .find(|(_, e)| e["summary"] == "counted")
+        .expect("the event");
+
+    w.fake.hold();
+    let path = format!("/v1/entities/{entity}");
+    let (_, e) = get(&w.api, &w.read, &path).await;
+    let body = json!({ "op": "delete", "kind": "event", "entity": entity, "base_rev": e["rev"] });
+    let (s, v) = post(&w.api, &w.admin, Some("d"), "", &body).await;
+    assert_eq!(s, 202, "{v}");
+    let pos = v["position"].as_str().expect("position").to_owned();
+    w.fake.holding(1).await;
+    let mut counted = ev.clone();
+    counted["sequence"] = json!(ev["sequence"].as_u64().unwrap_or(0) + 1);
+    w.fake.put_event(&cal, counted);
+    w.fake.release();
+    let state = until("a settled delivery", async || {
+        let (_, v) = get(&w.api, &w.read, &format!("/v1/mutations/{pos}")).await;
+        let done = ["synced", "conflict", "failed", "uncertain"];
+        done.iter()
+            .any(|d| v["state"] == *d)
+            .then(|| v["state"].clone())
+    })
+    .await;
+    assert_eq!(state, "synced");
+    let left = w.fake.snapshot(&cal).remove(key);
+    assert!(left.is_none_or(|e| e["status"] == "cancelled"));
+    let (_, v) = get(&w.api, &w.read, &format!("/v1/conflicts?entity={entity}")).await;
+    assert_eq!(v["conflicts"], json!([]), "{v}");
+    w.kill();
 }
 
 /// `patch` of `entity` at its current revision, waited for until synced.
@@ -689,13 +735,68 @@ async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
     assert_eq!(live, [json!("foreign")]);
 }
 
-/// The answer of a task insert is lost and an ingest brings the task in as
-/// an entity of its own, which is edited or deleted before the insert is
-/// located (by content: Google names tasks itself): the change waits for
-/// that, so the task is not inserted again.
+/// A task created right after a start: the node reads the task list once more
+/// before it sends the insert, asks for that itself (the list's poll is
+/// minutes away), and the write needs no recovery pass (15 s) to go on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_change_of_a_task_whose_insert_answer_is_lost_makes_no_second_task() {
-    for op in ["update", "delete"] {
+async fn a_task_created_after_a_restart_waits_for_one_listing() {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    let list = w.fake.put_task_list("todo");
+    w.api.connect(&w.admin).await;
+    let col = collection(&w.api, &w.read, "task").await;
+    let wait = "?wait=primary&timeout_ms=20000";
+    let mut took = Vec::new();
+    for (title, restart) in [("first", false), ("second", true), ("third", false)] {
+        if restart {
+            w.kill();
+            w.fake.set_latency(Duration::from_millis(250));
+            w.serve(&[]);
+            until("the start", async || {
+                let (s, _) = get(&w.api, &w.read, "/v1/collections").await;
+                (s == 200).then_some(())
+            })
+            .await;
+        }
+        let from = w.fake.requests().len();
+        let body = json!({ "op": "create", "kind": "task", "collection": col,
+                           "patch": { "uid": format!("{title}@musubi.test"), "title": title } });
+        let t0 = Instant::now();
+        let (s, v) = post(&w.api, &w.admin, Some(title), wait, &body).await;
+        took.push(t0.elapsed());
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+        let sent: Vec<String> = w.fake.requests()[from..]
+            .iter()
+            .filter(|r| r.contains("/tasks"))
+            .cloned()
+            .collect();
+        if restart {
+            let insert = sent
+                .iter()
+                .position(|r| r.starts_with("POST"))
+                .expect("insert");
+            assert!(
+                sent[..insert].iter().any(|r| r.starts_with("GET")),
+                "{sent:?}"
+            );
+        }
+    }
+    assert!(took[1] < Duration::from_secs(10), "{took:?}");
+    assert_eq!(w.fake.tasks(&list).len(), 3);
+}
+
+/// A node with an empty Google task list, imported.
+struct Todo {
+    n: Node,
+    api: Api,
+    t: TenantId,
+    admin: String,
+    read: String,
+    list: String,
+    col: String,
+}
+
+impl Todo {
+    async fn start() -> Self {
         let polls = json!({ "min": 0.1, "max": 0.1 });
         let n = Node::start_with(|c| {
             c["sync"] = json!({ "active": polls, "normal": polls, "sleeping": polls });
@@ -714,40 +815,82 @@ async fn a_change_of_a_task_whose_insert_answer_is_lost_makes_no_second_task() {
         let (admin, _) = n.key(t, "admin").await;
         let (read, _) = n.key(t, "read").await;
         api.connect(&admin).await;
-        let engine = n.app.engine();
-        engine.run_until_idle().await.expect("import");
+        n.app.engine().run_until_idle().await.expect("import");
         let col = collection(&api, &read, "task").await;
+        Self {
+            n,
+            api,
+            t,
+            admin,
+            read,
+            list,
+            col,
+        }
+    }
 
-        // Until the mutation is in the outbox: accepted ones get there on
-        // their own.
-        let queued = async |v: &Value| {
-            let at: u64 = v["position"].as_str().expect("pos").parse().expect("pos");
-            until("the queued delivery", async || {
-                (engine.project(t).await.expect("project").0 >= at).then_some(())
-            })
-            .await
-        };
+    /// Until the mutation is in the outbox: accepted ones get there on
+    /// their own.
+    async fn queued(&self, v: &Value) {
+        let at: u64 = v["position"].as_str().expect("pos").parse().expect("pos");
+        let engine = self.n.app.engine();
+        until("the queued delivery", async || {
+            (engine.project(self.t).await.expect("project").0 >= at).then_some(())
+        })
+        .await
+    }
+
+    /// Creates the task "buy milk" and delivers it once; its entity and the
+    /// path of its mutation.
+    async fn buy_milk(&self) -> (String, String) {
+        let body = json!({
+            "op": "create", "kind": "task", "collection": self.col,
+            "patch": { "uid": "t1@musubi.test", "title": "buy milk", "description": "two" },
+        });
+        let (_, v) = post(&self.api, &self.admin, Some("create"), "", &body).await;
+        self.queued(&v).await;
+        let engine = self.n.app.engine();
+        engine.deliver(self.t).await.expect("deliver");
+        let pos = v["position"].as_str().expect("pos");
+        let entity = v["entity"].as_str().expect("entity").to_owned();
+        (entity, format!("/v1/mutations/{pos}"))
+    }
+
+    /// The mutation at `path` once its delivery waits for no answer.
+    async fn answered(&self, path: &str) -> Value {
+        let engine = self.n.app.engine();
+        until("the answer", async || {
+            engine.run_until_idle().await.expect("poll");
+            engine.deliver(self.t).await.expect("deliver");
+            let (_, v) = get(&self.api, &self.read, path).await;
+            (v["state"] != "sent").then_some(v)
+        })
+        .await
+    }
+}
+
+/// The answer of a task insert is lost and an ingest brings the task in as
+/// an entity of its own, which is edited or deleted before the insert is
+/// located (by content: Google names tasks itself): the change waits for
+/// that, so the task is not inserted again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_a_task_whose_insert_answer_is_lost_makes_no_second_task() {
+    for op in ["update", "delete"] {
+        let w = Todo::start().await;
+        let Todo { n, api, read, .. } = &w;
+        let engine = n.app.engine();
 
         n.google.lose_answers(Endpoint::TasksInsert, 1);
         n.google
             .fail(Endpoint::TasksList, Fault::backend_error(), u32::MAX);
-        let body = json!({
-            "op": "create", "kind": "task", "collection": col,
-            "patch": { "uid": "t1@musubi.test", "title": "buy milk", "description": "two" },
-        });
-        let (_, v) = post(&api, &admin, Some("create"), "", &body).await;
-        let ours = v["entity"].as_str().expect("entity").to_owned();
-        let create = format!("/v1/mutations/{}", v["position"].as_str().expect("pos"));
-        queued(&v).await;
-        engine.deliver(t).await.expect("deliver");
-        let (_, v) = get(&api, &read, &create).await;
-        assert_eq!(n.google.tasks(&list).len(), 1, "inserted: {v}");
+        let (ours, create) = w.buy_milk().await;
+        let (_, v) = get(api, read, &create).await;
+        assert_eq!(n.google.tasks(&w.list).len(), 1, "inserted: {v}");
         assert_eq!(v["state"], "sent", "{v}");
 
         n.google.clear_faults();
         let echo = until("the task ingested as another entity", async || {
             engine.run_until_idle().await.expect("poll");
-            let (_, v) = get(&api, &read, "/v1/entities?kind=task").await;
+            let (_, v) = get(api, read, "/v1/entities?kind=task").await;
             let mut all = v["entities"].as_array()?.iter();
             all.find(|e| e["id"] != *ours).cloned()
         })
@@ -761,17 +904,17 @@ async fn a_change_of_a_task_whose_insert_answer_is_lost_makes_no_second_task() {
         let slow = Duration::from_secs(1);
         n.google
             .set_endpoint_latency(Endpoint::TasksList, slow, Duration::ZERO);
-        let (_, v) = post(&api, &admin, Some("change"), "", &body).await;
+        let (_, v) = post(api, &w.admin, Some("change"), "", &body).await;
         let change = format!("/v1/mutations/{}", v["position"].as_str().expect("pos"));
-        queued(&v).await;
-        engine.deliver(t).await.expect("deliver");
+        w.queued(&v).await;
+        engine.deliver(w.t).await.expect("deliver");
         for m in [&create, &change] {
-            let (_, v) = get(&api, &read, m).await;
+            let (_, v) = get(api, read, m).await;
             assert_eq!(v["state"], "synced", "{op}: {v}");
         }
-        let tasks = n.google.tasks(&list);
+        let tasks = n.google.tasks(&w.list);
         assert_eq!(tasks.len(), 1, "{op}: {tasks:?}");
-        let (_, e) = get(&api, &read, &format!("/v1/entities/{ours}")).await;
+        let (_, e) = get(api, read, &format!("/v1/entities/{ours}")).await;
         if op == "update" {
             assert_eq!(tasks[0]["title"], "buy bread");
             assert_eq!(e["canonical"]["title"], "buy bread", "{e}");
@@ -779,6 +922,119 @@ async fn a_change_of_a_task_whose_insert_answer_is_lost_makes_no_second_task() {
             assert_eq!(tasks[0]["deleted"], true, "{tasks:?}");
         }
     }
+}
+
+/// Before the insert with the lost answer is located, the list holds a task
+/// the node does not know: ours, changed in Google's app, or somebody
+/// else's while ours never arrived. It is not sent again; the application
+/// says which it is, and neither answer loses or doubles a task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_task_insert_beside_an_unknown_task_is_left_to_the_application() {
+    for mine in [true, false] {
+        let w = Todo::start().await;
+        let Todo { n, api, read, .. } = &w;
+        let engine = n.app.engine();
+        if mine {
+            n.google.lose_answers(Endpoint::TasksInsert, 1);
+        } else {
+            n.google
+                .fail(Endpoint::TasksInsert, Fault::backend_error(), 1);
+        }
+        n.google
+            .fail(Endpoint::TasksList, Fault::backend_error(), u32::MAX);
+        let (ours, create) = w.buy_milk().await;
+        let (_, v) = get(api, read, &create).await;
+        assert_eq!(v["state"], "sent", "{v}");
+        let mut task = json!({ "title": "bread" });
+        if mine {
+            task["id"] = n.google.tasks(&w.list)[0]["id"].clone();
+        }
+        let unknown = n.google.put_task(&w.list, task);
+        assert_eq!(n.google.tasks(&w.list).len(), 1);
+        n.google.clear_faults();
+
+        let v = w.answered(&create).await;
+        assert_eq!(v["state"], "uncertain", "{v}");
+        assert_eq!(v["deliveries"][0]["candidates"], json!([unknown]), "{v}");
+        assert_eq!(n.google.tasks(&w.list).len(), 1, "not sent again");
+
+        let answer = if mine {
+            json!({ "action": "adopt", "candidate": unknown })
+        } else {
+            json!({ "action": "resend" })
+        };
+        let resolve = format!("{create}/resolve");
+        let (s, v) = api
+            .call("POST", &resolve, Some(&w.admin), Some(answer))
+            .await
+            .expect("resolve");
+        assert_eq!(s, 200, "{v}");
+        let titles = if mine {
+            vec!["bread"]
+        } else {
+            vec!["bread", "buy milk"]
+        };
+        until("one entity per task", async || {
+            engine.run_until_idle().await.expect("poll");
+            engine.deliver(w.t).await.expect("deliver");
+            let (_, m) = get(api, read, &create).await;
+            let (_, v) = get(api, read, "/v1/entities?kind=task").await;
+            let mut all: Vec<_> = v["entities"]
+                .as_array()?
+                .iter()
+                .map(|e| e["canonical"]["title"].as_str().unwrap_or_default())
+                .collect();
+            all.sort_unstable();
+            (m["state"] == "synced" && all == titles).then_some(())
+        })
+        .await;
+        let mut at_google: Vec<_> = n.google.tasks(&w.list);
+        at_google.retain(|t| t["deleted"] != true);
+        assert_eq!(at_google.len(), titles.len(), "{at_google:?}");
+        let (_, e) = get(api, read, &format!("/v1/entities/{ours}")).await;
+        assert_eq!(e["canonical"]["title"], *titles.last().unwrap(), "{e}");
+    }
+}
+
+/// The answer of a task insert is lost and the user deletes the task in
+/// Google's app before it is located: the question says that it is deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_candidate_of_a_lost_task_insert_is_marked() {
+    let w = Todo::start().await;
+    let n = &w.n;
+    n.google.lose_answers(Endpoint::TasksInsert, 1);
+    n.google
+        .fail(Endpoint::TasksList, Fault::backend_error(), u32::MAX);
+    let (_, create) = w.buy_milk().await;
+    let task = n.google.tasks(&w.list)[0]["id"].clone();
+    n.google
+        .delete_task(&w.list, task.as_str().expect("task id"));
+    n.google.clear_faults();
+    let v = w.answered(&create).await;
+    assert_eq!(v["state"], "uncertain", "{v}");
+    let d = &v["deliveries"][0];
+    assert_eq!(d["candidates"], json!([task]), "{v}");
+    assert_eq!(d["deleted_candidates"], json!([task]), "{v}");
+    assert_eq!(n.google.tasks(&w.list).len(), 1, "not sent again");
+}
+
+/// The answer of a task insert is lost and the user deletes the whole list:
+/// nothing is left to ask about, the delivery fails for the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_task_insert_into_a_deleted_list_fails_for_the_list() {
+    let w = Todo::start().await;
+    let Todo { n, api, read, .. } = &w;
+    n.google.lose_answers(Endpoint::TasksInsert, 1);
+    n.google
+        .fail(Endpoint::TasksList, Fault::backend_error(), u32::MAX);
+    let (_, create) = w.buy_milk().await;
+    n.google.delete_task_list(&w.list);
+    n.google.clear_faults();
+    let v = w.answered(&create).await;
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["deliveries"][0]["reason"], "collection_gone", "{v}");
+    let (_, c) = get(api, read, "/v1/collections").await;
+    assert!(!c.to_string().contains(&w.list), "{c}");
 }
 
 /// The entity of the event titled `title`, once ingested.
@@ -1139,6 +1395,24 @@ async fn conflict_round(
         .await
         .expect("call");
     assert_eq!((s, &v["error"]), (409, &json!("resolved")), "{v}");
+
+    // Removed after the retention, the closed conflict is not found.
+    let mut store = n.app.storage().open(t).expect("tenant");
+    let cut = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1);
+    let mut next = Some(PruneStep::default());
+    while let Some(step) = next {
+        next = store.prune(cut, step).expect("prune").next;
+    }
+    let (s, v) = api
+        .call(
+            "POST",
+            &path,
+            Some(admin),
+            Some(json!({ "action": "dismiss" })),
+        )
+        .await
+        .expect("call");
+    assert_eq!((s, &v["error"]), (404, &json!("not_found")), "{v}");
 }
 
 /// A contact's name in `[given, surname]` order, which vCard `N` cannot keep,

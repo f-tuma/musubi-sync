@@ -89,7 +89,7 @@ fn older_file_migrates_and_newer_is_refused_untouched() {
         s.open(new),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 5
+            supported: 6
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -223,6 +223,7 @@ fn hot_backup_restores_the_snapshot() {
     let dst = main_db(restored_dir.path(), TENANT);
     std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
     std::fs::copy(&info.files[0], &dst).unwrap();
+    std::fs::copy(&info.files[1], dst.with_file_name("outbox.db")).unwrap();
     let r = SqliteStorage::new(restored_dir.path(), 2).unwrap();
     let restored = r.open(TENANT).unwrap();
     assert_eq!(restored.stats().unwrap().head, info.head);
@@ -385,11 +386,15 @@ fn phase1_tenant_file_migrates_to_last_version() {
         tables(&main_db(d.path(), TENANT))
             .into_iter()
             .map(|(t, mut cols, mut rows)| {
-                // The columns v2 to v4 add, with their value after the migration.
+                // The columns v2 to v6 add, with their value after the migration.
                 let added: Vec<(&str, rusqlite::types::Value)> = match t.as_str() {
                     "collections" => vec![("push_resource", rusqlite::types::Value::Null)],
                     "occurrences" => vec![("done", 0.into()), ("kind", "event".to_owned().into())],
-                    "items" => vec![("provisional", 0.into())],
+                    "items" => vec![
+                        ("provisional", 0.into()),
+                        ("versions", rusqlite::types::Value::Null),
+                        ("check_at", rusqlite::types::Value::Null),
+                    ],
                     "placements" => vec![("delivered_hash", rusqlite::types::Value::Null)],
                     _ => Vec::new(),
                 };
@@ -409,7 +414,7 @@ fn phase1_tenant_file_migrates_to_last_version() {
         .unwrap()
         .query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(schema, 5);
+    assert_eq!(schema, 6);
     assert_eq!(tn.stats().unwrap().items, 2);
     assert_eq!(tn.range(&all(10)).unwrap().occurrences.len(), 1);
     let tasks = tn
@@ -424,9 +429,12 @@ fn phase1_tenant_file_migrates_to_last_version() {
     );
 }
 
-/// Takes a `MAIN_V5` file back to `MAIN_V3`. Keep in step with
+/// Takes a `MAIN_V6` file back to `MAIN_V3`. Keep in step with
 /// `musubi_testkit::store::downgrade_to_main_v3`, which this crate cannot use.
-const TO_V3: &str = "DROP TABLE conflict_mutations;
+const TO_V3: &str = "DROP INDEX items_check;
+     ALTER TABLE items DROP COLUMN check_at;
+     ALTER TABLE items DROP COLUMN versions;
+     DROP TABLE conflict_mutations;
      DROP TABLE conflicts;
      ALTER TABLE items DROP COLUMN provisional;
      ALTER TABLE placements DROP COLUMN delivered_hash;
@@ -434,10 +442,10 @@ const TO_V3: &str = "DROP TABLE conflict_mutations;
      UPDATE meta SET v = 3 WHERE k = 'schema';";
 
 /// docs/plan/phase3.md K1: a `MAIN_V3` tenant file with data migrates to
-/// `MAIN_V5` on open and keeps every row; a version-6 file is refused and
+/// `MAIN_V6` on open and keeps every row; a version-7 file is refused and
 /// stays byte-identical.
 #[test]
-fn main_v3_file_migrates_to_v5_and_v6_is_refused_untouched() {
+fn main_v3_file_migrates_to_v6_and_v7_is_refused_untouched() {
     let d = TempDir::new();
     let path = main_db(d.path(), TENANT);
     {
@@ -465,14 +473,14 @@ fn main_v3_file_migrates_to_v5_and_v6_is_refused_untouched() {
         assert_eq!(tn.stats().unwrap().items, 2);
     }
     assert_eq!(tables(&path), v4, "migration keeps every row");
-    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 5.into());
+    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 6.into());
     assert_eq!(one("SELECT v FROM meta WHERE k = 'projected'"), 0.into());
     assert_eq!(one("SELECT count(*) FROM conflicts"), 0.into());
     assert_eq!(one("SELECT count(*) FROM conflict_mutations"), 0.into());
 
     {
         let c = Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 6 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 7 WHERE k = 'schema'", [])
             .unwrap();
         c.pragma_update(None, "journal_mode", "DELETE").unwrap();
     }
@@ -481,8 +489,8 @@ fn main_v3_file_migrates_to_v5_and_v6_is_refused_untouched() {
     assert!(matches!(
         s.open(TENANT),
         Err(StoreError::SchemaTooNew {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -517,4 +525,25 @@ fn tables(path: &Path) -> Vec<Table> {
             (t.to_string(), cols, rows)
         })
         .collect()
+}
+
+/// A deletion that failed after the rename is finished by the next call: the
+/// files are gone when it returns `Ok`.
+#[test]
+fn delete_tenant_removes_what_an_earlier_call_left() {
+    let d = tempfile::tempdir().unwrap();
+    let s = SqliteStorage::new(d.path(), 4).unwrap();
+    let t = TenantId::from_u128(1);
+    let other = TenantId::from_u128(2);
+    for t in [t, other] {
+        s.create_tenant(t).unwrap();
+    }
+    let tenants = d.path().join("tenants");
+    let left = tenants.join(format!(".{t}.1.new"));
+    std::fs::rename(tenants.join(t.to_string()), &left).unwrap();
+
+    s.delete_tenant(t).unwrap();
+    assert!(!left.exists());
+    assert!(tenants.join(other.to_string()).exists());
+    assert!(matches!(s.delete_tenant(t), Err(StoreError::NotFound)));
 }

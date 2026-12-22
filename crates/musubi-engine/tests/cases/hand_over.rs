@@ -136,3 +136,33 @@ async fn a_permanent_exception_read_error_delivers_the_write_without_its_excepti
     assert!(!item);
     assert!(overrides.is_some(), "the occurrence stays in the series");
 }
+
+/// An exception a sync recorded newer while the hand-over read it is read
+/// again: its recorded state never moves back.
+#[tokio::test]
+async fn an_exception_changed_during_its_hand_over_keeps_the_newer_state() {
+    let (h, _log, first, e, mut x) = handing().await;
+    h.put("cal1", "a_x", "x1", &ev(x.clone()), Some("a"));
+    h.fake.hold(Op::Fetch);
+    let engine = h.engine.clone();
+    let mut run = tokio::spawn(async move { engine.deliver(TENANT).await });
+    tokio::select! {
+        () = h.fake.reached(Op::Fetch, 1) => {}
+        r = &mut run => panic!("the exception is not read: {r:?}"),
+    }
+    x["title"] = json!("Z");
+    h.put("cal1", "a_x", "x2", &ev(x), Some("a"));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    let engine = h.engine.clone();
+    let sync = tokio::spawn(async move { engine.run_until_idle().await });
+    // The sync may need a read of its own; its page is stored before or after.
+    while h.store().items_by_remote(h.col("cal1"), &[RemoteKey("a_x".into())]).unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    h.fake.release(Op::Fetch);
+    sync.await.unwrap().unwrap();
+    run.await.unwrap().unwrap();
+    assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
+    assert_eq!(h.item("cal1", "a_x").validator.0, "x2");
+    assert_eq!(handed_state(&h, e), (true, None));
+}

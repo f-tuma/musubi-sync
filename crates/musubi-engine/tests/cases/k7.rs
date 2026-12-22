@@ -166,11 +166,42 @@ async fn an_update_against_a_delete_is_a_conflict() {
 async fn conflicts_stop_after_three_rounds() {
     let (h, e, rev, log) = delivering().await;
     let m = projected(&h, &log, retitle(e, rev, "ours")).await;
-    for _ in 0..4 {
-        h.fake.script_apply(ApplyOutcome::conflict(None));
+    for round in 1..=4 {
+        let d = json!(format!("theirs {round}"));
+        change_remote(&h, "a", &format!("v1{round}"), |doc| doc["description"] = d);
+        let now = h.fake.object(&cal("cal1"), &RemoteKey("a".into()));
+        h.fake.script_apply(ApplyOutcome::conflict(now));
     }
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(h.fake.calls().apply, 3);
+    assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
+    assert_eq!(delivery(&h, e), Delivery::Conflict);
+}
+
+/// Refused over the very version the provider still shows, as beside a
+/// lagging answer: the write waits, and it ends once it never goes through.
+#[tokio::test]
+async fn a_write_refused_over_the_version_shown_is_tried_later() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    h.fake.script_apply(ApplyOutcome::conflict(None));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!((h.fake.calls().apply, delivery(&h, e)), (1, Delivery::Pending));
+    h.advance(Duration::from_secs(1000));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "ours");
+
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    for _ in 0..20 {
+        h.fake.script_apply(ApplyOutcome::conflict(None));
+    }
+    for _ in 0..20 {
+        h.engine.deliver(TENANT).await.unwrap();
+        h.advance(Duration::from_secs(1000));
+    }
+    assert_eq!(h.fake.calls().apply, 9, "bounded");
     assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
     assert_eq!(delivery(&h, e), Delivery::Conflict);
 }
@@ -446,6 +477,41 @@ async fn reauth_after_sent_waits_and_resumes_with_locate() {
     assert_eq!(remote(&h, "a")["title"], "renamed");
 }
 
+/// Edits accepted while the account needs a sign-in: told so at once, never
+/// left `pending`, and sent once by the sign-in. A write that may have
+/// reached the provider keeps waiting for its `locate`.
+#[tokio::test]
+async fn an_edit_accepted_without_a_sign_in_fails_until_the_sign_in() {
+    let (h, e, rev, log) = delivering().await;
+    let sent = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    let refused = SyncError::ReauthRequired {
+        reason: ReauthReason::Rejected,
+    };
+    h.fake.fail(Op::Apply, refused);
+    h.engine.deliver(TENANT).await.unwrap();
+    let edit = projected(&h, &log, retitle(e, stored(&h, e).rev, "again")).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    let records = log.0.lock().unwrap().len();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(log.0.lock().unwrap().len(), records, "failed once, not on each pass");
+    assert_eq!(states(&h, sent), vec![DeliveryState::Sent]);
+    let d = h.store().deliveries_of(edit).unwrap().remove(0);
+    assert_eq!(d.state, DeliveryState::Failed);
+    let outcome: serde_json::Value =
+        serde_json::from_str(&d.outcome.expect("a reason")).unwrap();
+    assert_eq!(outcome["reason"], "reauth_required");
+    assert_eq!(delivery(&h, e), Delivery::Failed);
+    assert_eq!(h.fake.calls().apply, 1, "nothing more was tried");
+
+    sign_in_again(&h).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, sent), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, edit), vec![DeliveryState::Synced]);
+    assert_eq!(delivery(&h, e), Delivery::Synced);
+    assert_eq!(remote(&h, "a")["title"], "again");
+    assert_eq!(h.fake.calls().apply, 2, "the sign-in sends one write");
+}
+
 async fn sign_in_again(h: &H) {
     h.control
         .set_account_state(ACCOUNT, musubi_model::control::AccountState::Connecting)
@@ -590,6 +656,7 @@ async fn an_unauthorized_read_back_refreshes_the_token_and_delivers() {
     let (h, e, rev, log) = delivering().await;
     let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
     h.fake.script_apply(ApplyOutcome::applied_without_body(None));
+    change_remote(&h, "a", "v2", |d| d["title"] = json!("renamed"));
     h.fake.fail(Op::Fetch, SyncError::Unauthorized);
     let before = h.fake.calls().refresh;
     h.engine.deliver(TENANT).await.unwrap();
