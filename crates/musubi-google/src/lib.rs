@@ -8,6 +8,7 @@
 mod codec;
 mod encode;
 mod people;
+mod project;
 mod provider;
 mod push;
 mod tasks;

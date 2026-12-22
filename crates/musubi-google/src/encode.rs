@@ -5,9 +5,10 @@
 //! Google fields of the members that changed, in the JSON object it was
 //! given; every other field (`conferenceData`, `extendedProperties`,
 //! `memberships`, per-entry `metadata`, …) stays as it was. The result is
-//! accepted only when it decodes back to exactly the patched item (outside
-//! the members the server sets), so a mapping this module does not write is
-//! [`Unsupported`] naming its members, never a silent loss.
+//! accepted only when it decodes back to exactly the projection of the
+//! patched item (outside the members the server sets), so a mapping this
+//! module does not write is [`Unsupported`] naming its members, never a
+//! silent loss.
 //!
 //! | kind | member | Google field |
 //! | --- | --- | --- |
@@ -25,20 +26,21 @@
 //! Members the server owns are neither written nor compared: an event's
 //! `created`, `updated` and `sequence`; a task's `uid` (the server's id),
 //! `updated` and `hidden`; a contact's `uid` (`resourceName`) and `updated`.
-//! [`CodecWrite::project`] keeps what a client can store: an event without
-//! its organizer (Google sets it) and with Google's keys and duration form,
-//! a task with `showWithoutTime`, a contact without `pref` (People's
-//! `metadata.primary` is output only).
+//! [`CodecWrite::project`] ([`crate::project`]) is what Google stores of a
+//! document, with everything else dropped or approximated, so `encode`
+//! writes any projection. A patch that sets a value the projection drops
+//! or changes is [`Unsupported`] naming it; such a value that is already
+//! in the item may stay as it is.
 
 use std::collections::BTreeSet;
 
+use jiff::Zoned;
 use jiff::civil::{DateTime, Time};
 use jiff::tz::TimeZone;
-use jiff::{Span, Unit, Zoned};
 use musubi_model::contact::{AnniversaryKind, NameComponentKind};
 use musubi_model::event::{
-    AlertAction, AlertTrigger, Duration, EventStatus, FreeBusyStatus, ParticipantRole,
-    ParticipationStatus, PatchObject, Privacy, RelativeTo,
+    AlertAction, AlertTrigger, EventStatus, FreeBusyStatus, ParticipantRole, ParticipationStatus,
+    PatchObject, Privacy, RelativeTo,
 };
 use musubi_model::patch::{self, Map};
 use musubi_model::remote::MediaType;
@@ -58,9 +60,10 @@ type Res<T> = Result<T, Unsupported>;
 /// How one kind is encoded.
 struct Spec<T> {
     decode: fn(&Raw) -> Result<T, String>,
-    /// What a client can store: without the members the server sets
-    /// (never written, never compared).
-    project: fn(&T) -> T,
+    /// What a client can store (without the members the server sets, never
+    /// written and never compared), and the pointers of what Google does
+    /// not store ([`crate::project`]).
+    project: fn(&T) -> (T, Vec<String>),
     /// Those members, which `project` leaves empty: never written, and out
     /// of the comparable view.
     server: &'static [&'static str],
@@ -83,7 +86,7 @@ pub(crate) const INSTANCES: &str = "musubi.instances";
 
 const EVENT: Spec<CalendarEvent> = Spec {
     decode: decode_event,
-    project: project_event,
+    project: crate::project::event,
     server: &["created", "updated", "sequence"],
     assigned: Some("id"),
     write: write_event,
@@ -91,7 +94,7 @@ const EVENT: Spec<CalendarEvent> = Spec {
 
 const TASK: Spec<CalendarTask> = Spec {
     decode: crate::tasks::decode,
-    project: project_task,
+    project: crate::project::task,
     server: &["uid", "updated", "hidden", "created", "sequence"],
     assigned: Some("id"),
     write: write_task,
@@ -99,7 +102,7 @@ const TASK: Spec<CalendarTask> = Spec {
 
 const CONTACT: Spec<ContactCard> = Spec {
     decode: crate::people::decode,
-    project: project_contact,
+    project: crate::project::contact,
     server: &["uid", "updated"],
     assigned: Some("resourceName"),
     write: write_contact,
@@ -111,7 +114,7 @@ impl CodecWrite<Event> for GoogleCodec {
     }
 
     fn project(canonical: &CalendarEvent) -> CalendarEvent {
-        project_event(canonical)
+        crate::project::event(canonical).0
     }
 
     fn lift(base: &CalendarEvent, current: &Raw) -> Result<EventPatch, Unsupported> {
@@ -125,7 +128,7 @@ impl CodecWrite<Task> for TasksCodec {
     }
 
     fn project(canonical: &CalendarTask) -> CalendarTask {
-        project_task(canonical)
+        crate::project::task(canonical).0
     }
 
     fn lift(base: &CalendarTask, current: &Raw) -> Result<TaskPatch, Unsupported> {
@@ -139,7 +142,7 @@ impl CodecWrite<Contact> for PeopleCodec {
     }
 
     fn project(canonical: &ContactCard) -> ContactCard {
-        project_contact(canonical)
+        crate::project::contact(canonical).0
     }
 
     fn lift(base: &ContactCard, current: &Raw) -> Result<ContactPatch, Unsupported> {
@@ -195,7 +198,7 @@ fn view<T: Serialize>(spec: &Spec<T>, raw: &Map) -> Res<Map> {
         raw.entry(f).or_insert_with(|| "new".into());
     }
     let item = (spec.decode)(&to_raw(&raw)).map_err(Unsupported::new)?;
-    let mut out = obj(&(spec.project)(&item))?;
+    let mut out = obj(&(spec.project)(&item).0)?;
     for k in spec.server {
         out.remove(*k);
     }
@@ -210,24 +213,49 @@ fn differing(a: &Map, b: &Map) -> BTreeSet<String> {
         .collect()
 }
 
+/// The value at JSON pointer `pointer` (without its leading `/`) of `doc`.
+fn at<'a>(doc: &'a Map, pointer: &str) -> Option<&'a Value> {
+    let mut steps = pointer
+        .split('/')
+        .map(|t| t.replace("~1", "/").replace("~0", "~"));
+    let mut v = doc.get(&steps.next()?)?;
+    for t in steps {
+        v = match v {
+            Value::Object(m) => m.get(&t)?,
+            Value::Array(a) => a.get(t.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
 fn encode<T: Serialize + DeserializeOwned>(
     spec: &Spec<T>,
     base: Option<&Raw>,
     p: &PatchObject,
 ) -> Res<Raw> {
-    let (mut raw, old) = match base {
+    let (mut raw, old, mut lost) = match base {
         Some(b) => {
             let raw = json_object(b)?;
-            let old = obj(&(spec.decode)(b).map_err(Unsupported::new)?)?;
-            (raw, old)
+            let item = (spec.decode)(b).map_err(Unsupported::new)?;
+            (raw, obj(&item)?, (spec.project)(&item).1)
         }
-        None => (Map::new(), Map::new()),
+        None => (Map::new(), Map::new(), Vec::new()),
     };
-    let mut doc = Value::Object(old);
+    let mut doc = Value::Object(old.clone());
     patch::apply(&mut doc, p)?;
     let new: T = serde_json::from_value(doc)
         .map_err(|e| Unsupported::new(format!("patched item is invalid: {e}")))?;
-    let new = (spec.project)(&new);
+    let patched = obj(&new)?;
+    let (new, dropped) = (spec.project)(&new);
+    // What Google does not store may stay as it is, never be set or changed.
+    lost.extend(dropped);
+    lost.retain(|f| at(&old, f) != at(&patched, f));
+    if !lost.is_empty() {
+        lost.sort();
+        lost.dedup();
+        return refuse(lost, "not stored by Google");
+    }
     let mut want = obj(&new)?;
     for k in spec.server {
         want.remove(*k);
@@ -258,8 +286,8 @@ fn encode<T: Serialize + DeserializeOwned>(
 fn lift<T: Serialize>(spec: &Spec<T>, base: &T, current: &Raw) -> Res<PatchObject> {
     let current = (spec.decode)(current).map_err(Unsupported::new)?;
     Ok(patch::diff(
-        &obj(&(spec.project)(base))?,
-        &obj(&(spec.project)(&current))?,
+        &obj(&(spec.project)(base).0)?,
+        &obj(&(spec.project)(&current).0)?,
     ))
 }
 
@@ -292,64 +320,6 @@ fn done(bad: Vec<String>, what: &str) -> Res<()> {
 }
 
 // ---------------------------------------------------------------- events
-
-/// What Google stores of an event: no organizer-only participant and no
-/// `Owner` role (the server sets the organizer), participants keyed by
-/// e-mail, alerts by position (`1`…), the one location as `location`, a
-/// floating timed event in `Etc/UTC`, and the duration as Google measures it
-/// (days for all-day events, hours between the two instants otherwise).
-fn project_event(c: &CalendarEvent) -> CalendarEvent {
-    let mut c = c.clone();
-    // Set by the server.
-    (c.created, c.updated, c.sequence) = (None, None, 0);
-    if c.locations.len() == 1 {
-        c.locations = std::mem::take(&mut c.locations)
-            .into_values()
-            .map(|l| ("location".to_owned(), l))
-            .collect();
-    }
-    c.alerts = std::mem::take(&mut c.alerts)
-        .into_values()
-        .enumerate()
-        .map(|(i, a)| ((i + 1).to_string(), a))
-        .collect();
-    c.participants = std::mem::take(&mut c.participants)
-        .into_iter()
-        .filter(|(_, p)| {
-            p.roles
-                .iter()
-                .any(|(r, on)| *on && *r != ParticipantRole::Owner)
-        })
-        .map(|(k, mut p)| {
-            p.roles.remove(&ParticipantRole::Owner);
-            // Google's `optional` attendee is one role, not two.
-            if p.roles.get(&ParticipantRole::Optional) == Some(&true) {
-                p.roles.remove(&ParticipantRole::Attendee);
-            }
-            p.expect_reply = false;
-            (p.email.clone().unwrap_or(k), p)
-        })
-        .collect();
-    if c.show_without_time {
-        let day = c.start.date();
-        if let Ok(days) = day
-            .checked_add(c.duration.0)
-            .and_then(|end| day.until((Unit::Day, end)))
-        {
-            c.duration = Duration(Span::new().days(days.get_days()));
-        }
-    } else {
-        let name = c.time_zone.get_or_insert_with(|| UTC_NAME.to_owned());
-        if let Ok(begin) = TimeZone::get(name).and_then(|tz| c.start.to_zoned(tz))
-            && let Ok(span) = begin
-                .checked_add(c.duration.0)
-                .and_then(|end| begin.until((Unit::Hour, &end)))
-        {
-            c.duration = Duration(span);
-        }
-    }
-    c
-}
 
 fn write_event(
     raw: &mut Map,
@@ -713,17 +683,6 @@ fn write_attendees(raw: &mut Map, e: &CalendarEvent) -> Vec<String> {
 
 // ----------------------------------------------------------------- tasks
 
-/// Google keeps only dates (`showWithoutTime`).
-fn project_task(c: &CalendarTask) -> CalendarTask {
-    let mut c = c.clone();
-    c.show_without_time = true;
-    // Set by the server: the id, the stamps, hiding of cleared tasks. The
-    // `uid` stays a member (empty) so a create's patch decodes.
-    c.uid.clear();
-    (c.created, c.updated, c.sequence, c.hidden) = (None, None, 0, false);
-    c
-}
-
 fn write_task(raw: &mut Map, t: &CalendarTask, changed: &BTreeSet<&str>, _: bool) -> Res<()> {
     let mut bad = Vec::new();
     for &k in changed {
@@ -767,30 +726,6 @@ fn write_task(raw: &mut Map, t: &CalendarTask, changed: &BTreeSet<&str>, _: bool
 }
 
 // -------------------------------------------------------------- contacts
-
-/// People marks the primary entry itself (`metadata.primary`, output only):
-/// `pref` is not stored.
-fn project_contact(c: &ContactCard) -> ContactCard {
-    let mut c = c.clone();
-    // Set by the server (`resourceName`, `metadata.sources[].updateTime`).
-    c.uid.clear();
-    c.updated = None;
-    c.emails.iter_mut().for_each(|e| e.pref = None);
-    c.phones.iter_mut().for_each(|p| p.pref = None);
-    c.addresses.iter_mut().for_each(|a| a.pref = None);
-    c.links.iter_mut().for_each(|l| l.pref = None);
-    // Each component has its own field, not a place in a list: they are put
-    // in the order they decode in (stable, so repeated kinds keep theirs).
-    if let Some(n) = &mut c.name {
-        n.components.sort_by_key(|p| {
-            NAME_FIELDS
-                .iter()
-                .position(|(k, _)| *k == p.kind)
-                .unwrap_or(NAME_FIELDS.len())
-        });
-    }
-    c
-}
 
 fn write_contact(raw: &mut Map, c: &ContactCard, changed: &BTreeSet<&str>, _: bool) -> Res<()> {
     let mut bad = Vec::new();
@@ -973,7 +908,11 @@ fn list(raw: &mut Map, field: &str, items: Vec<Value>, key: Option<&str>) {
 /// People `type` of an entry: the label, or `home`/`work` with `Mobile`,
 /// `Fax` or `Pager` where Google has that type (the inverse of
 /// `people::classify`).
-fn google_type(contexts: &[String], features: &[String], label: Option<&str>) -> Result<Value, ()> {
+pub(crate) fn google_type(
+    contexts: &[String],
+    features: &[String],
+    label: Option<&str>,
+) -> Result<Value, ()> {
     if let Some(l) = label {
         return if contexts.is_empty() && features.is_empty() {
             Ok(l.into())
