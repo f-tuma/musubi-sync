@@ -37,6 +37,11 @@ name = "restore_crash"
 # kill -9 of a restore at its crash points, then the rerun (plan 3.5).
 required-features = ["crash-points"]
 
+[[test]]
+name = "checkpoint_crash"
+# kill -9 at the crash points of the background checkpointer.
+required-features = ["crash-points"]
+
 [[bench]]
 name = "acceptlog"
 # Z1 and Z4 (plan 12.2) count fdatasync calls through the probe.

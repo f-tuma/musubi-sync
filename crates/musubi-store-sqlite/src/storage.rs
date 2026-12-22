@@ -2,8 +2,9 @@
 //! and backups.
 //!
 //! Checkpoints (phase-0 condition 4, measured in `docs/research/phase0/storage.md`):
-//! a background thread samples every open tenant's WAL every 50 ms and runs
-//! `PASSIVE` from 8 MB (smaller WALs at most once a second). Resetting the WAL
+//! a background thread runs `PASSIVE` on the WALs of open tenants that hold a
+//! commit not yet in `main.db`, every 50 ms from 8 MB and once a second below
+//! (see [`crate::wal`]); while there is none it sleeps. Resetting the WAL
 //! (`TRUNCATE`) is the writer's job, after a commit that left the WAL at 64 MB or
 //! more: it already owns the write lock between its transactions, a separate
 //! thread would be starved by a busy writer. The reset waits for readers at most
@@ -32,22 +33,12 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
+use crate::wal::{Bell, Wal, wal_hard};
 use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, sync_dir};
 
-const WAL_SOFT: u64 = 8 << 20;
-const WAL_HARD: u64 = 64 << 20;
-
-fn wal_hard() -> u64 {
-    #[cfg(feature = "crash-points")]
-    if let Some(v) = crate::crash::wal_hard() {
-        return v;
-    }
-    WAL_HARD
-}
 const CKPT_WAIT: Duration = Duration::from_millis(10);
 const RESET_BACKOFF: Duration = Duration::from_secs(1);
 const RESET_BACKOFF_GROWTH: u64 = 32 << 20;
-const SWEEP: Duration = Duration::from_millis(50);
 /// `wal_autocheckpoint` (pages) of tenant files: a 256 MB fuse behind the checkpointer.
 const TENANT_AUTOCHECKPOINT: u32 = 65536;
 /// Suffix of a tenant directory under construction.
@@ -67,7 +58,8 @@ struct Inner {
     tenants: PathBuf,
     capacity: usize,
     open: Mutex<Open>,
-    stop: AtomicBool,
+    /// What the checkpointer sleeps on.
+    bell: Arc<Bell>,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
 }
 
@@ -98,7 +90,7 @@ impl SqliteStorage {
             tenants,
             capacity: capacity.max(1),
             open: Mutex::default(),
-            stop: AtomicBool::new(false),
+            bell: Arc::default(),
             outbox_writer: Arc::default(),
         });
         let bg = inner.clone();
@@ -128,7 +120,7 @@ impl SqliteStorage {
 
 impl Drop for SqliteStorage {
     fn drop(&mut self) {
-        self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.bell.stop();
         if let Some(h) = self.checkpointer.take() {
             let _ = h.join();
         }
@@ -152,13 +144,15 @@ impl Inner {
             None => {
                 // Opening may migrate: not under the lock every tenant's open takes.
                 drop(o);
-                let opened = Arc::new(Shared::open(&self.dir(t))?);
+                let opened = Arc::new(Shared::open(&self.dir(t), self.bell.clone())?);
                 o = self.open_mut();
                 // A concurrent open of the same tenant may have won; keep one writer.
                 match o.live.get(&t).and_then(Weak::upgrade) {
                     Some(s) => s,
                     None => {
                         o.live.insert(t, Arc::downgrade(&opened));
+                        // Its WAL may hold frames of an earlier run or of the migration.
+                        self.bell.ring();
                         opened
                     }
                 }
@@ -185,32 +179,25 @@ impl Inner {
     }
 
     fn checkpoint_loop(&self) {
-        let mut last: HashMap<TenantId, Instant> = HashMap::new();
-        while !self.stop.load(Ordering::Relaxed) {
-            let live: Vec<(TenantId, Arc<Shared>)> = self
+        loop {
+            let live: Vec<Arc<Shared>> = self
                 .open_mut()
                 .live
-                .iter()
-                .filter_map(|(t, w)| Some((*t, w.upgrade()?)))
+                .values()
+                .filter_map(Weak::upgrade)
                 .collect();
-            last.retain(|t, _| live.iter().any(|(l, _)| l == t));
-            for (t, s) in live {
-                let size = s.wal_size();
-                if size == 0 {
-                    continue;
+            let mut next: Option<Instant> = None;
+            for s in live {
+                if s.wal().due().is_some_and(|at| at <= Instant::now()) {
+                    // Still due after an error; the fuse bounds the WAL meanwhile.
+                    let failed = s.passive().err();
+                    s.passive_failed(failed);
                 }
-                // Over the hard limit the writer resets the WAL; a PASSIVE here
-                // would hold the checkpoint lock and make that reset fail.
-                let since = last.entry(t).or_insert_with(Instant::now);
-                let throttle = !(WAL_SOFT..wal_hard()).contains(&size);
-                if throttle && since.elapsed() < Duration::from_secs(1) {
-                    continue;
-                }
-                *since = Instant::now();
-                // Errors are retried on the next sweep; the fuse bounds the WAL meanwhile.
-                let _ = s.passive();
+                next = next.into_iter().chain(s.wal().due()).min();
             }
-            std::thread::sleep(SWEEP);
+            if !self.bell.wait(next) {
+                return;
+            }
         }
     }
 }
@@ -361,12 +348,20 @@ impl SqliteTenant {
     pub fn gate_wait_max(&self) -> Duration {
         Duration::from_micros(self.shared.gate.wait_max_us.load(Ordering::Relaxed))
     }
+
+    /// `PASSIVE` checkpoints run beside the writer since the tenant was
+    /// opened. Not part of `StoreStats` (a model type).
+    pub fn passive_checkpoints(&self) -> u64 {
+        self.shared.stats.passives.load(Ordering::Relaxed)
+    }
 }
 
 pub(crate) struct Shared {
     dir: PathBuf,
     main: PathBuf,
-    wal: PathBuf,
+    wal_path: PathBuf,
+    wal: Mutex<Wal>,
+    bell: Arc<Bell>,
     writer: Mutex<Writer>,
     readers: Mutex<Vec<Connection>>,
     /// `outbox.db` for reading, opened (and created) by the first read.
@@ -475,12 +470,15 @@ pub(crate) struct Stats {
     pub(crate) truncates: AtomicU64,
     pub(crate) truncate_max_us: AtomicU64,
     pub(crate) reset_failures: AtomicU64,
+    passives: AtomicU64,
+    /// Whether the last background PASSIVE failed.
+    passive_failing: AtomicBool,
 }
 
 impl Shared {
     /// Opens and, if older, migrates a tenant file. A newer file is
     /// `SchemaTooNew` before any pragma or write touches it.
-    fn open(dir: &Path) -> Result<Self> {
+    fn open(dir: &Path, bell: Arc<Bell>) -> Result<Self> {
         let main = dir.join("main.db");
         if !main.exists() {
             return Err(StoreError::NotFound.into());
@@ -498,11 +496,14 @@ impl Shared {
         // a power loss.
         let mut conn = connect(&main, "FULL", TENANT_AUTOCHECKPOINT)?;
         migrate(&mut conn, MAIN_MIGRATIONS)?;
-        let wal = dir.join("main.db-wal");
+        let wal_path = dir.join("main.db-wal");
+        let size = fs::metadata(&wal_path).map_or(0, |m| m.len());
         Ok(Self {
             dir: dir.to_owned(),
             main,
-            wal,
+            wal_path,
+            wal: Mutex::new(Wal::found(Instant::now(), size)),
+            bell,
             writer: Mutex::new(Writer {
                 conn,
                 next_reset: (Instant::now(), 0),
@@ -529,9 +530,13 @@ impl Shared {
     }
 
     pub(crate) fn wal_size(&self) -> u64 {
-        let size = fs::metadata(&self.wal).map_or(0, |m| m.len());
+        let size = fs::metadata(&self.wal_path).map_or(0, |m| m.len());
         self.stats.wal_max.fetch_max(size, Ordering::Relaxed);
         size
+    }
+
+    fn wal(&self) -> MutexGuard<'_, Wal> {
+        self.wal.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn main_size(&self) -> u64 {
@@ -579,6 +584,12 @@ impl Shared {
             Ok(r)
         })()?;
         let size = self.wal_size();
+        if self.wal().committed(Instant::now(), size) {
+            // The commit is in the WAL and the checkpointer does not know.
+            #[cfg(feature = "crash-points")]
+            crate::crash::point("checkpoint-ring", true);
+            self.bell.ring();
+        }
         if size >= wal_hard() && (Instant::now() >= w.next_reset.0 || size >= w.next_reset.1) {
             // The page is committed; a failed reset only delays the next one.
             if let Err(e) = self.truncate(&mut w, size) {
@@ -632,6 +643,7 @@ impl Shared {
         };
         if let Ok(true) = reset {
             self.stats.truncates.fetch_add(1, Ordering::Relaxed);
+            self.wal().reset();
             w.next_reset = (Instant::now(), 0);
         } else {
             // Busy or an error: either way back off instead of retrying every page.
@@ -643,10 +655,37 @@ impl Shared {
 
     fn passive(&self) -> Result<()> {
         let _read = self.gate.enter(true);
-        let c = self.reader()?;
-        let r = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
-        self.put_reader(c);
-        Ok(r?)
+        // Before the checkpoint: a commit during it counts as not moved.
+        let seen = self.wal().commits();
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("checkpoint-start", true);
+        let all = (|| -> Result<bool> {
+            let c = self.reader()?;
+            let all = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                let (busy, log, moved): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                Ok(busy == 0 && log == moved)
+            });
+            self.put_reader(c);
+            Ok(all?)
+        })();
+        #[cfg(feature = "crash-points")]
+        if let Ok(true) = all {
+            crate::crash::point("checkpoint-moved", true);
+        }
+        self.stats.passives.fetch_add(1, Ordering::Relaxed);
+        let moved = matches!(all, Ok(true));
+        self.wal().passed(Instant::now(), seen, moved);
+        all.map(drop)
+    }
+
+    /// Logs the first of a row of failed background checkpoints.
+    fn passive_failed(&self, e: Option<Error>) {
+        let failing = &self.stats.passive_failing;
+        if !failing.swap(e.is_some(), Ordering::Relaxed)
+            && let Some(e) = e
+        {
+            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL checkpoint failed");
+        }
     }
 
     pub(crate) fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointInfo> {
