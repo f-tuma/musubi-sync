@@ -221,8 +221,8 @@ async fn idle_writer_stops_and_the_next_write_restarts_it_losing_nothing() {
 }
 
 #[tokio::test]
-async fn coalesced_push_runs_when_due_not_at_the_next_tick() {
-    let h = H::with(|c| c.tick = Duration::from_secs(10));
+async fn sleeping_lane_runs_a_coalesced_push_when_due() {
+    let h = H::new();
     h.put_at("a", 1);
     h.connect_and_sync().await;
     h.advance(musubi_engine::COALESCE + Duration::from_millis(1));
@@ -230,14 +230,12 @@ async fn coalesced_push_runs_when_due_not_at_the_next_tick() {
     let channel = h.control.channels(TENANT, Some(ACCOUNT)).unwrap().remove(0);
     let deltas = h.fake.calls().deltas;
 
-    // The lanes take their first look now and then wait a tick (10 s).
     let _running = h.engine.start();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     h.put_at("b", 2);
     h.engine.on_push(&channel).await.unwrap();
     h.advance(musubi_engine::COALESCE + Duration::from_millis(1));
-    // `until` gives up after 5 s, long before the tick. Wait for the commit,
-    // not the request: the page lands after the fake has counted the delta.
+    // Wait for the commit, not the request: the page lands after the fake has
+    // counted the delta.
     until(|| h.live("cal1", &["a", "b"]) == ["a", "b"]).await;
     assert_eq!(h.fake.calls().deltas, deltas + 1);
 }
@@ -913,10 +911,7 @@ impl H {
 
 #[tokio::test]
 async fn busy_collection_neither_blocks_the_lane_nor_runs_twice() {
-    let h = H::with(|c| {
-        c.sync_concurrency = 2;
-        c.tick = Duration::from_millis(10);
-    });
+    let h = H::with(|c| c.sync_concurrency = 2);
     h.put_at("a", 1);
     h.connect_and_sync().await;
     let ch = h.control.channels(TENANT, Some(ACCOUNT)).unwrap().remove(0);

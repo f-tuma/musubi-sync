@@ -29,6 +29,7 @@ pub mod outbox;
 mod schema;
 mod storage;
 mod tenant;
+mod wakers;
 
 use std::path::Path;
 use std::time::Duration;
