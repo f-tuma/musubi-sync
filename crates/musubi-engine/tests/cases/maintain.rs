@@ -418,14 +418,11 @@ async fn an_open_conflict_outlives_its_entity_and_mutation() {
     assert!(h.store().conflict(open[0].0).unwrap().is_none());
 }
 
-/// The provider refuses a delete, and before the engine goes on the object is
-/// gone, its rows and the settled mutation are pruned: nothing is left to
-/// restore, and the pass goes on.
-#[tokio::test]
-async fn a_rejected_delivery_pruned_at_once_is_no_error() {
-    let (h, e, rev, log) = delivering().await;
+/// Engine deliveries through `log`, as [`records`]: right after each recorded
+/// outcome the object `a` is gone, its rows and the settled mutation pruned.
+fn pruned_at_once(h: &H, log: &Log) {
     let col = h.col("cal1");
-    let (inner, storage) = (records(&log, &h), h.storage.clone());
+    let (inner, storage) = (records(log, h), h.storage.clone());
     h.engine.record_log(Arc::new(move |cmd: Cmd| {
         let outcome = matches!(cmd.kind, CmdKind::Outcome);
         let pos = inner(cmd)?;
@@ -451,6 +448,14 @@ async fn a_rejected_delivery_pruned_at_once_is_no_error() {
         }
         Ok(pos)
     }));
+}
+
+/// The provider refuses a delete, and before the engine goes on the object is
+/// pruned: nothing is left to restore, and the pass goes on.
+#[tokio::test]
+async fn a_rejected_delivery_pruned_at_once_is_no_error() {
+    let (h, e, rev, log) = delivering().await;
+    pruned_at_once(&h, &log);
     let delete = Proposal {
         entity: e,
         kind: EntityKind::Event,
@@ -462,6 +467,23 @@ async fn a_rejected_delivery_pruned_at_once_is_no_error() {
     h.fake.fail(Op::Apply, SyncError::Permanent("no".into()));
     let (warnings, _guard) = Warnings::capture();
     h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(*warnings.0.lock().unwrap(), [""; 0]);
+    assert!(!there(&h, e));
+    assert_eq!(states(&h, m), vec![]);
+}
+
+/// The same after the merge rounds ran out: the placement to mark is gone.
+#[tokio::test]
+async fn a_conflict_after_the_merge_rounds_pruned_at_once_is_no_error() {
+    let (h, e, rev, log) = delivering().await;
+    pruned_at_once(&h, &log);
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    for _ in 0..3 {
+        h.fake.script_apply(ApplyOutcome::conflict(None));
+    }
+    let (warnings, _guard) = Warnings::capture();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 3);
     assert_eq!(*warnings.0.lock().unwrap(), [""; 0]);
     assert!(!there(&h, e));
     assert_eq!(states(&h, m), vec![]);
