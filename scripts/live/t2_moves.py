@@ -278,12 +278,15 @@ class Google:
     def call(self, label: str, method: str, path: str, query: dict[str, str] | None = None,
              body: Any = None) -> Answer:
         # Whatever the token's scope allows, a write goes only into a calendar this run created
-        # (its id is in the journal), or creates one of the run's two calendars.
-        ours = [f"/calendars/{urllib.parse.quote(c, safe='')}" for c in self.run.state["ids"].values() if c]
+        # (its id is in the journal), or creates one of the run's two calendars: by its
+        # journalled name, and only while the journal has no id for that name.
+        ids: dict[str, str | None] = self.run.state["ids"]
+        ours = [f"/calendars/{urllib.parse.quote(c, safe='')}" for c in ids.values() if c]
         inside = any(path == o or path.startswith(o + "/") for o in ours)
+        name = body.get("summary") if isinstance(body, dict) else None
+        creates = (method, path) == ("POST", "/calendars") and name in ids and ids[name] is None
         target = (query or {}).get("destination")
-        if method != "GET" and not (inside or path == "/calendars") or (target and target not in
-                                                                         self.run.state["ids"].values()):
+        if method != "GET" and not (inside or creates) or (target and target not in ids.values()):
             raise Abort(f"{label}: refusing to write outside this run's calendars")
         url = self.api + path + ("?" + urllib.parse.urlencode(query) if query else "")
         headers, data = {}, None
@@ -301,6 +304,8 @@ class Google:
         query = {"maxResults": "250"} | ({"syncToken": tokens[cal]} if cal in tokens else {})
         while True:
             ans = need(self.call(label, "GET", self.events(cal), query), 200, 410)
+            if ans.status == 410 and "syncToken" not in query:
+                raise Abort(f"{label}: 410 on a read without a sync token")
             if ans.status == 410:
                 # The token was invalidated (live, 2026-12-22: seconds after a move by hand). What a
                 # client then gets is a full read; deleted entries are asked for so they show.
@@ -515,7 +520,24 @@ class Dav:
         same = host == self.host or (self.host.endswith(".icloud.com") and host.endswith(".icloud.com"))
         if not same or (parts.scheme != "https" and host not in ("127.0.0.1", "localhost")):
             raise Abort(f"{label}: refusing to send credentials to {parts.scheme}://{host}")
+        # A write goes only to one of the run's two collections or to something inside it,
+        # wherever the address came from (a server's answer may name any path).
+        if method not in ("GET", "PROPFIND", "REPORT"):
+            for address in [url] + [v for k, v in (headers or {}).items() if k.lower() == "destination"]:
+                if not self.inside(address):
+                    raise Abort(f"{label}: refusing to write outside this run's collections")
         return self.run.call(label, method, url, dict(headers or {}), body, self.auth)
+
+    def inside(self, address: str) -> bool:
+        """`address` is one of the run's collections or lies in one, with no way out of it."""
+        parts = urllib.parse.urlsplit(address)
+        path = urllib.parse.unquote(parts.path)
+        if not self.home or (parts.hostname or "") != (urllib.parse.urlsplit(self.home).hostname or ""):
+            return False
+        if any(seg in ("..", ".") for seg in path.split("/")) or "\\" in path:
+            return False
+        home = urllib.parse.unquote(urllib.parse.urlsplit(self.home).path)
+        return any(path.startswith(f"{home}{name}/") for name in self.run.state["names"])
 
     def prop(self, label: str, url: str, prop: str) -> str:
         body = f'<propfind xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><prop>{prop}</prop></propfind>'
