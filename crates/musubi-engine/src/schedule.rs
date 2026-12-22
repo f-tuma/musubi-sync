@@ -1,19 +1,24 @@
 //! The scheduler lanes: each sleeps until its next job can be leased.
 //!
-//! No timer looks for jobs, so every way a job can become due earlier ends the
-//! sleep. With a free slot a lane waits for the time
-//! [`ControlStore::next_due`] gave, on a clock that also ends the wait when it
-//! is set ([`Alarm`]), and for the store's word that a job became leasable
-//! earlier ([`ControlStore::on_earlier_job`]). A wake that comes between the
-//! read and the wait is kept by [`Notify`]. With every slot taken it waits for
-//! a slot and then reads again.
+//! Every way a job can become due earlier ends the sleep. With a free slot a
+//! lane waits for the time [`ControlStore::next_due`] gave, on a clock that also
+//! ends the wait when it is set ([`Alarm`]), and for the store's word that a job
+//! became leasable earlier ([`ControlStore::on_earlier_job`]). A wake that comes
+//! between the read and the wait is kept by [`Notify`]. With every slot taken it
+//! waits for a slot and then reads again.
+//!
+//! A sleep also ends after [`MAX_SLEEP`], which bounds the delay of a job whose
+//! wake was missed. That is a fault, so it is logged and counted
+//! ([`LaneLoop::late_wakes`]), and the tests of the wakes run without the bound.
 
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use jiff::Timestamp;
+use futures_util::future::{Either, select};
+use jiff::{SignedDuration, Timestamp};
 use musubi_model::control::{Alarm, Job, JobWaker, Lane};
 use musubi_model::{ControlStore, StoreError};
 use tokio::sync::{Notify, Semaphore};
@@ -24,6 +29,13 @@ use crate::{EngineError, blocking};
 /// again. Each failure is logged.
 const RETRY: Duration = Duration::from_secs(1);
 
+/// The longest sleep of a lane with a free slot.
+pub(crate) const MAX_SLEEP: Duration = Duration::from_secs(30);
+
+/// A job due for less than this when [`MAX_SLEEP`] ends may still have its wake
+/// on the way.
+const LATE: SignedDuration = SignedDuration::from_secs(1);
+
 /// One lane and how it runs a leased job.
 pub(crate) struct LaneLoop<E> {
     pub control: Arc<dyn ControlStore>,
@@ -32,6 +44,10 @@ pub(crate) struct LaneLoop<E> {
     /// Jobs running at once, at least 1.
     pub slots: usize,
     pub lease_for: Duration,
+    /// [`MAX_SLEEP`]; `None` in tests, so that a missed wake is never made up.
+    pub max_sleep: Option<Duration>,
+    /// Counts the sleeps that ended only by `max_sleep` with a job due.
+    pub late_wakes: Arc<AtomicU64>,
     pub execute: E,
 }
 
@@ -52,13 +68,19 @@ where
         })
     };
     l.control.on_earlier_job(Arc::downgrade(&waker));
+    // When the last sleep ended by `max_sleep`, if it did.
+    let mut overslept = None;
     loop {
         // Only this loop takes slots, so what is free now stays free.
         let Ok(free) = slots.acquire().await else {
             return;
         };
         drop(free);
-        let next = match l.next_due().await {
+        let next = l.next_due().await;
+        if let (Some(woke), Ok(Some(due))) = (overslept.take(), &next) {
+            l.note_late(*due, woke);
+        }
+        let next = match next {
             Ok(Some(at)) if at <= l.clock.now() => match l.lease(slots.available_permits()).await {
                 Ok(jobs) => {
                     for job in jobs {
@@ -77,7 +99,12 @@ where
             },
             next => next,
         };
-        futures_util::future::select(pin!(earlier.notified()), pin!(l.sleep(next))).await;
+        let (earlier, reached) = (pin!(earlier.notified()), pin!(l.sleep(next)));
+        let woken = select(earlier, reached);
+        // Polls `woken` first: a wake that came in time is never counted late.
+        if let Either::Right(_) = select(woken, pin!(l.max_slept())).await {
+            overslept = Some(l.clock.now());
+        }
     }
 }
 
@@ -92,6 +119,23 @@ impl<E> LaneLoop<E> {
         let now = self.clock.now();
         let limit = u32::try_from(free).unwrap_or(u32::MAX);
         blocking(move || Ok(control.lease_due(lane, now, limit, lease_for)?)).await
+    }
+
+    async fn max_slept(&self) {
+        match self.max_sleep {
+            Some(d) => tokio::time::sleep(d).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Counts the sleep that `max_sleep` ended at `woke` if a job was due.
+    fn note_late(&self, due: Timestamp, woke: Timestamp) {
+        let by = woke.duration_since(due);
+        if by < LATE {
+            return;
+        }
+        self.late_wakes.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(lane = ?self.lane, late_ms = by.as_millis(), "no wake-up for a due job");
     }
 
     /// Until `next`, for ever without a job, [`RETRY`] after a failure.

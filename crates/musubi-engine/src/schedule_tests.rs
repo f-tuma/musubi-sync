@@ -7,15 +7,15 @@
 //! run and no store call is under way. A finished sleep of [`SETTLE`] is
 //! therefore proof that the lanes have done all they will do: a missed wake-up
 //! is seen exactly, not as a timeout, and a loaded machine changes nothing.
+//! The lanes run without [`MAX_SLEEP`], except in the tests of that bound.
 //! [`SETTLE`] is under [`RETRY`], so the retry after a failure cannot hide one.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use jiff::SignedDuration;
 use musubi_model::TenantId;
 use musubi_model::control::{JobKind, JobSpec};
 use musubi_model::provider::Clock;
@@ -125,6 +125,9 @@ struct World {
     slots: usize,
     state: Mutex<State>,
     looks: AtomicUsize,
+    /// The clock never ends a sleep, as if every alarm were lost.
+    deaf: AtomicBool,
+    late_wakes: Arc<AtomicU64>,
 }
 
 /// A job as the table holds it.
@@ -260,6 +263,9 @@ impl Alarm for TestClock {
         if let Some(step) = step {
             self.0.step(&step);
         }
+        if self.0.deaf.load(Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
         self.0.clock.reached(at).await
     }
 }
@@ -276,11 +282,13 @@ fn world(dir: &Path, slots: usize) -> Arc<World> {
         slots,
         state: Mutex::default(),
         looks: AtomicUsize::new(0),
+        deaf: AtomicBool::new(false),
+        late_wakes: Arc::default(),
     })
 }
 
 /// Both lanes over the first handle; they stop when the set is dropped.
-fn start(w: &Arc<World>) -> JoinSet<()> {
+fn start(w: &Arc<World>, max_sleep: Option<Duration>) -> JoinSet<()> {
     let mut lanes = JoinSet::new();
     for lane in LANES {
         let (w, runner) = (w.clone(), w.clone());
@@ -290,6 +298,8 @@ fn start(w: &Arc<World>) -> JoinSet<()> {
             lane,
             slots: w.slots,
             lease_for: LEASE,
+            max_sleep,
+            late_wakes: w.late_wakes.clone(),
             execute: move |job| {
                 let ended = runner.started(job);
                 async move { drop(ended.await) }
@@ -308,7 +318,7 @@ fn paused() -> tokio::runtime::Runtime {
 }
 
 async fn play(w: &Arc<World>, steps: &[Step]) {
-    let _lanes = start(w);
+    let _lanes = start(w, None);
     let mut inside = false;
     for step in steps {
         match step {
@@ -359,7 +369,7 @@ fn a_waiting_lane_does_no_work() {
         due: 60,
     };
     paused().block_on(async {
-        let _lanes = start(&w);
+        let _lanes = start(&w, None);
         w.step(&later(0));
         tokio::time::sleep(SETTLE).await;
         let looks = w.looks.load(Ordering::Relaxed);
@@ -400,4 +410,63 @@ fn a_lease_made_shorter_wakes_the_lane_at_its_new_end() {
     ];
     paused().block_on(play(&w, &steps));
     assert_eq!(w.state().running.len(), 1, "started again");
+}
+
+fn enqueue_in(due: i64) -> Step {
+    Step::Enqueue {
+        handle: 0,
+        lane: 0,
+        key: None,
+        due,
+    }
+}
+
+/// A lost alarm delays a job by no more than [`MAX_SLEEP`], and is counted.
+#[test]
+fn a_missed_wake_is_bounded_and_counted() {
+    // Found as it became due, the wake may just not have come yet: not late.
+    for (max_sleep, clock, started, late) in [
+        (None, 10, 0, 0),
+        (Some(MAX_SLEEP), 10, 1, 1),
+        (Some(MAX_SLEEP), 5, 1, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let w = world(dir.path(), 2);
+        w.deaf.store(true, Ordering::Relaxed);
+        paused().block_on(async {
+            let _lanes = start(&w, max_sleep);
+            w.step(&enqueue_in(5));
+            tokio::time::sleep(SETTLE).await;
+            w.step(&Step::Clock(clock));
+            tokio::time::sleep(SETTLE).await;
+            assert_eq!(w.state().running.len(), 0, "nothing woke the lane");
+            tokio::time::sleep(MAX_SLEEP).await;
+        });
+        assert_eq!(w.state().running.len(), started);
+        assert_eq!(w.late_wakes.load(Ordering::Relaxed), late);
+    }
+}
+
+/// A sleep that the bound ends before the next job is due is not late.
+#[test]
+fn a_wake_in_time_is_not_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path(), 2);
+    paused().block_on(async {
+        let _lanes = start(&w, Some(MAX_SLEEP));
+        for _ in 0..100 {
+            w.step(&enqueue_in(30));
+            // The bound ends a sleep before the job is due.
+            tokio::time::sleep(MAX_SLEEP + SETTLE).await;
+            w.step(&Step::Clock(30));
+            tokio::time::sleep(SETTLE).await;
+            assert_eq!(w.state().running.len(), 1);
+            w.step(&Step::End {
+                handle: 0,
+                job: 0,
+                end: End::Complete,
+            });
+        }
+    });
+    assert_eq!(w.late_wakes.load(Ordering::Relaxed), 0);
 }

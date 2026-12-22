@@ -189,7 +189,8 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// `GET /v1/admin/tenants/{id}/stats`.
+/// `GET /v1/admin/tenants/{id}/stats`. `late_wakes` is the whole node's
+/// ([`musubi_engine::Engine::late_wakes`]).
 pub(crate) async fn stats(
     State(app): State<Arc<App>>,
     caller: Caller,
@@ -212,6 +213,7 @@ pub(crate) async fn stats(
         "reset_failures": s.reset_failures,
         "items": s.items,
         "entities": s.entities,
+        "late_wakes": app.engine.late_wakes(),
     })))
 }
 
