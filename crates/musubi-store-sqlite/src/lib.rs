@@ -8,7 +8,7 @@
 //! ```text
 //! control.db                        SqliteControl
 //! tenants/<tenant_id>/main.db       SqliteTenant (+ -wal, -shm)
-//! tenants/<tenant_id>/outbox.db     reserved for phase 3, backed up after main.db
+//! tenants/<tenant_id>/outbox.db     [`outbox`], backed up after main.db
 //! accept-log/                       the shared accept log, see [`acceptlog`] (phase 3)
 //! ```
 //!
@@ -20,6 +20,7 @@
 //! itself (see [`storage`]); `changes.seq` is `AUTOINCREMENT`.
 
 pub mod acceptlog;
+pub mod backup;
 mod control;
 #[cfg(feature = "crash-points")]
 pub mod crash;

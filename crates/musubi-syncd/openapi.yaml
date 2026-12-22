@@ -750,7 +750,11 @@ paths:
   /v1/admin/backup:
     post:
       summary: Online backup into a new directory on the node (instance admin)
-      description: Used by `musubi-syncd backup`; restore with `musubi-syncd restore` on a stopped node.
+      description: |
+        Used by `musubi-syncd backup`; restore with `musubi-syncd restore` on a stopped node.
+        The backup is written to `<to>.partial` and renamed to `to` when it is complete, with
+        `backup-complete.json` as its last file; restore refuses a backup without it. A failed
+        backup leaves `<to>.partial`, which must be deleted before the next one to the same `to`.
       requestBody:
         required: true
         content:
@@ -760,7 +764,7 @@ paths:
               required: [to]
               additionalProperties: false
               properties:
-                to: { type: string, description: Absolute path that does not exist yet }
+                to: { type: string, description: "Absolute path that does not exist yet, not ending in `.partial`" }
       responses:
         "201":
           description: Done.

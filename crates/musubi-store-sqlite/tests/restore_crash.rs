@@ -1,5 +1,6 @@
 //! `kill -9` of `musubi-syncd restore` (`datadir::restore`, plan 3.5) at each
-//! of its crash points, then the rerun the start error asks for.
+//! of its crash points, then the rerun the start error asks for; and of a
+//! backup, which must not leave anything a restore accepts under its name.
 //!
 //! The test binary re-runs itself as the child (`restore_crash_child`, a
 //! no-op unless `MUSUBI_RC_DATA` is set), which parks at the crash point
@@ -14,11 +15,12 @@ use std::process::{Command, Stdio};
 
 use jiff::Timestamp;
 use musubi_model::store::{Cmd, CmdKind};
-use musubi_model::{ControlStore, TenantId};
-use musubi_store_sqlite::SqliteControl;
+use musubi_model::{ControlStore, Storage as _, TenantId};
 use musubi_store_sqlite::acceptlog::{AcceptLog, Options, RESTORE_GAP};
+use musubi_store_sqlite::backup::{self, BackupError};
 use musubi_store_sqlite::datadir::{self, RestoreError, Restored, StartRefused};
 use musubi_store_sqlite::outbox::{IdemHit, Outbox};
+use musubi_store_sqlite::{SqliteControl, SqliteStorage};
 
 const T: TenantId = TenantId::from_u128(0xA);
 const KEYS: [&str; 3] = ["k0", "k1", "k2"];
@@ -29,19 +31,27 @@ const POINTS: [&str; 4] = [
     "restore-control",
 ];
 
-/// A phase-2 backup of `T` (`backup_log_head` = `head`) in `dir/backup`, and
-/// in `dir/data` a log holding an `Accept` of every key at positions 1-3.
-fn setup(dir: &Path, head: i64) {
-    let b = dir.join("backup");
-    std::fs::create_dir_all(b.join("tenants").join(T.to_string())).unwrap();
-    SqliteControl::open(&b.join("control.db"))
+/// The data directory `dir/node` with the tenant `T`.
+fn node(dir: &Path) -> SqliteStorage {
+    let node = dir.join("node");
+    let storage = SqliteStorage::new(&node, 1).unwrap();
+    storage.create_tenant(T).unwrap();
+    SqliteControl::open(&node.join("control.db"))
         .unwrap()
         .insert_tenant(T)
         .unwrap();
-    rusqlite::Connection::open(b.join("control.db"))
-        .unwrap()
-        .execute("INSERT INTO meta VALUES ('backup_log_head', ?1)", [head])
-        .unwrap();
+    storage
+}
+
+/// Backs `dir/node` up to `dir/backup`, taken at log head `head`.
+fn back_up(dir: &Path, storage: &SqliteStorage, head: u64) -> Result<usize, BackupError> {
+    backup::copy(&dir.join("node"), storage, &dir.join("backup"))?.finish(head)
+}
+
+/// A backup of `T` (`backup_log_head` = `head`) in `dir/backup`, and
+/// in `dir/data` a log holding an `Accept` of every key at positions 1-3.
+fn setup(dir: &Path, head: u64) {
+    back_up(dir, &node(dir), head).unwrap();
     let (log, _) = AcceptLog::open(Options::new(dir.join("data/accept-log"), 7)).unwrap();
     for k in KEYS {
         accept(&log, k);
@@ -78,12 +88,30 @@ fn restore_crash_child() {
     let Ok(dir) = std::env::var("MUSUBI_RC_DIR") else {
         return;
     };
-    restore(Path::new(&dir), std::env::var("MUSUBI_RC_DISCARD").is_ok()).unwrap();
-    panic!("the restore passed its crash point");
+    let dir = Path::new(&dir);
+    if std::env::var("MUSUBI_RC_BACKUP").is_ok() {
+        let storage = SqliteStorage::new(&dir.join("node"), 1).unwrap();
+        back_up(dir, &storage, 0).unwrap();
+    } else {
+        restore(dir, std::env::var("MUSUBI_RC_DISCARD").is_ok()).unwrap();
+    }
+    panic!("the child passed its crash point");
 }
 
 /// Kills a restore of `dir` parked at `point`.
 fn interrupt(dir: &Path, point: &str, discard: bool) {
+    kill_at(dir, point, discard.then_some("MUSUBI_RC_DISCARD"));
+    let data = dir.join("data");
+    let e = datadir::check_start(&data, &data.join("accept-log")).err();
+    assert!(
+        matches!(e, Some(StartRefused::RestoreInterrupted(_))),
+        "{point}: {e:?}"
+    );
+}
+
+/// Kills the child working on `dir`, with `flag` in its environment, parked
+/// at `point`.
+fn kill_at(dir: &Path, point: &str, flag: Option<&str>) {
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args([
         "restore_crash_child",
@@ -95,8 +123,8 @@ fn interrupt(dir: &Path, point: &str, discard: bool) {
     .env("MUSUBI_CRASH_AT", point)
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
-    if discard {
-        c.env("MUSUBI_RC_DISCARD", "1");
+    if let Some(flag) = flag {
+        c.env(flag, "1");
     }
     let mut child = c.spawn().unwrap();
     let err = BufReader::new(child.stderr.take().unwrap());
@@ -112,12 +140,37 @@ fn interrupt(dir: &Path, point: &str, discard: bool) {
     child.kill().unwrap();
     let status = child.wait().unwrap();
     assert!(!status.success(), "{point}: the child ended: {seen:?}");
-    let data = dir.join("data");
-    let e = datadir::check_start(&data, &data.join("accept-log")).err();
-    assert!(
-        matches!(e, Some(StartRefused::RestoreInterrupted(_))),
-        "{point}: {e:?}"
-    );
+}
+
+/// Killed after `control.db` was copied and just before the rename, a backup
+/// does not have its name; the first one is refused under any name. Once the
+/// leftover is deleted the next run makes a backup that restores.
+#[test]
+fn a_killed_backup_does_not_get_its_name() {
+    for point in ["backup", "backup-recorded"] {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let storage = node(dir);
+        kill_at(dir, point, Some("MUSUBI_RC_BACKUP"));
+        let (to, partial) = (dir.join("backup"), dir.join("backup.partial"));
+        assert!(!to.exists(), "{point}");
+        std::fs::create_dir(dir.join("data")).unwrap();
+        if point == "backup" {
+            std::fs::rename(&partial, &to).unwrap();
+            let e = restore(dir, false).unwrap_err();
+            assert!(
+                matches!(e, RestoreError::Backup(BackupError::NoRecord(_))),
+                "{e}"
+            );
+            std::fs::rename(&to, &partial).unwrap();
+        }
+        let e = back_up(dir, &storage, 0).unwrap_err();
+        assert!(matches!(e, BackupError::PartialExists(_)), "{point}: {e}");
+        std::fs::remove_dir_all(&partial).unwrap();
+        back_up(dir, &storage, 0).unwrap();
+        assert_eq!(restore(dir, false).unwrap().tenants, 1, "{point}");
+        started(dir);
+    }
 }
 
 /// The keys the restore marked lost in `T`'s outbox.

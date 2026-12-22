@@ -65,6 +65,15 @@ fn after(now: Timestamp, d: Duration) -> Result<Timestamp> {
     now.checked_add(d).map_err(crate::corrupt)
 }
 
+/// Tenants without a tombstone in the `control.db` open as `c`.
+pub(crate) fn live_tenants(c: &Connection) -> Result<Vec<TenantId>> {
+    let mut st = c.prepare_cached("SELECT id FROM tenants WHERE deleted_at IS NULL")?;
+    let ids = st.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+    Ok(ids
+        .map(|id| id.map(TenantId::from_bytes))
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 impl SqliteControl {
     /// Opens (creating if missing) and, if older, migrates the control database
     /// at `path`. A newer file is `SchemaTooNew` before any pragma or write
@@ -121,13 +130,7 @@ impl SqliteControl {
 
     /// Live tenants (without a tombstone).
     pub fn tenants(&self) -> Result<Vec<TenantId>, StoreError> {
-        self.read(|c| {
-            let mut st = c.prepare_cached("SELECT id FROM tenants WHERE deleted_at IS NULL")?;
-            let ids = st.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
-            Ok(ids
-                .map(|id| id.map(TenantId::from_bytes))
-                .collect::<rusqlite::Result<_>>()?)
-        })
+        self.read(|c| live_tenants(c))
     }
 
     /// Whether `t` exists without a tombstone.

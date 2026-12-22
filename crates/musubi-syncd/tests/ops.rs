@@ -140,14 +140,10 @@ async fn backup_of_a_running_node_restores_into_a_stopped_one() {
     // The node runs its accept log; the backup records its acknowledged head
     // (nothing accepted here: 0; `restore_older_backup` covers a real one).
     assert!(data.join("accept-log").is_dir());
-    let log_head: i64 = rusqlite::Connection::open(backup.join("control.db"))
-        .and_then(|c| {
-            c.query_row("SELECT v FROM meta WHERE k = 'backup_log_head'", [], |r| {
-                r.get(0)
-            })
-        })
-        .expect("backup_log_head");
-    assert_eq!(log_head, 0);
+    let record = std::fs::read(backup.join("backup-complete.json")).expect("record");
+    let record: Value = serde_json::from_slice(&record).expect("json");
+    assert_eq!(record["backup_log_head"], json!(0), "{record}");
+    assert!(!backup.with_extension("partial").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -155,6 +151,7 @@ async fn backup_of_a_running_node_restores_into_a_stopped_one() {
         assert_eq!(mode(&backup), 0o700, "a backup holds secrets");
         assert_eq!(mode(backup.parent().expect("parent")), 0o700);
         assert_eq!(mode(&backup.join("control.db")), 0o600);
+        assert_eq!(mode(&backup.join("backup-complete.json")), 0o600);
         assert_eq!(mode(&data), 0o700);
     }
     let out = run(&[
@@ -323,8 +320,7 @@ async fn a_permanent_provider_error_is_logged_once() {
 }
 
 /// `restore` writes the restore marker (docs/plan/phase3.md 3.5): into
-/// control.db's `meta.restored_at_pos` and every outbox (a phase-2 backup
-/// gets one). A kept log behind the backup refuses the restore with nothing
+/// control.db's `meta.restored_at_pos` and every outbox. A kept log behind the backup refuses the restore with nothing
 /// written; `--discard-log` sets it aside and restores as without a log.
 #[tokio::test(flavor = "multi_thread")]
 async fn restore_writes_the_marker_and_guards_the_log() {
@@ -339,17 +335,17 @@ async fn restore_writes_the_marker_and_guards_the_log() {
         .expect("fake google");
     let dir = tempfile::tempdir().expect("tempdir");
     let t = TenantId::from_u128(0xA);
-    // A backup taken at log head 5, its tenant without an outbox.
+    // A backup taken at log head 5.
     let backup = dir.path().join("backup");
-    std::fs::create_dir_all(backup.join("tenants").join(t.to_string())).expect("backup");
     {
-        let c = SqliteControl::open(&backup.join("control.db")).expect("control");
+        let node = dir.path().join("node");
+        let storage = SqliteStorage::new(&node, 1).expect("storage");
+        storage.create_tenant(t).expect("tenant");
+        let c = SqliteControl::open(&node.join("control.db")).expect("control");
         c.insert_tenant(t).expect("tenant");
+        let copied = musubi_store_sqlite::backup::copy(&node, &storage, &backup).expect("copy");
+        copied.finish(5).expect("finish");
     }
-    rusqlite::Connection::open(backup.join("control.db"))
-        .expect("open")
-        .execute("INSERT INTO meta VALUES ('backup_log_head', 5)", [])
-        .expect("head");
     let restore = |data: &Path, discard: bool| {
         let cfg = data.with_extension("json");
         std::fs::write(&cfg, config_json("127.0.0.1:1", data, &google).to_string())

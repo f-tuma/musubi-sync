@@ -293,20 +293,44 @@ impl Storage for SqliteStorage {
         // Order is fixed (plan 3.2): main.db first, then outbox.db (phase 3).
         for name in ["main.db", "outbox.db"] {
             let src = dir.join(name);
-            if !src.exists() {
-                continue;
-            }
             let out = dest.join(name);
-            let dst = snapshot(&src, &out)?;
-            if name == "main.db" {
-                info.head = crate::tenant::head(&dst)?;
+            if name == "outbox.db" && !src.try_exists().map_err(StoreError::Io)? {
+                // A tenant from before phase 3 that was not opened since has
+                // none: nothing was accepted for it, which an empty one says.
+                // With anything projected from it, it was lost.
+                let projected = projected(&dest.join("main.db"))?;
+                if projected > 0 {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "{} is missing, but main.db holds its mutations up to position {projected}",
+                            src.display()
+                        ),
+                    )));
+                }
+                drop(Outbox::open(&out)?);
+            } else {
+                let dst = snapshot(&src, &out)?;
+                if name == "main.db" {
+                    info.head = crate::tenant::head(&dst)?;
+                }
             }
-            drop(dst);
             info.bytes += fs::metadata(&out).map_err(StoreError::Io)?.len();
             info.files.push(out);
         }
         Ok(info)
     }
+}
+
+/// `meta.projected` of the `main.db` at `path`; 0 before schema 4 brought it.
+fn projected(path: &Path) -> Result<i64> {
+    use rusqlite::OptionalExtension as _;
+    let c = open_existing(path)?;
+    Ok(
+        c.query_row("SELECT v FROM meta WHERE k = 'projected'", [], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0),
+    )
 }
 
 /// Copies `src` to `out` through the backup API in one step: the source read

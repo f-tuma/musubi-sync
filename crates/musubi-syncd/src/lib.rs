@@ -122,6 +122,8 @@ pub struct App {
     /// Held by the one tenant deletion that runs: a second one of the same
     /// tenant finds it done, not half its files.
     removing: tokio::sync::Mutex<()>,
+    /// See [`App::tenant_set`].
+    tenant_set: Mutex<()>,
     data_dir: PathBuf,
     _lock: LockFile,
 }
@@ -245,6 +247,7 @@ impl App {
             bus,
             deleting: Mutex::default(),
             removing: tokio::sync::Mutex::default(),
+            tenant_set: Mutex::default(),
             data_dir: c.data_dir.clone(),
             _lock: lock,
         }))
@@ -349,6 +352,12 @@ impl App {
     /// Tenants being deleted; held while an OAuth callback adds an account.
     pub(crate) fn deleting(&self) -> std::sync::MutexGuard<'_, HashSet<TenantId>> {
         self.deleting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Held while a tenant is created or its rows and data are deleted, and
+    /// for a whole backup: `control.db` and `tenants/` name the same tenants.
+    pub(crate) fn tenant_set(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.tenant_set.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Runs blocking store work off the async workers.

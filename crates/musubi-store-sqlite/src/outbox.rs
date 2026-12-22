@@ -846,8 +846,7 @@ impl Outbox {
         Ok(r?)
     }
 
-    /// Writes the restore marker into the outbox at `path` (plan 3.5), creating
-    /// an empty outbox of the latest version for a phase-2 backup:
+    /// Writes the restore marker into the existing outbox at `path` (plan 3.5):
     /// `restored_from` = its `applied`, `restored_at_pos` = `applied` =
     /// `durable` = `r`, the keys the restore lost and `restored_keys_from` =
     /// `known_from`, the first position `lost` covers. The file is
@@ -859,6 +858,8 @@ impl Outbox {
         known_from: Pos,
         at: Timestamp,
     ) -> Result<OutboxMeta, StoreError> {
+        // `open` would create a missing one, and its mutations would be lost unseen.
+        std::fs::metadata(path).map_err(StoreError::Io)?;
         let mut o = Outbox::open(path)?;
         let before = (|| -> Result<OutboxMeta> {
             o.c.pragma_update(None, "synchronous", "FULL")?;

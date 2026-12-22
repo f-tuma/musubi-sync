@@ -1,17 +1,14 @@
 //! Instance administration: tenants, API keys, storage statistics, and the
 //! `backup` (running node) / `restore` (stopped node) operations.
 //!
-//! A backup directory holds `control.db` (`VACUUM INTO`, a consistent online
-//! copy) and `tenants/<id>/main.db` (each through [`Storage::backup`]).
-//! `control.db` is copied first, so a tenant created during the backup is at
-//! worst an orphan directory without keys, never a key without data. After
-//! the tenants the copy gets `meta.backup_log_head`, and `restore` writes the
-//! restore marker from it (docs/plan/phase3.md 3.5).
+//! What a backup consists of and what makes it complete is
+//! [`musubi_store_sqlite::backup`]; `restore` accepts only a complete one and
+//! writes the restore marker (docs/plan/phase3.md 3.5).
 //!
-//! Backups, restored data and the data directory hold secrets: directories
-//! are created `0700`, copied database files set to `0600`.
+//! Tenants are created, deleted and backed up under one lock
+//! ([`App::tenant_set`]), so every tenant a backup's `control.db` names has
+//! its data in the backup.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,9 +18,8 @@ use axum::http::StatusCode;
 use jiff::Timestamp;
 use musubi_model::control::{ApiKeyHash, ApiKeyRecord, Scope};
 use musubi_model::{ControlStore, Storage, StoreError, TenantId, TenantStore};
-use musubi_store_sqlite::datadir::{
-    self, private_dir, private_dir_all, private_new_file, set_mode, tenant_dirs,
-};
+use musubi_store_sqlite::backup::{self, BackupError};
+use musubi_store_sqlite::datadir::{self, private_dir_all, set_mode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -39,9 +35,14 @@ pub(crate) async fn create_tenant(State(app): State<Arc<App>>, caller: Caller) -
     caller.admin()?;
     let id = TenantId::from_bytes(random());
     app.run(move |a| {
-        a.control.insert_tenant(id)?;
-        if let Err(e) = a.storage.create_tenant(id) {
-            let _ = a.control.delete_tenant(id);
+        let _tenants = a.tenant_set();
+        // The data first: a crash in between leaves a directory no tenant
+        // names, never a tenant without data.
+        a.storage.create_tenant(id)?;
+        if let Err(e) = a.control.insert_tenant(id) {
+            if let Err(left) = a.storage.delete_tenant(id) {
+                tracing::error!(tenant = %id, error = %left, "data of a tenant not created");
+            }
             return Err(e.into());
         }
         Ok(())
@@ -86,6 +87,7 @@ async fn remove_tenant(app: &Arc<App>, id: TenantId) -> Result<(), ApiError> {
             .map_err(|e| ApiError::internal(&e))?;
     }
     app.run(move |a| {
+        let _tenants = a.tenant_set();
         // A tombstoned tenant whose files are still there: the deletion before
         // this one stopped halfway, and this one finishes it.
         let again = match a.control.delete_tenant(id) {
@@ -204,62 +206,32 @@ pub(crate) async fn backup_route(
     Json(req): Json<BackupRequest>,
 ) -> Created {
     caller.admin()?;
-    if !req.to.is_absolute() {
-        return Err(ApiError::bad_request("to must be an absolute path"));
-    }
     let tenants = app.run(move |a| backup_into(a, &req.to)).await?;
     Ok((StatusCode::CREATED, Json(json!({ "tenants": tenants }))))
 }
 
 fn backup_into(app: &App, to: &Path) -> Result<usize, ApiError> {
-    let io = |e: std::io::Error| ApiError::bad_request(format!("{}: {e}", to.display()));
-    // `create_dir` (not `_all`) refuses an existing destination.
-    if let Some(parent) = to.parent() {
-        private_dir_all(parent).map_err(io)?;
-    }
-    private_dir(to).map_err(io)?;
-    private_dir(&to.join("tenants")).map_err(io)?;
+    let _tenants = app.tenant_set();
+    let copied = backup::copy(&app.data_dir, &app.storage, to)?;
+    // Read after the tenants, so every outbox copied has `meta.applied` at or below it.
+    Ok(copied.finish(crate::write::acked_head(app)?)?)
+}
 
-    let conn = rusqlite::Connection::open(app.data_dir.join("control.db"))
-        .map_err(|e| ApiError::internal(&e))?;
-    conn.busy_timeout(std::time::Duration::from_secs(10))
-        .map_err(|e| ApiError::internal(&e))?;
-    let dest = to.join("control.db");
-    let dest = dest
-        .to_str()
-        .ok_or_else(|| ApiError::bad_request("to must be valid UTF-8"))?;
-    // Created private and empty first: `VACUUM INTO` fills an empty file.
-    private_new_file(Path::new(dest)).map_err(io)?;
-    conn.execute("VACUUM INTO ?1", [dest])
-        .map_err(|e| ApiError::internal(&e))?;
-    // `control.db` copied, the tenants not yet.
-    #[cfg(feature = "crash-points")]
-    musubi_store_sqlite::crash::point("backup", true);
-
-    let mut n = 0;
-    for t in tenant_dirs(&app.data_dir.join("tenants")).map_err(|e| ApiError::internal(&e))? {
-        let out = to.join("tenants").join(t.to_string());
-        private_dir(&out).map_err(io)?;
-        match app.storage.backup(t, &out) {
-            // The store creates its files `0600`.
-            Ok(_) => n += 1,
-            // Deleted meanwhile.
-            Err(StoreError::NotFound) => fs::remove_dir(&out).map_err(io)?,
-            Err(e) => return Err(e.into()),
+impl From<BackupError> for ApiError {
+    fn from(e: BackupError) -> Self {
+        match e {
+            // About the path in the request.
+            BackupError::BadPath { .. }
+            | BackupError::Exists(_)
+            | BackupError::PartialExists(_)
+            | BackupError::Destination { .. } => Self::bad_request(e.to_string()),
+            BackupError::Store {
+                source: source @ StoreError::Busy,
+                ..
+            } => source.into(),
+            e => Self::internal(&e),
         }
     }
-    // Read after the tenants, so every outbox copied has `meta.applied` at or below it.
-    let backup_log_head =
-        i64::try_from(crate::write::acked_head(app)?).map_err(|e| ApiError::internal(&e))?;
-    rusqlite::Connection::open(dest)
-        .and_then(|c| {
-            c.execute(
-                "INSERT INTO meta VALUES ('backup_log_head', ?1) ON CONFLICT(k) DO UPDATE SET v = ?1",
-                [backup_log_head],
-            )
-        })
-        .map_err(|e| ApiError::internal(&e))?;
-    Ok(n)
 }
 
 /// `musubi-syncd backup`: asks the running node for a backup into `to`.

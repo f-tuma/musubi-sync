@@ -72,7 +72,7 @@ pub(crate) fn open_acceptor(
 }
 
 /// The accept log's position of the last acknowledged record: a backup's
-/// `meta.backup_log_head` (plan 3.5).
+/// `backup_log_head` (plan 3.5).
 pub(crate) fn acked_head(app: &App) -> Result<u64, ApiError> {
     Ok(app.acceptor.log().map_err(ApiError::from)?.acked().0)
 }

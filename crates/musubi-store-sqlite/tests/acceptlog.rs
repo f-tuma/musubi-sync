@@ -431,12 +431,12 @@ fn acceptlog_restore() {
 }
 
 /// Plan 3.5 without a log: `R` = max(backup_log_head, applied) + 2^40 and the
-/// first accept is `R + 1`; a phase-2 backup (no outbox) gets an empty marked one.
+/// first accept is `R + 1`.
 #[test]
 fn acceptlog_restore_without_a_log() {
     let d = TempDir::new().unwrap();
     let backup = d.path().join("backup");
-    std::fs::create_dir_all(backup.join(A.to_string())).unwrap();
+    empty_backup(&backup);
     let r = restore_into(
         &d.path().join("restored"),
         &backup,
@@ -473,7 +473,7 @@ fn acceptlog_restore_log_behind_backup() {
     let head = a.log().unwrap().acked().0;
     a.close().unwrap();
     let backup = d.path().join("backup");
-    std::fs::create_dir_all(backup.join(A.to_string())).unwrap();
+    empty_backup(&backup);
     let before = old.log_files();
     let target = d.path().join("restored");
     assert!(matches!(
@@ -513,7 +513,7 @@ fn acceptlog_restore_damaged_log() {
     b[12] ^= 0xFF;
     std::fs::write(&first, b).unwrap();
     let backup = d.path().join("backup");
-    std::fs::create_dir_all(backup.join(A.to_string())).unwrap();
+    empty_backup(&backup);
     let before = old.log_files();
     let target = d.path().join("restored");
     let e = restore_into(&target, &backup, &old.log, 0, false, false).err();
@@ -546,7 +546,7 @@ fn acceptlog_restore_torn_only_header() {
         .set_len(5)
         .unwrap();
     let backup = d.path().join("backup");
-    std::fs::create_dir_all(backup.join(A.to_string())).unwrap();
+    empty_backup(&backup);
     let target = d.path().join("restored");
     let r = restore_into(&target, &backup, &old.log, 0, false, false).unwrap();
     assert_eq!(r.r, p.0);
@@ -588,6 +588,13 @@ impl Node {
         log.close().unwrap();
         pos
     }
+}
+
+/// The files a backup has of tenant A before its first accept.
+fn empty_backup(backup: &Path) {
+    let dir = backup.join(A.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(Outbox::open(&dir.join("outbox.db")).unwrap());
 }
 
 struct Restored {

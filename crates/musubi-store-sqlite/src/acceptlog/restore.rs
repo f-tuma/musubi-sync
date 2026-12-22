@@ -20,9 +20,9 @@ pub const RESTORE_GAP: u64 = 1 << 40;
 pub struct Restore {
     /// The node's accept-log directory.
     pub dir: PathBuf,
-    /// `meta.backup_log_head` of the backup (0 for a phase-2 backup).
+    /// The backup's `backup_log_head` ([`crate::backup`]).
     pub backup_log_head: u64,
-    /// Every restored tenant with its outbox's `meta.applied` (0 without an outbox).
+    /// Every restored tenant with its outbox's `meta.applied`.
     pub applied: Vec<(TenantId, u64)>,
     /// Set a log behind the backup aside instead of failing.
     pub discard_log: bool,
