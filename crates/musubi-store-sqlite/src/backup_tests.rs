@@ -310,19 +310,13 @@ fn a_backup_holds_exactly_the_tenants_of_control_db() {
     assert!(!to.exists());
 }
 
-/// A tenant that never had an outbox gets an empty one; one whose outbox was
-/// lost fails the backup.
+/// A tenant from before phase 3 never had an outbox and gets an empty one; one
+/// whose outbox was lost fails the backup, also when an empty one replaced it.
 #[test]
 fn a_missing_outbox_is_not_skipped() {
     let d = tempfile::TempDir::new().unwrap();
     let (data, storage) = node(d.path());
     fs::remove_file(tenant_dir(&data, B).join("outbox.db")).unwrap();
-    let to = d.path().join("backup");
-    copy(&data, &storage, &to).unwrap().finish(0).unwrap();
-    let copied = Outbox::read_meta(&tenant_dir(&to, B).join("outbox.db")).unwrap();
-    assert_eq!(copied.applied, 0);
-
-    set_meta(&tenant_dir(&data, B).join("main.db"), "projected", 3);
     let lost = |name: &str| {
         let e = copy(&data, &storage, &d.path().join(name)).unwrap_err();
         assert!(
@@ -337,7 +331,15 @@ fn a_missing_outbox_is_not_skipped() {
         );
     };
     lost("missing");
-    // A node that opens the tenant makes an empty one; it is lost all the same.
-    drop(Outbox::open(&tenant_dir(&data, B).join("outbox.db")).unwrap());
+    let main = tenant_dir(&data, B).join("main.db");
+    set_meta(&main, "projected", 3);
+    Outbox::create(&tenant_dir(&data, B).join("outbox.db")).unwrap();
     lost("recreated");
+
+    fs::remove_file(tenant_dir(&data, B).join("outbox.db")).unwrap();
+    musubi_testkit::store::downgrade_to_main_v3(&main);
+    let to = d.path().join("backup");
+    copy(&data, &storage, &to).unwrap().finish(0).unwrap();
+    let copied = Outbox::read_meta(&tenant_dir(&to, B).join("outbox.db")).unwrap();
+    assert_eq!(copied.applied, 0);
 }

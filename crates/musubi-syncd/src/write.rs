@@ -49,6 +49,7 @@ pub(crate) fn open_acceptor(
     let rt = tokio::runtime::Handle::try_current()
         .map_err(|e| format!("the accept log needs the async runtime: {e}"))?;
     let mut o = AcceptorOptions::new(c.accept_log_dir(), c.data_dir.join("tenants"));
+    o.lost = storage.lost_outboxes();
     let cue = engine.clone();
     o.on_applied = Some(Arc::new(move |tenant, _| {
         let e = cue.clone();

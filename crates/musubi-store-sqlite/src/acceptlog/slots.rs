@@ -56,14 +56,7 @@ impl Slots {
         let open = lock(&self.readers).take(t);
         let reader = match open {
             Some(r) => r,
-            None => {
-                let path = outbox_path(&self.tenants, t);
-                // No outbox yet: nothing of the tenant was applied, its keys are all pending.
-                if !path.exists() {
-                    return Ok(None);
-                }
-                Outbox::open_reader(&path)?
-            }
+            None => Outbox::open_reader(&outbox_path(&self.tenants, t))?,
         };
         let hit = reader.idem_lookup(key)?;
         let evicted = lock(&self.readers).put(t, reader);

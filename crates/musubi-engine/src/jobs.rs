@@ -102,6 +102,15 @@ pub(crate) fn backoff(base: Duration, n: u32) -> Duration {
 
 impl<S: Storage + 'static> Engine<S> {
     pub(crate) async fn run_job(&self, job: &Job) -> Outcome {
+        // A tenant that cannot be opened is not synced: nothing is asked of
+        // its providers. One without a store goes on, its accounts may still
+        // have to be removed.
+        let (storage, tenant) = (self.inner.storage.clone(), job.spec.tenant);
+        let opened = blocking(move || Ok(storage.open(tenant).map(drop)?)).await;
+        match opened {
+            Ok(()) | Err(EngineError::Store(StoreError::NotFound)) => {}
+            Err(e) => return self.retry(job, e),
+        }
         let (account, work) = match &job.spec.kind {
             JobKind::Discover { account } => (*account, Work::Discover),
             JobKind::Sync {

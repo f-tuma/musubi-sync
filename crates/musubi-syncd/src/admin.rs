@@ -18,8 +18,10 @@ use axum::http::StatusCode;
 use jiff::Timestamp;
 use musubi_model::control::{ApiKeyHash, ApiKeyRecord, Scope};
 use musubi_model::{ControlStore, Storage, StoreError, TenantId, TenantStore};
+use musubi_store_sqlite::SqliteControl;
 use musubi_store_sqlite::backup::{self, BackupError};
 use musubi_store_sqlite::datadir::{self, private_dir_all, set_mode};
+use musubi_store_sqlite::outbox_loss;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -90,7 +92,13 @@ pub(crate) async fn delete_tenant(
 }
 
 async fn remove_tenant(app: &Arc<App>, id: TenantId) -> Result<(), ApiError> {
-    let accounts = app.run(move |a| Ok(a.control.accounts(id)?)).await?;
+    // Removing the accounts needs the tenant's store: refused before anything goes.
+    let accounts = app
+        .run(move |a| {
+            a.usable(id)?;
+            Ok(a.control.accounts(id)?)
+        })
+        .await?;
     for acc in accounts {
         app.engine
             .remove_account(acc.id)
@@ -137,6 +145,7 @@ pub(crate) async fn create_key(
     let hash = sha256(key.as_bytes());
     app.run(move |a| {
         // The control schema has no foreign keys: check the tenant here.
+        a.usable(tenant)?;
         a.storage.open(tenant)?;
         Ok(a.control.insert_api_key(&ApiKeyRecord {
             hash: ApiKeyHash(hash),
@@ -188,7 +197,10 @@ pub(crate) async fn stats(
 ) -> Result<Json<Value>, ApiError> {
     caller.admin()?;
     let s = app
-        .run(move |a| Ok(a.storage.open(tenant)?.stats()?))
+        .run(move |a| {
+            a.usable(tenant)?;
+            Ok(a.storage.open(tenant)?.stats()?)
+        })
         .await?;
     Ok(Json(json!({
         "head": s.head,
@@ -320,6 +332,36 @@ pub fn restore(c: &Config, from: &Path, discard_log: bool) -> Result<(), String>
         done.tenants,
         data.display(),
         done.marker.r.0
+    );
+    Ok(())
+}
+
+/// `musubi-syncd accept-outbox-loss`: a tenant refused for its lost
+/// `outbox.db` goes on without its undelivered changes
+/// ([`outbox_loss::accept_outbox_loss`]). Takes the data directory lock, so it
+/// fails while a node runs there.
+pub fn accept_outbox_loss(c: &Config, tenant: TenantId) -> Result<(), String> {
+    let data = &c.data_dir;
+    let err = |e: &dyn std::fmt::Display| e.to_string();
+    let _lock = lock_data_dir(data)?;
+    datadir::check_start(data, &c.accept_log_dir()).map_err(|e| err(&e))?;
+    let control = SqliteControl::open(&data.join("control.db")).map_err(|e| err(&e))?;
+    let done = outbox_loss::accept_outbox_loss(
+        &control,
+        &data.join("tenants"),
+        &c.accept_log_dir(),
+        tenant,
+        Timestamp::now(),
+    )
+    .map_err(|e| err(&e))?;
+    if let Some(p) = &done.aside {
+        println!("the empty outbox was set aside as {}", p.display());
+    }
+    println!(
+        "tenant {tenant}: undelivered changes given up ({} placements were not synced, {} \
+         idempotency keys now answer lost_in_restore); its {} collections are read again in full \
+         after the start",
+        done.placements, done.keys, done.collections
     );
     Ok(())
 }

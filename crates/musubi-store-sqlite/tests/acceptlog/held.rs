@@ -18,9 +18,12 @@ struct Held {
 
 impl Held {
     fn open(n: &Node, at: HoldAt) -> Held {
+        Held::open_with(n, n.options(), at)
+    }
+
+    fn open_with(n: &Node, mut o: AcceptorOptions, at: HoldAt) -> Held {
         let (reached_tx, reached) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
-        let mut o = n.options();
         o.hold = Some(Hold {
             at,
             reached: reached_tx,
@@ -119,8 +122,11 @@ fn acceptlog_idem_handoff() {
 fn acceptlog_delete_races_an_apply() {
     for at in [HoldAt::BeforeCommit, HoldAt::BeforeOpen] {
         let d = TempDir::new().unwrap();
-        let n = Node::new(d.path(), &[A, B]);
-        let h = Held::open(&n, at);
+        let n = Node::new(d.path(), &[A, B, C]);
+        let mut o = n.options();
+        // The start opens every outbox and leaves only C's, the last one, open.
+        o.open_outboxes = 1;
+        let h = Held::open_with(&n, o, at);
         let a = &h.a;
         let (b1, _) = put(a, B, "b1", 1).unwrap();
         assert_eq!(h.reached(), b1);

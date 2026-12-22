@@ -53,6 +53,7 @@ use format::MAX_BATCH_BYTES;
 pub use recover::Record;
 use recover::Recovered;
 pub(crate) use recover::list_segments;
+pub(crate) use restore::log_keys;
 pub use restore::{RESTORE_GAP, Restore, RestoreMarker, log_head, restore_log};
 use writer::Writer;
 

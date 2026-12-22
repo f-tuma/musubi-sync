@@ -30,6 +30,7 @@ use musubi_model::store::{BackupInfo, CheckpointInfo, CheckpointMode, Storage};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
+use crate::lost::{LostOutboxes, never_had_outbox, projected};
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
 use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, sync_dir};
@@ -50,7 +51,7 @@ const RESET_BACKOFF_GROWTH: u64 = 32 << 20;
 const SWEEP: Duration = Duration::from_millis(50);
 /// `wal_autocheckpoint` (pages) of tenant files: a 256 MB fuse behind the checkpointer.
 const TENANT_AUTOCHECKPOINT: u32 = 65536;
-/// Suffix of a tenant directory under construction.
+/// Suffix of a tenant directory under construction or deletion.
 const TMP_SUFFIX: &str = ".new";
 /// How long a backup retries a busy or locked source.
 const BACKUP_BUSY: Duration = Duration::from_secs(30);
@@ -69,6 +70,7 @@ struct Inner {
     open: Mutex<Open>,
     stop: AtomicBool,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
+    lost: LostOutboxes,
 }
 
 /// Open tenants. `lru` holds the cached ones; `live` every tenant that still
@@ -87,11 +89,15 @@ impl SqliteStorage {
     pub fn new(dir: &Path, capacity: usize) -> Result<Self, StoreError> {
         let tenants = dir.join("tenants");
         fs::create_dir_all(&tenants).map_err(StoreError::Io)?;
-        // Tenants whose creation was interrupted (see `create_tenant`).
+        // Tenants whose creation or deletion was interrupted, and outboxes
+        // whose creation was (see `create_tenant`, `delete_tenant` and
+        // `Outbox::create`).
         for e in fs::read_dir(&tenants).map_err(StoreError::Io)? {
             let e = e.map_err(StoreError::Io)?;
             if e.file_name().to_string_lossy().ends_with(TMP_SUFFIX) {
                 fs::remove_dir_all(e.path()).map_err(StoreError::Io)?;
+            } else if e.file_type().map_err(StoreError::Io)?.is_dir() {
+                crate::outbox::remove_unfinished(&e.path()).map_err(StoreError::Io)?;
             }
         }
         let inner = Arc::new(Inner {
@@ -100,6 +106,7 @@ impl SqliteStorage {
             open: Mutex::default(),
             stop: AtomicBool::new(false),
             outbox_writer: Arc::default(),
+            lost: LostOutboxes::default(),
         });
         let bg = inner.clone();
         let checkpointer = std::thread::Builder::new()
@@ -110,6 +117,17 @@ impl SqliteStorage {
             inner,
             checkpointer: Some(checkpointer),
         })
+    }
+
+    /// The tenants refused for a lost outbox, for the accept log
+    /// ([`crate::acceptlog::AcceptorOptions::lost`]).
+    pub fn lost_outboxes(&self) -> LostOutboxes {
+        self.inner.lost.clone()
+    }
+
+    /// `Corrupt` when tenant `t` is refused for a lost outbox, as opening it is.
+    pub fn check_outbox(&self, t: TenantId) -> Result<(), StoreError> {
+        self.inner.lost.check(t, &self.inner.dir(t))
     }
 
     /// Projection step 1 of every tenant, open handles included, goes through `w`,
@@ -145,6 +163,8 @@ impl Inner {
     }
 
     fn open(&self, t: TenantId) -> Result<Arc<Shared>> {
+        // A cached tenant too: its outbox may go under a running node.
+        self.lost.check(t, &self.dir(t))?;
         let mut o = self.open_mut();
         // Every cached tenant is also live.
         let shared = match o.live.get(&t).and_then(Weak::upgrade) {
@@ -242,7 +262,7 @@ impl Storage for SqliteStorage {
             migrate(&mut c, MAIN_MIGRATIONS)?;
             checkpoint_close(c)?;
             // Synced inside.
-            drop(Outbox::open(&tmp.join("outbox.db"))?);
+            Outbox::create(&tmp.join("outbox.db"))?;
             sync_dir(&tmp)?;
             // Replaces a missing or empty directory; a non-empty one is a tenant.
             fs::rename(&tmp, &dir).map_err(|e| match e.kind() {
@@ -266,11 +286,18 @@ impl Storage for SqliteStorage {
             o.lru.remove(&t);
             o.live.remove(&t);
         }
-        // Handles still held elsewhere keep working on the unlinked files until dropped.
-        match fs::remove_dir_all(self.inner.dir(t)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StoreError::NotFound),
-            r => r.map_err(StoreError::Io),
-        }
+        // Renamed aside first, so the tenant goes at once: a half-deleted
+        // directory would look like a tenant that lost its outbox. `new`
+        // removes what a crash leaves. Handles still held elsewhere keep
+        // working on the unlinked files until dropped.
+        let nanos = jiff::Timestamp::now().as_nanosecond();
+        let tmp = self.inner.tenants.join(format!(".{t}.{nanos}{TMP_SUFFIX}"));
+        fs::rename(self.inner.dir(t), &tmp).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => StoreError::NotFound,
+            _ => StoreError::Io(e),
+        })?;
+        sync_dir(&self.inner.tenants).map_err(StoreError::Io)?;
+        fs::remove_dir_all(&tmp).map_err(StoreError::Io)
     }
 
     fn backup(&self, t: TenantId, dest: &Path) -> Result<BackupInfo, StoreError> {
@@ -297,7 +324,13 @@ impl Storage for SqliteStorage {
             if name == "outbox.db" && !src.try_exists().map_err(StoreError::Io)? {
                 // A tenant from before phase 3 that was not opened since has
                 // none: nothing was accepted for it, which an empty one says.
-                drop(Outbox::open(&out)?);
+                if !never_had_outbox(&dest.join("main.db"))? {
+                    return Err(StoreError::Corrupt(format!(
+                        "{} was lost: it is missing",
+                        src.display()
+                    )));
+                }
+                Outbox::create(&out)?;
             } else {
                 let dst = snapshot(&src, &out)?;
                 if name == "main.db" {
@@ -308,7 +341,7 @@ impl Storage for SqliteStorage {
             info.files.push(out);
         }
         // Projection reads the outbox, so main.db is never ahead of one that
-        // was not lost: here it is missing, or an open made an empty one.
+        // was not lost: an earlier version put an empty one in its place.
         let projected = projected(&dest.join("main.db"))?;
         let applied = Outbox::read_meta(&dest.join("outbox.db"))?.applied;
         if projected > applied {
@@ -320,18 +353,6 @@ impl Storage for SqliteStorage {
         }
         Ok(info)
     }
-}
-
-/// `meta.projected` of the `main.db` at `path`; 0 before schema 4 brought it.
-fn projected(path: &Path) -> Result<u64> {
-    use rusqlite::OptionalExtension as _;
-    let c = open_existing(path)?;
-    let v: i64 = c
-        .query_row("SELECT v FROM meta WHERE k = 'projected'", [], |r| r.get(0))
-        .optional()?
-        .unwrap_or(0);
-    Ok(u64::try_from(v)
-        .map_err(|_| StoreError::Corrupt(format!("{}: meta.projected = {v}", path.display())))?)
 }
 
 /// Copies `src` to `out` through the backup API in one step: the source read
@@ -394,7 +415,7 @@ pub(crate) struct Shared {
     wal: PathBuf,
     writer: Mutex<Writer>,
     readers: Mutex<Vec<Connection>>,
-    /// `outbox.db` for reading, opened (and created) by the first read.
+    /// `outbox.db` for reading, opened by the first read.
     outbox: Mutex<Option<Outbox>>,
     gate: Gate,
     pub(crate) stats: Stats,

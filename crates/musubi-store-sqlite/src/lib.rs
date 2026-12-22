@@ -26,7 +26,9 @@ mod control;
 pub mod crash;
 pub mod datadir;
 mod lockfile;
+mod lost;
 pub mod outbox;
+pub mod outbox_loss;
 mod schema;
 mod storage;
 mod tenant;
@@ -42,6 +44,7 @@ use serde::de::DeserializeOwned;
 
 pub use control::SqliteControl;
 pub use lockfile::LockFile;
+pub use lost::LostOutboxes;
 pub use storage::{SqliteStorage, SqliteTenant};
 
 /// How long a statement waits for a lock before `Busy`.

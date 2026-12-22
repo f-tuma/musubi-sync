@@ -24,6 +24,13 @@ info:
     `{"error": <code>, "message": <text>}`. Request bodies are limited to
     64 KiB. Requests other than `/v1/stream` and `/v1/admin/backup` share a
     concurrency limit and time out after 30 s with `503`.
+
+    `500` with `tenant_damaged` means that the node refuses the tenant because
+    its undelivered changes were lost with their file; `message` names the
+    state. Every request with a key or token of the tenant gets it, and so does
+    the instance admin for that tenant (its keys, stats and deletion), until the
+    operator recovers the tenant (docs/ops/pilot-a.md 9.4) and restarts the
+    node. Other tenants are not affected.
 servers:
   - url: /
 security:

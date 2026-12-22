@@ -81,7 +81,7 @@ use tokio::sync::watch;
 use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
-pub use admin::{backup, restore};
+pub use admin::{accept_outbox_loss, backup, restore};
 use config::{Config, key32};
 use crypto::{Claims, Sealer, Signer, Vault, sha256};
 
@@ -321,11 +321,25 @@ impl App {
         &self.google
     }
 
-    /// The tenants with a store on disk.
+    /// `500 tenant_damaged`, naming the state, for a tenant refused for its
+    /// lost outbox. Not logged here: the storage did once, when it found it.
+    fn usable(&self, tenant: TenantId) -> Result<(), ApiError> {
+        self.storage.check_outbox(tenant).map_err(|e| match e {
+            StoreError::Corrupt(why) => {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "tenant_damaged", why)
+            }
+            e => e.into(),
+        })
+    }
+
+    /// The tenants with a store on disk that are not refused ([`App::usable`]).
     pub fn tenants(&self) -> Result<Vec<TenantId>, String> {
         let dir = self.data_dir.join("tenants");
-        musubi_store_sqlite::datadir::tenant_dirs(&dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))
+        let mut all = musubi_store_sqlite::datadir::tenant_dirs(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Another error is left to the use of the tenant.
+        all.retain(|&t| !matches!(self.storage.check_outbox(t), Err(StoreError::Corrupt(_))));
+        Ok(all)
     }
 
     /// The sync engine over this node's stores.
@@ -633,6 +647,8 @@ impl Caller {
     }
 }
 
+/// A tenant's key or token is good only while the tenant is usable
+/// ([`App::usable`]), whatever the route.
 impl FromRequestParts<Arc<App>> for Caller {
     type Rejection = ApiError;
 
@@ -650,6 +666,8 @@ impl FromRequestParts<Arc<App>> for Caller {
                 .signer
                 .verify(cred, Timestamp::now())
                 .ok_or_else(ApiError::unauthorized)?;
+            let tenant = c.tenant;
+            app.run(move |a| a.usable(tenant)).await?;
             return Ok(Caller::Token {
                 tenant: c.tenant,
                 scope: c.scope,
@@ -660,10 +678,16 @@ impl FromRequestParts<Arc<App>> for Caller {
         if crypto::same(&hash, &app.admin_hash) {
             return Ok(Caller::Admin);
         }
-        match app
-            .run(move |a| Ok(a.control.find_api_key(&ApiKeyHash(hash))?))
-            .await?
-        {
+        let key = app
+            .run(move |a| {
+                let k = a.control.find_api_key(&ApiKeyHash(hash))?;
+                if let Some(k) = k.as_ref().filter(|k| k.revoked.is_none()) {
+                    a.usable(k.tenant)?;
+                }
+                Ok(k)
+            })
+            .await?;
+        match key {
             Some(k) if k.revoked.is_none() => Ok(Caller::Key {
                 tenant: k.tenant,
                 scope: k.scope,

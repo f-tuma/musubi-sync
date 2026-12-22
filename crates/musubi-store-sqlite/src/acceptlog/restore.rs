@@ -59,6 +59,50 @@ pub fn log_head(dir: &Path) -> Result<Option<(u64, Pos)>, AcceptLogError> {
         .transpose()
 }
 
+/// What the log has of one tenant ([`log_keys`]).
+pub(crate) struct LogKeys {
+    /// The first position the log still has, `head + 1` without a record.
+    pub first: u64,
+    /// The last position, 0 for a node without a log.
+    pub head: u64,
+    /// The tenant's `Accept` keys.
+    pub keys: Vec<(String, Pos)>,
+}
+
+/// The keys of tenant `t` in the log `id` in `dir`. Recovery is finished
+/// first, so the head is durable before anything is written that names it.
+pub(crate) fn log_keys(
+    dir: &Path,
+    id: Option<u64>,
+    t: TenantId,
+) -> Result<LogKeys, AcceptLogError> {
+    if recover::list_segments(dir)?.is_empty() {
+        return Ok(LogKeys {
+            first: 1,
+            head: 0,
+            keys: Vec::new(),
+        });
+    }
+    let id = id.ok_or_else(|| AcceptLogError::UnnamedLog(dir.to_owned()))?;
+    let mut first = None;
+    let mut keys = Vec::new();
+    let mut visit = |_, r: Record| {
+        first.get_or_insert(r.pos.0);
+        if r.cmd.tenant == t
+            && let CmdKind::Accept { idem_key, .. } = r.cmd.kind
+        {
+            keys.push((idem_key, r.pos));
+        }
+    };
+    let (log, rec) = AcceptLog::read(Options::new(dir, id), &mut visit)?.start(None)?;
+    log.close()?;
+    Ok(LogKeys {
+        first: first.unwrap_or(rec.head + 1),
+        head: rec.head,
+        keys,
+    })
+}
+
 /// Computes `R` (plan 3.5). An existing log is first read, writing nothing:
 /// behind the backup it is `LogBehindBackup`, or with `discard_log` it is
 /// renamed aside to `<dir>.discarded-<seconds>` and counts as missing, as

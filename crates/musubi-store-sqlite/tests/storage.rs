@@ -223,6 +223,7 @@ fn hot_backup_restores_the_snapshot() {
     let dst = main_db(restored_dir.path(), TENANT);
     std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
     std::fs::copy(&info.files[0], &dst).unwrap();
+    std::fs::copy(&info.files[1], dst.with_file_name("outbox.db")).unwrap();
     let r = SqliteStorage::new(restored_dir.path(), 2).unwrap();
     let restored = r.open(TENANT).unwrap();
     assert_eq!(restored.stats().unwrap().head, info.head);

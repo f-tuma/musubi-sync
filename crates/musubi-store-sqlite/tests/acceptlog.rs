@@ -170,10 +170,10 @@ fn acceptlog_released_tenant() {
     applied(&a);
     // Opens B's reader.
     assert_eq!(put(&a, B, "b1", 1).unwrap(), (b1, false));
-    assert_eq!(n.open_outboxes(), HashSet::from([n.outbox(B)]));
+    assert!(n.open_outboxes().contains(&n.outbox(B)));
     n.control.delete_tenant(B).unwrap();
     a.release(B);
-    assert!(n.open_outboxes().is_empty());
+    assert!(!n.open_outboxes().contains(&n.outbox(B)));
     std::fs::remove_dir_all(n.tenant_dir(B)).unwrap();
 
     let head = a.log().unwrap().acked();
@@ -309,7 +309,7 @@ fn acceptlog_replay_checks_before_it_writes() {
         let before = n.log_files();
         let e = n.open().err().expect("the start stops");
         assert!(n.log_files() == before, "{e}: the log is not touched");
-        assert!(!n.outbox(B).exists(), "{e}: nothing is replayed");
+        assert_eq!(n.meta(B).applied, 0, "{e}: nothing is replayed");
         e
     };
     let node = |d: &TempDir| {
@@ -594,7 +594,7 @@ impl Node {
 fn empty_backup(backup: &Path) {
     let dir = backup.join(A.to_string());
     std::fs::create_dir_all(&dir).unwrap();
-    drop(Outbox::open(&dir.join("outbox.db")).unwrap());
+    Outbox::create(&dir.join("outbox.db")).unwrap();
 }
 
 struct Restored {
@@ -677,12 +677,15 @@ fn acceptlog_applier_stop_names_its_cause() {
     let d = TempDir::new().unwrap();
     let n = Node::new(d.path(), &[A]);
     let a = n.open().unwrap();
-    // The tenant's directory vanishes without a tombstone: its outbox cannot be created.
-    std::fs::remove_dir(n.dir.join("tenants").join(A.to_string())).unwrap();
+    // Damaged where only the applier writes: the accept does not see it.
+    rusqlite::Connection::open(n.outbox(A))
+        .unwrap()
+        .execute_batch("DROP TABLE deliveries")
+        .unwrap();
     put(&a, A, "K", 1).unwrap();
     let e = a.prune().unwrap_err().to_string();
     assert!(
-        e.contains("the applier stopped: ") && e.contains("unable to open"),
+        e.contains("the applier stopped: ") && e.contains("no such table"),
         "{e}"
     );
     assert!(a.close().is_err());
