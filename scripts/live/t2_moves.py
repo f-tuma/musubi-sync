@@ -418,6 +418,9 @@ def google_run(run: Run, g: Google, args: argparse.Namespace) -> None:
     # Q6: not a move, but looks like one: delete in A, import with the same iCalUID into B.
     uid = need(g.call("get-twin", "GET", f"{g.events(a)}/{twin}"), 200).json()["iCalUID"]
     need(g.call("delete-twin", "DELETE", f"{g.events(a)}/{twin}", {"sendUpdates": "none"}), 204)
+    # Is a deleted event told from a moved one by a direct read? (A moved one is a stub.)
+    gone = g.call("get-twin-deleted", "GET", f"{g.events(a)}/{twin}")
+    run.note("Q6 google get of the deleted event", {"http": gone.status, "fields": sorted(gone.json() or {})})
     zone = "Europe/Prague"
     ans = g.call("import-twin", "POST", f"{g.events(b)}/import", body={
         "iCalUID": uid, "summary": f"{PREFIX}twin",
