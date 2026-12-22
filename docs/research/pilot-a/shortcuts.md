@@ -8,7 +8,7 @@ Every `shortcut:` comment under `crates/` (`grep -rn 'shortcut:' crates`) that c
 - **watched**: the limit can show on real data; the row names the metric or log line that shows it and what counts as a finding.
 - **fix**: must change before the pilot starts (task A8); the row gives the reason and a one-line outline.
 
-Result: **no shortcut needs a fix before the pilot.** Seven were watched; the `Maintain` no-op is fixed since (section 2.1), six are watched (section 2), the rest accepted (section 3). Section 4 lists those off the pilot path. Section 5 answers whether tenant removal can change provider objects.
+Result: **no shortcut needs a fix before the pilot.** Seven were watched; the `Maintain` no-op (section 2.1) and two more (marked in section 2) are fixed since, four are watched (section 2), the rest accepted (section 3). Section 4 lists those off the pilot path. Section 5 answers whether tenant removal can change provider objects.
 
 ## 1. Correction to the plan
 
@@ -60,7 +60,7 @@ The G8 stop threshold stays, now as a check that pruning works. From daily `GET 
 | `crates/musubi-store-sqlite/src/acceptlog/mod.rs:519` (whole log in memory for replay) | Segments are deleted once applied and durable after each rotation (64 MB or 1 h, `mod.rs:53-56`; `accept.rs:694-711`), so a start reads at most a few segments. At the pilot's write rate that is well under 64 MB. The disk alert (E6) covers a log that stops rotating. |
 | `crates/musubi-store-sqlite/src/acceptlog/restore.rs:16` | 2^40 positions after a backup is out of reach. |
 | `crates/musubi-store-sqlite/src/outbox.rs:326` | A crash leaves one hidden file; it goes with the tenant directory. |
-| `crates/musubi-store-sqlite/src/outbox.rs:805` | A `failed` delivery keeps its idempotency key taken; the canary uses a new key per call. |
+| `crates/musubi-store-sqlite/src/outbox.rs:805` | **Fixed** (section 2.1). A `failed` delivery kept its idempotency key taken for good, now for the retention; the canary uses a new key per call. |
 | `crates/musubi-store-sqlite/src/schema.rs:165` | `data_dir` is `/data`, UTF-8. |
 | `crates/musubi-store-sqlite/src/tenant.rs:915` and `crates/musubi-syncd/src/read.rs:325` | Series past the index are listed in `unindexed` until `ExtendIndex` catches up; the owner's data is far below 10 000 series. |
 | `crates/musubi-syncd/src/crypto.rs:51` | Without an OS RNG nothing can run safely. |
