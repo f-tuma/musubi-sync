@@ -1420,18 +1420,25 @@ impl<S: Storage + 'static> Engine<S> {
         };
         // `updated` is the engine's to set: the provider's (or the one our
         // create carried) is no change of ours.
+        let object = |d: &CanonicalJson| match serde_json::from_str(d.get()) {
+            Ok(Value::Object(m)) => Some(unstamped(m)),
+            _ => None,
+        };
         let ours = unstamped(projected(wf, doc).ok_or("the entity does not project")?);
+        let whole = object(doc).ok_or("the entity is not an object")?;
         // The provider's last state is the raw layer (`observed` is the entity's).
-        let base = match provisional {
+        let (base, mut edits) = match provisional {
             false => {
                 let o = ingest::provider_state(item, codecs, self.index())
                     .ok_or("the item does not decode")?;
-                unstamped(projected(wf, &o).ok_or("the item does not project")?)
+                let base = unstamped(projected(wf, &o).ok_or("the item does not project")?);
+                let state = object(&o).ok_or("the item is not an object")?;
+                (base, patch::diff(&state, &whole))
             }
-            true => patch::Map::new(),
+            true => (patch::Map::new(), whole),
         };
-        let mut p = patch::diff(&base, &ours);
-        if p.is_empty() && !provisional {
+        let p = patch::diff(&base, &ours);
+        if edits.is_empty() && !provisional {
             return Ok(None);
         }
         let mut sent = ours;
@@ -1440,11 +1447,18 @@ impl<S: Storage + 'static> Engine<S> {
         if provisional {
             let at = jiff::Timestamp::from_second(now.as_second()).map_err(|e| e.to_string())?;
             let at = serde_json::to_value(at).map_err(|e| e.to_string())?;
-            p.insert(merge::STAMP.into(), at.clone());
+            edits.insert(merge::STAMP.into(), at.clone());
             sent.insert(merge::STAMP.into(), at);
         }
         let raw = (!provisional).then(|| item.raw.clone()).flatten();
-        let body = (wf.encode)(raw.as_ref(), &p).map_err(|e| e.to_string())?;
+        // The codec gets our edits as the entity has them, not their
+        // projection: it refuses one the provider would lose a part of
+        // (`Unsupported`), and writes the projection of the rest.
+        let body = (wf.encode)(raw.as_ref(), &edits).map_err(|e| e.to_string())?;
+        // Edits of what the provider does not carry at all change nothing there.
+        if p.is_empty() && !provisional {
+            return Ok(None);
+        }
         let op = match raw {
             // The item may be stored under the provider's key of the object
             // already (`Codecs::created_key`); the create carries the reserved one.
