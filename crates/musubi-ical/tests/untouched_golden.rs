@@ -193,3 +193,46 @@ fn a_list_edit_touches_the_lines_of_the_items_it_names() {
         Err(vec!["onlineServices/0".to_owned()])
     );
 }
+
+/// A value changed while another item comes or goes: which line became
+/// which is not told, so a line that holds more than its item is not
+/// dropped for a guess. Each change alone keeps the line.
+#[test]
+fn a_change_next_to_an_addition_is_refused_where_a_line_holds_more() {
+    let base = card(
+        "EMAIL;X-A=1:a@example.com\r\nitem3.ADR;TYPE=HOME:;;Long 1;Prague;;110 00;CZ\r\nitem3.X-ABADR:cz\r\n\
+         NOTE;LANGUAGE=cs;X-A=1:ahoj\r\nBDAY;X-B=1:19850412\r\n",
+    );
+    let both = [
+        json!({"emails": [{"address": "a2@example.com"}, {"address": "b@example.com"}]}),
+        json!({"addresses": [
+            {"street": "Long 1", "locality": "Brno", "postcode": "110 00", "country": "CZ", "contexts": ["private"]},
+            {"street": "New 2"},
+        ]}),
+        json!({"notes": ["ahoj!", "second"]}),
+        json!({"anniversaries": [
+            {"kind": "birth", "date": {"year": 1985, "month": 4, "day": 13}},
+            {"kind": "wedding", "date": {"year": 2010, "month": 5, "day": 6}},
+        ]}),
+    ];
+    for patch in both {
+        let member = patch
+            .as_object()
+            .and_then(|m| m.keys().next().cloned())
+            .unwrap_or_default();
+        assert_eq!(patched(&base, patch), Err(vec![member]));
+    }
+    let out = patched(&base, json!({"emails/0/address": "a2@example.com"})).expect("written");
+    assert!(out.contains("EMAIL;X-A=1:a2@example.com\r\n"), "{out}");
+    let out = patched(&base, json!({"addresses/0/locality": "Brno"})).expect("written");
+    assert!(
+        out.contains("item3.ADR;TYPE=HOME:;;Long 1;Brno;;110 00;CZ\r\nitem3.X-ABADR:cz\r\n"),
+        "{out}"
+    );
+    let out = patched(&base, json!({"notes/0": "ahoj!"})).expect("written");
+    assert!(out.contains("NOTE;LANGUAGE=cs;X-A=1:ahoj!\r\n"), "{out}");
+    // A new item alone leaves the others as they are.
+    let out = patched(&base, json!({"emails/1": {"address": "b@example.com"}})).expect("written");
+    let both = "EMAIL;X-A=1:a@example.com\r\nEMAIL:b@example.com\r\n";
+    assert!(out.contains(both), "{out}");
+}

@@ -35,6 +35,12 @@ proptest! {
     #[test]
     fn event_update_is_total(a in canonical::event(), mut b in canonical::event()) {
         b.uid = a.uid.clone();
+        // A moved series whose overrides stay as they were is refused: they
+        // are keyed by the old occurrence times (`patch_golden.rs`).
+        let overrides = |e: &musubi_model::CalendarEvent| {
+            <IcalCodec as musubi_model::write::CodecWrite<Event>>::project(e).recurrence_overrides
+        };
+        prop_assume!(overrides(&a).is_empty() || overrides(&a) != overrides(&b));
         events().update(&a, &b)?;
     }
 
@@ -51,6 +57,10 @@ proptest! {
     #[test]
     fn task_update_is_total(a in canonical::task(), mut b in canonical::task()) {
         b.uid = a.uid.clone();
+        let overrides = |t: &musubi_model::CalendarTask| {
+            <IcalCodec as musubi_model::write::CodecWrite<Task>>::project(t).recurrence_overrides
+        };
+        prop_assume!(overrides(&a).is_empty() || overrides(&a) != overrides(&b));
         tasks().update(&a, &b)?;
     }
 

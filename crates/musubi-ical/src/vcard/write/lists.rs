@@ -344,7 +344,7 @@ impl Lines<'_> {
             |a, b| a == b,
             |a, b| id(a).is_some() && id(a) == id(b),
         );
-        // An item that only moved takes its lines along as they are.
+        // An item that moved takes its lines along as they are.
         let whole: Vec<Vec<String>> = lines
             .iter()
             .map(|&l| match group(b.text(l)) {
@@ -358,22 +358,38 @@ impl Lines<'_> {
                 }
             })
             .collect();
-        let mut moved: Vec<usize> = Vec::new();
-        // From the last item up, so the lines before keep their places.
-        for (at, op) in ops.iter().enumerate().rev() {
+        let ends: Vec<usize> = lines.iter().map(|&l| end(b, l)).collect();
+        // New lines, each after the line index it follows (`None`: before
+        // the member's first line), in the order of the items.
+        let mut inserts: Vec<(Option<usize>, Vec<String>)> = Vec::new();
+        let mut last: Option<usize> = None;
+        for op in &ops {
             match *op {
-                Aligned::Kept(..) => {}
-                Aligned::Removed(i) => remove_grouped(b, lines[i]),
+                Aligned::Kept(i, _) => last = Some(ends[i]),
+                Aligned::Removed(i) => {
+                    remove_grouped(b, lines[i]);
+                    last = Some(ends[i]);
+                }
+                // Gone, or one of the new items: only a line that holds
+                // nothing a new line would not is dropped for either.
+                Aligned::Unsure(i) => {
+                    if !self.plain(b, lines[i]) {
+                        return refuse_fields(
+                            vec![k.into()],
+                            "which item a line with more than the item became is not told: \
+                             change, add and remove in separate edits",
+                        );
+                    }
+                    remove_grouped(b, lines[i]);
+                    last = Some(ends[i]);
+                }
                 Aligned::Changed(i, j) => {
                     let l = lines[i];
                     if self.rest(&o[i]) == self.rest(&n[j]) {
                         let value = self.value(raw_value(b.text(l)), &o[i], &n[j]);
                         b.set_value(l, &value)?;
                     } else if self.plain(b, l) {
-                        let after = end(b, l);
-                        for (x, line) in self.fresh(v4, &n[j], groups)?.into_iter().enumerate() {
-                            b.lines.insert(after + 1 + x, new_line(line));
-                        }
+                        inserts.push((Some(ends[i]), self.fresh(v4, &n[j], groups)?));
                         remove_grouped(b, l);
                     } else {
                         return refuse_fields(
@@ -381,32 +397,21 @@ impl Lines<'_> {
                             "the line holds more than the item: it is not written anew",
                         );
                     }
+                    last = Some(ends[i]);
                 }
-                Aligned::Added(j) => {
-                    // After the item before it; a first item before the
-                    // member's first line.
-                    let before = ops[..at].iter().rev().find_map(|op| match op {
-                        Aligned::Kept(i, _) | Aligned::Changed(i, _) | Aligned::Removed(i) => {
-                            Some(lines[*i])
-                        }
-                        Aligned::Added(_) => None,
-                    });
-                    let from = ops.iter().find_map(|op| match op {
-                        Aligned::Removed(i) if o[*i] == n[j] && !moved.contains(i) => Some(*i),
-                        _ => None,
-                    });
-                    let fresh = match from {
-                        Some(i) => {
-                            moved.push(i);
-                            whole[i].clone()
-                        }
-                        None => self.fresh(v4, &n[j], groups)?,
-                    };
-                    let at = before.map_or(lines[0], |l| end(b, l) + 1);
-                    for (x, line) in fresh.into_iter().enumerate() {
-                        b.lines.insert(at + x, new_line(line));
-                    }
+                Aligned::Moved(i, _) => {
+                    inserts.push((last, whole[i].clone()));
+                    remove_grouped(b, lines[i]);
                 }
+                Aligned::Added(j) => inserts.push((last, self.fresh(v4, &n[j], groups)?)),
+            }
+        }
+        // From the last one up: the places before stay, and several at one
+        // place keep the order of the items.
+        for (after, texts) in inserts.iter().rev() {
+            let at = after.map_or(lines[0], |l| l + 1);
+            for (x, text) in texts.iter().enumerate() {
+                b.lines.insert(at + x, new_line(text.clone()));
             }
         }
         Ok(())
@@ -457,28 +462,41 @@ pub(super) fn anniversaries(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new:
             (None, false) => format!("{prop};X-APPLE-OMIT-YEAR=1604:1604{m:02}{d:02}"),
         })
     };
-    let ops = align(o, n, |a, b| a == b, |_, _| false);
+    // Alike: the same kind, one property.
+    let ops = align(o, n, |a, b| a == b, |a, b| kind(a) == kind(b));
+    // The line holds only what a date line of ours does.
+    let ours = |text: &str| {
+        head_parts(head(text)).into_iter().skip(1).all(|p| {
+            let name = p.split('=').next().unwrap_or("").to_ascii_uppercase();
+            ["VALUE", "X-APPLE-OMIT-YEAR"].contains(&name.as_str())
+        })
+    };
     let mut added = Vec::new();
     // The lines of `new`'s items so far, to place a new one among them.
     let mut placed: Vec<(usize, String)> = Vec::new();
     for op in &ops {
         match *op {
-            Aligned::Kept(i, j) => placed.push((j, b.text(lines[i]).to_owned())),
+            // One property per kind in the order read: a line stays put.
+            Aligned::Kept(i, j) | Aligned::Moved(i, j) => {
+                placed.push((j, b.text(lines[i]).to_owned()));
+            }
             Aligned::Removed(i) => b.remove(lines[i]),
+            Aligned::Unsure(i) => {
+                if !ours(b.text(lines[i])) {
+                    return refuse("which date a line with more than the date became is not told");
+                }
+                b.remove(lines[i]);
+            }
             // Another kind is another property: the old line goes.
             Aligned::Changed(i, j) if kind(&o[i]) != kind(&n[j]) => {
+                if !ours(b.text(lines[i])) {
+                    return refuse("the date line holds more than the date");
+                }
                 b.remove(lines[i]);
                 added.push(j);
             }
             Aligned::Changed(i, j) => {
-                let ours = head_parts(head(b.text(lines[i])))
-                    .into_iter()
-                    .skip(1)
-                    .all(|p| {
-                        let name = p.split('=').next().unwrap_or("").to_ascii_uppercase();
-                        ["VALUE", "X-APPLE-OMIT-YEAR"].contains(&name.as_str())
-                    });
-                if !ours {
+                if !ours(b.text(lines[i])) {
                     return refuse("the date line holds more than the date");
                 }
                 let text = line(&n[j])?;

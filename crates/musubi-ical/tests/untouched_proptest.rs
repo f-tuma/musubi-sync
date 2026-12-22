@@ -117,6 +117,8 @@ fn foreign_event(body: &str, foreign: bool, kind: &str) -> String {
 #[derive(Debug, Clone)]
 enum Edit {
     Member(&'static str),
+    /// The whole series is called off.
+    Cancel,
     Frame,
     Remove(&'static str, Index),
     Reply(Index),
@@ -143,6 +145,7 @@ fn edit() -> impl Strategy<Value = Edit> {
     let list = proptest::sample::select(vec!["participants", "alerts", "recurrenceOverrides"]);
     prop_oneof![
         3 => member.prop_map(Edit::Member),
+        2 => Just(Edit::Cancel),
         1 => Just(Edit::Frame),
         4 => (list, any::<Index>()).prop_map(|(k, i)| Edit::Remove(k, i)),
         2 => any::<Index>().prop_map(Edit::Reply),
@@ -167,6 +170,9 @@ fn event_patch(edit: &Edit, d: &Map, to: &Map) -> Option<Map> {
     };
     match edit {
         Edit::Member(k) => set(&mut p, k),
+        Edit::Cancel => {
+            p.insert("status".into(), json!("cancelled"));
+        }
         Edit::Frame => {
             for k in [
                 "start",
@@ -361,12 +367,66 @@ fn check_event(before: &str, after: &str, d: &Map, patch: &Map) -> Result<(), Te
             prop_assert!(kept, "a changed participant lost a parameter: {l}\n{after}");
         }
     }
+    // What the edit does not reach at all: an edit that names neither the
+    // occurrences nor the times of the series leaves every exception and
+    // every line outside the item (the calendar's own, a VTIMEZONE) as it is.
+    let reaches = |k: &String| {
+        let member = k.split('/').next().unwrap_or("");
+        [
+            "start",
+            "timeZone",
+            "timeZones",
+            "showWithoutTime",
+            "recurrenceRules",
+            "recurrenceOverrides",
+        ]
+        .contains(&member)
+    };
+    let narrow = !patch.keys().any(reaches);
+    if narrow {
+        let outside = |all: &[String]| -> Vec<String> {
+            let item = all
+                .iter()
+                .position(|l| l == "BEGIN:VEVENT" || l == "BEGIN:VTODO");
+            all[..item.unwrap_or(0)].to_vec()
+        };
+        prop_assert_eq!(
+            outside(&old),
+            outside(&new),
+            "a line outside the item changed\n{}",
+            after
+        );
+    }
     // Exceptions by their RECURRENCE-ID.
     for l in old
         .iter()
         .filter(|l| l.starts_with("X-KEEP:event") && *l != "X-KEEP:event0")
     {
         let was = block(&old, l).unwrap_or_default();
+        if narrow {
+            // An occurrence takes the series' member where its override has
+            // none: only the lines of the named member may follow it.
+            let rest = |b: Vec<String>| -> Vec<String> {
+                let alarms = patch.keys().any(|k| k.starts_with("alerts"));
+                let mut alarm = false;
+                b.into_iter()
+                    .filter(|l| {
+                        alarm |= l == "BEGIN:VALARM";
+                        let keep = !(alarm && alarms) && !named.contains(&name(l).as_str());
+                        alarm &= l != "END:VALARM";
+                        keep
+                    })
+                    .collect()
+            };
+            let now = block(&new, l).ok_or_else(|| fail(format!("{l} is gone"), after))?;
+            prop_assert_eq!(
+                rest(now),
+                rest(was),
+                "an exception the edit did not name changed\n{}",
+                after
+            );
+            continue;
+        }
         let Some(id) = was.iter().find(|l| name(l) == "RECURRENCE-ID") else {
             continue;
         };
@@ -392,13 +452,15 @@ fn check_event(before: &str, after: &str, d: &Map, patch: &Map) -> Result<(), Te
 
 /// `body` with another client's data: a parameter on every item line, a
 /// line of its own, a birthday no date reads, and an embedded photo.
-fn foreign_card(body: &str) -> String {
+fn foreign_card(body: &str, unread: bool) -> String {
     let mut out = Vec::new();
     let mut n = 0;
     for l in body.split("\r\n").filter(|l| !l.is_empty()) {
         if l == "END:VCARD" {
             out.push("X-KEEP:card".to_owned());
-            out.push("BDAY;VALUE=text:circa 1800".to_owned());
+            if unread {
+                out.push("BDAY;VALUE=text:circa 1800".to_owned());
+            }
             out.push("PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ".to_owned());
         }
         let prop = name(l);
@@ -518,7 +580,8 @@ fn check_card(before: &str, after: &str, d: &Map, patch: &Map) -> Result<(), Tes
         "BDAY;VALUE=text:circa 1800",
         "PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ",
     ] {
-        prop_assert!(new.iter().any(|n| n == l), "{l} is gone\n{after}");
+        let stays = new.iter().any(|n| n == l) || !old.iter().any(|o| o == l);
+        prop_assert!(stays, "{l} is gone\n{after}");
     }
     for (member, prop, primary) in LISTS {
         let (was, now) = (list_of(d, member), list_of(&patched, member));
@@ -640,11 +703,12 @@ proptest! {
     fn a_contact_edit_leaves_the_rest_of_the_card_alone(
         a in canonical::contact(),
         b in canonical::contact(),
+        unread in any::<bool>(),
         edit in card_edit(),
     ) {
         let laws: Laws<Contact, VCardCodec> = Laws::new(|raw| raw);
         let created = laws.created(&a)?;
-        let before = foreign_card(&String::from_utf8_lossy(&created.body));
+        let before = foreign_card(&String::from_utf8_lossy(&created.body), unread);
         let raw = Raw { media_type: created.media_type, body: before.clone().into_bytes() };
         let d = decoded::<Contact, VCardCodec>(&raw);
         prop_assume!(d.is_some());

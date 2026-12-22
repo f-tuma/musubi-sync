@@ -147,19 +147,38 @@ pub enum Aligned {
     /// `old[.0]` became `new[.1]`: the one item between the same unchanged
     /// neighbours.
     Changed(usize, usize),
+    /// `old[.0]` is `new[.1]`, unchanged, at another place among the kept.
+    Moved(usize, usize),
     /// `old[.0]` is gone.
     Removed(usize),
+    /// `old[.0]` is gone or became one of the new items next to it, and
+    /// nothing says which: what the documents alone cannot decide. Dropping
+    /// it is safe only when it holds nothing a new item would not carry.
+    Unsure(usize),
     /// `new[.0]` is new.
     Added(usize),
 }
 
 /// Matches the items of `old` and `new` by what they are, never by where
-/// they stand: the longest common subsequence of `same` items is kept.
-/// Between two kept items, an old and a new item that are `like` each other
-/// (the same address with another label) are one changed item, as far as
-/// such pairs do not cross; without any, as many old items as new ones
-/// are changes in order (one value replaced by another); everything else
-/// is removed and added. The result is in the order of both lists.
+/// they stand: the longest common subsequence of `same` items is kept, and
+/// an old item outside it that is a new item elsewhere has moved. Of the
+/// rest, between two kept items:
+///
+/// - an old and a new item that are `like` each other (the same address
+///   with another label) are one changed item, as far as such pairs do not
+///   cross;
+/// - one old item and one new one, when they are all that is left of the
+///   whole list, are a change (a value replaced by another);
+/// - new items without a partner are added; old ones are removed when no
+///   item is added anywhere in the list;
+/// - anything else (several values replaced at once, an item that goes
+///   while another comes, here or elsewhere in the list) is not decidable
+///   from the two lists: the old items are [`Aligned::Unsure`].
+///
+/// The result is in the order of both lists. Limits: of two equal items a
+/// removal takes the later one, and the single change between two kept
+/// items is taken as a change of that item, not as its removal and a new
+/// item in its place; both read the same.
 pub fn align<A, B>(
     old: &[A],
     new: &[B],
@@ -177,55 +196,104 @@ pub fn align<A, B>(
             };
         }
     }
-    let mut out = Vec::new();
+    let mut kept = Vec::new();
     let (mut i, mut j) = (0, 0);
-    let gap = |out: &mut Vec<Aligned>, i0: usize, i1: usize, j0: usize, j1: usize| {
-        // Alike items pair up without crossing, so the order of the old
-        // items and of the new ones is one order.
-        let mut partner: Vec<Option<usize>> = vec![None; j1 - j0];
-        let mut next = i0;
-        for (y, slot) in partner.iter_mut().enumerate() {
-            if let Some(x) = (next..i1).find(|&x| like(&old[x], &new[j0 + y])) {
-                *slot = Some(x);
-                next = x + 1;
-            }
-        }
-        let alike = partner.iter().flatten().count();
-        let (went, came) = (i1 - i0 - alike, j1 - j0 - alike);
-        if alike == 0 && went == came {
-            out.extend((0..went).map(|k| Aligned::Changed(i0 + k, j0 + k)));
-            return;
-        }
-        // In the order of both: an old item goes before the pair after it.
-        let mut x = i0;
-        for (y, slot) in partner.into_iter().enumerate() {
-            let upto = slot.unwrap_or(x);
-            out.extend((x..upto).map(Aligned::Removed));
-            x = upto;
-            match slot {
-                Some(p) => {
-                    out.push(Aligned::Changed(p, j0 + y));
-                    x = p + 1;
-                }
-                None => out.push(Aligned::Added(j0 + y)),
-            }
-        }
-        out.extend((x..i1).map(Aligned::Removed));
-    };
-    let (mut i0, mut j0) = (0, 0);
     while i < n && j < m {
         if same(&old[i], &new[j]) && lcs[i][j] == lcs[i + 1][j + 1] + 1 {
-            gap(&mut out, i0, i, j0, j);
-            out.push(Aligned::Kept(i, j));
+            kept.push((i, j));
             (i, j) = (i + 1, j + 1);
-            (i0, j0) = (i, j);
         } else if lcs[i + 1][j] >= lcs[i][j + 1] {
             i += 1;
         } else {
             j += 1;
         }
     }
-    gap(&mut out, i0, n, j0, m);
+    // An old item outside the kept ones that is a new item elsewhere moved.
+    let mut from: Vec<Option<usize>> = vec![None; m];
+    let mut moved = vec![false; n];
+    for i in (0..n).filter(|i| !kept.iter().any(|k| k.0 == *i)) {
+        let to = (0..m).find(|&j| {
+            from[j].is_none() && !kept.iter().any(|k| k.1 == j) && same(&old[i], &new[j])
+        });
+        if let Some(j) = to {
+            from[j] = Some(i);
+            moved[i] = true;
+        }
+    }
+    // The stretches between kept items, each with its alike pairs: alike
+    // items pair up without crossing, so the order of the old items and of
+    // the new ones is one order.
+    let mut bounds = vec![(0, 0)];
+    bounds.extend(kept.iter().map(|&(i, j)| (i + 1, j + 1)));
+    let mut gaps = Vec::new();
+    for (g, &(i0, j0)) in bounds.iter().enumerate() {
+        let (i1, j1) = kept.get(g).copied().unwrap_or((n, m));
+        let olds: Vec<usize> = (i0..i1).filter(|&i| !moved[i]).collect();
+        let news: Vec<usize> = (j0..j1).filter(|&j| from[j].is_none()).collect();
+        let mut partner: Vec<Option<usize>> = vec![None; news.len()];
+        let mut next = 0;
+        for (y, slot) in partner.iter_mut().enumerate() {
+            if let Some(x) = (next..olds.len()).find(|&x| like(&old[olds[x]], &new[news[y]])) {
+                *slot = Some(x);
+                next = x + 1;
+            }
+        }
+        gaps.push((j0, j1, olds, news, partner));
+    }
+    let lone = |g: &(usize, usize, Vec<usize>, Vec<usize>, Vec<Option<usize>>)| {
+        let alike = g.4.iter().flatten().count();
+        (g.2.len() - alike, g.3.len() - alike)
+    };
+    let (went, came) = gaps
+        .iter()
+        .map(lone)
+        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let mut out = Vec::new();
+    for (g, gap) in gaps.iter_mut().enumerate() {
+        // The one value replaced by another in the whole list.
+        if (went, came) == (1, 1) && lone(gap) == (1, 1) {
+            let x = (0..gap.2.len()).find(|x| !gap.4.contains(&Some(*x)));
+            let y = gap.4.iter().position(Option::is_none);
+            if let (Some(x), Some(y)) = (x, y) {
+                // Only where it does not cross an alike pair.
+                let before = gap.4[..y].iter().flatten().all(|p| *p < x);
+                let after = gap.4[y..].iter().flatten().all(|p| *p > x);
+                if before && after {
+                    gap.4[y] = Some(x);
+                }
+            }
+        }
+        let (j0, j1, olds, news, partner) = &*gap;
+        // An old item that goes while a new one comes may be that one.
+        let gone = |x: usize| match came {
+            0 => Aligned::Removed(olds[x]),
+            _ => Aligned::Unsure(olds[x]),
+        };
+        // In the order of both: an old item goes before the pair after it.
+        let (mut x, mut y) = (0, 0);
+        for (j, origin) in from.iter().enumerate().take(*j1).skip(*j0) {
+            if let Some(i) = *origin {
+                out.push(Aligned::Moved(i, j));
+                continue;
+            }
+            let slot = partner[y];
+            y += 1;
+            let upto = slot.unwrap_or(x);
+            out.extend((x..upto).map(gone));
+            x = upto;
+            match slot {
+                Some(p) => {
+                    out.push(Aligned::Changed(olds[p], news[y - 1]));
+                    x = p + 1;
+                }
+                None => out.push(Aligned::Added(j)),
+            }
+        }
+        out.extend((x..olds.len()).map(gone));
+        if let Some(&(i, j)) = kept.get(g) {
+            out.push(Aligned::Kept(i, j));
+        }
+    }
     out
 }
 
@@ -307,7 +375,7 @@ mod tests {
 
     #[test]
     fn items_are_aligned_by_what_they_are() {
-        use Aligned::{Added, Changed, Kept, Removed};
+        use Aligned::{Added, Changed, Kept, Moved, Removed, Unsure};
         // Alike: the same first letter.
         let of = |old: &[&str], new: &[&str]| {
             align(
@@ -325,9 +393,10 @@ mod tests {
             of(&["a", "b", "c"], &["a", "x", "c"]),
             [Kept(0, 0), Changed(1, 1), Kept(2, 2)]
         );
+        // A value replaced while another item comes: not decidable.
         assert_eq!(
             of(&["a", "b"], &["x", "b", "y"]),
-            [Changed(0, 0), Kept(1, 1), Added(2)]
+            [Added(0), Unsure(0), Kept(1, 1), Added(2)]
         );
         assert_eq!(of(&["a", "a"], &["a"]), [Kept(0, 0), Removed(1)]);
         // One goes and another changes: the changed one is found by what it
@@ -336,9 +405,21 @@ mod tests {
             of(&["a", "b", "c"], &["b2", "c"]),
             [Removed(0), Changed(1, 0), Kept(2, 1)]
         );
+        // A value replaced while another item comes: not decidable.
+        assert_eq!(of(&["a"], &["x", "y"]), [Added(0), Added(1), Unsure(0)]);
         assert_eq!(
-            of(&["a", "b"], &["x", "y", "z"]),
-            [Added(0), Added(1), Added(2), Removed(0), Removed(1)]
+            of(&["a", "b"], &["x", "y"]),
+            [Added(0), Added(1), Unsure(0), Unsure(1)]
+        );
+        assert_eq!(of(&["a", "b"], &["b"]), [Removed(0), Kept(1, 0)]);
+        // An item at another place is itself, whatever comes or goes.
+        assert_eq!(
+            of(&["a", "b"], &["x", "b", "a"]),
+            [Added(0), Kept(1, 1), Moved(0, 2)]
+        );
+        assert_eq!(
+            of(&["a", "b", "c"], &["c", "a", "b"]),
+            [Moved(2, 0), Kept(0, 1), Kept(1, 2)]
         );
         assert_eq!(of(&[], &[]), []);
     }

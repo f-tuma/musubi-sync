@@ -37,7 +37,6 @@ use std::collections::BTreeSet;
 use jiff::Zoned;
 use jiff::civil::{DateTime, Time};
 use jiff::tz::TimeZone;
-use musubi_model::contact::{AnniversaryKind, NameComponentKind};
 use musubi_model::event::{
     AlertAction, AlertTrigger, EventStatus, FreeBusyStatus, ParticipantRole, ParticipationStatus,
     PatchObject, Privacy, RelativeTo,
@@ -52,8 +51,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::codec::{UID_PROPERTY, UTC_NAME};
-use crate::people::NAME_FIELDS;
 use crate::{GoogleCodec, PeopleCodec, TasksCodec};
+
+mod people;
+
+pub(crate) use people::google_type;
 
 type Res<T> = Result<T, Unsupported>;
 
@@ -105,7 +107,7 @@ const CONTACT: Spec<ContactCard> = Spec {
     project: crate::project::contact,
     server: &["uid", "updated"],
     assigned: Some("resourceName"),
-    write: write_contact,
+    write: people::write_contact,
 };
 
 impl CodecWrite<Event> for GoogleCodec {
@@ -703,235 +705,4 @@ fn write_task(raw: &mut Map, t: &CalendarTask, changed: &BTreeSet<&str>, _: bool
         }
     }
     done(bad, "Google Tasks")
-}
-
-// -------------------------------------------------------------- contacts
-
-fn write_contact(raw: &mut Map, c: &ContactCard, changed: &BTreeSet<&str>, _: bool) -> Res<()> {
-    let mut bad = Vec::new();
-    let mut orgs = false;
-    for &k in changed {
-        match k {
-            "name" => bad.extend(write_name(raw, c)),
-            "nicknames" => {
-                let items = c.nicknames.iter().map(|n| json!({ "value": n }));
-                list(raw, "nicknames", items.collect(), Some("value"));
-            }
-            "organizations" | "titles" => orgs = true,
-            "emails" => {
-                let mut items = Vec::new();
-                for (i, e) in c.emails.iter().enumerate() {
-                    match google_type(&e.contexts, &[], e.label.as_deref()) {
-                        Ok(t) => items.push(json!({ "value": e.address, "type": t })),
-                        Err(()) => bad.push(format!("emails/{i}")),
-                    }
-                }
-                list(raw, "emailAddresses", items, Some("value"));
-            }
-            "phones" => {
-                let mut items = Vec::new();
-                for (i, p) in c.phones.iter().enumerate() {
-                    match google_type(&p.contexts, &p.features, p.label.as_deref()) {
-                        Ok(t) => items.push(json!({ "value": p.number, "type": t })),
-                        Err(()) => bad.push(format!("phones/{i}")),
-                    }
-                }
-                list(raw, "phoneNumbers", items, Some("value"));
-            }
-            "addresses" => {
-                let mut items = Vec::new();
-                for (i, a) in c.addresses.iter().enumerate() {
-                    match google_type(&a.contexts, &[], None) {
-                        Ok(t) => items.push(json!({
-                            "type": t,
-                            "formattedValue": a.full,
-                            "poBox": null,
-                            "streetAddress": a.street,
-                            "extendedAddress": null,
-                            "city": a.locality,
-                            "region": a.region,
-                            "postalCode": a.postcode,
-                            "country": a.country,
-                        })),
-                        Err(()) => bad.push(format!("addresses/{i}")),
-                    }
-                }
-                list(raw, "addresses", items, None);
-            }
-            "links" => {
-                let items = c
-                    .links
-                    .iter()
-                    .map(|l| json!({ "value": l.uri, "type": l.label }));
-                list(raw, "urls", items.collect(), Some("value"));
-            }
-            "notes" => {
-                let items = c.notes.iter().map(|n| json!({ "value": n }));
-                list(raw, "biographies", items.collect(), Some("value"));
-            }
-            "anniversaries" => {
-                let mut items = Vec::new();
-                for (i, a) in c.anniversaries.iter().enumerate() {
-                    if a.kind != AnniversaryKind::Birth {
-                        bad.push(format!("anniversaries/{i}"));
-                        continue;
-                    }
-                    let mut date = json!({});
-                    opt(&mut date, "year", a.date.year.map(Value::from));
-                    opt(&mut date, "month", a.date.month.map(Value::from));
-                    opt(&mut date, "day", a.date.day.map(Value::from));
-                    items.push(json!({ "date": date }));
-                }
-                list(raw, "birthdays", items, None);
-            }
-            _ => bad.push(k.to_owned()),
-        }
-    }
-    if orgs {
-        let n = c.organizations.len().max(c.titles.len());
-        let mut items = Vec::new();
-        for i in 0..n {
-            let org = c.organizations.get(i);
-            if org.is_some_and(|o| o.units.len() > 1) {
-                bad.push(format!("organizations/{i}"));
-            }
-            items.push(json!({
-                "name": org.and_then(|o| o.name.clone()),
-                "department": org.and_then(|o| o.units.first().cloned()),
-                "title": c.titles.get(i),
-            }));
-        }
-        list(raw, "organizations", items, None);
-    }
-    done(bad, "Google People")
-}
-
-/// The primary name (else the first) from `name`; other names stay.
-fn write_name(raw: &mut Map, c: &ContactCard) -> Vec<String> {
-    let mut names: Vec<Value> = raw
-        .get("names")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let Some(name) = &c.name else {
-        raw.remove("names");
-        return Vec::new();
-    };
-    let at = names
-        .iter()
-        .position(|n| n["metadata"]["primary"] == Value::Bool(true))
-        .unwrap_or(0);
-    if names.is_empty() {
-        names.push(json!({}));
-    }
-    let n = &mut names[at];
-    let mut bad = Vec::new();
-    for (i, part) in name.components.iter().enumerate() {
-        if matches!(
-            part.kind,
-            NameComponentKind::Surname2 | NameComponentKind::Generation
-        ) {
-            bad.push(format!("name/components/{i}"));
-        }
-    }
-    for (kind, field) in NAME_FIELDS {
-        let mut parts = name.components.iter().filter(|p| p.kind == kind);
-        let first = parts.next().map(|p| Value::from(p.value.clone()));
-        if parts.next().is_some() {
-            bad.push("name/components".to_owned());
-        }
-        opt(n, field, first);
-    }
-    // shortcut: People derives `displayName` itself (output only); it is set
-    // here so the body decodes to the patched name, and `unstructuredName`
-    // carries it to Google. The response is the stored base, so Google's own
-    // form wins after the write; refine if the two differ in practice.
-    let full = name.full.clone().map(Value::from);
-    opt(n, "displayName", full.clone());
-    opt(n, "unstructuredName", full);
-    raw.insert("names".into(), names.into());
-    bad
-}
-
-/// Replaces the entries of a list field with `items`. An old entry that
-/// already says what an item says is that item's entry and stays as it is,
-/// wherever it stands; an item between the same unchanged neighbours as an
-/// old entry (or with its `key` value) is that entry changed, and keeps
-/// the entry's other fields (`metadata`, `formattedType`, …); any other
-/// item is a new entry. Entries are matched by what they are, never by
-/// position ([`patch::align`]). `null` in an item removes that field.
-fn list(raw: &mut Map, field: &str, items: Vec<Value>, key: Option<&str>) {
-    let old: Vec<Value> = raw
-        .get(field)
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let says = |entry: &Value, item: &Value| {
-        let fields = item.as_object().into_iter().flatten();
-        fields
-            .into_iter()
-            .all(|(k, v)| entry.get(k).unwrap_or(&Value::Null) == v)
-    };
-    let alike = |entry: &Value, item: &Value| {
-        key.is_some_and(|k| entry.get(k).is_some() && entry.get(k) == item.get(k))
-    };
-    let mut out: Vec<Value> = vec![Value::Null; items.len()];
-    for op in patch::align(&old, &items, says, alike) {
-        let (prev, j) = match op {
-            patch::Aligned::Kept(i, j) | patch::Aligned::Changed(i, j) => (Some(&old[i]), j),
-            patch::Aligned::Added(j) => (None, j),
-            patch::Aligned::Removed(_) => continue,
-        };
-        let mut entry = prev.cloned().unwrap_or_else(|| json!({}));
-        for (k, v) in items[j].as_object().into_iter().flatten() {
-            opt(&mut entry, k, (!v.is_null()).then(|| v.clone()));
-        }
-        out[j] = entry;
-    }
-    if out.is_empty() {
-        raw.remove(field);
-    } else {
-        raw.insert(field.into(), out.into());
-    }
-}
-
-/// People `type` of an entry: the label, or `home`/`work` with `Mobile`,
-/// `Fax` or `Pager` where Google has that type (the inverse of
-/// `people::classify`).
-pub(crate) fn google_type(
-    contexts: &[String],
-    features: &[String],
-    label: Option<&str>,
-) -> Result<Value, ()> {
-    if let Some(l) = label {
-        return if contexts.is_empty() && features.is_empty() {
-            Ok(l.into())
-        } else {
-            Err(())
-        };
-    }
-    let context = match contexts {
-        [] => "",
-        [c] if c == "private" => "home",
-        [c] if c == "work" => "work",
-        _ => return Err(()),
-    };
-    let feature = match features {
-        [] => "",
-        [f] if f == "cell" => "mobile",
-        [f] if f == "fax" => "fax",
-        [f] if f == "pager" => "pager",
-        _ => return Err(()),
-    };
-    // Only Google's own types: `homeMobile` would be a custom label.
-    Ok(match (context, feature) {
-        ("", "") => Value::Null,
-        (c, "") => c.into(),
-        ("", f @ ("mobile" | "pager")) => f.into(),
-        ("home", "fax") => "homeFax".into(),
-        ("work", "fax") => "workFax".into(),
-        ("work", "mobile") => "workMobile".into(),
-        ("work", "pager") => "workPager".into(),
-        _ => return Err(()),
-    })
 }

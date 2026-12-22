@@ -467,3 +467,57 @@ fn a_list_entry_keeps_its_fields_wherever_it_stands() {
         json!([{"value": "b@example.com", "type": "work", "metadata": {"source": {"id": "d"}}}])
     );
 }
+
+/// A list edit is made on the entries Google gave us: one that stays is
+/// copied value for value, with what no member reads (a PO box, a country
+/// code, `metadata`, a type of Google's own); a changed one gets only the
+/// field that changed; and where an entry would have to go without the
+/// documents saying what became of it, the edit is refused.
+#[test]
+fn a_list_edit_keeps_the_entries_google_gave_us() {
+    let person = json!({
+        "resourceName": "people/c1",
+        "addresses": [
+            {"type": "home", "poBox": "12", "streetAddress": "Dlouha 1", "extendedAddress": "Apt 3", "city": "Praha",
+             "country": "CZ", "countryCode": "CZ", "formattedType": "Home", "metadata": {"source": {"id": "a"}}},
+            {"type": "work", "streetAddress": "Kratka 2", "city": "Brno", "metadata": {"source": {"id": "b"}}},
+        ],
+        "phoneNumbers": [
+            {"value": "+420 111", "type": "googleVoice", "metadata": {"source": {"id": "c"}}},
+            {"value": "+420 222", "type": "work", "metadata": {"source": {"id": "d"}}},
+        ],
+        "organizations": [
+            {"name": "Acme", "title": "Engineer", "jobDescription": "Builds", "startDate": {"year": 2020}},
+            {"name": "Globex"},
+        ],
+    });
+    let base = musubi_model::Raw {
+        media_type: musubi_model::remote::MediaType::Json,
+        body: serde_json::to_vec(&person).expect("JSON"),
+    };
+    let encode = |p: Value| {
+        PeopleCodec::encode(Some(&base), &serde_json::from_value(p).expect("patch"))
+            .map(|raw| serde_json::from_slice::<Value>(&raw.body).expect("JSON"))
+            .map_err(|e| e.fields)
+    };
+    let out = encode(json!({"addresses/1": null})).expect("written");
+    assert_eq!(out["addresses"], json!([person["addresses"][0]]));
+    let out = encode(json!({"addresses/2": {"street": "Nova 3"}})).expect("written");
+    assert_eq!(out["addresses"][0], person["addresses"][0]);
+    assert_eq!(out["addresses"][1], person["addresses"][1]);
+    let out = encode(json!({"phones/1": null})).expect("written");
+    assert_eq!(out["phoneNumbers"], json!([person["phoneNumbers"][0]]));
+    // A new number keeps the type of Google's own and the metadata.
+    let out = encode(json!({"phones/0/number": "+420 999"})).expect("written");
+    assert_eq!(
+        out["phoneNumbers"][0],
+        json!({"value": "+420 999", "type": "googleVoice", "metadata": {"source": {"id": "c"}}})
+    );
+    // Renamed alone, the organization keeps its other fields; renamed while
+    // the other goes, nothing says which entry it was.
+    let out = encode(json!({"organizations/0/name": "Acme s.r.o."})).expect("written");
+    assert_eq!(out["organizations"][0]["jobDescription"], "Builds");
+    assert_eq!(out["organizations"][1], person["organizations"][1]);
+    let renamed = json!({"organizations": [{"name": "Acme s.r.o."}], "titles": ["Engineer"]});
+    assert_eq!(encode(renamed), Err(vec!["organizations".to_owned()]));
+}
