@@ -119,6 +119,9 @@ pub struct App {
     bus: Arc<CommitBus>,
     /// Tenants being deleted: an OAuth callback does not add accounts to them.
     deleting: Mutex<HashSet<TenantId>>,
+    /// Held by the one tenant deletion that runs: a second one of the same
+    /// tenant finds it done, not half its files.
+    removing: tokio::sync::Mutex<()>,
     data_dir: PathBuf,
     _lock: LockFile,
 }
@@ -241,6 +244,7 @@ impl App {
             admin_hash: sha256(c.admin_key.as_bytes()),
             bus,
             deleting: Mutex::default(),
+            removing: tokio::sync::Mutex::default(),
             data_dir: c.data_dir.clone(),
             _lock: lock,
         }))

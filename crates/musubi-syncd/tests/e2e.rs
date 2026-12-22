@@ -272,3 +272,18 @@ async fn an_interrupted_tenant_deletion_is_finished_by_a_retry() {
     let (s, v) = n.call("DELETE", &path, Some(ADMIN_KEY), None).await;
     assert_eq!(s, 404, "{v}");
 }
+
+/// Deletions of one tenant at once: one does it, the others find it gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_deletions_of_a_tenant_succeed_once() {
+    let n = Node::start().await;
+    for _ in 0..8 {
+        let t = n.tenant().await;
+        let path = format!("/v1/admin/tenants/{t}");
+        let del = || n.call("DELETE", &path, Some(ADMIN_KEY), None);
+        let (a, b, c) = tokio::join!(del(), del(), del());
+        let mut got = [a.0, b.0, c.0];
+        got.sort();
+        assert_eq!(got, [204, 404, 404]);
+    }
+}

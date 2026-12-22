@@ -387,6 +387,12 @@ impl Acceptor {
     }
 }
 
+/// Waits for the writer and the applier to finish what they were given, and
+/// for nothing else: the drop owns the acceptor, so no caller is inside it
+/// with a tenant's lock; both queues lose their last sender here, so each is
+/// finite; [`AcceptorOptions::on_applied`] must not block, and SQLite gives up
+/// on a foreign lock after its busy timeout. Only a disk that never answers
+/// can hold it.
 impl Drop for Acceptor {
     fn drop(&mut self) {
         if let Err(e) = self.stop() {

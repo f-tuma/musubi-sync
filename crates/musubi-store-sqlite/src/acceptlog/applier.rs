@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use jiff::SignedDuration;
+use jiff::{SignedDuration, Timestamp};
 use musubi_model::TenantId;
 use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind, Pos};
@@ -233,20 +233,17 @@ impl Applier {
         let mut failed = false;
         // One visit per tenant: with more of them than stay open each is opened once.
         for t in self.with_outbox()? {
-            match self.barrier(t) {
+            match self.settle(t, before) {
                 Ok(Some(d)) => {
                     durable.insert(t, d);
-                    if let Some(o) = self.outbox(t, Pos(self.fed))? {
-                        o.prune(before)?;
-                    }
                 }
                 // Deleted meanwhile.
                 Ok(None) => {}
-                // A failed barrier holds back deletion, never the node. Every
-                // segment stays: the tenant's `applied` must pass each deleted
-                // one, or the next start finds it behind the log.
+                // A tenant that fails holds back deletion, never the node.
+                // Every segment stays: the tenant's `applied` must pass each
+                // deleted one, or the next start finds it behind the log.
                 Err(e) => {
-                    tracing::warn!("durability barrier of tenant {t}: {e}");
+                    tracing::warn!("durability barrier and pruning of tenant {t}: {e}");
                     failed = true;
                 }
             }
@@ -308,17 +305,20 @@ impl Applier {
         Ok(())
     }
 
+    /// The barrier, then pruning of what settled before `before`. Returns
     /// `meta.durable` after the barrier; `None` for a deleted tenant.
-    fn barrier(&mut self, t: TenantId) -> Result<Option<u64>, AcceptLogError> {
+    fn settle(&mut self, t: TenantId, before: Timestamp) -> Result<Option<u64>, AcceptLogError> {
         #[cfg(feature = "crash-points")]
         if self.fail_barrier == Some(t) {
             return Err(AcceptLogError::Failed("injected barrier failure".into()));
         }
         let through = self.fed;
-        Ok(match self.outbox(t, Pos(through))? {
-            Some(o) => Some(o.durability_barrier(through)?),
-            None => None,
-        })
+        let Some(o) = self.outbox(t, Pos(through))? else {
+            return Ok(None);
+        };
+        let durable = o.durability_barrier(through)?;
+        o.prune(before)?;
+        Ok(Some(durable))
     }
 
     fn prune(&mut self) -> Result<usize, AcceptLogError> {

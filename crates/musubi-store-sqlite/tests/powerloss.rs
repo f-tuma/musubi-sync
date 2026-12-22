@@ -93,8 +93,11 @@ fn options(dir: &Path) -> AcceptorOptions {
     // Idle flushes happen between bursts: standalone `C` records on disk.
     o.log.commit_idle = Duration::from_millis(1);
     o.clock = Arc::new(|| NOW.parse().unwrap());
-    // Fewer than the tenants: outboxes are closed and opened all the time.
-    o.open_outboxes = 4;
+    // Every other round fewer than the tenants: outboxes are closed and opened
+    // all the time. Closing syncs, so in the rest every outbox stays open and
+    // only the barrier makes its commits durable.
+    let odd = std::env::var("MUSUBI_PL_ROUND").is_ok_and(|r| r.parse::<u64>().unwrap() % 2 == 1);
+    o.open_outboxes = if odd { TENANTS as usize } else { 4 };
     o
 }
 

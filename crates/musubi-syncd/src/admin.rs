@@ -66,6 +66,7 @@ pub(crate) async fn delete_tenant(
 ) -> Result<StatusCode, ApiError> {
     caller.admin()?;
     tokio::spawn(async move {
+        let _one = app.removing.lock().await;
         app.deleting().insert(id);
         let res = remove_tenant(&app, id).await;
         app.deleting().remove(&id);
