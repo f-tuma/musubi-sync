@@ -6,9 +6,11 @@ use std::sync::Mutex;
 
 use musubi_model::remote::RemoteRef;
 use musubi_model::store::{DeliveryState, DueDelivery, Pos};
+use musubi_model::write::WriteOp;
 use musubi_model::{PlacementId, RemoteKey, Storage, StoreError, TenantId, TenantStore};
 use serde_json::Value;
 
+use super::echo::unknown;
 use super::{Seen, lock};
 use crate::{Engine, EngineError};
 
@@ -100,6 +102,7 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Resolved::Busy);
         }
         let _held = Held(busy, p);
+        self.retry_now(tenant, p);
         // The outbox shows the `uncertain` outcomes: what this process
         // remembers of them adds nothing, and would hide them from `load`.
         let done = Seen::Done(DeliveryState::Uncertain);
@@ -149,8 +152,20 @@ impl<S: Storage + 'static> Engine<S> {
         else {
             return Ok(Resolved::NoSuchCandidate);
         };
+        // Adopted either way: while an echo of the object has edits on their
+        // way, the delivery worker finishes the record (`echo`).
         let sub = t.with(rows);
         let sent = self.sent_write(tenant, p, &sub.rows, &sub, item)?;
+        let wf = cx.codecs.writer(object.kind);
+        let named =
+            matches!(&sent.req.op, WriteOp::Create { client_key, .. } if *client_key != object.key);
+        let same = wf.is_some_and(|wf| self.matches(&wf, &cx, &object, sent.target.as_ref()));
+        if named && !same {
+            // Changed since our create made it (an edit of its echo landed).
+            self.answered(tenant, p, &sub, object.key, unknown())
+                .await?;
+            return Ok(Resolved::Done);
+        }
         self.delivered(
             tenant,
             p,

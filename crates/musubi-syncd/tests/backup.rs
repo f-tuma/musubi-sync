@@ -203,6 +203,10 @@ async fn backups_across_page_commits_hold_whole_pages() {
             events: EVENTS as u32,
         },
         max_page_size: PAGE as u32,
+        // The engine first reads a window around today. With the events around
+        // today too it covers more than the pages checked here; past it, the
+        // full read repeats stored items and a page adds fewer than PAGE.
+        epoch: jiff::Timestamp::now(),
         ..google::Config::default()
     };
     let mut w = World::start(fake, &[]).await;
