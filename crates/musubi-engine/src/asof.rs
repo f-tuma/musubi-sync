@@ -15,6 +15,10 @@
 //!   read directly later.
 //! - Anything else is a change of someone else. If a listing shows it, the
 //!   item is read directly first; the direct answer decides.
+//! - A listing that began [`LAG_WITHIN`] after the direct answer no longer
+//!   lags behind it: once the stored version is confirmed, such a listing is
+//!   taken as it is and the versions are forgotten. One that goes on where
+//!   another stopped may be as old as that one, so it never counts as such.
 //!
 //! Nothing stays ignored: a written version is read directly if no answer
 //! confirms it within [`CONFIRM_WITHIN`], and after [`CHECKS`] direct reads
@@ -52,6 +56,10 @@ const CHECK_AFTER: Duration = Duration::from_secs(60);
 /// Direct reads in a row that must show a replaced version to restore it.
 const CHECKS: u32 = 4;
 
+/// The longest a listing lags behind a direct answer (Google People documents
+/// "several minutes").
+const LAG_WITHIN: Duration = Duration::from_secs(60 * 60);
+
 /// How often one page reads an item directly that keeps moving meanwhile.
 const ASKS: u32 = 5;
 
@@ -65,6 +73,8 @@ pub(crate) struct AsOf {
     open: HashSet<RemoteKey>,
     /// A page of a listing; `direct` names the objects of it read one by one.
     listed: bool,
+    /// When that listing began, if known.
+    began: Option<Timestamp>,
     direct: HashSet<RemoteKey>,
     /// The items the listing says were deleted: the provider had them.
     removed: HashSet<RemoteKey>,
@@ -73,15 +83,17 @@ pub(crate) struct AsOf {
 }
 
 impl AsOf {
-    /// A page of a listing, compared with `known`; the objects `direct` were
-    /// then read one by one.
+    /// A page of a listing that began at `began` (`None`: unknown), compared
+    /// with `known`; the objects `direct` were then read one by one.
     pub(crate) fn listing(
+        began: Option<Timestamp>,
         known: &[ItemState],
         direct: impl IntoIterator<Item = RemoteKey>,
         removed: &[RemoteKey],
     ) -> Self {
         AsOf {
             listed: true,
+            began,
             direct: direct.into_iter().collect(),
             removed: removed.iter().cloned().collect(),
             ..Self::known(known)
@@ -110,6 +122,12 @@ impl AsOf {
             wrote: Some(was),
             ..AsOf::default()
         }
+    }
+
+    /// Whether this is a listing too late to lag behind the answer `v` is of.
+    fn follows(&self, v: &Versions) -> bool {
+        let late = |b| b >= after(v.at, LAG_WITHIN);
+        v.confirmed && self.began.is_some_and(late)
     }
 
     /// `known` are read directly from now on.
@@ -147,6 +165,7 @@ pub(crate) fn written(
     if let Some(o) = &other {
         v.past.retain(|p| p != o);
     }
+    v.at = now;
     v.confirmed = shown;
     v.checks = 0;
     v.check_at = match (shown, other) {
@@ -174,8 +193,9 @@ fn verdict(st: &ItemState, shown: &Validator, asof: &AsOf, now: Timestamp) -> Ve
     if let Some(was) = &asof.wrote {
         return Verdict::Take(Some(written(Some(st), was, shown, now)));
     }
+    let marks = st.versions.as_ref().filter(|v| !asof.follows(v));
     if stored == *shown {
-        return Verdict::Take(st.versions.clone().map(|v| Versions {
+        return Verdict::Take(marks.cloned().map(|v| Versions {
             confirmed: true,
             checks: 0,
             check_at: None,
@@ -187,23 +207,24 @@ fn verdict(st: &ItemState, shown: &Validator, asof: &AsOf, now: Timestamp) -> Ve
         // Recorded after the item was asked for.
         return Verdict::Ask;
     }
-    let marks = match &st.versions {
-        // Both states came from listings, which follow one another.
+    let marks = match marks {
+        // Listings follow one another.
         None if asof.listed => return Verdict::Take(None),
-        m => m.clone().unwrap_or_default(),
+        m => m.cloned().unwrap_or_default(),
     };
     // The provider lists as deleted only what it had: that is no answer from
     // before our create.
     let deleted = shown.0.is_empty() && asof.removed.contains(&st.key);
     if !marks.confirmed && marks.past.contains(shown) && !deleted {
         let mut v = marks.clone();
-        let due = v.check_at.is_none_or(|at| at <= now);
-        if direct && due {
+        // Only a direct read that was due counts, and only it moves the next one.
+        let counts = direct && v.check_at.is_none_or(|at| at <= now);
+        if counts {
             v.checks += 1;
         }
         let next = after(now, CHECK_AFTER * 2u32.pow(v.checks.min(CHECKS)));
         v.check_at = match v.check_at {
-            Some(at) if !(direct && due) => Some(at.min(next)),
+            Some(at) if !counts => Some(at.min(next)),
             _ => Some(next),
         };
         if v.checks < CHECKS {
@@ -215,6 +236,7 @@ fn verdict(st: &ItemState, shown: &Validator, asof: &AsOf, now: Timestamp) -> Ve
     }
     let mut v = marks;
     v.replace(stored, shown);
+    v.at = now;
     v.confirmed = true;
     v.checks = 0;
     v.check_at = None;
@@ -278,6 +300,7 @@ pub(crate) fn judge<T: TenantStore>(
                     Some(was) => written(None, was, shown, now),
                     None => Versions {
                         past: vec![absent.clone()],
+                        at: now,
                         confirmed: true,
                         ..Versions::default()
                     },
@@ -285,9 +308,7 @@ pub(crate) fn judge<T: TenantStore>(
             }
             None => None,
         };
-        if let Some(v) = v
-            && before.get(key).is_none_or(|b| b.as_ref() != Some(&v))
-        {
+        if before.get(key).map_or(v.is_some(), |b| **b != v) {
             w.versions.push((key.clone(), v));
         }
     }
@@ -436,7 +457,8 @@ impl<S: Storage + 'static> Engine<S> {
 
 /// The first check the versions of `w` ask for.
 pub(crate) fn next_check(w: &PageWrite) -> Option<Timestamp> {
-    w.versions.iter().filter_map(|(_, v)| v.check_at).min()
+    let marks = w.versions.iter().filter_map(|(_, v)| v.as_ref());
+    marks.filter_map(|v| v.check_at).min()
 }
 
 /// A page of answers outside a listing.

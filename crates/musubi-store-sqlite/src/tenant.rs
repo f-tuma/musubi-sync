@@ -474,8 +474,8 @@ fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
         .execute(params![
             col,
             k.0,
-            serde_json::to_string(v)?,
-            v.check_at.map(us)
+            v.as_ref().map(serde_json::to_string).transpose()?,
+            v.as_ref().and_then(|v| v.check_at).map(us)
         ])?;
     }
     for e in &p.merged {

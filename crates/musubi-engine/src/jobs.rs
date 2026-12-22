@@ -53,6 +53,14 @@ impl Deref for Cx {
     }
 }
 
+/// The listing a page belongs to.
+struct Listing {
+    /// The full read it is part of.
+    read: Option<ReadId>,
+    /// When it began; `None` if it goes on where another one stopped.
+    began: Option<Timestamp>,
+}
+
 /// What becomes of a job after it ran.
 pub(crate) enum Outcome {
     Done,
@@ -1045,26 +1053,36 @@ impl<S: Storage + 'static> Engine<S> {
         col: &CollectionState,
         cursor: Option<Cursor>,
         start: Start,
-        mut read: Option<ReadId>,
+        read: Option<ReadId>,
     ) -> Result<Option<ReadId>, EngineError> {
+        // Whether the stored cursor is one inside a listing is known only of
+        // what this process read.
+        let ended = self.with_col(col.id, |rt| std::mem::take(&mut rt.listed));
+        let mut listing = Listing {
+            read,
+            began: (cursor.is_none() || ended).then(|| self.now()),
+        };
+        let window = matches!(start, Start::Window(_));
         let mut hint = FetchHint::new(start);
         hint.page_size = self.inner.config.page_size;
         let mut pages = cx.provider.changes(cx, &col.remote.remote, cursor, hint);
         let mut exceptions = Vec::new();
         while let Some(page) = pages.next().await {
             let page = page?;
-            if read.is_none() && page.pass == Pass::Full {
+            if listing.read.is_none() && page.pass == Pass::Full {
                 let last = col.active_read.max(col.last_read).map_or(0, |r| r.0);
-                read = Some(ReadId(last + 1));
+                listing.read = Some(ReadId(last + 1));
             }
             let last = page.last;
-            self.ingest(tenant, cx, col, page, read, &mut exceptions)
+            self.ingest(tenant, cx, col, page, &listing, &mut exceptions)
                 .await?;
             if last {
+                // A window has no cursor to go on from.
+                self.with_col(col.id, |rt| rt.listed = !window);
                 break;
             }
         }
-        Ok(read)
+        Ok(listing.read)
     }
 
     /// Fetches the page's changed stubs (plan 3.4), decodes and expands the
@@ -1078,7 +1096,7 @@ impl<S: Storage + 'static> Engine<S> {
         cx: &Cx,
         col: &CollectionState,
         page: ChangePage,
-        read: Option<ReadId>,
+        listing: &Listing,
         exceptions: &mut Vec<ingest::Exception>,
     ) -> Result<Seq, EngineError> {
         let ChangePage {
@@ -1121,7 +1139,7 @@ impl<S: Storage + 'static> Engine<S> {
         // absence removes it after a full read, the next delta otherwise.
         let refs = asof::refs(col, direct.iter().cloned());
         upserts.extend(self.fetch(cx, refs).await?);
-        let asof = AsOf::listing(&known, direct, &removals);
+        let asof = AsOf::listing(listing.began, &known, direct, &removals);
         // A delta's exceptions, and the stored ones of the masters it removes.
         let delta = pass == Pass::Delta;
         let listed_keys: Vec<RemoteKey> = upserts.iter().map(|o| o.key.clone()).collect();
@@ -1167,7 +1185,7 @@ impl<S: Storage + 'static> Engine<S> {
         let w = PageWrite {
             collection: id,
             pass,
-            read,
+            read: listing.read,
             last,
             cursor,
             upserts,

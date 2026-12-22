@@ -477,6 +477,8 @@ struct CollectionRt {
     push_refused_until: Option<Timestamp>,
     /// Reads in a row without a change (plan 7.2).
     quiet: u32,
+    /// The last listing read to its end: the stored cursor starts a new one.
+    listed: bool,
     /// The running read wrote a change (an upsert or a removal).
     changed: bool,
     /// The provider gives synthetic `musubi:sha256:` validators (plan 7.2).

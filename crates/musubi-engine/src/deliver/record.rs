@@ -11,16 +11,16 @@ use musubi_model::{
 };
 
 use super::{BATCH, Step, Stored, Target, echo, version};
-use crate::asof::{AsOf, written};
+use crate::asof::written;
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, blocking, ingest};
 
 impl<S: Storage + 'static> Engine<S> {
     /// Records the delivery: the provider's state of the item (`object`, or
     /// `gone`), `delivered_hash` = the projection sent, then `synced`. Where
-    /// a sync recorded another state of the item since `t` was read, the
-    /// answer comes in as a page does, merged with what was accepted since,
-    /// and the item is read directly after it (`crate::asof`).
+    /// a sync recorded another state of the item since `t` was read, the item
+    /// is read directly after it, and that answer decides
+    /// ([`crate::asof::written`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn delivered(
         &self,
@@ -35,25 +35,11 @@ impl<S: Storage + 'static> Engine<S> {
         let answer = object
             .as_ref()
             .map(|o| (o.key.clone(), o.validator.clone()));
-        let mut done = self
-            .store_state(tenant, p, t, object.clone(), gone, target, cx, true, None)
+        let done = self
+            .store_state(tenant, p, t, object, gone, target, cx, true, None)
             .await?;
-        let mut rest = None;
-        if let (Stored::Raced, Some(item), Some(col)) = (done, &t.item, &t.col) {
-            let asof = AsOf::wrote(version(item));
-            let lost = match object {
-                Some(o) => self.incoming(tenant, cx, col, o, asof).await?,
-                None => self.removed(tenant, cx, col, item, asof).await?,
-            };
-            let t = self.superseded(tenant, p, t, &lost).await?;
-            done = self
-                .store_state(tenant, p, &t, None, gone, target, cx, true, None)
-                .await?;
-            rest = Some(t);
-        }
-        let t = rest.as_ref().unwrap_or(t);
         match done {
-            Stored::Yes | Stored::Raced => {}
+            Stored::Yes => {}
             Stored::PlacementGone => {
                 return self.fail(tenant, p, t, "placement_gone", None).await;
             }
@@ -68,8 +54,7 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(Step::Done)
     }
 
-    /// [`Engine::delivered`]'s record of the provider's state, unless a sync
-    /// recorded one since `t` was read ([`Stored::Raced`]). `synced` lets it
+    /// [`Engine::delivered`]'s record of the provider's state. `synced` lets it
     /// mark the placement synced when no other mutation waits for it;
     /// without, its delivery state stays as it is. `known` is the version of
     /// the item at the object's key that the caller has taken in; `None`:
@@ -124,7 +109,6 @@ impl<S: Storage + 'static> Engine<S> {
         let (ov, worker) = (self.inner.overlays.of(tenant), self.inner.delivery.clone());
         let ours: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
         let e = t.entity.id;
-        let was = t.item.as_ref().map(|i| (i.id, i.validator.clone()));
         // What the answer says of the item: its key there, the version it
         // had when we sent, and the one it has now.
         let answer = t.item.as_ref().and_then(|i| {
@@ -150,19 +134,6 @@ impl<S: Storage + 'static> Engine<S> {
                     .is_some_and(|v| v.placements.iter().any(|x| x.id == p));
                 if !gone && !on {
                     return Ok((Stored::PlacementGone, None));
-                }
-                if let Some((id, was)) = was
-                    && (stored.is_some() || gone)
-                {
-                    let inc = Include {
-                        placements: false,
-                        raw: false,
-                    };
-                    let to = stored.as_ref().map(|o| &o.validator);
-                    let is = s.item(id, inc)?.filter(|i| !i.tombstone);
-                    if is.is_some_and(|i| i.validator != was && Some(&i.validator) != to) {
-                        return Ok((Stored::Raced, None));
-                    }
                 }
                 // Held to the commit: no edit of the echo is accepted between
                 // the check and its end.

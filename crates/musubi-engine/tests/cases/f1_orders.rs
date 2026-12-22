@@ -27,32 +27,72 @@ enum Do {
     Undo,
     ForeignText,
     ForeignTitle,
+    /// The provider stamps the event anew: only `updated` changes.
+    Stamp,
     Sync,
     Restart,
 }
 
-const STEPS: [Do; 20] = [
-    Do::Edit,
-    Do::Edit,
-    Do::Edit,
-    Do::Deliver,
-    Do::Deliver,
-    Do::Delete,
-    Do::Lose,
-    Do::Write,
-    Do::Answer,
-    Do::List,
-    Do::Arrive,
-    Do::Lag,
-    Do::LagAll,
-    Do::CatchUp,
-    Do::Undo,
-    Do::ForeignText,
-    Do::ForeignTitle,
-    Do::Sync,
-    Do::Sync,
-    Do::Restart,
+/// What an order is drawn from, with weights. Steps drawn one by one rarely
+/// line up to what Pilot A met, so those runs are drawn whole.
+const RUNS: [(usize, &[Do]); 21] = [
+    (3, &[Do::Edit]),
+    (2, &[Do::Deliver]),
+    (1, &[Do::Delete]),
+    (1, &[Do::Lose]),
+    (1, &[Do::Write]),
+    (1, &[Do::Answer]),
+    (1, &[Do::List]),
+    (1, &[Do::Arrive]),
+    (1, &[Do::Lag]),
+    (1, &[Do::LagAll]),
+    (1, &[Do::CatchUp]),
+    (1, &[Do::Undo]),
+    (1, &[Do::ForeignText]),
+    (1, &[Do::ForeignTitle]),
+    (1, &[Do::Stamp]),
+    (2, &[Do::Sync]),
+    (1, &[Do::Restart]),
+    // A page listed between two of our writes arrives after the second.
+    (5, &[Do::Deliver, Do::List, Do::Edit, Do::Deliver, Do::Arrive]),
+    (4, &[Do::Edit, Do::Deliver]),
+    (1, &[Do::Delete, Do::Deliver]),
+    (2, &[Do::Edit, Do::Stamp, Do::Deliver]),
 ];
+
+/// The orders of Pilot A: a stale page and then a second edit, or a delete;
+/// a change of `updated` alone under a waiting edit.
+const PILOT: [&[Do]; 3] = [
+    &[Do::Edit, Do::Deliver, Do::List, Do::Edit, Do::Deliver, Do::Arrive, Do::Edit, Do::Deliver],
+    &[Do::Edit, Do::Deliver, Do::List, Do::Edit, Do::Deliver, Do::Arrive, Do::Delete, Do::Deliver],
+    &[Do::Edit, Do::Stamp, Do::Deliver],
+];
+
+/// Orders that found a defect once.
+#[rustfmt::skip]
+const FOUND: [&[Do]; 5] = [
+    &[Do::Edit, Do::Lose, Do::Restart, Do::ForeignText, Do::Lag, Do::Undo, Do::Edit, Do::Sync,
+      Do::Edit, Do::List],
+    &[Do::Edit, Do::Lose, Do::Restart, Do::Edit, Do::Undo, Do::ForeignText, Do::Answer, Do::Edit,
+      Do::Sync, Do::Arrive, Do::Lag, Do::Undo],
+    &[Do::Edit, Do::Lag, Do::CatchUp, Do::Arrive, Do::Lose, Do::Undo, Do::ForeignText, Do::Sync,
+      Do::Undo, Do::ForeignTitle],
+    &[Do::Edit, Do::Edit, Do::Lose, Do::Answer, Do::Sync, Do::Arrive, Do::Edit, Do::Lose,
+      Do::ForeignTitle, Do::List, Do::List, Do::Undo],
+    &[Do::Edit, Do::ForeignText, Do::Edit, Do::List, Do::Undo, Do::Lose],
+];
+
+/// Which sequences of Pilot A an order went through, with nobody else
+/// changing the event and no lagging replica.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Seen {
+    /// A write of ours reached the provider after a stale page came in and
+    /// before any other: an edit, a delete.
+    edit: bool,
+    delete: bool,
+    /// An edit went over a change of `updated` alone made while it waited.
+    stamp: bool,
+}
 
 /// A change we accepted: its title (`None`: the delete) and how many states
 /// the provider had gone through by then.
@@ -72,6 +112,15 @@ struct Order {
     /// Someone else changed the event too.
     contested: bool,
     n: usize,
+    seen: Seen,
+    /// A replica lagged at some time.
+    lagged: bool,
+    /// How many states the event had when a page was last listed.
+    listed: usize,
+    /// The held page lists the event.
+    shows: bool,
+    /// The last page to come in was older than our last write.
+    stale: bool,
 }
 
 fn field(o: &musubi_model::RemoteObject, name: &str) -> Option<String> {
@@ -127,7 +176,23 @@ impl Order {
     async fn arrive(&mut self) {
         if let Some(p) = self.page.take() {
             page_arrives(&self.h, p).await;
+            self.stale = self.shows && self.history().len() > self.listed;
         }
+    }
+
+    /// Notes which sequence of Pilot A the deliveries since `n` states ended.
+    fn note(&mut self, n: usize, waited: bool) {
+        let history = self.history();
+        if self.contested || self.lagged || history.len() == n {
+            return;
+        }
+        let deleted = history.last().is_some_and(Option::is_none);
+        self.seen.edit |= self.stale && !deleted;
+        self.seen.delete |= self.stale && deleted;
+        let over = history[n - 1].as_ref();
+        let stamped = over.is_some_and(|o| o.validator.0.starts_with('s'));
+        self.seen.stamp |= waited && stamped && !deleted;
+        self.stale = false;
     }
 
     async fn step(&mut self, d: Do) {
@@ -137,7 +202,10 @@ impl Order {
             Do::Delete => self.own(true).await,
             Do::Deliver => {
                 self.answer().await;
+                let (n, own) = (self.history().len(), self.own.last());
+                let waited = own.is_some_and(|o| o.at < n);
                 self.h.engine.deliver(TENANT).await.unwrap();
+                self.note(n, waited);
             }
             Do::Lose => {
                 self.answer().await;
@@ -165,11 +233,15 @@ impl Order {
             Do::Answer => self.answer().await,
             Do::List => {
                 self.arrive().await;
+                let n = self.history().len();
                 self.page = Some(page_listed_now(&self.h).await);
+                (self.shows, self.listed, self.stale) = (n > self.listed, n, false);
             }
             Do::Arrive => self.arrive().await,
-            Do::Lag => self.h.fake.lag(&col, false),
-            Do::LagAll => self.h.fake.lag(&col, true),
+            Do::Lag | Do::LagAll => {
+                self.lagged = true;
+                self.h.fake.lag(&col, d == Do::LagAll);
+            }
             Do::CatchUp => self.h.fake.catch_up(&col),
             Do::Undo => {
                 let now = self.there();
@@ -182,9 +254,17 @@ impl Order {
             }
             Do::ForeignText => self.foreign("description"),
             Do::ForeignTitle => self.foreign("title"),
+            Do::Stamp => {
+                self.n += 1;
+                if self.there().is_some() {
+                    let at = format!("2026-01-02T09:00:{:02}Z", self.n);
+                    change_remote(&self.h, "a", &format!("s{}", self.n), |d| d["updated"] = json!(at));
+                }
+            }
             Do::Sync => {
                 self.arrive().await;
                 sync(&self.h).await;
+                (self.listed, self.stale) = (self.history().len(), false);
             }
             Do::Restart => {
                 self.answer().await;
@@ -195,12 +275,14 @@ impl Order {
         }
     }
 
-    /// Everything under way ends and the provider's reads catch up.
+    /// Everything under way ends and the provider's reads catch up; then hours
+    /// pass, as every direct read and retry needs.
     async fn settle(&mut self) {
         for d in [Do::Answer, Do::Arrive, Do::CatchUp] {
             self.step(d).await;
         }
         for _ in 0..8 {
+            self.h.advance(Duration::from_secs(60 * 60));
             sync(&self.h).await;
             self.h.engine.deliver(TENANT).await.unwrap();
         }
@@ -263,8 +345,8 @@ impl Order {
         }
     }
 
-    async fn run(steps: Vec<Do>) {
-        let (h, e, _, log) = delivering().await;
+    async fn run(steps: Vec<Do>) -> Seen {
+        let (h, e, log) = delivering_polled(4, None).await;
         let mut o = Order {
             h,
             e,
@@ -274,10 +356,17 @@ impl Order {
             write: None,
             contested: false,
             n: 0,
+            seen: Seen::default(),
+            lagged: false,
+            listed: 0,
+            shows: false,
+            stale: false,
         };
+        o.listed = o.history().len();
         for d in steps {
             o.step(d).await;
         }
+        let seen = o.seen;
         o.settle().await;
         o.check();
         let fetched = o.h.fake.calls().fetch;
@@ -291,10 +380,12 @@ impl Order {
             assert!(o.there().is_none(), "no event after a confirmed delete");
             assert!(stored(&o.h, o.e).tombstone);
         }
+        seen
     }
 }
 
-/// Order `seed`: 4 to 11 steps of a fixed pseudo-random sequence (splitmix64).
+/// Order `seed`: an edit and 3 to 8 weighted [`RUNS`] of a fixed pseudo-random
+/// sequence (splitmix64).
 fn order(seed: u64) -> Vec<Do> {
     let mut x = seed;
     let mut next = |n: usize| {
@@ -303,35 +394,55 @@ fn order(seed: u64) -> Vec<Do> {
         let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         ((z ^ (z >> 31)) % n as u64) as usize
     };
-    let n = 4 + next(8);
-    std::iter::once(Do::Edit)
-        .chain((0..n).map(|_| STEPS[next(STEPS.len())]))
-        .collect()
+    let runs: Vec<&[Do]> = RUNS.iter().flat_map(|&(w, r)| std::iter::repeat_n(r, w)).collect();
+    let mut steps = vec![Do::Edit];
+    for _ in 0..3 + next(6) {
+        steps.extend(runs[next(runs.len())]);
+    }
+    steps
 }
 
-/// `MUSUBI_ORDERS=<from>..<to>` runs other seeds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-async fn no_order_loses_an_edit_or_reports_one_synced_that_is_not() {
-    let seeds: Vec<u64> = match std::env::var("MUSUBI_ORDERS") {
-        Ok(v) => {
-            let (a, b) = v.split_once("..").expect("<from>..<to>");
-            (a.parse().unwrap()..b.parse().unwrap()).collect()
-        }
-        // The first ones, and later ones that found a defect.
-        Err(_) => (0..300).chain([543, 890, 1006, 1349, 1787]).collect(),
-    };
-    let mut failed = Vec::new();
-    for seeds in seeds.chunks(3) {
-        let runs: Vec<_> = seeds
-            .iter()
-            .map(|&s| (s, tokio::spawn(Order::run(order(s)))))
-            .collect();
-        for (seed, run) in runs {
-            if run.await.is_err() {
-                eprintln!("ORDER {seed} {:?}", order(seed));
-                failed.push((seed, order(seed)));
+/// Runs `orders`, three at a time; what each went through.
+async fn all(orders: Vec<Vec<Do>>) -> Vec<Seen> {
+    let (mut seen, mut failed) = (Vec::new(), Vec::new());
+    for orders in orders.chunks(3) {
+        let runs = orders.iter().map(|o| (o, tokio::spawn(Order::run(o.clone()))));
+        for (order, run) in runs.collect::<Vec<_>>() {
+            match run.await {
+                Ok(s) => seen.push(s),
+                Err(_) => failed.push(order.clone()),
             }
         }
     }
-    assert!(failed.is_empty(), "{} orders fail: {failed:#?}", failed.len());
+    assert!(failed.is_empty(), "{} orders fail: {failed:?}", failed.len());
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_orders_of_pilot_a_and_those_that_found_a_defect_hold() {
+    let seen = all(PILOT.iter().chain(&FOUND).map(|o| o.to_vec()).collect()).await;
+    let none = Seen::default();
+    let pilot = [
+        Seen { edit: true, ..none },
+        Seen { delete: true, ..none },
+        Seen { stamp: true, ..none },
+    ];
+    assert_eq!(seen[..3], pilot);
+}
+
+/// `MUSUBI_ORDERS=<from>..<to>` runs other seeds. The default ones go through
+/// each sequence of Pilot A often enough to guard it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn no_order_loses_an_edit_or_reports_one_synced_that_is_not() {
+    let given = std::env::var("MUSUBI_ORDERS").ok();
+    let seeds = given.as_deref().unwrap_or("0..300");
+    let (a, b) = seeds.split_once("..").expect("<from>..<to>");
+    let seeds = a.parse::<u64>().unwrap()..b.parse().unwrap();
+    let seen = all(seeds.map(order).collect()).await;
+    let count = |f: fn(&Seen) -> bool| seen.iter().filter(|s| f(s)).count();
+    let (edit, delete, stamp) = (count(|s| s.edit), count(|s| s.delete), count(|s| s.stamp));
+    println!("of {}: stale page, edit {edit}; stale page, delete {delete}; stamp {stamp}", seen.len());
+    if given.is_none() {
+        assert!(edit >= 20 && delete >= 5 && stamp >= 20, "{edit} {delete} {stamp}");
+    }
 }

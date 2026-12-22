@@ -67,6 +67,26 @@ async fn our_unanswered_write_read_by_a_sync_does_not_beat_the_next_edit() {
     assert_eq!(conflicts(&h, e), 0);
 }
 
+/// [`delivering`] with a poll every `minutes`, for syncs well within the lag a
+/// listing may have.
+async fn delivering_polled(minutes: u64, page_size: Option<u32>) -> (H, EntityId, Log) {
+    let h = H::with(|c| {
+        c.poll_every_push = Duration::from_secs(minutes * 60);
+        c.page_size = page_size.map(|n| n.try_into().unwrap());
+    });
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    let (e, log) = (h.entity_of("cal1", "a"), Log::default());
+    h.engine.record_log(records(&log, &h));
+    (h, e, log)
+}
+
+/// What is stored of the versions of `a`.
+fn marks(h: &H) -> Option<musubi_model::store::Versions> {
+    let key = RemoteKey("a".into());
+    h.store().items_by_remote(h.col("cal1"), &[key]).unwrap()[0].versions.clone()
+}
+
 /// Puts back what the provider had `n` changes ago, validator included.
 fn put_back(h: &H, n: usize) {
     let past = h.fake.history(&cal("cal1"), &RemoteKey("a".into()));
@@ -108,7 +128,7 @@ async fn a_restart_keeps_what_our_write_replaced() {
 /// page was listed before our write.
 #[tokio::test]
 async fn a_full_read_listed_before_our_write_is_stale() {
-    let (h, e, _, log) = delivering().await;
+    let (h, e, log) = delivering_polled(4, None).await;
     edited(&h, &log, e, "first").await;
     h.fake.expire_cursors();
     h.fake.lag(&cal("cal1"), false);
@@ -191,4 +211,137 @@ async fn a_foreign_text_undone_beside_an_unanswered_write_stays_undone() {
     let ours: serde_json::Value =
         serde_json::from_str(stored(&h, e).canonical.as_ref().unwrap().get()).unwrap();
     assert_eq!((ours["title"].as_str(), ours.get("description")), (Some("ours"), None));
+}
+
+/// Within the hour a listing may lag, a foreign change over our confirmed
+/// write is read directly; after it the versions are forgotten, and the next
+/// changes cost no direct read.
+#[tokio::test]
+async fn the_versions_of_a_confirmed_write_are_forgotten_after_the_longest_lag() {
+    let (h, e, log) = delivering_polled(4, None).await;
+    edited(&h, &log, e, "ours").await;
+    sync(&h).await;
+    assert!(marks(&h).is_some_and(|v| v.confirmed));
+    assert_eq!(h.fake.calls().fetch, 0, "the listing confirmed it");
+    change_remote(&h, "a", "f1", |d| d["title"] = json!("theirs"));
+    sync(&h).await;
+    assert_eq!((title(&stored(&h, e)).as_ref(), h.fake.calls().fetch), ("theirs", 1));
+
+    h.advance(Duration::from_secs(60 * 60));
+    for (n, v) in ["f2", "f3"].into_iter().enumerate() {
+        change_remote(&h, "a", v, |d| d["title"] = json!(v));
+        sync(&h).await;
+        assert_eq!((title(&stored(&h, e)).as_ref(), h.fake.calls().fetch), (v, 1), "{n}");
+        assert_eq!(marks(&h), None);
+    }
+}
+
+/// The versions of a write nothing has confirmed are kept for however long.
+#[tokio::test]
+async fn the_versions_of_an_unconfirmed_write_are_not_forgotten() {
+    let (h, e, log) = delivering_polled(4, None).await;
+    edited(&h, &log, e, "first").await;
+    sync(&h).await;
+    h.fake.lag(&cal("cal1"), true);
+    edited(&h, &log, e, "second").await;
+    h.advance(Duration::from_secs(2 * 60 * 60));
+    sync(&h).await;
+    assert_eq!(title(&stored(&h, e)), "second");
+    assert!(marks(&h).is_some_and(|v| !v.confirmed));
+}
+
+/// A delta that stopped between its pages goes on hours later, after a
+/// restart, and shows what it had then: the versions still hold against it.
+#[tokio::test]
+async fn a_delta_resumed_after_hours_does_not_move_the_state_back() {
+    let (mut h, e, log) = delivering_polled(4, Some(1)).await;
+    edited(&h, &log, e, "first").await;
+    sync(&h).await;
+    // Listed before `a`, on a page of its own.
+    h.put_at("0", 2);
+    h.fake.lag(&cal("cal1"), false);
+    edited(&h, &log, e, "second").await;
+    h.fake.hold(Op::Page);
+    // Due by now: the direct read that confirms our write.
+    h.advance(Duration::from_secs(11 * 60));
+    let engine = h.engine.clone();
+    let run = tokio::spawn(async move { engine.run_until_idle().await });
+    h.fake.reached(Op::Page, 1).await;
+    h.fake.fail(Op::Page, SyncError::Transient("down".into()));
+    page_arrives(&h, run).await;
+    assert!(!h.live("cal1", &["0"]).is_empty(), "the first page is in");
+    assert!(marks(&h).is_some_and(|v| v.confirmed));
+
+    h.engine = h.restart();
+    h.engine.record_log(records(&log, &h));
+    h.advance(Duration::from_secs(2 * 60 * 60));
+    let fetched = h.fake.calls().fetch;
+    sync(&h).await;
+    assert_eq!(h.fake.calls().fetch, fetched + 1, "the second page showed `first`");
+    assert_eq!(title(&stored(&h, e)), "second");
+}
+
+/// Someone deletes the event we just created: the provider lists as deleted
+/// only what it had, so this is no answer from before our create.
+#[tokio::test]
+async fn a_foreign_delete_of_our_new_event_is_seen_by_the_next_sync() {
+    let (h, _, log) = delivering_polled(4, None).await;
+    let id = EntityId::from_u128(0x7001);
+    let doc = json!({
+        "uid": "new", "start": "2026-01-02T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H"
+    });
+    let create = Proposal {
+        entity: id,
+        kind: EntityKind::Event,
+        op: MutationOp::Create { collection: h.col("cal1") },
+        base_rev: None,
+        patch: patch(doc),
+    };
+    let m = projected(&h, &log, create).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    let key = h.store().deliveries_of(m).unwrap()[0].remote_key.clone().unwrap();
+    assert!(!gone(&h, &key.0));
+    h.fake.delete(&cal("cal1"), &key);
+    sync(&h).await;
+    assert!(stored(&h, id).tombstone);
+}
+
+/// A sync recorded a foreign state while our write was under way. Which of
+/// the two is newer is asked at once, not when a confirmation is overdue.
+#[tokio::test]
+async fn a_state_recorded_beside_our_write_is_read_directly_at_once() {
+    let (h, e, log) = delivering_polled(4, None).await;
+    projected(&h, &log, retitle(e, stored(&h, e).rev, "ours")).await;
+    h.fake.lose_apply_reply();
+    h.fake.hold(Op::Locate);
+    let engine = h.engine.clone();
+    let run = tokio::spawn(async move { engine.deliver(TENANT).await });
+    h.fake.reached(Op::Locate, 1).await;
+    change_remote(&h, "a", "v7", |d| d["description"] = json!("theirs"));
+    sync(&h).await;
+    h.fake.release(Op::Locate);
+    run.await.unwrap().unwrap();
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.item("cal1", "a").validator.0, "v7");
+}
+
+/// A stale listing is no direct read: it does not put off the one that is
+/// due, nor count as one that showed the replaced version.
+#[tokio::test]
+async fn a_stale_listing_does_not_stand_for_a_due_direct_read() {
+    for lags in [false, true] {
+        let (h, e, log) = delivering_polled(4, None).await;
+        edited(&h, &log, e, "first").await;
+        let page = page_listed_now(&h).await;
+        if lags {
+            h.fake.lag(&cal("cal1"), true);
+        }
+        edited(&h, &log, e, "second").await;
+        h.advance(Duration::from_secs(11 * 60));
+        let fetched = h.fake.calls().fetch;
+        page_arrives(&h, page).await;
+        assert_eq!(h.fake.calls().fetch, fetched + 1, "lags {lags}");
+        let v = marks(&h).unwrap();
+        assert_eq!((v.confirmed, v.checks), (!lags, u32::from(lags)));
+    }
 }

@@ -179,8 +179,6 @@ enum Stored {
     Yes,
     /// Nothing: the placement went while we sent.
     PlacementGone,
-    /// Nothing: a sync recorded another state of the item since it was read.
-    Raced,
     /// Nothing: an ingest made an entity of our created object, and that
     /// entity has edits on their way or moved past the object's version.
     Echo,

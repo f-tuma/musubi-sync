@@ -807,8 +807,8 @@ pub struct PageWrite {
     /// the provider's state in `items.observed` and the entity alike).
     pub merged: Vec<EntityProjection>,
     /// New [`Versions`] of items, matched by key once the upserts and
-    /// removals are written. An unknown key is ignored.
-    pub versions: Vec<(RemoteKey, Versions)>,
+    /// removals are written; `None` forgets them. An unknown key is ignored.
+    pub versions: Vec<(RemoteKey, Option<Versions>)>,
 }
 
 /// What is known of the versions an item went through at the provider, kept
@@ -816,12 +816,17 @@ pub struct PageWrite {
 /// or to a read of that item alone. A listing may lag behind such an answer,
 /// so it does not overrule one. A version is a validator, or `""` for "the
 /// provider does not have the item".
+///
+/// Stored as JSON that refuses unknown fields: an older binary would drop one
+/// it does not know, so a new field takes a new schema version of `main.db`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Versions {
     /// Versions the stored one replaced, oldest first, at most
     /// [`Versions::PAST`].
     pub past: Vec<Validator>,
+    /// When the direct answer that gave the stored version was recorded.
+    pub at: Timestamp,
     /// The provider showed the stored version after the answer that gave it.
     pub confirmed: bool,
     /// Direct reads in a row that showed one of `past` instead.
