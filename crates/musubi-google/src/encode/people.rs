@@ -9,7 +9,7 @@ use musubi_model::patch::{self, Map};
 use serde_json::{Value, json};
 
 use super::{Res, done, opt, to_raw};
-use crate::people::NAME_FIELDS;
+use crate::people::{FieldMetadata, NAME_FIELDS, SINGLES, chosen, metadata};
 
 /// The list members of a contact and the People field each is read from.
 const LISTS: [(&str, &str); 8] = [
@@ -58,7 +58,9 @@ pub(super) fn write_contact(
             bad.push(member.to_owned());
             continue;
         }
-        if !list(raw, field, items, &picture) {
+        if SINGLES.contains(&field) {
+            single(raw, field, items.first(), &picture);
+        } else if !list(raw, field, items, &picture) {
             bad.push(member.to_owned());
         }
     }
@@ -163,24 +165,71 @@ fn pictures(c: &ContactCard, field: &str, bad: &mut Vec<String>) -> Vec<Value> {
     items
 }
 
-/// The primary name (else the first) from `name`; other names stay.
+/// The entry of a [`SINGLES`] field that an edit of the contact writes: its
+/// own, and of more than one the one it is read from (`reads`: the entry
+/// reads as a value).
+fn own_entry(entries: &[Value], reads: impl Fn(&Value) -> bool) -> Option<usize> {
+    let metas: Vec<FieldMetadata> = entries.iter().map(metadata).collect();
+    let own = || metas.iter().enumerate().filter(|(_, m)| m.own());
+    chosen(own().filter(|(i, _)| reads(&entries[*i]))).or_else(|| chosen(own()))
+}
+
+fn entries(raw: &Map, field: &str) -> Vec<Value> {
+    let old = raw.get(field).and_then(Value::as_array);
+    old.cloned().unwrap_or_default()
+}
+
+fn put_entries(raw: &mut Map, field: &str, entries: Vec<Value>) {
+    if entries.is_empty() {
+        raw.remove(field);
+    } else {
+        raw.insert(field.into(), entries.into());
+    }
+}
+
+/// Writes the one value of `field` (`None`: no value) into the contact's
+/// own entry, a new one when it has none. Entries of other sources stay:
+/// People does not write them. Without a value of the contact's own such an
+/// entry is what reads again, so removing it is refused by the check of the
+/// written body.
+fn single(
+    raw: &mut Map,
+    field: &str,
+    item: Option<&Value>,
+    picture: &dyn Fn(&Value) -> Option<Value>,
+) {
+    let mut all = entries(raw, field);
+    match item {
+        None => all.retain(|e| !metadata(e).own()),
+        Some(item) => {
+            let at = own_entry(&all, |e| picture(e).is_some()).unwrap_or_else(|| {
+                all.push(json!({}));
+                all.len() - 1
+            });
+            for (k, v) in item.as_object().into_iter().flatten() {
+                opt(&mut all[at], k, (!v.is_null()).then(|| v.clone()));
+            }
+            if field == "birthdays" {
+                // The same date as free text, which would still say the old one.
+                opt(&mut all[at], "text", None);
+            }
+        }
+    }
+    put_entries(raw, field, all);
+}
+
+/// The contact's own name from `name`; names of other sources stay.
 fn write_name(raw: &mut Map, c: &ContactCard) -> Vec<String> {
-    let mut names: Vec<Value> = raw
-        .get("names")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut names = entries(raw, "names");
     let Some(name) = &c.name else {
-        raw.remove("names");
+        names.retain(|n| !metadata(n).own());
+        put_entries(raw, "names", names);
         return Vec::new();
     };
-    let at = names
-        .iter()
-        .position(|n| n["metadata"]["primary"] == Value::Bool(true))
-        .unwrap_or(0);
-    if names.is_empty() {
+    let at = own_entry(&names, |_| true).unwrap_or_else(|| {
         names.push(json!({}));
-    }
+        names.len() - 1
+    });
     let n = &mut names[at];
     let mut bad = Vec::new();
     for (i, part) in name.components.iter().enumerate() {
@@ -230,18 +279,17 @@ const MANAGED: [&str; 4] = [
 /// entry that reads as no item stays where it is. `false` when an entry
 /// with more than its picture (Google's `metadata`, a field no member
 /// reads) would have to go without the documents saying which new item, if
-/// any, it became: nothing is written then.
+/// any, it became, or when an entry of another source (the person's Google
+/// profile), which People does not write, would change or go: nothing is
+/// written then.
 fn list(
     raw: &mut Map,
     field: &str,
     items: Vec<Value>,
     picture: &dyn Fn(&Value) -> Option<Value>,
 ) -> bool {
-    let old: Vec<Value> = raw
-        .get(field)
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let old = entries(raw, field);
+    let own = |x: usize| metadata(&old[x]).own();
     // The entries that read as items, with their reading.
     let read: Vec<(usize, Value)> = old
         .iter()
@@ -276,6 +324,13 @@ fn list(
             patch::Aligned::Kept(x, _) => {
                 unread(&mut out, &mut carried, read[x].0);
                 out.push(old[read[x].0].clone());
+            }
+            patch::Aligned::Changed(x, _)
+            | patch::Aligned::Removed(x)
+            | patch::Aligned::Unsure(x)
+                if !own(read[x].0) =>
+            {
+                return false;
             }
             patch::Aligned::Changed(x, j) => {
                 unread(&mut out, &mut carried, read[x].0);
@@ -314,11 +369,7 @@ fn list(
         }
     }
     unread(&mut out, &mut carried, old.len());
-    if out.is_empty() {
-        raw.remove(field);
-    } else {
-        raw.insert(field.into(), out.into());
-    }
+    put_entries(raw, field, out);
     true
 }
 

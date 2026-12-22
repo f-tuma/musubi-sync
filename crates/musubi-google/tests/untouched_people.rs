@@ -20,6 +20,7 @@ const FIXTURES: &[&str] = &[
     "email_only",
     "unknown_field",
     "birthday_without_year",
+    "two_sources",
 ];
 
 /// A person with what the People API documents for a contact source and
@@ -233,4 +234,126 @@ proptest! {
             prop_assert!(now.contains(e), "an entry no item reads is gone: {e}\n{}", show());
         }
     }
+}
+
+/// The entry is the contact's own; others (the Google profile) are not the
+/// contact's to write.
+fn own(e: &Value) -> bool {
+    let source = &e["metadata"]["source"]["type"];
+    source.as_str().is_none_or(|t| t == "CONTACT")
+}
+
+/// One value of a contact: its member, the People field, and the members of
+/// the entry that hold the value.
+const SINGLES: [(&str, &str, &[&str]); 3] = [
+    (
+        "name",
+        "names",
+        &["givenName", "displayName", "unstructuredName"],
+    ),
+    ("notes", "biographies", &["value"]),
+    ("anniversaries", "birthdays", &["date", "text"]),
+];
+
+fn edited(member: &str, old: Option<&Value>) -> Value {
+    match member {
+        "name" => {
+            let mut name = old.cloned().unwrap_or_else(|| json!({}));
+            let mut parts = name["components"].as_array().cloned().unwrap_or_default();
+            let given = json!({"kind": "given", "value": "Changed"});
+            match parts.iter_mut().find(|c| c["kind"] == "given") {
+                Some(part) => *part = given,
+                None => parts.insert(0, given),
+            }
+            name["components"] = parts.into();
+            name["full"] = json!("Changed");
+            name
+        }
+        "notes" => json!(["Changed"]),
+        _ => json!([{"kind": "birth", "date": {"year": 2001, "month": 2, "day": 3}}]),
+    }
+}
+
+/// Every person, every single value, changed and removed: the entries of
+/// other sources and the other fields of the person stay, the contact's own
+/// entry keeps what the value does not say. Only removing a value that the
+/// profile has too is refused: the person would still show it.
+#[test]
+fn a_single_value_is_edited_in_the_contacts_own_entry() {
+    for which in 0..=FIXTURES.len() {
+        let before = person(which);
+        let d = decode(&before).expect("a contact");
+        for (member, field, held) in SINGLES {
+            let at = format!("{which} {member}");
+            let old = before
+                .get(field)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let others =
+                |all: &[Value]| all.iter().filter(|e| !own(e)).cloned().collect::<Vec<_>>();
+            for remove in [false, true] {
+                if remove && !d.contains_key(member) {
+                    continue;
+                }
+                let new = if remove {
+                    Value::Null
+                } else {
+                    edited(member, d.get(member))
+                };
+                let patch = ContactPatch(Map::from_iter([(member.to_owned(), new.clone())]));
+                let out = match PeopleCodec::encode(Some(&raw(&before)), &patch) {
+                    Ok(out) => serde_json::from_slice::<Map>(&out.body).expect("JSON"),
+                    Err(e) => {
+                        assert!(remove && !others(&old).is_empty(), "{at}: {e}");
+                        assert!(e.fields.iter().all(|f| f.starts_with(member)), "{at}: {e}");
+                        continue;
+                    }
+                };
+                for (k, v) in before.iter().filter(|(k, _)| *k != field) {
+                    assert_eq!(out.get(k), Some(v), "{at}: {k} changed");
+                }
+                let now = out
+                    .get(field)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                assert_eq!(others(&now), others(&old), "{at}");
+                let after = decode(&out).expect("a contact");
+                if remove {
+                    assert!(!now.iter().any(own), "{at}: {now:?}");
+                    assert_eq!(after.get(member), None, "{at}");
+                    continue;
+                }
+                assert_eq!(after.get(member), Some(&new), "{at}");
+                // The rest of an own entry stays with it.
+                let rest = |e: &Value| {
+                    let mut e = e.as_object().cloned().unwrap_or_default();
+                    held.iter().for_each(|h| drop(e.remove(*h)));
+                    e
+                };
+                for e in old.iter().filter(|e| own(e)) {
+                    assert!(
+                        now.iter().any(|n| rest(n) == rest(e)),
+                        "{at}: {e} in {now:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The contact's own value is the one the user sees and edits, also when
+/// Google calls the profile's primary.
+#[test]
+fn the_contacts_own_value_is_read_before_the_profiles() {
+    let i = FIXTURES
+        .iter()
+        .position(|f| *f == "two_sources")
+        .expect("listed");
+    let d = decode(&person(i)).expect("a contact");
+    assert_eq!(d["name"]["full"], "Jana Nová");
+    assert_eq!(d["notes"], json!(["Met in Brno"]));
+    let day = json!([{"kind": "birth", "date": {"year": 1990, "month": 5, "day": 7}}]);
+    assert_eq!(d["anniversaries"], day);
 }
