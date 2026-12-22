@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use musubi_model::TenantId;
 use musubi_model::store::{CmdKind, Pos};
 
-use super::{AcceptLog, AcceptLogError, Options, recover};
+use super::{AcceptLog, AcceptLogError, Options, Record, recover};
 
 /// The gap above every position a backup knows when the log is missing: it
 /// covers what the node acknowledged after the backup.
@@ -52,7 +52,10 @@ pub struct RestoreMarker {
 /// without a segment.
 pub fn log_head(dir: &Path) -> Result<Option<(u64, Pos)>, AcceptLogError> {
     recover::log_id_of(dir)?
-        .map(|id| Ok((id, Pos(AcceptLog::read(Options::new(dir, id))?.found.head))))
+        .map(|id| {
+            let opening = AcceptLog::read(Options::new(dir, id), &mut |_, _| {})?;
+            Ok((id, Pos(opening.found.head)))
+        })
         .transpose()
 }
 
@@ -70,33 +73,34 @@ pub fn restore_log(o: &Restore) -> Result<RestoreMarker, AcceptLogError> {
         .iter()
         .map(|&(_, a)| a)
         .fold(o.backup_log_head, u64::max);
+    let from: HashMap<TenantId, u64> = o.applied.iter().copied().collect();
+    let mut first = None;
+    let mut lost: HashMap<TenantId, Vec<(String, Pos)>> = HashMap::new();
+    let mut visit = |_, r: Record| {
+        first.get_or_insert(r.pos);
+        if let (Some(&applied), CmdKind::Accept { idem_key, .. }) =
+            (from.get(&r.cmd.tenant), r.cmd.kind)
+            && r.pos.0 > applied
+        {
+            lost.entry(r.cmd.tenant)
+                .or_default()
+                .push((idem_key, r.pos));
+        }
+    };
     let read = recover::log_id_of(&o.dir).and_then(|id| {
-        id.map(|id| Ok((id, AcceptLog::read(Options::new(&o.dir, id))?)))
+        id.map(|id| Ok((id, AcceptLog::read(Options::new(&o.dir, id), &mut visit)?)))
             .transpose()
     });
     let behind = match read {
         Ok(None) => None,
         Ok(Some((log_id, opening))) if opening.found.head >= needed => {
-            let from: HashMap<TenantId, u64> = o.applied.iter().copied().collect();
             let (log, rec) = opening.start(None)?;
             log.close()?;
-            let known_from = Pos(rec.records.first().map_or(rec.head + 1, |r| r.pos.0));
-            let mut lost: HashMap<TenantId, Vec<(String, Pos)>> = HashMap::new();
-            for r in rec.records {
-                if let (Some(&applied), CmdKind::Accept { idem_key, .. }) =
-                    (from.get(&r.cmd.tenant), r.cmd.kind)
-                    && r.pos.0 > applied
-                {
-                    lost.entry(r.cmd.tenant)
-                        .or_default()
-                        .push((idem_key, r.pos));
-                }
-            }
             return Ok(RestoreMarker {
                 r: Pos(rec.head),
                 log_id,
                 lost,
-                known_from,
+                known_from: first.unwrap_or(Pos(rec.head + 1)),
                 discarded: None,
             });
         }

@@ -27,6 +27,8 @@
 
 #![cfg(feature = "crash-points")]
 
+#[path = "powerloss/prune.rs"]
+mod prune;
 #[path = "powerloss/verify.rs"]
 mod verify;
 
@@ -50,6 +52,7 @@ use musubi_store_sqlite::datadir::{self, StartRefused};
 use musubi_store_sqlite::{SqliteControl, SqliteStorage, SqliteTenant};
 
 use musubi_testkit::lazyfs::Lazy;
+use prune::check_pruned_key;
 use verify::{check_markers, verify};
 
 const TENANTS: u128 = 16;
@@ -90,6 +93,8 @@ fn options(dir: &Path) -> AcceptorOptions {
     // Idle flushes happen between bursts: standalone `C` records on disk.
     o.log.commit_idle = Duration::from_millis(1);
     o.clock = Arc::new(|| NOW.parse().unwrap());
+    // Fewer than the tenants: outboxes are closed and opened all the time.
+    o.open_outboxes = 4;
     o
 }
 
@@ -130,7 +135,7 @@ fn put(a: &Acceptor, t: TenantId, key: &str) -> Result<(Pos, bool), AcceptLogErr
 
 /// Submits a `Sent` or `Outcome` and waits until it is durable.
 fn submit(a: &Acceptor, tenant: TenantId, kind: CmdKind, body: Vec<u8>) {
-    let t = a.log().unwrap().submit(Cmd { tenant, kind, body }).unwrap();
+    let t = a.record(Cmd { tenant, kind, body }).unwrap();
     t.wait().unwrap();
 }
 
@@ -501,10 +506,13 @@ fn powerloss() {
     let mut lazy = Lazy::new(bin, work.clone());
     // The node is set up on the backing directory: durable before any fault.
     setup(&lazy.root().join("node"));
+    setup(&lazy.root().join("prune"));
     lazy.mount("");
     let node = lazy.mnt().join("node");
 
     let exe = std::env::current_exe().unwrap();
+    let pruned = lazy.mnt().join("prune");
+    check_pruned_key(&exe, &mut lazy, &pruned);
     let mut acked = Acked::default();
     let mut head = 0u64;
     let mut modes: BTreeMap<&str, u64> = BTreeMap::new();

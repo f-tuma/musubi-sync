@@ -47,7 +47,6 @@ pub(super) struct Segment {
 pub(super) struct Found {
     /// Last position in the log (`first_pos - 1` of an empty log).
     pub head: u64,
-    pub records: Vec<Record>,
     /// First position and path of every kept segment, oldest first; the new
     /// segment of [`Found::finish`] is not in it.
     pub segments: Vec<(u64, PathBuf)>,
@@ -75,7 +74,6 @@ enum Tail {
 pub(super) struct Recovered {
     /// Last position in the log (`first_pos - 1` of an empty log).
     pub head: u64,
-    pub records: Vec<Record>,
     pub segments: Vec<(u64, PathBuf)>,
     /// The new segment, durable, empty.
     pub active: Segment,
@@ -326,12 +324,74 @@ fn later_write(b: &[u8], from: usize, seed: Crc, w_d: u32, last_pos: u64) -> Opt
     })
 }
 
+/// Checks the header of the segment at `path`, named after `name_pos`.
+fn check_header(path: &Path, name_pos: u64, h: Header, log_id: u64) -> Result<(), AcceptLogError> {
+    if h.log_id != log_id {
+        return Err(AcceptLogError::ForeignLog {
+            segment: path.to_owned(),
+            found: h.log_id,
+            expected: log_id,
+        });
+    }
+    if h.first_pos != name_pos || h.first_pos == 0 {
+        return Err(AcceptLogError::DamagedSegment {
+            segment: path.to_owned(),
+            offset: 0,
+            what: "header position differs from the segment name".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Scans a segment that must be whole and sealed: any but the last one.
+fn scan_sealed(path: &Path, b: &[u8], h: Header) -> Result<Scan, AcceptLogError> {
+    let damaged = |offset: usize, what: String| AcceptLogError::DamagedSegment {
+        segment: path.to_owned(),
+        offset: offset as u64,
+        what,
+    };
+    let s = scan(b, Crc::seeded(h.log_id, h.seg_id), h.first_pos)
+        .map_err(|(o, what)| damaged(o, what))?;
+    if s.o != b.len() || !s.sealed || s.kept != s.records.len() {
+        return Err(damaged(
+            s.o,
+            "segment is not sealed by a commit record".into(),
+        ));
+    }
+    Ok(s)
+}
+
+/// The records of a segment [`Found::finish`] left behind, all sealed: the
+/// replay reads them again, one segment at a time, with every check.
+pub(super) fn read_sealed(
+    path: &Path,
+    log_id: u64,
+    first_pos: u64,
+) -> Result<Vec<Record>, AcceptLogError> {
+    let b = std::fs::read(path)?;
+    let HeaderRead::Valid(h) = format::decode_header(&b) else {
+        return Err(AcceptLogError::DamagedSegment {
+            segment: path.to_owned(),
+            offset: 0,
+            what: "bad segment header".into(),
+        });
+    };
+    check_header(path, first_pos, h, log_id)?;
+    Ok(scan_sealed(path, &b, h)?.records)
+}
+
 /// Reads the log in `dir` (plan 3.2) and decides what recovery cuts and
-/// seals. Writes nothing.
-pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, AcceptLogError> {
+/// seals. Writes nothing. `visit` gets the records recovery keeps, in order,
+/// with the first position of their segment, once that segment is checked; a
+/// later segment may still fail. One segment is in memory at a time.
+pub(super) fn read(
+    dir: &Path,
+    log_id: u64,
+    first_pos: u64,
+    visit: &mut dyn FnMut(u64, Record),
+) -> Result<Found, AcceptLogError> {
     assert!(first_pos >= 1, "positions start at 1");
     let segs = list_segments(dir)?;
-    let mut records = vec![];
     let mut head = first_pos - 1;
     let mut expect: Option<u64> = None;
     let mut tail = Tail::Keep;
@@ -374,16 +434,7 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
             }
             HeaderRead::Torn => return Err(damaged(0, "bad segment header")),
         };
-        if h.log_id != log_id {
-            return Err(AcceptLogError::ForeignLog {
-                segment: path.clone(),
-                found: h.log_id,
-                expected: log_id,
-            });
-        }
-        if h.first_pos != *name_pos || h.first_pos == 0 {
-            return Err(damaged(0, "header position differs from the segment name"));
-        }
+        check_header(path, *name_pos, h, log_id)?;
         match expect {
             Some(e) if h.first_pos != e => {
                 return Err(AcceptLogError::Gap {
@@ -395,18 +446,15 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
             Some(_) => {}
             None => head = h.first_pos - 1,
         }
-        let seed = Crc::seeded(h.log_id, h.seg_id);
         if !last {
-            let s = scan(&b, seed, h.first_pos).map_err(|(o, what)| damaged(o, &what))?;
-            if s.o != b.len() || !s.sealed || s.kept != s.records.len() {
-                return Err(damaged(s.o, "segment is not sealed by a commit record"));
-            }
+            let s = scan_sealed(path, &b, h)?;
             head = s.last_pos;
-            records.extend(s.records);
+            s.records.into_iter().for_each(|r| visit(h.first_pos, r));
             expect = Some(head + 1);
             kept.push((h.first_pos, path.clone()));
             continue;
         }
+        let seed = Crc::seeded(h.log_id, h.seg_id);
         let acked = |offset: usize, what: String| AcceptLogError::DamagedAckedBatch {
             segment: path.clone(),
             offset: offset as u64,
@@ -453,8 +501,8 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
                 (true, false) => TailState::CommitThenPartialBatch,
             };
         }
-        let mut s = s;
-        records.extend(s.records.drain(..s.kept));
+        let kept_records = s.records.into_iter().take(s.kept);
+        kept_records.for_each(|r| visit(h.first_pos, r));
         head = batch.last;
         let mut commit = Vec::with_capacity(format::C_LEN);
         let crc = seed.update(&b[batch.start..batch.end]).finish();
@@ -477,7 +525,6 @@ pub(super) fn read(dir: &Path, log_id: u64, first_pos: u64) -> Result<Found, Acc
     }
     Ok(Found {
         head,
-        records,
         segments: kept,
         tail,
         #[cfg(feature = "crash-points")]
@@ -519,7 +566,6 @@ impl Found {
         segments.push((self.head + 1, segment_path(dir, self.head + 1)));
         Ok(Recovered {
             head: self.head,
-            records: self.records,
             segments,
             active,
         })
