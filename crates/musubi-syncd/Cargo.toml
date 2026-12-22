@@ -46,6 +46,7 @@ crash-points = ["musubi-store-sqlite/crash-points"]
 # The test transport of tests/report.rs.
 sentry = { workspace = true, features = ["test"] }
 musubi-testkit.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 
 [[test]]

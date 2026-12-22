@@ -2,16 +2,23 @@
 //! 4.1 and 4.4): the base revision check under the tenant's accept lock,
 //! the overlay, projection on the applier's cue, and reads that wait for it.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use musubi_model::event::PatchObject;
-use musubi_model::store::{AcceptBody, EntityView, Include, MutationOp, Pos, created_placement};
-use musubi_model::{
-    CollectionId, EntityId, EntityKind, MutationError, Storage, StoreError, TenantId, TenantStore,
+use musubi_model::store::{
+    AcceptBody, CanonicalJson, EntityView, Include, MutationOp, Pos, created_placement,
 };
+use musubi_model::{
+    CollectionId, EntityId, EntityKind, ItemId, MutationError, PlacementId, Storage, StoreError,
+    TenantId, TenantStore, Validator,
+};
+use serde_json::Value;
 
-use crate::overlay::Entry;
-use crate::{Engine, EngineError, Inner, attendee, blocking, merge, project, storable};
+use crate::edits::Change;
+use crate::overlay::{Entry, State};
+use crate::storable::Checked;
+use crate::{Engine, EngineError, Inner, attendee, blocking, edits, merge, project, storable};
 
 /// A mutation a client asks for.
 #[derive(Debug, Clone)]
@@ -61,11 +68,13 @@ pub struct Acceptance {
 }
 
 impl<S: Storage + 'static> Engine<S> {
-    /// Accepts `p` for `tenant` (plan 4.1). Under the tenant's accept lock
-    /// it calls `submit`, which runs the log's idempotency check and calls
-    /// the body producer only for a new key: the producer checks the base
-    /// revision against `main.db` and the overlay, applies the patch
-    /// (refusing what it cannot carry) and encodes the record. The new
+    /// Accepts `p` for `tenant` (plan 4.1). It applies the patch over the
+    /// entity's state in `main.db` and the overlay and refuses what it
+    /// cannot carry; then, under the tenant's accept lock, it calls
+    /// `submit`, which runs the log's idempotency check and calls the body
+    /// producer only for a new key: the producer checks the base revision
+    /// and that the state is still the one checked before (else it checks
+    /// again) and encodes the record. The new
     /// mutation joins the overlay reserved; the lock is released before
     /// waiting for the log, and the mutation shows in reads once durable.
     ///
@@ -95,14 +104,30 @@ impl<S: Storage + 'static> Engine<S> {
         );
         let locked = ov.clone();
         let submitted = blocking(move || {
-            let mut st = locked.lock();
             let store = storage.open(tenant)?;
+            // Checked without the lock, over what the entity is now; the
+            // lock is held again only to see that it still is. A refusal
+            // waits for the log, which may know the request already.
+            let early = {
+                let st = locked.lock();
+                let now = (st.len() < cap).then(|| basis(&store, &st, tenant, &p));
+                drop(st);
+                now.and_then(Result::ok)
+            };
+            let mut early = early.map(|b| (prepare(&inner, &store, &b, &p), b));
+            let mut st = locked.lock();
             let mut prepared = None;
             let mut body = || {
                 if st.len() >= cap {
                     return Err(MutationError::AcceptBackpressure.into());
                 }
-                let (entry, body) = prepare(&inner, &store, &st, tenant, &p)?;
+                let now = basis(&store, &st, tenant, &p)?;
+                let (entry, mut body) = match early.take() {
+                    Some((r, b)) if b.same(&now) => r?,
+                    // Changed in between: once more, with nobody to change it.
+                    _ => prepare(&inner, &store, &now, &p)?,
+                };
+                body.at = jiff::Timestamp::now();
                 prepared = Some(entry);
                 Ok(body.encode()?)
             };
@@ -270,15 +295,46 @@ const PLACEMENTS: Include = Include {
     raw: false,
 };
 
-/// Checks `p` against the entity's current state (the overlay's last
-/// mutation, else `main.db`) and builds its overlay entry and record body.
-fn prepare<S: Storage>(
-    inner: &Inner<S>,
-    store: &S::Tenant,
-    st: &crate::overlay::State,
+const ITEM: Include = Include {
+    placements: false,
+    raw: false,
+};
+
+/// What a mutation is checked against: the entity's current state (the
+/// overlay's last mutation, else `main.db`), the mutations of it that are
+/// not in `main.db` yet, and where it goes. Every accept raises `rev`.
+struct Basis {
+    rev: u64,
+    doc: Option<CanonicalJson>,
+    placements: Vec<PlacementId>,
+    targets: Vec<(CollectionId, Option<ItemId>)>,
+    /// The version the provider has of each target's item.
+    versions: Vec<Option<Validator>>,
+    unprojected: Vec<Arc<Change>>,
+}
+
+impl Basis {
+    /// A mutation prepared over `other` is one over `self`.
+    fn same(&self, other: &Basis) -> bool {
+        fn text(b: &Basis) -> Option<&str> {
+            b.doc.as_ref().map(|d| d.get())
+        }
+        self.rev == other.rev
+            && self.placements == other.placements
+            && self.targets == other.targets
+            && self.versions == other.versions
+            && text(self) == text(other)
+    }
+}
+
+/// The basis of `p` now, under the accept lock; refused if `p` is stale or
+/// has nothing to apply to.
+fn basis<S: TenantStore>(
+    store: &S,
+    st: &State,
     tenant: TenantId,
     p: &Proposal,
-) -> Result<(Entry, AcceptBody), EngineError> {
+) -> Result<Basis, EngineError> {
     let main = store.entity(p.entity, PLACEMENTS)?;
     let last = st.last(p.entity);
     let (rev, doc, known) = match (last, &main) {
@@ -312,7 +368,7 @@ fn prepare<S: Storage>(
                 return Err(MutationError::StaleRevision { current: rev }.into());
             }
             match st.create_of(p.entity) {
-                Some(c) => match c.op {
+                Some(c) => match c.change.op {
                     MutationOp::Create { collection } => (
                         vec![created_placement(tenant, c.pos, collection)],
                         vec![(collection, None)],
@@ -332,6 +388,32 @@ fn prepare<S: Storage>(
             }
         }
     };
+    let version = |(_, item): &(CollectionId, Option<ItemId>)| match item {
+        Some(id) => Ok(store.item(*id, ITEM)?.map(|i| i.validator)),
+        None => Ok(None),
+    };
+    let versions = targets
+        .iter()
+        .map(version)
+        .collect::<Result<_, StoreError>>()?;
+    Ok(Basis {
+        rev,
+        doc,
+        placements,
+        targets,
+        versions,
+        unprojected: st.changes(p.entity),
+    })
+}
+
+/// Applies `p` over `b`, checks the result and builds its overlay entry and
+/// record body.
+fn prepare<S: Storage>(
+    inner: &Inner<S>,
+    store: &S::Tenant,
+    b: &Basis,
+    p: &Proposal,
+) -> Result<(Entry, AcceptBody), EngineError> {
     let canonical = match p.op {
         MutationOp::Delete if !p.patch.is_empty() => {
             return Err(MutationError::UnsupportedField {
@@ -339,23 +421,38 @@ fn prepare<S: Storage>(
             }
             .into());
         }
-        _ => merge::apply_op(p.kind, p.op, doc.as_ref(), &p.patch)?,
+        _ => merge::apply_op(p.kind, p.op, b.doc.as_ref(), &p.patch)?,
     };
     if attendee::touches(&p.patch) {
-        let cols: Vec<CollectionId> = targets.iter().map(|(c, _)| *c).collect();
+        let cols: Vec<CollectionId> = b.targets.iter().map(|(c, _)| *c).collect();
         let own = inner.attendance(store, &cols)?;
-        attendee::check(doc.as_ref(), canonical.as_ref(), &own)?;
+        attendee::check(b.doc.as_ref(), canonical.as_ref(), &own)?;
     }
+    let mut recorded = None;
     if let Some(after) = &canonical {
-        storable::check(
-            inner,
-            store,
-            p.kind,
-            &p.patch,
-            doc.as_ref(),
-            after,
-            &targets,
-        )?;
+        let after = parsed(p.kind, after)?;
+        let before = b.doc.as_ref().map(|d| parsed(p.kind, d)).transpose()?;
+        let edits = match &before {
+            Some(before) => edits::between(before, &after),
+            None => p.patch.keys().cloned().collect(),
+        };
+        let checked = Checked {
+            kind: p.kind,
+            before: before.as_ref(),
+            after: &after,
+            edits: &edits,
+            targets: &b.targets,
+        };
+        storable::check(inner, store, &checked)?;
+        // Read after the overlay: one projected in between is in both, never
+        // in none.
+        let pending = || {
+            let stored = store.outstanding(p.entity)?;
+            let stored = stored.iter().map(|m| Change::of(m).map(Arc::new));
+            let new = b.unprojected.iter().cloned().map(Ok);
+            stored.chain(new).collect()
+        };
+        recorded = edits::recorded(p.kind, &after, &p.patch, &edits, pending)?;
     }
     let patch =
         serde_json::value::to_raw_value(&p.patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
@@ -363,9 +460,12 @@ fn prepare<S: Storage>(
         Entry {
             pos: Pos::default(),
             kind: p.kind,
-            op: p.op,
-            rev: rev + 1,
-            patch: p.patch.clone(),
+            change: Arc::new(Change {
+                op: p.op,
+                patch: p.patch.clone(),
+                edits: recorded.clone(),
+            }),
+            rev: b.rev + 1,
             canonical,
             durable: false,
         },
@@ -375,9 +475,16 @@ fn prepare<S: Storage>(
             op: p.op,
             base_rev: p.base_rev,
             patch,
-            edits: None,
-            placements,
+            edits: recorded,
+            placements: b.placements.clone(),
             at: jiff::Timestamp::now(),
         },
     ))
+}
+
+/// The canonical document `doc`, defaults written out.
+fn parsed(kind: EntityKind, doc: &CanonicalJson) -> Result<Value, StoreError> {
+    let corrupt = |e: &str| StoreError::Corrupt(format!("the state of an entity: {e}"));
+    let v = serde_json::from_str(doc.get()).map_err(|e| corrupt(&e.to_string()))?;
+    merge::normal(kind, v).ok_or_else(|| corrupt("no document of its kind"))
 }

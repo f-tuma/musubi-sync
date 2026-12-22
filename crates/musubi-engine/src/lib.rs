@@ -37,6 +37,7 @@ mod accept;
 mod asof;
 mod attendee;
 mod deliver;
+mod edits;
 mod ingest;
 mod jobs;
 mod merge;

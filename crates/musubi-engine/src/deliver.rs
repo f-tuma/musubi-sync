@@ -29,7 +29,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use musubi_model::control::{AccountRecord, AccountState};
-use musubi_model::event::PatchObject;
 use musubi_model::patch;
 use musubi_model::placement::Delivery;
 use musubi_model::remote::{MediaType, RemoteRef};
@@ -57,8 +56,9 @@ pub mod status;
 mod unlisted;
 
 use crate::asof::{self, AsOf, page};
+use crate::edits::Change;
 use crate::jobs::Cx;
-use crate::storable::{Theirs, unstamped};
+use crate::storable::{Refused, Sending, Theirs, unstamped};
 use crate::{
     Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, project, storable,
 };
@@ -801,10 +801,18 @@ impl<S: Storage + 'static> Engine<S> {
     /// entity and records what came of it.
     async fn send(&self, r: &Ready<'_>, mut cx: Cx) -> Result<Step, EngineError> {
         let (tenant, p, t) = (r.tenant, r.p, r.t);
-        let patches = self.patches(tenant, t).await?;
-        let req = match self.request(&r.wf, &r.codecs, p, t, &patches, r.item, r.col) {
+        let sending = self.sending(tenant, t).await?;
+        let req = match self.request(&r.wf, &r.codecs, p, t, &sending, r.item, r.col) {
             Ok(req) => req,
-            Err(why) => return self.reject(tenant, p, t, "unsupported", Some(why)).await,
+            Err(Refused { rows, why }) => {
+                let refused = |r: &DueDelivery| rows.contains(&r.mutation);
+                let (refused, rest): (Vec<_>, Vec<_>) = t.rows.iter().cloned().partition(refused);
+                let step = self
+                    .reject(tenant, p, &t.with(refused), "unsupported", Some(why))
+                    .await?;
+                // The others go out over the entity without them.
+                return Ok(if rest.is_empty() { step } else { Step::Done });
+            }
         };
         let Some((req, target)) = req else {
             // Nothing the provider does not have: settled without a write.
@@ -1396,27 +1404,26 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(step)
     }
 
-    /// The patches of the mutations being delivered.
-    async fn patches(&self, tenant: TenantId, t: &Target) -> Result<Vec<PatchObject>, EngineError> {
+    /// The mutations being delivered.
+    async fn sending(&self, tenant: TenantId, t: &Target) -> Result<Vec<Sending>, EngineError> {
         let rows: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
         self.read(tenant, move |s| {
-            let patch = |pos: Pos| {
+            let sending = |pos: Pos| {
                 let corrupt = |e| StoreError::Corrupt(format!("mutation {}: {e}", pos.0));
                 let m = s
                     .mutation(pos)?
                     .ok_or_else(|| corrupt("delivered but not stored".to_owned()))?;
-                serde_json::from_str(m.patch.get()).map_err(|e| corrupt(e.to_string()))
+                let change = Change::of(&m)?;
+                Ok(Sending { pos, change })
             };
-            rows.into_iter().map(patch).collect()
+            rows.into_iter().map(sending).collect()
         })
         .await
     }
 
     /// The write that brings the provider to the projection of the entity,
-    /// with that projection (`None` for a delete); `None` if it has it. An
-    /// error if it would leave out a field that one of `patches`, the
-    /// mutations it delivers, set: accept refuses those, but the entity or
-    /// the codec may have changed since.
+    /// with that projection (`None` for a delete); `None` if it has it.
+    /// Refused as [`storable::write`] refuses it.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn request(
         &self,
@@ -1424,10 +1431,10 @@ impl<S: Storage + 'static> Engine<S> {
         codecs: &crate::Codecs,
         placement: PlacementId,
         t: &Target,
-        patches: &[PatchObject],
+        sending: &[Sending],
         item: &ItemView,
         col: &CollectionState,
-    ) -> Result<Option<(WriteRequest, Option<patch::Map>)>, String> {
+    ) -> Result<Option<(WriteRequest, Option<patch::Map>)>, Refused> {
         let now = self.now();
         let kind = t.entity.kind;
         let target = || remote(col, item);
@@ -1441,16 +1448,11 @@ impl<S: Storage + 'static> Engine<S> {
             let op = WriteOp::delete(target(), item.validator.clone());
             return Ok(Some((WriteRequest::new(kind, op, now), None)));
         };
-        let theirs = Theirs::of(item, codecs).map_err(|e| e.to_string())?;
-        let state = theirs.as_ref().map(|t| t.state());
-        for patch in patches {
-            let lost =
-                storable::dropped(wf, kind, patch, None, doc, state).map_err(|e| e.to_string())?;
-            if !lost.is_empty() {
-                return Err(format!("not stored by the provider: {}", lost.join(", ")));
-            }
-        }
-        let body = storable::body(wf, doc, theirs.as_ref(), now).map_err(|e| e.to_string())?;
+        let theirs = Theirs::of(item, codecs).map_err(|e| Refused {
+            rows: sending.iter().map(|s| s.pos).collect(),
+            why: e.to_string(),
+        })?;
+        let body = storable::write(wf, kind, doc, theirs.as_ref(), sending, now)?;
         let Some((body, sent)) = body else {
             return Ok(None);
         };

@@ -183,6 +183,8 @@ async fn google_events() {
                 &["locations"],
             ),
             (json!({ "privacy": "secret" }), &["privacy"]),
+            (json!({ "alerts": { "1": { "trigger": { "@type": "OffsetTrigger", "offset": "-PT90S" }, "action": "display" } } }),
+             &["alerts"]),
             // Dropped by the projection: 202, then synced without it.
             (json!({ "sequence": 7 }), &["sequence"]),
             (json!({ "created": "2026-01-01T00:00:00Z" }), &["created"]),
@@ -296,7 +298,7 @@ async fn values_google_sets_itself() {
     let calendar = w.n.google.primary();
     w.n.google.put_event(
         &calendar,
-        json!({ "id": "meeting1", "summary": "Meeting",
+        json!({ "id": "meeting1", "summary": "Meeting", "sequence": 2,
                 "start": { "dateTime": "2026-12-01T10:00:00Z", "timeZone": "Etc/UTC" },
                 "end": { "dateTime": "2026-12-01T11:00:00Z", "timeZone": "Etc/UTC" },
                 "organizer": { "email": "org@example.test" },
@@ -327,4 +329,62 @@ async fn values_google_sets_itself() {
     let (s, v) = w.post("organizer", &update(&e, "event", patch)).await;
     let field = format!("participants/{owner}");
     assert_eq!((s, &v["fields"]), (422, &json!([field])), "{v}");
+    // Also as one of all, and a value Google's projection happens to say.
+    let none = json!({ "participants": null });
+    let (s, v) = w.post("nobody", &update(&e, "event", none)).await;
+    assert_eq!((s, &v["fields"]), (422, &json!(["participants"])), "{v}");
+    let zero = json!({ "sequence": 0 });
+    let (s, v) = w.post("sequence", &update(&e, "event", zero)).await;
+    assert_eq!((s, &v["fields"]), (422, &json!(["sequence"])), "{v}");
+}
+
+/// A list is patched whole: what of it the provider set itself is no edit,
+/// wherever it then stands (Google says by `pref` which address is the
+/// primary one and takes it from nobody).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_repeats_what_google_set_itself() {
+    let w = World::google().await;
+    w.n.google.put_contact(json!({
+        "names": [{ "displayName": "Ada", "givenName": "Ada" }],
+        "emailAddresses": [
+            { "value": "a@example.test", "metadata": { "primary": true } },
+            { "value": "b@example.test" },
+        ],
+    }));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let id = loop {
+        let (s, v) = w.get("/v1/entities?kind=contact").await;
+        assert_eq!(s, 200, "{v}");
+        if let Some(id) = v["entities"][0]["id"].as_str() {
+            break id.to_owned();
+        }
+        assert!(Instant::now() < deadline, "the contact is not read: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let entity = async || w.get(&format!("/v1/entities/{id}")).await.1;
+    let update = |e: &Value, emails: &Value| {
+        json!({ "op": "update", "kind": "contact", "entity": id, "base_rev": e["rev"],
+                "patch": { "emails": emails } })
+    };
+    let e = entity().await;
+    let emails = e["canonical"]["emails"].clone();
+    assert_eq!(emails[0]["pref"], 1, "{e}");
+
+    let mut added = emails.as_array().expect("emails").clone();
+    added.insert(0, json!({ "address": "new@example.test" }));
+    let (s, v) = w.post("front", &update(&e, &json!(added))).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+
+    let e = entity().await;
+    let mut reversed = e["canonical"]["emails"].as_array().expect("emails").clone();
+    assert_eq!(reversed.len(), 3, "{e}");
+    reversed.reverse();
+    let (s, v) = w.post("reversed", &update(&e, &json!(reversed))).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+
+    let e = entity().await;
+    let mut second = e["canonical"]["emails"].clone();
+    second[1]["pref"] = json!(2);
+    let (s, v) = w.post("pref", &update(&e, &second)).await;
+    assert_eq!((s, &v["fields"]), (422, &json!(["emails/1/pref"])), "{v}");
 }

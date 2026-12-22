@@ -74,7 +74,10 @@ pub(crate) fn apply_patch(
             (None, Some(p)) => empty(&p),
             (_, None) => true,
         };
-        patch.keys().filter(|k| !kept(k)).cloned().collect()
+        let lost: Vec<String> = patch.keys().filter(|k| !kept(k)).cloned().collect();
+        // Dropped from what the patch did not touch: still a refusal names
+        // what it refuses.
+        if lost.is_empty() { all() } else { lost }
     };
     match kind {
         EntityKind::Event => canonical::<CalendarEvent>(v, dropped),
