@@ -23,7 +23,8 @@ struct Usage {
     /// Seconds since boot.
     boot: f64,
     cpu_ms: u64,
-    /// Bytes handed to `write`-family calls: the files, not the sockets.
+    /// Bytes handed to `write`, `writev` and `pwrite`: files, thread wake-ups
+    /// and vectored socket writes, but not `send`.
     wrote: u64,
     /// Bytes the kernel sent to the block device for the node.
     disk: u64,
@@ -387,7 +388,8 @@ pub(super) async fn c1(o: &Opts) -> Vec<Row> {
     let mut rows = Vec::new();
     for &accounts in steps {
         l.connect(accounts - l.accounts.len()).await;
-        // The catch-up reads after the full ones, and the writers' idle stop (30 s).
+        // The catch-up reads after the full ones. A full run also waits out the
+        // writers' idle stop (30 s); a smoke run measures with them open.
         tokio::time::sleep(Duration::from_secs_f64(secs + 5.0)).await;
         let c = l.quiet("C1", &format!("idle {accounts}"), secs).await;
         rows.push(Row {
