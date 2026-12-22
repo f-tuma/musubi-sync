@@ -1,18 +1,18 @@
 # Performance baseline, December 2026
 
 Where the node spends CPU, memory, disk and network, per account and per operation, and what to do first so that it fits a small server.
-Measured on 2026-12-22 at `de07b3d` plus the bench code of this change; no production code changed.
+Measured on 2026-12-22 at `de07b3d` plus the bench code of this change; no production code changed. Corrected on 2026-12-23 after review: the reading of "written", where a poll's syncs go, and proposals 1, 3, 4, 8 and 10.
 Each claim is **measured**, **inferred** (from code or from the numbers next to it) or a **guess**.
 
 ## 1. Summary
 
 - **An idle node costs about 1 % of a core whatever it holds** (measured: 9.3 ms CPU/s with no account, 13.0 ms/s with 256; Pilot A: 1.43 %). Nearly all of it is a scheduler that opens a write transaction 40 times a second to find nothing due. An idle account by itself costs next to nothing.
 - **Memory follows open tenants, not data**: about 1.3 MiB of RSS each up to the cap of 64 open ones. Past the cap RSS keeps growing (217 MiB at 256) although only 59 MB is live; the rest is freed memory the allocator keeps.
-- **A poll that finds nothing writes 60 KiB and syncs the disk about 6 times**; against a server without sync-token and ctag it writes 563 KiB. The request itself is small: 0.4 KiB down.
+- **A poll that finds nothing writes 60 KiB and syncs the disk about 6 times**, four of them only to record that nothing changed; against a server without sync-token and ctag it writes 563 KiB. The request itself is small: 0.4 KiB down.
 - **Bulk work is cheap**: 0.04 to 0.07 ms CPU per event for imports and DAV bursts. SQLite is the largest stage, parsing the second.
-- **Google notifications are not**: each one is a synced commit, so a burst of Google changes costs 16 to 26 times the CPU of the same burst over DAV, and 56 times the syncs (creates).
+- **Google notifications are not**: each one is a synced commit, so a burst of Google changes costs 15 to 26 times the CPU of the same burst over DAV, and 56 times the syncs (creates).
 - **The disk is the limit on a small server, not the CPU** (inferred from the sync counts above and in chapter 4).
-- None of the ten proposals touches the frozen contract v0.1. The 11 frozen modules (`contract_freeze.rs`) do not include `control.rs` and `store.rs`, the two traits some proposals extend.
+- None of the proposals touches the frozen contract v0.1. The 11 frozen modules (`contract_freeze.rs`) do not include `control.rs` and `store.rs`, the two traits some proposals extend.
 
 ## 2. Method
 
@@ -34,8 +34,12 @@ MUSUBI_RADICALE=<venv> TMPDIR=... target/release/bench --only C5
 
 The groups run only when named, so the existing smoke and nightly runs take as long as before.
 
-- **CPU** is `utime + stime` of the node, **written** is `wchar` (what the node hands to `write`), **to disk** is `write_bytes` (what the kernel sends to the device), both from `/proc/<pid>/io`.
-- **Stages** come from `perf record` (user space, 999 Hz, frame pointers) on a release build with symbols, cut by the phase times `bench` prints. **Syncs** are `fsync` and `fdatasync` calls counted by `strace`. **Heap** is `heaptrack`. These ran separately; their timings are not used.
+- **CPU** is `utime + stime` of the node, in ticks of 10 ms: over 30 s that resolves 0.33 ms/s.
+- **Written** is `wchar`: every `write`, `writev` and `pwrite`, to files and to anything else. It includes the 8-byte wake-ups between threads and vectored writes to sockets; only `send` and `sendmsg` are left out. **To disk** is `write_bytes` (what the kernel sends to the device), both from `/proc/<pid>/io`.
+- **File writes against "written"** (measured, `strace` of C2 and C3): files are 95 to 100 % of it in every row but two. In the single updates they are 43 % (DAV, about 394 KiB per update) and 22 % (Google, about 166 KiB); the rest went through calls the trace did not record, most likely answers on sockets (inferred).
+- **Stages** come from `perf record` (user space, 999 Hz, frame pointers) on a release build with symbols, cut by the phase times `bench` prints. **Syncs** are `fsync` and `fdatasync` calls counted by `strace`. **Heap** is `heaptrack`. Each ran separately. The tables take time, CPU, bytes and requests from the plain runs, the Syncs column and every sync count from the `strace` run, the stages from the `perf` run.
+- **Sync counts depend on timing**, because the accept log groups commits and pushes are coalesced for 150 ms. Under `strace` the Google burst of creates took 8.66 s instead of 8.60 s, but the API creates took 23 % longer over DAV and 12 % less through Google. Read the burst counts as good and the API counts as approximate.
+- **Down KiB** counts provider answers, not the notifications Google sends to the node.
 
 **Limits.** The machine is a Core Ultra 7 265K with NVMe and btrfs, shared with other work. C2, C4 and C5 ran at a load average of 1 to 5, C1 at 11 to 17. C3 ran alone in the measurement queue, but other processes kept the load at 41 falling to 21, so its times and CPU are upper values: an earlier run at a load of 2 to 4 gave 0.050 ms for the DAV import and 0.064 ms for the Google import, with the same counts. CPU numbers of a small server will be higher (the pilot's idle CPU is 1.1 to 1.5 times ours). btrfs copies on write, so "to disk" is above what ext4 would show; use "written" to compare. The fakes speak plain HTTP/1.1 without TLS or gzip, so TLS cost is missing.
 
@@ -49,9 +53,9 @@ The groups run only when named, so the existing smoke and nightly runs take as l
 | 64 | 13.00 | 46.8 | 98.9 | 62.9 |
 | 256 | 13.00 | 46.8 | 216.6 | 179.8 |
 
-- **CPU per idle account: about 0.2 s an hour** up to 64 accounts and nothing beyond (inferred from the table). The base is 33 s an hour.
+- **CPU per idle account: about 0.2 s an hour** up to 64 accounts and nothing beyond (inferred from the table). It rests on 11 clock ticks between 0 and 64 accounts, so take it as an order of magnitude. The base is 33 s an hour.
 - **Where it goes** (perf): with no account `lease_due` takes 69 %, the scheduler loop 13 %, tokio 14 %. 68 % of the `lease_due` samples are SQLite parsing SQL. With 64 open tenants the WAL checkpointer adds 24 %.
-- **Disk:** 0.3 KiB/s written, nothing reaches the device.
+- **Disk:** none. The 0.3 KiB/s of "written" is 40 wake-ups a second of 8 bytes each; a trace of two idle seconds at 0 and at 2 accounts shows no write to a file and no sync (measured).
 - **Heap with 256 accounts:** 59.0 MB live at the end, of which SQLite's page cache is 32.5 MB; peak 172.5 MB, 163 MB of it SQLite. `MALLOC_ARENA_MAX=2` with a trim threshold changed nothing (216.9 MiB).
 - **Start:** SIGKILL to listening with 256 tenants took 1,304 ms (worst of 5), about 5 ms per tenant, one after another. Each tenant costs one synced commit in `control.db` (its queued catch-up) and three syncs of its outbox (counted by `strace` with two tenants).
 
@@ -63,7 +67,7 @@ Read-only: `docker stats`, `/proc` of the process and `monitor/*.jsonl`. One ten
 | --- | --- | --- |
 | CPU | 0.90 % of a core, 32 s/hour | 1.43 % over 5 min, 51 s/hour; 1.33 % since its start; `docker stats` 1.02 and 1.54 % |
 | RSS | 18.8 MiB | 28.6 to 29.2 MiB (`docker stats` 34 to 36 MiB, page cache included) |
-| Written | 0.3 KiB/s | about 19 KB/s over 5 min |
+| Written, sockets included | 0.3 KiB/s | about 19 KB/s over 5 min |
 | `main.db` | flat | 962,560 to 5,328,896 bytes from 13 to 22 December with 237 to 242 entities |
 
 - The pilot's threads agree with the profile: 59 % of its CPU is the blocking pool (about 53 wakeups a second, against 40 `lease_due` calls), 33 % the runtime, 7 % the checkpointer.
@@ -82,7 +86,17 @@ Read-only: `docker stats`, `/proc` of the process and `monitor/*.jsonl`. One ten
 | ETags only | 6.6 | 563.1 | 1 | 110.3 | 8.0 |
 | nothing | 12.1 | 671.3 | 11 | 415.9 | 8.0 |
 
-CPU and written bytes come from the profiled run. About 51 KiB and two of the syncs of every poll are `control.db`; the others are `main.db`. The poll records `synced_at` in `main.db`, queues the next poll and completes this one, each in its own synced transaction (`jobs.rs`, `synced`). With ETags only, every listed row is rewritten to mark it seen (`tenant.rs`, `UPDATE items SET seen`).
+The idle baseline is measured before the tenants open, so the checkpointer's work for eight open tenants is part of "per poll".
+
+Where the 5.9 syncs of a sync-token poll go (measured, 1,385 syncs in 233 polls; ctag is the same):
+
+| File | Syncs per poll | Written per poll | What it is |
+| --- | --- | --- | --- |
+| `control.db` WAL | 2.0 | 51 KiB | queue the next poll, complete this one: two commits |
+| `main.db` WAL | 2.9 | 4 KiB | two commits (the page without changes, then `synced_at`) and one sync of the checkpointer (split inferred) |
+| `main.db` | 1.0 | 4 KiB | the checkpointer copying those commits |
+
+So 3.9 of the 5.9 syncs store nothing but the time of the poll. Committing them with `synchronous=NORMAL` would leave the checkpointer's two. With ETags only, every listed row is also rewritten to mark it seen (`tenant.rs`, `UPDATE items SET seen`).
 
 In the profile, `lease_due` is the largest stage of the sync-token poll too (32 %, with the idle tick included), before `control.db` (14 %), `main.db` (12 %) and the request (7 %). With ETags only it is `main.db` (32 %) and parsing (13 %); without ETags parsing (26 %).
 
@@ -113,7 +127,7 @@ Per item:
 | Radicale, single updates | 20 | 46.99 | 27.500 | 482.3 | 1411.8 | 4.85 | 2.5 |
 | Radicale, API creates (p50 20.5 ms) | 20 | 0.42 | 5.000 | 235.9 | 743.0 | 2.10 | 1.3 |
 
-- "Single updates" and "API creates" include what the node does in the meantime. In the single updates that is a poll of all 32 collections every second, so their DAV cost is mostly polling.
+- "Single updates" and "API creates" include what the node does in the meantime. In the single updates that is a poll of all 32 collections every second, so their DAV cost is mostly polling. Their "written" is mostly not files (chapter 2).
 - All accounts of a run share one remote user. Each create through the API therefore comes back to the seven other accounts too.
 - Google notifies once per change and account. The fake sends the notices one at a time and the row includes all of them: 3,200 for each burst.
 
@@ -136,54 +150,60 @@ Per item:
 
 20 updates a second for 303 s cost 1.55 ms CPU and 56 KiB written each. Bursts are read together: 0.25 requests per update. `main.db` grew by **0.75 KiB per update** while the number of events stayed the same, and RSS rose from 20.3 to 26.0 MiB. The heap grows with the page cache of the growing file (inferred). The stages are `control.db` 24 %, `lease_due` 18 %, fetch 15 %, `main.db` 11 %.
 
-## 5. Top 10
+## 5. Proposals
 
-Ranked by gain against effort and risk. S is up to a day, M up to three. **None touches the frozen contract v0.1.**
+In order of gain against effort and risk. The numbers are names and stay as first published; 11 was split off 1 after review. S is up to a day, M up to three. **None touches the frozen contract v0.1.**
 
 **Not in the list because its fix is in review:** pruning the journal (#131). C4 and the pilot's `main.db` both show the growth it stops; rerun C4 with a short retention after it merges. #126 bounds open outboxes and changes the start, so measure proposals 5 and 8 on top of it.
 
-| # | Proposal | Measured now | Expected | Effort | Risk |
-| --- | --- | --- | --- | --- | --- |
-| 1 | Wake the scheduler by the next due job | 9.3 ms/s idle, 69 % `lease_due` + 13 % loop | under 2 ms/s (inferred) | M | medium: a missed wake-up delays a sync |
-| 2 | A repeated notification does not commit | 1.5 syncs per change in a Google burst, 0.03 over DAV | about 0.4 syncs per change (inferred) | S | low |
-| 3 | Finish a quiet poll in fewer commits | 60 KiB, 5.9 syncs per poll | about half (inferred) | M | medium: crash between the steps |
-| 4 | An unchanged listing writes no rows | 563 KiB per poll of 500 | about 60 KiB, like ctag (inferred) | M | medium: decides what is deleted |
-| 5 | Close idle tenants, lighter connections | 1.3 MiB per open tenant | about half (guess) | M | low: reopening costs time |
-| 6 | gzip, and `fields` for Google | 0.7 to 1.0 KiB per imported event | 3 to 10 times less (guess; 15.5 times on repetitive test bodies) | S | low: CPU to unpack |
-| 7 | Return freed memory | 217 MiB RSS for 59 MB live | near 100 MiB (guess) | S | low, needs an A/B run |
-| 8 | Listen before all tenants are caught up | 1,304 ms with 256 tenants | under 200 ms (guess) | M | medium: start order |
-| 9 | Checkpoint only a WAL that has something new | 20 to 24 % of idle CPU with 64 open tenants | near 0 (inferred) | S | medium: WAL must stay bounded |
-| 10 | Fewer syncs per API write | 10.3 syncs per create over DAV, 5.5 of them the log | about a third fewer (guess) | M | high: durability of accepted writes |
+| Order | # | Proposal | Measured now | Expected | Effort | Risk |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 11 | `lease_due` reads first, with cached statements | 69 % of 9.3 ms/s idle, 68 % of that parsing | about half the idle CPU (inferred) | S | low: the tick stays |
+| 2 | 2 | A repeated notification does not commit, a new one does not sync (#138 has the first half) | 1.5 syncs per change in a Google burst, 0.03 over DAV | about 0.4 with the first half (inferred), less with both | S | low |
+| 3 | 3 | A quiet poll writes nothing to `main.db`; then one commit instead of two | 60 KiB, 5.9 syncs per poll | 2 syncs and about 51 KiB, then 1 sync and about 26 KiB (inferred) | S, then M | low, then medium: crash between the steps |
+| 4 | 4 | An unchanged listing is recognised by its hash | 563 KiB, 8.0 syncs per poll of 500 | about 60 KiB, like ctag; less after 3 (inferred) | S | medium: a wrong skip hides a change |
+| 5 | 1 | Wake the scheduler by the next due job (#139) | 9.3 ms/s idle, 69 % `lease_due` + 13 % loop | under 2 ms/s (inferred) | M | medium: a missed wake-up delays a sync |
+| 6 | 9 | Checkpoint only a WAL that has something new (#140) | 20 to 24 % of idle CPU with 64 open tenants | near 0 (inferred) | S | medium: WAL must stay bounded |
+| 7 | 5 | Close idle tenants, lighter connections | 1.3 MiB per open tenant | about half (guess) | M | low: reopening costs time |
+| 8 | 6 | gzip, and `fields` for Google | 0.7 to 1.0 KiB per imported event | 3 to 10 times less (guess; 15.5 times on repetitive test bodies) | S | low: CPU to unpack |
+| 9 | 7 | Return freed memory | 217 MiB RSS for 59 MB live | near 100 MiB (guess) | S | low, needs an A/B run |
+| 10 | 8 | Queue the whole catch-up in one commit | 1,304 ms with 256 tenants | several times less (guess) | S | low |
+| 11 | 10 | Fewer syncs per API write | about 10 syncs per create over DAV, 5.5 of them the log | unknown until `commit_idle` is measured | S to measure | high: durability of accepted writes; **owner's decision** |
 
 ### Spec seeds
 
 **1. Scheduler by next due job**
 - Goal: an idle node sleeps until a job is due instead of asking 20 times a second per lane.
-- Change: `ControlStore::next_due(lane)`; a lane sleeps until then or until `enqueue`, `reschedule` or an expiring lease wakes it. `lease_due` reads first and opens a write transaction only when something is due.
-- Done means: no `lease_due` call in 10 idle seconds; C1 with 0 accounts under 2 ms CPU/s; benchmark B5 (push to sync) not worse.
+- Change: `ControlStore::next_due(lane)`; a lane sleeps until then. `enqueue`, `reschedule`, an expiring lease **and a slot that gets free** wake it. Due times are wall clock and a sleep is monotonic, so the wait has to follow a clock that is set and a machine that was suspended.
+- The sleep is **capped at 30 s**. The cap is part of the design, for clock steps nobody announces, and must not hide a missed wake: work found due only by the cap is counted as a late wake in the metrics.
+- Done means: C1 with 0 accounts under 2 ms CPU/s; benchmark B5 (push to sync) not worse; no late wakes in either.
 - Must not break: jobs due while all slots are busy, leases that expire, a clock that jumps, jobs queued by another handle.
-- Test: engine tests with the manual clock for each wake source; no fallback tick that would hide a missed one.
+- Test: a model test over random orders of these events, **with the cap switched off**, in which every due job starts within a bound.
 
-**2. Repeated notification without a commit**
-- Goal: a notification for a collection whose sync is already queued costs a read.
-- Change: `enqueue` looks for an unleased job with the same `dedup` key due no later than the new one and returns its id without writing.
-- Done means: 100 notifications for one queued collection cause one synced commit.
-- Must not break: a notification that arrives while the sync runs still queues another one.
-- Test: control store cases for queued earlier, queued later, leased and expired; a count of `control.db` commits.
+**2. Notification without a sync**
+- Goal: a notification for a collection whose sync is already queued costs a read, and a new one costs no sync of its own.
+- Change, first half (#138): `enqueue` looks for an unleased job with the same `dedup` key due no later than the new one and returns its id without writing.
+- Change, second half: the enqueue of a push commits with `synchronous=NORMAL`, as `lease_due` already does. After a power loss `catch_up` queues a delta for every open push channel at the start (`main.rs`, `serve`), so the lost job comes back. Polls and next jobs stay `FULL`: nothing queues them again.
+- Done means: 100 notifications for one queued collection cause no commit; one for an idle collection causes a commit without a sync.
+- Must not break: a notification that arrives while the sync runs still queues another one; the connection is back on `FULL` after every path.
+- Test: control store cases for queued earlier, queued later, leased and expired; a power-loss case that drops the queued push and finds the delta after the start.
 
 **3. Quiet poll in fewer commits**
-- Goal: a poll that found nothing costs one synced commit in `control.db` and none in `main.db`.
-- Change: `ControlStore::complete_and_enqueue(job, next)` in one transaction; `synced_at` of an unchanged collection is committed without its own sync, as `lease_due` already does.
-- Done means: C2 with sync-token at most 3 syncs and 30 KiB per poll.
-- Must not break: after a crash the poll is either still queued or its successor is; `synced_at` may be older after a power loss, never newer than the sync.
-- Test: a kill point between the two old steps; a LazyFS case for `synced_at`.
+- Goal: a poll that found nothing writes nothing to `main.db` and costs one synced commit in `control.db`.
+- Change, first step: when a page brings no change and the same cursor, and no full read is active, skip its commit. Keep `synced_at` in `CollectionRt` and store it with the next real write. The API reads it from there, else it would show an old time.
+- Change, second step: `ControlStore::complete_and_enqueue(job, next)` in one transaction.
+- Done means: C2 with sync-token at 2 syncs per poll after the first step and 1 after the second.
+- Must not break: a changed cursor, error or coverage is still stored at once; `synced_at` may be older after a restart, never newer than the sync; after a crash the poll is either still queued or its successor is.
+- Test: a poll with a new cursor and no changes; a restart after quiet polls; for the second step a kill point between the two old steps.
 
-**4. Listing without row writes**
+**4. Unchanged listing by hash**
 - Goal: an ETag listing that found no change writes nothing per item.
-- Change: keep the keys seen by a full read outside `items`, in a table of the running read that holds only keys and is emptied at its end; the final step deletes the live rows missing from it.
+- Change: hash the sorted (href, ETag) pairs of the whole listing. If it equals the hash of the last **completed** full read, end without a read: no row is marked and no deletion step runs, so the rules for deleting stay as they are.
+- Drop the hash whenever anything else changes the collection's items, above all a delivery. Without that, an ETag made from the content can come back after our own write was undone elsewhere, and the listing would look unchanged while the stored item differs.
 - Done means: C2 with ETags only under 100 KiB written per poll of 500.
-- Must not break: a read interrupted by a crash resumes or starts again and never deletes an item it did not check; the mass-deletion guard.
-- Test: the existing full-read and guard cases, plus a crash between pages.
+- Must not break: an incomplete listing never sets or matches the hash; a delivery that settles while the listing is read wins over it; the mass-deletion guard.
+- Test: the existing full-read and guard cases; a write of ours undone at the server between two listings; a delivery during the listing; a listing cut short.
+- The larger alternative, keeping the seen keys in a table outside `items`, is not proposed. It would also have to follow two paths that keep an item from being deleted: every page during read `r` marks its keys, delta pages after its last page included (`phase1.md`, invariants), and a delivery marks its item seen by the active read and may rename its `key` (`tenant.rs`, `seen = coalesce(…)`, `key = ?6`). Missing either would delete an acknowledged write.
 
 **5. Idle tenants and connections**
 - Goal: memory follows tenants in use, not the last 64 touched.
@@ -206,12 +226,13 @@ Ranked by gain against effort and risk. S is up to a day, M up to three. **None 
 - Must not break: CPU per event in C3; the build for the container's target.
 - Test: C1 and C3 before and after. A new allocator is a new dependency, so the owner decides.
 
-**8. Listening before every tenant is caught up**
-- Goal: start time does not grow with the number of tenants.
-- Change: queue the catch-up of all push channels in one transaction instead of one synced commit each; start the log's replay per tenant on first use and in the background.
-- Done means: C1 restart with 256 tenants under 200 ms.
-- Must not break: a request for a tenant that is still replaying keeps getting `503 replaying`; no accepted write is lost or applied twice.
-- Test: the existing crash and replay tests, and a start with many tenants that counts commits.
+**8. Catch-up in one commit**
+- Goal: start time does not grow by a synced commit per push channel.
+- Already the case: the replay of accepted writes runs in the background before the port opens (`main.rs`, `serve`). What the start waits for is `App::open` and `catch_up`, which queues one job per channel, each in a synced commit. How the 5 ms per tenant split between the two is not measured.
+- Change: queue the catch-up of all push channels in one transaction.
+- Done means: a start with 256 tenants makes one commit for the catch-up; C1 restart reported before and after.
+- Must not break: every open channel gets its delta, since proposal 2 relies on it.
+- Test: a start with many channels that counts commits and jobs.
 
 **9. Checkpointer**
 - Goal: a tenant without new WAL frames costs nothing.
@@ -222,10 +243,20 @@ Ranked by gain against effort and risk. S is up to a day, M up to three. **None 
 
 **10. Syncs per API write**
 - Goal: fewer syncs between accepting a write and settling it.
-- Change: first trace one write to name each sync. Then let the idle commit record, which no acknowledgement waits for, go out with the next batch, and record the outcome together with what follows it.
-- Done means: C3 API creates need a third fewer `fdatasync` calls on the log, p50 not worse.
-- Must not break: `202` only after a sync; `Sent` durable before the request leaves; recovery's tail scan stays bounded.
-- Test: the LazyFS power-loss suite and `crash_links`-style kill points.
+- **The owner decides**, because this moves the window of risk R1 in the phase 3 plan. Until the commit record `C` of the last batch is on disk, recovery cannot tell damage in that acknowledged batch from a torn write, and cuts it off. Decision 8 accepts this because the idle flush keeps the window to `commit_idle` and one `fdatasync`.
+- Not an option: letting `C` wait for the next batch. The window would then have no end on a quiet node, and a `202` could be lost to a damaged tail.
+- Change: measure `commit_idle`, which is 1 ms and was never measured (`acceptlog/mod.rs`; the plan leaves it to Z4). A longer value may let `Sent` and `Outcome` share a write with the accept. The idle flush stays, and the window grows by exactly the chosen value.
+- Done means: `fdatasync` calls per API create and p50 for a few values of `commit_idle`, for the owner to choose from.
+- Must not break: `202` only after a sync; `Sent` durable before the request leaves; the idle flush; recovery's tail scan stays bounded.
+- Test: the LazyFS power-loss suite and `crash_links`-style kill points, with the chosen value.
+
+**11. `lease_due` reads first**
+- Goal: asking for work costs a cached read when there is none.
+- Change: run the `SELECT` of due jobs without a write transaction and stop when it is empty. Otherwise lease as today, asking again inside the transaction. Today each call parses two `PRAGMA synchronous`, `BEGIN IMMEDIATE` and `COMMIT` (`control.rs`).
+- Done means: C1 with 0 accounts at about half its CPU, before proposal 1.
+- Must not break: two callers never lease the same job.
+- Test: the existing lease cases; an idle `lease_due` opens no write transaction.
+- With proposal 1 in place an idle node hardly calls `lease_due`, so this then only helps a busy one.
 
 **Left out:** a build with LTO (never measured here), requesting the next page while storing the last one (imports are already 6,000 events a second against a local fake), and one request for all collections of a DAV account. The last would cut requests by the number of collections but needs a new `Provider` method, which **is** in the frozen contract.
 
@@ -244,18 +275,19 @@ Five smoke runs in a row on the loaded machine (measured; the runs shared it wit
 | C3 requests per imported event, DAV and Google | 0.50 to 0.54 and 0.21 to 0.23 | 0.65 and 0.30 |
 | C3 written per create through the API, DAV | 193 to 232 KiB | 300 KiB |
 | C4 written per update | 52.0 to 52.6 KiB | 65 KiB |
-| C1 RSS with 2 accounts | 21.0 to 22.0 MiB | 30 MiB |
+| C1 RSS with 2 accounts (their writers still open) | 21.0 to 22.0 MiB | 30 MiB |
 | C1 CPU with 0 accounts | 5 to 10 ms/s (10 ms clock ticks over 2 s) | 25 ms/s |
 | Bursts, single updates, every time in ms | up to 2.3 times apart | report only |
 
 - **Where:** a step in `scripts/ci/steps.toml` once #132 is merged, in the `bench` group next to `bench-smoke`: `target/release/bench --smoke --only C1,C2,C3,C4`. C1 to C4 at smoke size take about 60 s, nearly all of it waiting; the build is shared with `bench-smoke`.
 - **How:** give the `Row`s of these groups budgets like the other benchmarks have; a value over its budget fails `bench` already. No retries, no comparison with an earlier run.
 - **Thresholds** are ceilings to lower with each proposal: when one lands, set its limit to about 1.3 times the new value in the same change.
-- **Syncs** cannot be counted without `strace`. Written bytes per operation stand in for them: every extra commit adds at least one 4 KiB page.
+- **Syncs are not covered by this gate**, and written bytes do not stand in for them: a commit writes the same page with `synchronous=NORMAL` and with `FULL`, so a sync more or less does not show. Count them in the release run, with `perf stat -e syscalls:sys_enter_fdatasync,syscalls:sys_enter_fsync` where root is available (this machine allows it only to root) or else with `strace` limited to those two calls.
 - **Release only:** the full C1 to C5, under `heavy --measure`, compared by eye with this report.
 
 ## 7. Open points
 
+- To run again on a quiet machine: C1 and C2 at smoke size against the gate table, the sync counts of the Google burst and the API creates with a trace of those two calls only, the unexplained writes of the single updates, and C1 to C5 on `b77e7ae`.
 - Nothing here was measured on a small server. Repeat C1 to C3 on one before promising a number of accounts.
 - TLS cost and real compression ratios are unknown.
 - The remaining memory above the live heap is put down to the allocator by exclusion, not by a heap dump of glibc's free lists.
