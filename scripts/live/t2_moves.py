@@ -18,8 +18,10 @@ events inside them. Events have no organizer and no attendees, and Google calls 
 Cleanup: `state.json` (the journal) holds the provider, the account, the run id and the two
 calendar names before the first request. The end of a run, an interrupted run (Ctrl-C included)
 and the `cleanup` command all delete by that journal: what it names and what the provider lists
-under exactly those names. Cleanup reports success only after it has read back from the provider
-that none of it remains. A journal of another provider or account is refused.
+under exactly those names. Cleanup reports success only after the provider has answered, for
+each calendar by its own id or address, that it is gone; what it cannot prove is reported as
+unresolved and the run does not end clean. The journal is written exactly as it is, never
+redacted. A journal of another provider or account is refused.
 
 Input: one JSON file, mode 0600, never arguments or the environment:
   {"google": {"client_id": "...", "client_secret": "...", "refresh_token": "..."},
@@ -136,18 +138,21 @@ class Run:
         with open(path) as f:
             return json.load(f)
 
-    def save(self, name: str, value: Any) -> None:
-        """Writes `value` with every secret and account name replaced, durably."""
+    def save(self, name: str, value: Any, exact: bool = False) -> None:
+        """Writes `value` durably, with every secret and account name replaced unless `exact`."""
         path = os.path.join(self.out, name)
+        text = json.dumps(value, indent=1, ensure_ascii=False)
         with open(path + ".tmp", "w") as f:
-            f.write(self.clean(json.dumps(value, indent=1, ensure_ascii=False)))
+            f.write(text if exact else self.clean(text))
             f.flush()
             os.fsync(f.fileno())
         os.replace(path + ".tmp", path)
 
     def journal(self, **change: Any) -> None:
+        """The journal is what cleanup acts on, so it is written exactly: a replaced name in it
+        would make cleanup look for something else. It holds no secret and no address."""
         self.state.update(change)
-        self.save("state.json", self.state)
+        self.save("state.json", self.state, exact=True)
 
     def note(self, question: str, value: Any) -> None:
         value = json.loads(self.clean(json.dumps(value, ensure_ascii=False)))
@@ -317,18 +322,23 @@ class Google:
                          {"destination": dst, "sendUpdates": "none"})
 
     def calendar(self, name: str) -> str:
-        cal = need(self.call("calendar", "POST", "/calendars", body={"summary": name}), 200)
-        cid: str = cal.json()["id"]
-        self.run.journal(ids=self.run.state["ids"] + [cid])
+        # `None` in the journal: the create was sent and its id is not known (yet).
+        self.run.journal(ids=self.run.state["ids"] | {name: None})
+        cal = self.call("calendar", "POST", "/calendars", body={"summary": name})
+        if 400 <= cal.status < 500:  # a definite refusal: nothing was created under this name
+            self.run.journal(ids={k: v for k, v in self.run.state["ids"].items() if k != name})
+        cid: str = need(cal, 200).json()["id"]
+        self.run.journal(ids=self.run.state["ids"] | {name: cid})
         return cid
 
-    def listed(self, label: str) -> list[str]:
-        """Ids of the calendars the account lists under exactly this run's names."""
-        found: list[str] = []
+    def listed(self, label: str) -> dict[str, str]:
+        """Name and id of the calendars the account lists under exactly this run's names."""
+        found: dict[str, str] = {}
         query = {"maxResults": "250"}
         while True:
             page = need(self.call(label, "GET", "/users/me/calendarList", query), 200).json()
-            found += [c["id"] for c in page.get("items", []) if c.get("summary") in self.run.state["names"]]
+            found |= {c["summary"]: c["id"] for c in page.get("items", [])
+                      if c.get("summary") in self.run.state["names"]}
             if "nextPageToken" not in page:
                 return found
             query["pageToken"] = page["nextPageToken"]
@@ -399,26 +409,46 @@ def google_run(run: Run, g: Google, args: argparse.Namespace) -> None:
 
 
 def google_cleanup(run: Run, g: Google) -> None:
-    """Deletes the journal's calendars and any the account lists under the journal's names, then
-    reads back that none of them is left."""
-    ours = sorted(set(run.state["ids"]) | set(g.listed("cleanup-scan")))
-    for cal in ours:
-        path = f"/calendars/{urllib.parse.quote(cal, safe='')}"
+    """Deletes every calendar this run may have created and proves each gone by its id.
+
+    A create whose answer was lost left a name without an id in the journal. The account's list
+    can show such a calendar late, so the list is read for all READS rounds before the name is
+    given up as unresolved; it is never taken as proof that nothing exists. A known id counts as
+    gone only when `get` by that id answers 404, also within READS rounds (T13: a deleted
+    calendar still answers for a while). Anything else is reported as unresolved."""
+    ids: dict[str, str | None] = dict(run.state["ids"])
+    unknown = [name for name, cid in ids.items() if cid is None]
+
+    def scan(n: int) -> dict[str, Any]:
+        found = g.listed(f"cleanup-scan-{n}")
+        for name, cid in found.items():
+            if ids.get(name) is None:
+                ids[name] = cid
+                run.journal(ids=dict(ids))
+        return {"found": found}
+    if unknown:
+        # A list without the calendar is no proof: read on until it shows, or the rounds end.
+        run.rounds(scan, lambda rs: all(cid is not None for cid in ids.values()))
+    else:
+        scan(0)
+    unresolved = [f"{name}: created without a known id and never listed" for name, cid in ids.items()
+                  if cid is None]
+    for name, cid in ids.items():
+        if cid is None:
+            continue
+        path = f"/calendars/{urllib.parse.quote(cid, safe='')}"
         got = need(g.call("cleanup-get", "GET", path), 200, 404)
         if got.status == 200:
-            if got.json().get("summary") not in run.state["names"]:
-                raise Abort(f"calendar {cal} does not carry a name of this run; nothing more deleted")
+            if got.json().get("summary") != name:
+                raise Abort(f"calendar {cid} does not carry the name {name}; nothing more deleted")
             need(g.call("cleanup-delete", "DELETE", path), 204, 404)
-
-    def left(n: int) -> dict[str, Any]:
-        # T13: a deleted calendar still answers `get` for a while.
-        paths = {c: f"/calendars/{urllib.parse.quote(c, safe='')}" for c in ours}
-        alive = [c for c in ours if need(g.call(f"cleanup-check-{n}", "GET", paths[c]), 200, 404).status == 200]
-        return {"alive": alive, "listed": g.listed(f"cleanup-listed-{n}")}
-    seen = run.rounds(left, lambda rs: not rs[-1]["alive"] and not rs[-1]["listed"])
-    run.note("cleanup google", {"deleted": ours, "left": seen["rounds"][-1], "rounds": len(seen["rounds"])})
-    if seen["seen_after_rounds"] is None:
-        raise Abort(f"calendars of this run remain: {seen['rounds'][-1]}")
+        gone = run.rounds(lambda n: {"http": need(g.call(f"cleanup-check-{n}", "GET", path), 200, 404).status},
+                          lambda rs: bool(rs[-1]["http"] == 404))
+        if gone["seen_after_rounds"] is None:
+            unresolved.append(f"{name}: {cid} still answers after its delete")
+    run.note("cleanup google", {"calendars": ids, "unresolved": unresolved})
+    if unresolved:
+        raise Abort(f"unresolved: {unresolved}")
 
 
 # --- CalDAV ---------------------------------------------------------------------------------
@@ -669,7 +699,7 @@ def main() -> int:
     else:
         tag = secrets.token_hex(4)
         run.journal(provider=args.provider, account=digest(account), run=tag,
-                    names=[f"{PREFIX}{tag}-a", f"{PREFIX}{tag}-b"], ids=[], verified=False)
+                    names=[f"{PREFIX}{tag}-a", f"{PREFIX}{tag}-b"], ids={}, verified=False)
 
     work: Callable[[], None]
     clean: Callable[[], None]
