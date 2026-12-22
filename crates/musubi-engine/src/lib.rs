@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -418,6 +419,8 @@ struct Inner<S: Storage> {
     sink: CommitSink,
     config: Config,
     writers: Mutex<HashMap<TenantId, Arc<Writer<S::Tenant>>>>,
+    /// See [`Engine::late_wakes`].
+    late_wakes: Arc<AtomicU64>,
     // shortcut: in-process only; two engine processes on one control store could
     // run two jobs of one collection at once. Upgrade to a lease per collection then.
     locks: Mutex<HashMap<CollectionId, Arc<tokio::sync::Mutex<()>>>>,
@@ -524,6 +527,7 @@ impl<S: Storage + 'static> Engine<S> {
                 sink,
                 config,
                 writers: Default::default(),
+                late_wakes: Default::default(),
                 locks: Default::default(),
                 account_locks: Default::default(),
                 accounts: Default::default(),
@@ -764,6 +768,12 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(channels.len())
     }
 
+    /// How often since the start a due job had no wake-up and was found only by
+    /// the bound on a lane's sleep. Anything but 0 is a fault of the scheduler.
+    pub fn late_wakes(&self) -> u64 {
+        self.inner.late_wakes.load(Ordering::Relaxed)
+    }
+
     /// Starts the scheduler: each lane leases due jobs up to its concurrency
     /// and otherwise sleeps until the next one is due.
     pub fn start(&self) -> Running {
@@ -780,6 +790,8 @@ impl<S: Storage + 'static> Engine<S> {
                 lane,
                 slots: slots.max(1),
                 lease_for: c.lease_for,
+                max_sleep: Some(schedule::MAX_SLEEP),
+                late_wakes: self.inner.late_wakes.clone(),
                 execute: move |job| {
                     let engine = engine.clone();
                     async move { engine.execute(job).await }

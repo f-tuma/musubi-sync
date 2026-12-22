@@ -499,6 +499,9 @@ async fn every_route_checks_credential_scope_and_tenant() {
                 continue;
             }
             assert!((200..300).contains(&s), "{what} with {cred}: {s} {v}");
+            if rt.template == "/v1/admin/tenants/{id}/stats" {
+                assert_eq!(v["late_wakes"], json!(0), "{what}: {v}");
+            }
             if rt.need == Need::Instance || rt.template == "/v1/conflicts/{id}/resolve" {
                 break; // deletes, backups and dismissals succeed once
             }
