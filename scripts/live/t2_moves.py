@@ -27,7 +27,9 @@ Input: one JSON file, mode 0600, never arguments or the environment:
   {"google": {"client_id": "...", "client_secret": "...", "refresh_token": "..."},
    "dav":    {"url": "https://caldav.icloud.com/", "username": "...", "password": "<app password>"}}
 Google scopes: `calendar.app.created` (writes only to calendars this client created) and
-`calendar.readonly` (whose the token is, and the leftover scan).
+`calendar.readonly` (whose the token is, and the leftover scan). Google refuses `events.move`
+under these (docs/research/phase4/live-t2.md); the run records that and goes on. Q1-Q5 need
+`calendar.events` as well; the script still writes only into the calendars in its journal.
 
 Output directory (must not exist or be empty; created 0700): one JSON file per request and
 answer, `state.json`, and `summary.json` with the observations per question. Tokens, passwords,
@@ -72,6 +74,7 @@ PACE = 1.0  # seconds between request starts
 MAX_WAIT = 120  # longest Retry-After the run accepts, seconds
 READS = 10  # rounds spent waiting for a change to show
 UI_READS = 90  # rounds spent watching while the owner moves an event by hand
+GONE_READS = 90  # rounds spent waiting for a deleted calendar to stop answering (live: 30 to 45 s)
 HEADERS = {"etag", "location", "content-type", "content-length", "retry-after", "dav", "date",
            "last-modified"}
 D = "{DAV:}"
@@ -274,6 +277,17 @@ class Google:
 
     def call(self, label: str, method: str, path: str, query: dict[str, str] | None = None,
              body: Any = None) -> Answer:
+        # Whatever the token's scope allows, a write goes only into a calendar this run created
+        # (its id is in the journal), or creates one of the run's two calendars: by its
+        # journalled name, and only while the journal has no id for that name.
+        ids: dict[str, str | None] = self.run.state["ids"]
+        ours = [f"/calendars/{urllib.parse.quote(c, safe='')}" for c in ids.values() if c]
+        inside = any(path == o or path.startswith(o + "/") for o in ours)
+        name = body.get("summary") if isinstance(body, dict) else None
+        creates = (method, path) == ("POST", "/calendars") and name in ids and ids[name] is None
+        target = (query or {}).get("destination")
+        if method != "GET" and not (inside or creates) or (target and target not in ids.values()):
+            raise Abort(f"{label}: refusing to write outside this run's calendars")
         url = self.api + path + ("?" + urllib.parse.urlencode(query) if query else "")
         headers, data = {}, None
         if body is not None:
@@ -286,14 +300,24 @@ class Google:
     def sync(self, label: str, cal: str, tokens: dict[str, str]) -> list[dict[str, Any]]:
         """One pass of `events.list` (all pages) from the calendar's sync token; keeps the new one."""
         items: list[dict[str, Any]] = []
+        lost: list[dict[str, Any]] = []
         query = {"maxResults": "250"} | ({"syncToken": tokens[cal]} if cal in tokens else {})
         while True:
-            page = need(self.call(label, "GET", self.events(cal), query), 200).json()
+            ans = need(self.call(label, "GET", self.events(cal), query), 200, 410)
+            if ans.status == 410 and "syncToken" not in query:
+                raise Abort(f"{label}: 410 on a read without a sync token")
+            if ans.status == 410:
+                # The token was invalidated (live, 2026-12-22: seconds after a move by hand). What a
+                # client then gets is a full read; deleted entries are asked for so they show.
+                lost = [{"id": None, "full_sync_required": True}]
+                query = {"maxResults": "250", "showDeleted": "true"}
+                continue
+            page = ans.json()
             items += page.get("items", [])
             if "nextPageToken" not in page:
                 tokens[cal] = page["nextSyncToken"]
-                return [{k: i.get(k) for k in ("id", "status", "iCalUID", "etag", "updated", "sequence",
-                                               "recurringEventId", "extendedProperties")} for i in items]
+                return lost + [{k: i.get(k) for k in ("id", "status", "iCalUID", "etag", "updated", "sequence",
+                                                      "recurringEventId", "extendedProperties")} for i in items]
             query["pageToken"] = page["nextPageToken"]
 
     def event(self, label: str, cal: str, eid: str) -> dict[str, Any]:
@@ -371,8 +395,9 @@ def google_run(run: Run, g: Google, args: argparse.Namespace) -> None:
     run.note("Q1 google move answer", {"http": ans.status, "before": before,
              "after": {k: (ans.json() or {}).get(k) for k in ("id", "iCalUID", "etag", "status",
                                                              "extendedProperties")}})
-    need(ans, 200)
-    run.note("Q2 Q3 google both calendars and get by id after move", g.watch("moved", a, b, tokens, single))
+    moved = ans.status == 200  # live, 2026-12-22: 403 under `calendar.app.created` alone
+    if moved:
+        run.note("Q2 Q3 google both calendars and get by id after move", g.watch("moved", a, b, tokens, single))
 
     # Q4: a series with one exception.
     ans = g.move("move-series", a, b, series)
@@ -385,14 +410,17 @@ def google_run(run: Run, g: Google, args: argparse.Namespace) -> None:
         run.note("Q4 google move of one instance", {"http": ans.status, "body": ans.json()})
 
     # Q5: back to the calendar that holds the cancelled entry with the same id.
-    ans = g.move("move-single-back", b, a, single)
-    run.note("Q5 google move back answer", {"http": ans.status})
-    if ans.status == 200:
+    ans = g.move("move-single-back", b, a, single) if moved else ans
+    run.note("Q5 google move back answer", {"http": ans.status if moved else "not asked: the first move was refused"})
+    if moved and ans.status == 200:
         run.note("Q5 google both calendars after move back", g.watch("back", a, b, tokens, single))
 
     # Q6: not a move, but looks like one: delete in A, import with the same iCalUID into B.
     uid = need(g.call("get-twin", "GET", f"{g.events(a)}/{twin}"), 200).json()["iCalUID"]
     need(g.call("delete-twin", "DELETE", f"{g.events(a)}/{twin}", {"sendUpdates": "none"}), 204)
+    # Is a deleted event told from a moved one by a direct read? (A moved one is a stub.)
+    gone = g.call("get-twin-deleted", "GET", f"{g.events(a)}/{twin}")
+    run.note("Q6 google get of the deleted event", {"http": gone.status, "fields": sorted(gone.json() or {})})
     zone = "Europe/Prague"
     ans = g.call("import-twin", "POST", f"{g.events(b)}/import", body={
         "iCalUID": uid, "summary": f"{PREFIX}twin",
@@ -418,7 +446,7 @@ def google_cleanup(run: Run, g: Google) -> None:
     A create whose answer was lost left a name without an id in the journal. The account's list
     can show such a calendar late, so the list is read for all READS rounds before the name is
     given up as unresolved; it is never taken as proof that nothing exists. A known id counts as
-    gone only when `get` by that id answers 404, also within READS rounds (T13: a deleted
+    gone only when `get` by that id answers 404, within GONE_READS rounds (T13: a deleted
     calendar still answers for a while). Anything else is reported as unresolved."""
     ids: dict[str, str | None] = dict(run.state["ids"])
     unknown = [name for name, cid in ids.items() if cid is None]
@@ -445,9 +473,13 @@ def google_cleanup(run: Run, g: Google) -> None:
         if got.status == 200:
             if got.json().get("summary") != name:
                 raise Abort(f"calendar {cid} does not carry the name {name}; nothing more deleted")
-            need(g.call("cleanup-delete", "DELETE", path), 204, 404)
+            # Deleted once is enough: a deleted calendar still answers `get` for a while, and a
+            # second delete in that time is answered 400 (live, 2026-12-22).
+            if cid not in run.state.get("deleted", []):
+                need(g.call("cleanup-delete", "DELETE", path), 204, 404)
+                run.journal(deleted=run.state.get("deleted", []) + [cid])
         gone = run.rounds(lambda n: {"http": need(g.call(f"cleanup-check-{n}", "GET", path), 200, 404).status},
-                          lambda rs: bool(rs[-1]["http"] == 404))
+                          lambda rs: bool(rs[-1]["http"] == 404), GONE_READS)
         if gone["seen_after_rounds"] is None:
             unresolved.append(f"{name}: {cid} still answers after its delete")
     run.note("cleanup google", {"calendars": ids, "unresolved": unresolved})
@@ -491,7 +523,24 @@ class Dav:
         same = host == self.host or (self.host.endswith(".icloud.com") and host.endswith(".icloud.com"))
         if not same or (parts.scheme != "https" and host not in ("127.0.0.1", "localhost")):
             raise Abort(f"{label}: refusing to send credentials to {parts.scheme}://{host}")
+        # A write goes only to one of the run's two collections or to something inside it,
+        # wherever the address came from (a server's answer may name any path).
+        if method not in ("GET", "PROPFIND", "REPORT"):
+            for address in [url] + [v for k, v in (headers or {}).items() if k.lower() == "destination"]:
+                if not self.inside(address):
+                    raise Abort(f"{label}: refusing to write outside this run's collections")
         return self.run.call(label, method, url, dict(headers or {}), body, self.auth)
+
+    def inside(self, address: str) -> bool:
+        """`address` is one of the run's collections or lies in one, with no way out of it."""
+        parts = urllib.parse.urlsplit(address)
+        path = urllib.parse.unquote(parts.path)
+        if not self.home or (parts.hostname or "") != (urllib.parse.urlsplit(self.home).hostname or ""):
+            return False
+        if any(seg in ("..", ".") for seg in path.split("/")) or "\\" in path:
+            return False
+        home = urllib.parse.unquote(urllib.parse.urlsplit(self.home).path)
+        return any(path.startswith(f"{home}{name}/") for name in self.run.state["names"])
 
     def prop(self, label: str, url: str, prop: str) -> str:
         body = f'<propfind xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><prop>{prop}</prop></propfind>'

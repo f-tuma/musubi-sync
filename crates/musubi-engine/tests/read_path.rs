@@ -20,3 +20,4 @@ include!("cases/k9.rs");
 include!("cases/s3.rs");
 include!("cases/r10.rs");
 include!("cases/hand_over.rs");
+include!("cases/moves.rs");
