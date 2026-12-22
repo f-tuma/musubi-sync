@@ -19,10 +19,10 @@ use http::Uri;
 use jiff::Timestamp;
 use musubi_model::capability::{ProviderId, SchedulingMode};
 use musubi_model::control::{
-    AccountRecord, AccountState, ChannelRecord, Job, JobKind, JobSpec, Lane,
+    AccountRecord, AccountState, Alarm, ChannelRecord, Job, JobKind, JobSpec, Lane,
 };
 use musubi_model::event::PatchObject;
-use musubi_model::provider::{Clock, Limiter};
+use musubi_model::provider::Limiter;
 use musubi_model::remote::{CollectionRef, Cursor, RemoteKey};
 use musubi_model::store::CollectionState;
 use musubi_model::write::{CodecWrite, KindWrite, Unsupported, WriteRequest};
@@ -31,7 +31,7 @@ use musubi_model::{
     Event, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId,
     TenantStore, TokenVault,
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 
 mod accept;
 mod asof;
@@ -43,6 +43,7 @@ mod merge;
 mod overlay;
 mod project;
 mod redecode;
+mod schedule;
 mod task_index;
 mod writer;
 
@@ -331,8 +332,6 @@ pub struct Config {
     pub sync_concurrency: usize,
     /// Concurrent jobs of the background lane.
     pub background_concurrency: usize,
-    /// How often an idle scheduler looks for due jobs.
-    pub tick: Duration,
     /// A tenant writer without a write for this long drops its store handle.
     pub writer_idle: Duration,
     /// Adaptive polling (plan 7.2) of a collection without an open push
@@ -384,7 +383,6 @@ impl Default for Config {
             guard_batch: 50,
             sync_concurrency: 16,
             background_concurrency: 4,
-            tick: Duration::from_millis(50),
             writer_idle: Duration::from_secs(30),
             poll_active: PollBounds {
                 min: Duration::from_secs(15),
@@ -424,12 +422,10 @@ struct Inner<S: Storage> {
     providers: Providers,
     control: Arc<dyn ControlStore>,
     vault: Arc<dyn TokenVault>,
-    clock: Arc<dyn Clock>,
+    clock: Arc<dyn Alarm>,
     sink: CommitSink,
     config: Config,
     writers: Mutex<HashMap<TenantId, Arc<Writer<S::Tenant>>>>,
-    /// Wakes a lane (by [`lane_ix`]) before its next tick.
-    wake: [Notify; 2],
     // shortcut: in-process only; two engine processes on one control store could
     // run two jobs of one collection at once. Upgrade to a lease per collection then.
     locks: Mutex<HashMap<CollectionId, Arc<tokio::sync::Mutex<()>>>>,
@@ -525,7 +521,7 @@ impl<S: Storage + 'static> Engine<S> {
         providers: Providers,
         control: Arc<dyn ControlStore>,
         vault: Arc<dyn TokenVault>,
-        clock: Arc<dyn Clock>,
+        clock: Arc<dyn Alarm>,
         sink: CommitSink,
         config: Config,
     ) -> Self {
@@ -540,7 +536,6 @@ impl<S: Storage + 'static> Engine<S> {
                 sink,
                 config,
                 writers: Default::default(),
-                wake: Default::default(),
                 locks: Default::default(),
                 account_locks: Default::default(),
                 accounts: Default::default(),
@@ -791,49 +786,30 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(())
     }
 
-    /// Starts the scheduler: each lane leases due jobs up to its concurrency.
+    /// Starts the scheduler: each lane leases due jobs up to its concurrency
+    /// and otherwise sleeps until the next one is due.
     pub fn start(&self) -> Running {
         let c = &self.inner.config;
         let lanes = [
             (Lane::Sync, c.sync_concurrency),
             (Lane::Background, c.background_concurrency),
         ];
+        let start = |(lane, slots): (Lane, usize)| {
+            let engine = self.clone();
+            tokio::spawn(schedule::run(schedule::LaneLoop {
+                control: self.inner.control.clone(),
+                clock: self.inner.clock.clone(),
+                lane,
+                slots: slots.max(1),
+                lease_for: c.lease_for,
+                execute: move |job| {
+                    let engine = engine.clone();
+                    async move { engine.execute(job).await }
+                },
+            }))
+        };
         Running {
-            tasks: lanes
-                .into_iter()
-                .map(|(lane, n)| tokio::spawn(self.clone().lane_loop(lane, n.max(1))))
-                .collect(),
-        }
-    }
-
-    async fn lane_loop(self, lane: Lane, concurrency: usize) {
-        let slots = Arc::new(Semaphore::new(concurrency));
-        loop {
-            let free = slots.available_permits();
-            if free > 0 {
-                let (now, lease_for) = (self.now(), self.inner.config.lease_for);
-                let limit = u32::try_from(free).unwrap_or(u32::MAX);
-                match self
-                    .ctl(move |c| c.lease_due(lane, now, limit, lease_for))
-                    .await
-                {
-                    Ok(jobs) => {
-                        for job in jobs {
-                            let Ok(slot) = slots.clone().acquire_owned().await else {
-                                return;
-                            };
-                            let engine = self.clone();
-                            tokio::spawn(async move {
-                                engine.execute(job).await;
-                                drop(slot);
-                            });
-                        }
-                    }
-                    Err(e) => tracing::warn!(?lane, error = %e, "leasing jobs failed"),
-                }
-            }
-            let wake = self.inner.wake[lane_ix(lane)].notified();
-            let _ = tokio::time::timeout(self.inner.config.tick, wake).await;
+            tasks: lanes.into_iter().map(start).collect(),
         }
     }
 
@@ -904,22 +880,7 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     async fn enqueue(&self, spec: JobSpec) -> Result<(), EngineError> {
-        let (lane, due) = (spec.lane, spec.due);
-        self.ctl(move |c| c.enqueue(&spec).map(drop)).await?;
-        // A job due soon (a coalesced push) runs when due, not up to a tick
-        // later; later jobs are found by the tick.
-        let wait = due.duration_since(self.now());
-        if wait <= jiff::SignedDuration::from_secs(1) {
-            let wait = Duration::try_from(wait).unwrap_or_default();
-            let inner = Arc::downgrade(&self.inner);
-            tokio::spawn(async move {
-                tokio::time::sleep(wait).await;
-                if let Some(inner) = inner.upgrade() {
-                    inner.wake[lane_ix(lane)].notify_one();
-                }
-            });
-        }
-        Ok(())
+        self.ctl(move |c| c.enqueue(&spec).map(drop)).await
     }
 
     async fn account(&self, account: AccountId) -> Result<Option<AccountRecord>, EngineError> {
@@ -1036,13 +997,6 @@ async fn blocking<R: Send + 'static>(
         Ok(r) => r,
         Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
         Err(_) => Err(EngineError::Stopped),
-    }
-}
-
-fn lane_ix(lane: Lane) -> usize {
-    match lane {
-        Lane::Sync => 0,
-        Lane::Background => 1,
     }
 }
 
