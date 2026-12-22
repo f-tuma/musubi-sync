@@ -239,12 +239,18 @@ impl<S: Storage + 'static> Engine<S> {
         match res {
             Ok(()) => {
                 self.with_rt(&rec, |rt| rt.unauthorized = false);
+                self.account_answers(rec.tenant, account);
                 if let Work::Sync(c) = work {
                     self.with_col(c, |r| r.rediscovered = None);
                 }
                 Outcome::Done
             }
-            Err(e) => self.failed(job, &rec, &work, e, rev).await,
+            Err(e) => {
+                if matches!(e, EngineError::Sync(SyncError::Transient(_))) {
+                    self.account_fails(account);
+                }
+                self.failed(job, &rec, &work, e, rev).await
+            }
         }
     }
 
