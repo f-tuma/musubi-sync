@@ -617,6 +617,8 @@ def main() -> int:
         result = run.execute(".partial" if only else "" if mode == "full" else f".{mode}")
     finally:
         run.stop_waiting()
+        # Also a `heavy` whose start the interrupt cut short, before run.holder was set.
+        run.kill_steps()
     print(summary(result))
     return {PASSED: 0, FAILED: 1, INCOMPLETE: 3, INTERRUPTED: 130}[result["result"]]
 

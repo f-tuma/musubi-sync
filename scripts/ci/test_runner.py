@@ -47,6 +47,7 @@ class RunnerTest(unittest.TestCase):
         self.lock, self.calls = self.home / "heavy.lock", self.home / "heavy.calls"
         self.heavy = root / "bin/heavy"
         self.out = root / "out"
+        self.driver = DRIVER
         for d in (self.home, self.out, root / "bin", self.repo / "scripts/ci"):
             d.mkdir(parents=True)
         shutil.copy(HERE / "runner.py", self.repo / "scripts/ci")
@@ -79,7 +80,7 @@ class RunnerTest(unittest.TestCase):
     def start(self, *args: str, limit: float = 99.0) -> subprocess.Popen:
         ci = str(self.repo / "scripts/ci")
         return subprocess.Popen(
-            [sys.executable, "-c", DRIVER, ci, str(self.lock), str(limit), *args],
+            [sys.executable, "-c", self.driver, ci, str(self.lock), str(limit), *args],
             cwd=self.repo,
             env=self.env,
             stdout=subprocess.PIPE,
@@ -160,12 +161,13 @@ class RunnerTest(unittest.TestCase):
             child.kill()
             assert left == [child.pid], left
         """
-        done = subprocess.run([sys.executable, "-c", script, str(HERE)], check=False, timeout=60)
+        done = subprocess.run([sys.executable, "-Bc", script, str(HERE)], check=False, timeout=60)
         self.assertEqual(done.returncode, 0)
 
     def test_a_version_query_that_leaves_a_process_does_not_hold_the_run(self):
         sha = self.commit(
-            step("a", "true"), head='[versions]\nv = "sleep 1000 & echo note >&2; echo 1.2"\nbad = "exit 3"'
+            step("a", "true"),
+            head='[versions]\nv = "sleep 1000 & echo note >&2; echo 1.2"\nbad = "exit 3"',
         )
         self.assertEqual(self.ci()[0], 0)
         self.assertEqual(self.result(sha)["versions"], {"v": "1.2", "bad": "exit 3"})
@@ -323,6 +325,26 @@ class RunnerTest(unittest.TestCase):
                     self.assertEqual(self.results(sha), steps)
                 holder.communicate("\n")
                 self.assert_nothing_left()
+
+    def test_an_interrupt_while_heavy_starts_leaves_nothing_in_the_queue(self):
+        self.commit(step("a", "true"))
+        self.driver = DRIVER.replace(
+            "sys.argv = [",
+            """
+class Popen(runner.subprocess.Popen):
+    def __init__(self, args, **more):
+        super().__init__(args, **more)
+        if args[0] == "heavy":
+            runner.signal.raise_signal(runner.signal.SIGINT)
+runner.subprocess.Popen = Popen
+sys.argv = [""",
+        )
+        holder = self.hold_heavy("-x")
+        process = self.start()
+        # The pipes end only when no process of the run is left.
+        process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 130)
+        holder.communicate("\n")
 
     def test_inside_heavy_it_runs_all_but_the_timing_steps(self):
         sha = self.commit(step("a", "true"), step("timed", "true", timing=True))
