@@ -35,7 +35,7 @@ run = "cargo fmt --all --check"
 [[step]]
 name = "ci-script"
 modes = ["fast", "full"]
-run = "python3 scripts/ci/test_runner.py"
+run = 'python3 "$CI_DIR/test_runner.py"'
 
 # The Pilot A host scripts (standard library only), on the Python of the runner image.
 [[step]]
