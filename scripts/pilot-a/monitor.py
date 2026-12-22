@@ -2,10 +2,11 @@
 """Pilot A monitoring (A5), run hourly on the pilot host by `musubi-pilot-monitor.timer`.
 
 Captures the tenant's stats and the accounts' states, checks the stats against the plan's
-resource bounds (G8), the disk use of the volume and the pilot's systemd units, appends the
-record to `/var/lib/musubi-pilot/monitor/<UTC day>.jsonl` and checks in to the Rustrak cron
-monitor `pilot-a-monitor`: `ok`, or `error` with any problem. An `error` check-in opens a
-Rustrak issue; a run that dies before its check-in is a missed check-in, which opens one too.
+resource bounds (G8), the disk use of the volume, the pilot's systemd units and that the day's
+backup is in S3 (as recorded by `backup.sh verify`), appends the record to
+`/var/lib/musubi-pilot/monitor/<UTC day>.jsonl` and checks in to the Rustrak cron monitor
+`pilot-a-monitor`: `ok`, or `error` with any problem. An `error` check-in opens a Rustrak issue;
+a run that dies before its check-in is a missed check-in, which opens one too.
 Nothing is retried. Standard library only (the host's python3).
 Inputs (root-only, `docs/ops/pilot-a.md` sections 2, 8 and 12): `config.json` (`sentry.dsn`),
 `admin.h`, `tenant.h`, `monitor.json` (`{"tenant": id, "accounts": [id, ...], "day1":
@@ -39,6 +40,9 @@ MAIN_GROWTH = 2
 ITEMS_GROWTH = 1.2
 WAL_MAX = 64 * 1024 * 1024
 MONITOR = "pilot-a-monitor"
+BACKUP_VERIFIED = "/var/lib/musubi-pilot/backup-verified"
+# `backup.sh verify` ends before 06:00 UTC: from then on the day's backup must be in S3.
+BACKUP_DUE = datetime.timedelta(hours=6)
 
 
 def read(name: str) -> str:
@@ -126,6 +130,19 @@ def run(args: list[str]) -> str:
     return subprocess.run(args, check=True, capture_output=True, text=True).stdout
 
 
+def backup(now: datetime.datetime, rec: dict[str, Any], problems: list[str]) -> None:
+    due = (now - BACKUP_DUE).date()
+    try:
+        with open(BACKUP_VERIFIED) as f:
+            day = datetime.date.fromisoformat(f.read().strip())
+    except (OSError, ValueError) as e:  # no backup ever reached S3, or the record is unreadable
+        problems.append(f"backup: {type(e).__name__}")
+        return
+    rec["backup"] = day.isoformat()
+    if day < due:
+        problems.append(f"backup: none in S3 since {day}")
+
+
 def check_in(status: str) -> None:
     dsn = urllib.parse.urlsplit(json.loads(read("config.json"))["sentry"]["dsn"])
     if dsn.scheme != "https":
@@ -168,6 +185,7 @@ def main() -> int:
     rec["failed_units"] = [u for u in failed.split() if u.endswith((".service", ".timer"))]
     if rec["failed_units"]:
         problems.append("failed units")
+    backup(now, rec, problems)
     rec["problems"] = problems
     with open(f"{OUT}/{now:%Y-%m-%d}.jsonl", "a") as f:
         f.write(json.dumps(rec) + "\n")

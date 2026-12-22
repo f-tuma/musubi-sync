@@ -12,7 +12,7 @@ is `docs/plan/pilot-a.md` (task A2, entry gates E3, E4 and E9); the image is des
 | `sync.example.com` | the dedicated public subdomain of the node (not the Musubi API host) |
 | `$APP` | the Dokploy **App Name** of the application (Dokploy generates it, e.g. `musubi-pilot-a-xxxxxx`); it is the Swarm service name and the node's DNS name on `dokploy-network` |
 | `$HOST` | the pilot host (the Dokploy server) as reached over SSH |
-| `backup-host` | the off-host backup target, an SSH destination |
+| "Musubi" | the S3 destination in Dokploy (Hetzner Object Storage, bucket `musubi`) that receives the backups |
 | `/etc/musubi-pilot-a/` | directory on `$HOST` holding the node's config file, root-owned `0700` |
 
 Every command marked *on `$HOST`* runs as root on the pilot host. No secret is ever passed as a
@@ -86,9 +86,9 @@ rm /etc/musubi-pilot-a/admin_key /etc/musubi-pilot-a/signing_key /etc/musubi-pil
 ```
 
 **Keys apart from backups (E4).** Store a copy of `config.json` in the owner's password manager.
-It must never be copied to `backup-host`: a backup holds tokens sealed with `token_key`, so the
+It must never go into the bucket of the backups: a backup holds tokens sealed with `token_key`, so the
 backup and the key together expose the accounts, and a backup without `token_key` cannot use its
-tokens after a restore.
+tokens after a restore. The key that decrypts the backups is a separate item there (section 9.2).
 
 ## 3. Google OAuth client
 
@@ -143,16 +143,13 @@ One application in its own Dokploy project, not part of Musubi's compose stack (
 | --- | --- | --- |
 | Volume | `musubi-pilot-data` | `/data` |
 | Volume | `musubi-pilot-backup` | `/backup` |
+| Volume | `musubi-pilot-offsite` | `/offsite` |
 | Bind | `/etc/musubi-pilot-a/config.json` | `/etc/musubi-syncd/config.json` |
 
 `/data` holds `control.db`, `tenants/`, `musubi.lock` and the accept log (`/data/accept-log`). A
 new named volume takes the image's `/data` (uid `10001`, mode `0700`). The image has no `/backup`,
-so the backup volume starts root-owned; once, before the first deploy, on `$HOST`:
-
-```sh
-docker volume create musubi-pilot-backup
-docker run --rm -v musubi-pilot-backup:/backup debian:trixie-slim sh -c 'chown 10001:10001 /backup && chmod 0700 /backup'
-```
+so the backup volume starts root-owned: create both backup volumes before the deploy that mounts them
+(section 9.3 step 2).
 
 Dokploy bind mounts have no read-only flag; the node never writes its config file.
 
@@ -311,7 +308,7 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
    ```sh
    gh run list --commit "$C" --workflow ci --json conclusion,status,url
    ```
-2. **Backup before deploy** (section 9 script, run by hand with a name):
+2. **Backup before deploy** (by hand, with a name of its own; it stays on `$HOST`):
    ```sh
    cid=$(docker ps -q --filter "label=com.docker.swarm.service.name=$APP")
    docker exec "$cid" musubi-syncd backup --config /etc/musubi-syncd/config.json --to "/backup/pre-deploy-$C"
@@ -340,7 +337,7 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
 **Rolling back a deploy** to the previous commit `R`: repeat steps 3 to 5 with `R`. If the schema
 changed between `R` and `C`, the older binary refuses the newer files (`SchemaTooNew`,
 `crates/musubi-store-sqlite/src/schema.rs`) and the task stops; then restore
-`/backup/pre-deploy-$C` (section 10) and deploy `R` on the restored volume. Mutations accepted
+`/backup/pre-deploy-$C` (section 10.1) and deploy `R` on the restored volume. Mutations accepted
 after that backup answer `410 lost_in_restore` (plan section 6, phase 3 3.5).
 
 ## 8. Tenant and accounts
@@ -375,96 +372,225 @@ accounts, preferably into a new tenant so the verifier's counts start clean.
 
 ## 9. Daily backup (E4)
 
-`/usr/local/sbin/musubi-pilot-backup` on `$HOST`, root-owned `0700`:
+Three steps a day, all UTC, each checked by the next one:
 
-```bash
-#!/usr/bin/env bash
-# Daily backup of the Pilot A node: a dated directory on the backup volume, copied off-host, 14 days kept.
-# A directory named YYYY-MM-DD is always a complete backup, here and off-host: an unfinished one is
-# called YYYY-MM-DD.partial until its last step, the rename.
-set -euo pipefail
-APP=<App Name>
-REMOTE=backup-host:musubi-pilot-a
-day=$(date -u +%F)
-vol=$(docker volume inspect musubi-pilot-backup --format '{{.Mountpoint}}')
+| When | Who | What |
+| --- | --- | --- |
+| 03:30 | `musubi-pilot-backup.timer`, `backup.sh make` | the node writes a complete backup to `/backup/<day>`; it is encrypted and put into the volume `musubi-pilot-offsite` as `<day>.tar.age` |
+| 04:30 | Dokploy volume backup | archives `musubi-pilot-offsite` to the S3 destination "Musubi", keeps the newest 14 |
+| 05:15 | `musubi-pilot-backup-verify.timer`, `backup.sh verify` | reads the newest archive back from S3 and compares it with the day's file by SHA-256, checks that at most 14 are kept, records the day |
+| 06:05 | `monitor.py` (section 12) | an `error` check-in when the recorded day is not today |
 
-cid=$(docker ps -q --filter "label=com.docker.swarm.service.name=$APP")
-[ "$(printf '%s\n' "$cid" | grep -c .)" -eq 1 ] || { echo "expected one running $APP container" >&2; exit 1; }
-# What a killed run left; the node refuses to write into it.
-rm -rf -- "$vol"/????-??-??.partial
-# The node writes $day.partial and renames it once it is complete and synced. If today's backup
-# exists, an earlier run made it and failed later: only the rest is done.
-if [ ! -e "$vol/$day" ]; then
-  docker exec "$cid" musubi-syncd backup --config /etc/musubi-syncd/config.json --to "/backup/$day"
-fi
-rsync -a --delete "$vol/$day/" "$REMOTE/$day.partial/"
+The script is `scripts/pilot-a/backup.sh`; its comments say what each step guarantees. Dokploy never
+sees the live volume `musubi-pilot-data`: a `tar` of an open SQLite database is not a backup.
 
-# Off-host: sync the copy, then give it its name (-T: never into an existing directory, so a day
-# already copied fails). Then keep today and the 13 days before it, here and off-host; only dated
-# directories are touched.
-cutoff=$(date -u -d '13 days ago' +%F)
-for d in "$vol"/????-??-??; do
-  if [ -d "$d" ] && [[ "$(basename "$d")" < "$cutoff" ]]; then rm -rf -- "$d"; fi
-done
-ssh "${REMOTE%%:*}" bash -s -- "${REMOTE#*:}" "$cutoff" "$day" <<'EOF'
-set -euo pipefail
-cd "$1"
-sync -f "$3.partial"
-mv -nT -- "$3.partial" "$3"
-[ ! -e "$3.partial" ] || { echo "$3 already exists off-host" >&2; exit 1; }
-sync -f .
-rm -rf -- ????-??-??.partial
-for d in ????-??-??; do
-  if [ -d "$d" ] && [[ "$d" < "$2" ]]; then rm -rf -- "$d"; fi
-done
-EOF
-```
+### 9.1 What Dokploy's volume backup does
 
-`/etc/systemd/system/musubi-pilot-backup.service` and `.timer`:
+Read in Dokploy's source at the host's version, v0.31.13 (commit `3a4b5ae`),
+`packages/server/src/utils/volume-backups/`:
 
-```ini
-[Unit]
-Description=Pilot A backup of musubi-syncd
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/musubi-pilot-backup
-```
+- With **Turn Off Container** off, the container keeps running. With it on, the service is scaled to
+  0 for the time of the backup, so it stays off.
+- It runs `tar` over the whole volume and accepts "file changed as we read it" (exit 1). It checks
+  no content and has no hook before the archive. That is why the volume holds only one finished,
+  encrypted file, which appears by a hard link and is never written in place.
+- The object is `<prefix>/$APP/musubi-pilot-offsite-<ISO time>.tar`. After an upload it deletes all
+  but the newest *Keep Latest* objects of that name; an error of that deletion is only logged by
+  Dokploy, so `verify` counts them.
+- A failed run is an error in Dokploy's deployment list, with a notification only if one is set up
+  for volume backups. A run that never started is reported by nobody. `verify` notices both.
+- If `make` fails, Dokploy archives the previous day's file again. It is a complete backup, but not
+  a fresh one: `verify` fails and the monitor alerts the same morning.
 
-```ini
-[Unit]
-Description=Daily Pilot A backup of musubi-syncd
-[Timer]
-OnCalendar=*-*-* 03:30:00 UTC
-Persistent=true
-[Install]
-WantedBy=timers.target
-```
+Disk use on `$HOST` is bounded: 3 dated backups in `musubi-pilot-backup`, one encrypted file in
+`musubi-pilot-offsite`, for a moment a second one, and Dokploy's temporary archive.
 
-```sh
-systemctl daemon-reload && systemctl enable --now musubi-pilot-backup.timer
-systemctl start musubi-pilot-backup.service && journalctl -u musubi-pilot-backup -n 20   # first run by hand
-systemctl list-timers musubi-pilot-backup.timer
-```
+### 9.2 What a backup contains
 
-- A failed run leaves the unit `failed` (`systemctl --failed`); A5 alerts on it. Nothing retries
-  it silently.
-  Start the unit again after fixing the cause: a backup already made that day is only copied.
-- `backup` prints `{"tenants": N}` (`crates/musubi-syncd/src/admin.rs`, `backup_route`); the copy
-  holds `control.db`, `tenants/<id>/main.db` and `outbox.db` of every tenant in `control.db`, and
-  `backup-complete.json`, written last. Directories are `0700`, files `0600`. It holds no config
-  and no keys (section 2).
-- The newest directory with a plain date is the newest complete backup. `restore` checks that
-  itself (section 10), so never complete, rename or edit a backup by hand.
-- `backup-host` must keep the copies private (personal data and sealed tokens) and have the SSH
-  key of `$HOST`'s root for this one directory.
-- `pre-deploy-*` directories are not dated and are not pruned; delete them by hand after 30 days.
-  A `pre-deploy-*.partial` is left from a failed backup: delete it before running the backup again.
-- E4 evidence: `ls "$vol"` and `ssh backup-host ls musubi-pilot-a` after the first two runs.
+`control.db`, `main.db` and `outbox.db` of every tenant, and `backup-complete.json`, written last,
+with the size and SHA-256 of every file.
+
+| Content | In the backup |
+| --- | --- |
+| Google refresh and access tokens, the Apple ID with its app-specific password | sealed with AES-256-GCM under `token_key` of `config.json` |
+| API keys (`mk_…`) | only their hashes |
+| Google push channel tokens | in clear; they can only trigger a sync |
+| PKCE verifiers of open logins | in clear; useless without the code and the client secret, valid 10 minutes |
+| **calendar, tasks, contacts and undelivered changes** | **in clear** |
+| `config.json` (`admin_key`, `signing_key`, `token_key`, client secret, DSN) | not in the backup |
+
+Because of the personal data, `make` encrypts the backup with [age](https://age-encryption.org) to
+the owner's public key before Dokploy can see it. The host knows only the public key and cannot read
+its own archives.
+
+- The **private key** is made on the owner's computer and kept only in the password manager, never on
+  `$HOST` or in the bucket. Without it no S3 archive can be read; losing it loses all of them.
+- `config.json` is a separate item in the password manager (section 2) and never goes into the
+  bucket. A full restore needs both: the age key opens the archive, `token_key` opens the tokens in
+  it.
+
+### 9.3 Installation
+
+Needs one redeploy (step 3), the `/backup` and `/offsite` mounts. The image must be one whose
+backups have `backup-complete.json`.
+
+1. **On the owner's computer** (`age` 1.0 or newer): `(umask 077; age-keygen -o musubi-pilot-age.key)`.
+   Store the whole file in the password manager as its own item, note the `age1…` public key, and
+   delete the file (`shred -u`).
+2. **On `$HOST`**, packages and volumes:
+   ```sh
+   apt-get install -y age rclone
+   docker volume create musubi-pilot-backup
+   docker volume create musubi-pilot-offsite
+   docker run --rm -v musubi-pilot-backup:/backup debian:trixie-slim sh -c 'chown 10001:10001 /backup && chmod 0700 /backup'
+   docker run --rm -v musubi-pilot-offsite:/offsite debian:trixie-slim chmod 0700 /offsite
+   ```
+3. **In Dokploy**, application → Advanced → Volumes: add the two volume mounts of section 5.2, then
+   deploy (section 7). `/offsite` is mounted only because Dokploy offers a volume backup just for
+   volumes of the application; it stays root-owned and the node cannot read or write it.
+4. **A read-only S3 key for `verify`.** A Hetzner key can by default read and write every bucket of
+   its project ([S3 credentials](https://docs.hetzner.com/storage/object-storage/faq/s3-credentials/)),
+   so do not copy Dokploy's key to the host. Create a key in *another* Hetzner project and allow it
+   only this prefix with a policy on the bucket `musubi`:
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       { "Effect": "Allow", "Principal": { "AWS": "arn:aws:iam:::user/p<project id of the key>:<access key>" },
+         "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::musubi",
+         "Condition": { "StringLike": { "s3:prefix": "pilot-a/*" } } },
+       { "Effect": "Allow", "Principal": { "AWS": "arn:aws:iam:::user/p<project id of the key>:<access key>" },
+         "Action": "s3:GetObject", "Resource": "arn:aws:s3:::musubi/pilot-a/*" }
+     ]
+   }
+   ```
+   Setting a policy replaces the whole existing one: read it first (`aws s3api get-bucket-policy`)
+   and merge. This policy has not been tried against Hetzner yet; step 7 tests it.
+5. **On `$HOST`**, with `umask 077` and an editor:
+   ```sh
+   # /etc/musubi-pilot-a/backup.env
+   APP=<App Name>
+   RECIPIENT=<age1… public key>
+   S3=pilot:musubi/pilot-a/<App Name>
+   ```
+   ```ini
+   # /etc/musubi-pilot-a/rclone.conf
+   [pilot]
+   type = s3
+   provider = Other
+   access_key_id = <read-only key>
+   secret_access_key = <its secret>
+   endpoint = https://<location>.your-objectstorage.com
+   region = <location>
+   no_check_bucket = true
+   ```
+6. **The script and its units.** From a checkout of the deployed commit:
+   ```sh
+   install -d -m 0700 /var/lib/musubi-pilot
+   install -m 0700 scripts/pilot-a/backup.sh /usr/local/sbin/musubi-pilot-backup
+   install -m 0700 scripts/pilot-a/monitor.py /usr/local/sbin/musubi-pilot-monitor   # only after step 7
+   ```
+   `/etc/systemd/system/musubi-pilot-backup.service`, and the same as
+   `musubi-pilot-backup-verify.service` with `verify` instead of `make`:
+   ```ini
+   [Unit]
+   Description=Pilot A backup of musubi-syncd (make)
+   [Service]
+   Type=oneshot
+   ExecStart=/usr/local/sbin/musubi-pilot-backup make
+   ```
+   `/etc/systemd/system/musubi-pilot-backup.timer`, and the same as
+   `musubi-pilot-backup-verify.timer` with `05:15:00`:
+   ```ini
+   [Unit]
+   Description=Daily Pilot A backup of musubi-syncd (make)
+   [Timer]
+   OnCalendar=*-*-* 03:30:00 UTC
+   Persistent=true
+   [Install]
+   WantedBy=timers.target
+   ```
+7. **First run by hand**, in this order, so Dokploy never archives an empty volume:
+   ```sh
+   systemctl daemon-reload
+   systemctl start musubi-pilot-backup.service && journalctl -u musubi-pilot-backup -n 20
+   ```
+   Then in Dokploy, application → **Volume Backups** → create:
+
+   | Setting | Value |
+   | --- | --- |
+   | Volume | `musubi-pilot-offsite` |
+   | Destination | `Musubi` |
+   | Prefix | `pilot-a` |
+   | Schedule | `30 4 * * *` (Dokploy's container runs in UTC) |
+   | Keep Latest | `14` |
+   | Turn Off Container | off |
+
+   Leave the destination's own encryption off: it renames the objects to `.tar.bin`, which `verify`
+   does not accept, and its key sits in Dokploy's database. Press **Run** once, then on `$HOST`:
+   ```sh
+   systemctl start musubi-pilot-backup-verify.service && journalctl -u musubi-pilot-backup-verify -n 20
+   cat /var/lib/musubi-pilot/backup-verified                  # today
+   (set -a; RCLONE_CONFIG=/etc/musubi-pilot-a/rclone.conf; . /etc/musubi-pilot-a/backup.env
+    echo x | rclone rcat "$S3/write-test")                    # must fail with AccessDenied
+   systemctl enable --now musubi-pilot-backup.timer musubi-pilot-backup-verify.timer
+   ```
+   If the write test succeeds, the key is not read-only: delete it and repeat step 4. Install the new
+   `monitor.py` last, with `day1` in `monitor.json` (section 12); from 06:00 UTC on it reports an
+   error until a backup was verified that day.
+
+E4 evidence: `journalctl -u musubi-pilot-backup-verify` after the first two scheduled runs, and one
+drill (section 10.2).
+
+### 9.4 When a backup fails
+
+A failed step leaves its unit `failed` and the monitor alerts; nothing retries by itself. After
+fixing the cause run the steps by hand in the same order: `make`, Dokploy's **Run**, `verify`. `make`
+can be repeated at any time: it uses a backup the node already finished that day and waits for one
+still running.
+
+- **Never delete `/backup/<day>.partial`.** The node may still be writing it, even when the script or
+  its `docker exec` died. The node replaces a leftover itself at the next backup of that name.
+- **`<day> has no backup-complete.json`**: an image from before the record made it, `restore` refuses
+  it. Delete that dated directory and run `make` again.
+- **`outbox.db was lost: main.db holds mutations up to position N, the outbox up to M`** in the
+  node's log (`docker logs`; the API answers `500`). The tenant's undelivered changes are missing, so
+  the node refuses to back up a state that would hide the loss, **and there is no new backup of any
+  tenant until this is solved**:
+  1. Stop the node (`docker service scale "$APP=0"`) and copy the tenant's directory from
+     `musubi-pilot-data` aside. The path is in the message.
+  2. If the original `outbox.db` was moved or renamed, put it back with its `-wal` file, if there is
+     one. The node may have created an empty `outbox.db` meanwhile: remove that one with its `-wal`
+     and `-shm` first. Start the node and run `make`.
+  3. If it is gone, choose one, and record the choice in the pilot log:
+     - restore the whole node from the last good backup (section 10.1); changes accepted after it
+       answer `410 lost_in_restore`;
+     - or give up only this tenant: `DELETE /v1/admin/tenants/{id}`, create a new one and connect the
+       accounts again (section 8). Its undelivered changes are lost; the providers' data is untouched
+       and is read again.
+- `pre-deploy-*` directories are not dated: neither pruned nor sent to S3. Delete them by hand after
+  30 days.
 
 ## 10. Restore
 
-The drill (E3) and its report are task A3; the mechanics are in `docs/ops/container.md`. In short,
-on `$HOST`, restoring backup `<name>` into a new volume:
+`restore` refuses, before it writes anything, a backup that is not complete: one without
+`backup-complete.json`, with a file missing or not the one written (size and SHA-256), with a tenant
+of `control.db` without data, or with a tenant directory `control.db` does not name. The error names
+the file or the tenant; take the next older backup. Backups made before `backup-complete.json`
+existed are refused too: only the image that made such a backup restores it (image ids are in the
+pilot log). In general, restore with the image that made the backup or a newer one.
+
+### 10.1 On the pilot host
+
+The last 3 days and `pre-deploy-*` are in `musubi-pilot-backup`. An older backup, or any backup after
+the loss of the host, comes from S3: get and decrypt it **on the owner's computer** as in section
+10.2 steps 1 and 2, and send it over SSH, so that the age key never reaches the host:
+
+```sh
+tar -c <day> | ssh "$HOST" 'tar -x --no-same-owner -C "$(docker volume inspect musubi-pilot-backup --format "{{.Mountpoint}}")" && chown -R 10001:10001 "$(docker volume inspect musubi-pilot-backup --format "{{.Mountpoint}}")/<day>"'
+```
+
+Then on `$HOST`, restoring backup `<name>` into a new volume:
 
 ```sh
 docker service scale "$APP=0"
@@ -474,15 +600,74 @@ docker run --rm -v musubi-pilot-data-r1:/data -v musubi-pilot-backup:/backup:ro 
   "$APP" restore --config /etc/musubi-syncd/config.json --from "/backup/<name>"
 ```
 
-`restore` refuses, before it writes anything, a backup that is not complete: one without
-`backup-complete.json`, with a file missing or of another size, with a tenant of `control.db`
-without data, or with a tenant directory `control.db` does not name. The error names the file or
-the tenant; take the next older backup. Backups made before `backup-complete.json` existed are
-refused too. Only the image that made such a backup restores it (image ids are in the pilot log).
-In general, restore with the image that made the backup or a newer one.
-
 Then change the `/data` mount of the application to `musubi-pilot-data-r1` and **Deploy**. The old
 volume stays until the analysis is done.
+
+### 10.2 Drill from S3 (E3, E4)
+
+On the owner's computer, never on `$HOST`. The scratch node runs with `--network none`: it holds real
+tokens and must not reach Google or Apple, where it would deliver changes a second time. Needs
+Docker, `age`, `python3`, a checkout of the repository, and from the password manager the age key
+(`age.key`) and `config.json`, both `0600` in a new `0700` directory.
+
+1. Download the newest `pilot-a/$APP/musubi-pilot-offsite-*.tar` in Hetzner's console into that
+   directory as `offsite.tar`.
+2. Open it:
+   ```sh
+   tar -xf offsite.tar && ls ./*.tar.age                 # one file, <day>.tar.age
+   day=<day>
+   age -d -i age.key "$day.tar.age" | tar -x
+   ```
+3. Build the image of the commit the pilot runs (`C` in the pilot log), then restore and start:
+   ```sh
+   git -C <checkout> archive "$C" | docker build --build-arg "REVISION=$C" -t pilot-drill -
+   mkdir data
+   me="$(id -u):$(id -g)"
+   node=(--network none --user "$me" -v "$PWD/data:/data" -v "$PWD/$day:/backup:ro"
+         -v "$PWD/config.json:/etc/musubi-syncd/config.json:ro" pilot-drill)
+   docker run --rm "${node[@]}" restore --config /etc/musubi-syncd/config.json --from /backup &&
+     docker run -d --name pilot-drill "${node[@]}" serve --config /etc/musubi-syncd/config.json
+   ```
+   `restore` must print `restored control.db and N tenants … (restore marker M)`; note `M`.
+4. Prove that the node is alone: only the header line, and a name that does not resolve.
+   ```sh
+   api() { docker run --rm --network container:pilot-drill --user "$me" -v "$PWD:/w:ro" -w /w curlimages/curl -sS "$@"; echo; }
+   api file:///proc/net/route
+   api https://www.googleapis.com                         # curl: (6) Could not resolve host
+   ```
+5. Compare the counts of every tenant; the two lines must agree:
+   ```sh
+   python3 -c 'import json; print("Authorization: Bearer " + json.load(open("config.json"))["admin_key"])' > admin.h
+   for t in "$day"/tenants/*; do
+     python3 -c 'import sqlite3, sys
+   db = sqlite3.connect("file:" + sys.argv[1] + "/main.db?immutable=1", uri=True)
+   n = lambda q: db.execute("SELECT count(*) FROM " + q).fetchone()[0]
+   print("backup:", n("entities WHERE tombstone = 0"), "entities,", n("items"), "items")' "$t"
+     api -H @admin.h "http://127.0.0.1:8080/v1/admin/tenants/${t##*/}/stats"
+   done
+   ```
+6. Prove the keys. Make a tenant key as in section 8 (into `tenant.h`), then read the accounts:
+   ```sh
+   api -H @tenant.h http://127.0.0.1:8080/v1/accounts/<iCloud account>
+   ```
+   `state` `active` with the `username` means `token_key` opened the sealed password; one key seals
+   the tokens of all accounts. With a wrong key the answer is `500` and the node logs `sealed tokens
+   use another token key`.
+7. Prove that writing works. Put a create for a pilot collection into `event.json`
+   (`{"op":"create","kind":"event","collection":"<id>","patch":{"uid":"drill@musubi.test","title":"drill","start":"2027-01-01T10:00:00","timeZone":"Etc/UTC","duration":"PT1H"}}`):
+   ```sh
+   api -H @tenant.h -H 'Content-Type: application/json' -H 'Idempotency-Key: drill-1' \
+     --data @event.json http://127.0.0.1:8080/v1/mutations
+   api -H @tenant.h http://127.0.0.1:8080/v1/mutations/<position>
+   ```
+   `position` must be above `M`, and the state `pending` or `sent`, never `synced`: nothing reached a
+   provider.
+8. Clean up, then write the report (`docs/research/pilot-a/restore-drill.md`): the archive's name, the
+   day, both counts, the marker and the position.
+   ```sh
+   docker rm -f pilot-drill && docker rmi pilot-drill
+   shred -u age.key config.json admin.h tenant.h && cd .. && rm -r <directory>
+   ```
 
 ## 11. Stop and rollback (plan section 7)
 
@@ -508,9 +693,11 @@ so stopping the canary and the node stops all writes. On `$HOST` unless said oth
    Emergency (no waiting): `cid=$(docker ps -q --filter "label=com.docker.swarm.service.name=$APP")`,
    then `docker service scale --detach "$APP=0" && docker kill "$cid"`. The worst case is one
    uncertain write in a pilot collection. Also stop the bridge: `docker stop musubi-pilot-bridge`.
-3. **Keep, do not delete.** Keep `musubi-pilot-data`, `musubi-pilot-backup` and the off-host copies
-   for 30 days: `systemctl disable --now musubi-pilot-backup.timer` stops new backups and the
-   pruning. Do **not** call `DELETE /v1/admin/tenants/{id}` before the analysis (it never deletes
+3. **Keep, do not delete.** Keep `musubi-pilot-data`, `musubi-pilot-backup` and the archives in S3
+   for 30 days: first disable the volume backup in Dokploy, so that it does not replace old archives
+   with copies of the last one, then
+   `systemctl disable --now musubi-pilot-backup.timer musubi-pilot-backup-verify.timer`. The monitor
+   reports the missing backup from the next day on; stop it too (`musubi-pilot-monitor.timer`). Do **not** call `DELETE /v1/admin/tenants/{id}` before the analysis (it never deletes
    provider objects, `shortcuts.md` section 5, but it deletes the local evidence).
 4. **Cut access.** In the owner's Google account, myaccount.google.com/connections (*Linked
    apps*): the pilot app is listed under the domain of its OAuth consent screen, not under its
@@ -525,13 +712,13 @@ so stopping the canary and the node stops all writes. On `$HOST` unless said oth
    the same URL (`docs/research/phase2/live-k13.md` 4.5), so a later pilot uses new names.
 6. **After 30 days**, unless the owner extends retention:
    ```sh
-   docker volume rm musubi-pilot-data musubi-pilot-backup
-   ssh backup-host 'rm -rf -- musubi-pilot-a'
-   shred -u /etc/musubi-pilot-a/config.json /etc/musubi-pilot-a/*.h
+   docker volume rm musubi-pilot-data musubi-pilot-backup musubi-pilot-offsite
+   shred -u /etc/musubi-pilot-a/config.json /etc/musubi-pilot-a/*.h /etc/musubi-pilot-a/rclone.conf
    ```
-   and delete the application, the bridge container (`docker rm musubi-pilot-bridge`,
+   and delete the objects under `pilot-a/` in the bucket `musubi` (nothing else in it), the volume
+   backup in Dokploy, the read-only S3 key and its statements in the bucket policy, the application, the bridge container (`docker rm musubi-pilot-bridge`,
    `tailscale serve --https=8443 off`, which removes only the handler on port 8443; not
-   `tailscale serve reset`, which clears every serve config of the host), the backup units and the copy of `config.json` in the password
+   `tailscale serve reset`, which clears every serve config of the host), the backup units, and the copy of `config.json` and the age key in the password
    manager. Volumes and backups hold personal data and sealed tokens.
 
 Nothing in Musubi is rolled back: Musubi does nothing in Pilot A (plan section 4).
@@ -555,7 +742,7 @@ full` and `ApiError::internal` logs it at `error!`. Remove the scratch node and 
 expecting `400` (section 6.1), every 5 minutes, down after 2 failures. It fails with `502` while
 the node is stopped and `404` once the domains are gone.
 
-**Stats, account states, disk, failed units (E6).** `scripts/pilot-a/monitor.py`, installed as
+**Stats, account states, disk, failed units, backup (E6).** `scripts/pilot-a/monitor.py`, installed as
 `/usr/local/sbin/musubi-pilot-monitor` (mode `0700`) with its inputs in
 `/etc/musubi-pilot-a/monitor.json` (`{"tenant": "<tenant>", "accounts": ["<id>", …], "day1":
 "<YYYY-MM-DD>"}`, `0600`; `day1` is the pilot's first day in UTC and changes with every new run),
@@ -573,6 +760,10 @@ capture of `day1` while `items` grew less than 20 %. Only on `day1` itself there
 compare. A missing or unreadable `day1`, a `day1` after today and a `day1` file without stats
 are problems too, so the growth is never left unjudged.
 The script's tests: `python3 -m unittest discover -s scripts/pilot-a`.
+
+From 06:00 UTC on it is also a problem when no backup of the current day was verified in S3
+(section 9): whatever step failed, or did not run at all, the alert comes at 06:05. Rustrak runs on
+the same host, so the loss of the whole host raises no alert there; that needs a probe from outside.
 
 **Verifier and canary (A4, A6).** They live outside the repository (`f-tuma/musubi-pilot`, plan
 Q10). On the pilot host: a `git archive` of a pinned commit in `/opt/musubi-pilot` (its commit in
