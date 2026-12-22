@@ -129,6 +129,47 @@ class RunnerTest(unittest.TestCase):
         kept = Path(self.result(sha)["log"]) / "bad.kept/tmp/node"
         self.assertEqual(kept.read_text(), "why\n")
 
+    def test_a_step_that_hangs_fails_at_its_limit_and_the_machine_is_let_go(self):
+        # Like a test runner whose child left its session and ignores SIGTERM.
+        hang = f"setsid bash -c 'trap \"\" TERM; echo $$ > {self.out}/pid; sleep 1000' & wait"
+        sha = self.commit(
+            step("hangs", hang, timeout_minutes=0.02, cleanup=f"touch {self.out}/clean"),
+            step("after", "true"),
+        )
+        code, out, _ = self.ci()
+        self.assertEqual(code, 1)
+        self.assertIn("no end after 0.02 min", out)
+        self.assertEqual(self.results(sha), {"hangs": "failed", "after": "passed"})
+        self.assertFalse(Path("/proc", (self.out / "pid").read_text().strip()).exists())
+        self.assertTrue((self.out / "clean").exists())
+        free = ["flock", "-n", "-x", str(self.lock), "true"]
+        self.assertEqual(subprocess.run(free, check=False).returncode, 0)
+        self.assert_nothing_left()
+
+    def test_a_process_that_survives_sigkill_does_not_hold_the_run(self):
+        # No test can make such a process, so the signals are not sent.
+        script = """if True:
+            import os, subprocess, sys
+            sys.path.insert(0, sys.argv[1])
+            import runner
+            runner.TERM_GRACE = runner.KILL_GRACE = 0.1
+            child, kill = subprocess.Popen(["sleep", "1000"]), os.kill
+            os.kill = lambda *_: None
+            left = runner.kill_descendants()
+            os.kill = kill
+            child.kill()
+            assert left == [child.pid], left
+        """
+        done = subprocess.run([sys.executable, "-c", script, str(HERE)], check=False, timeout=60)
+        self.assertEqual(done.returncode, 0)
+
+    def test_a_version_query_that_leaves_a_process_does_not_hold_the_run(self):
+        sha = self.commit(
+            step("a", "true"), head='[versions]\nv = "sleep 1000 & echo note >&2; echo 1.2"\nbad = "exit 3"'
+        )
+        self.assertEqual(self.ci()[0], 0)
+        self.assertEqual(self.result(sha)["versions"], {"v": "1.2", "bad": "exit 3"})
+
     def test_a_dirty_tree_is_refused(self):
         sha = self.commit(step("a", "true"))
         (self.repo / "new").touch()

@@ -17,6 +17,8 @@ scripts/ci.sh --only test   # one step or group; writes only a .partial.json res
 - It takes the machine itself through `heavy`, on at most 8 CPUs: builds and tests share the
   machine with one other heavy run, then the benchmarks wait to have it alone. So start it
   without `heavy`: inside it the benchmarks are `NOT RUN`. Without `heavy` installed it refuses.
+- A step that does not end within its `timeout_minutes` is killed with everything it started and
+  has failed; the rest still runs.
 - Exit status: 0 passed, 1 failed, 2 refused, 3 incomplete, 130 interrupted. Incomplete means
   that nothing failed, but a step was `NOT RUN` (the machine lacks something) or a benchmark is
   `NOT VALID`: other processes used more than 10 % of the CPU time while it ran.

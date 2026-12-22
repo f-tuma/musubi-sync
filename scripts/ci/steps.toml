@@ -1,6 +1,7 @@
 # What CI checks (docs/plan/phase1.md, chapter 7), for scripts/ci.sh and for
 # .github/workflows/ci.yml, which only calls it. The keys are the fields of `Step` and
 # `Config` in runner.py. The Rust toolchain comes from rust-toolchain.toml.
+# `timeout_minutes` (15 unless given) is about three times what the step takes.
 
 repo = "musubi-sync"
 cache = ["/target", "/crates/musubi-recurrence/fuzz/target"]
@@ -95,6 +96,7 @@ run = "cargo clippy -p musubi-syncd --features crash-points --all-targets --lock
 name = "test"
 group = "test"
 modes = ["full"]
+timeout_minutes = 30
 run = "cargo test --workspace --locked --no-fail-fast"
 
 # K1: only an optimized build writes fast enough to reach the WAL hard
@@ -227,6 +229,7 @@ keep = [
 name = "powerloss-200"
 group = "powerloss"
 modes = ["nightly"]
+timeout_minutes = 45
 requires = ["/dev/fuse", "fusermount3", "cmake", "g++", "curl"]
 run = '''
 lazyfs=$("$CI_DIR/tools.sh" lazyfs)
@@ -260,6 +263,7 @@ run = "cargo test -p musubi-store-sqlite --features crash-points --release --loc
 name = "crash-syncd"
 group = "crash"
 modes = ["nightly"]
+timeout_minutes = 45
 env = { MUSUBI_SYNCD_CRASH_RUNS = "50" }
 run = "cargo test -p musubi-syncd --features crash-points --release --locked --test crash -- --nocapture"
 
@@ -268,6 +272,7 @@ run = "cargo test -p musubi-syncd --features crash-points --release --locked --t
 name = "crash-write"
 group = "crash"
 modes = ["nightly"]
+timeout_minutes = 45
 env = { MUSUBI_WRITE_CRASH_ROUNDS = "1000" }
 run = "cargo test -p musubi-syncd --features crash-points --release --locked --test crash_write -- --nocapture"
 
@@ -276,6 +281,7 @@ run = "cargo test -p musubi-syncd --features crash-points --release --locked --t
 name = "crash-dav"
 group = "crash"
 modes = ["nightly"]
+timeout_minutes = 45
 env = { MUSUBI_DAV_CRASH_RUNS = "50" }
 run = "cargo test -p musubi-syncd --release --locked --test crash_dav -- --nocapture"
 
@@ -283,6 +289,7 @@ run = "cargo test -p musubi-syncd --release --locked --test crash_dav -- --nocap
 [[step]]
 name = "fuzz-recurrence"
 modes = ["nightly"]
+timeout_minutes = 30
 requires = ["clang", "make"]
 run = '''
 afl=$("$CI_DIR/tools.sh" cargo-afl)
@@ -309,6 +316,7 @@ name = "bench-smoke"
 group = "bench"
 modes = ["full"]
 timing = true
+timeout_minutes = 20
 needs = ["bench-build"]
 run = "target/release/bench --smoke"
 
@@ -338,6 +346,7 @@ name = "bench"
 group = "bench"
 modes = ["nightly"]
 timing = true
+timeout_minutes = 180
 needs = ["bench-build"]
 run = "target/release/bench"
 

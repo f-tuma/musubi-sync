@@ -40,6 +40,10 @@ MAX_OTHER_LOAD = 0.10
 # A build cache larger than this is dropped before the run: cargo never shrinks it.
 MAX_CACHE_GB = 60
 TERM_GRACE = 5.0
+# A process that outlives SIGKILL (stuck in the kernel) fails the run; it cannot hold it.
+KILL_GRACE = 30.0
+# For the runner's own commands: cleanup, version queries, git, unmounting.
+COMMAND_TIMEOUT = 300.0
 # The only variables a step gets from the caller, so a stray RUSTFLAGS cannot change it.
 ENV = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "XDG_RUNTIME_DIR", "RUSTUP_HOME", "CARGO_HOME")
 ENV_PREFIXES = ("DOCKER_",)
@@ -66,7 +70,7 @@ class Step:
     group: str = ""  # one name for several steps, for --only
     always: bool = False  # also part of every --only selection
     timing: bool = False  # runs last and alone; not valid on a loaded machine
-    timeout_minutes: int = 60
+    timeout_minutes: float = 15  # then the step fails and its processes are killed
     requires: list[str] = dataclasses.field(default_factory=list)  # commands or /paths
     needs: list[str] = dataclasses.field(default_factory=list)  # steps that must have passed
     exists: str = ""  # glob; the step belongs only to commits that have it
@@ -167,11 +171,12 @@ def descendants(spare: int = 0) -> list[int]:
     return found
 
 
-def kill_descendants(spare: int = 0) -> None:
-    """Ends and reaps every process of the run. As the subreaper the runner is the
-    parent of the orphans too, also of those that left the step's session."""
-    for sig, grace in ((signal.SIGTERM, TERM_GRACE), (signal.SIGKILL, None)):
-        deadline = time.monotonic() + (grace or 0)
+def kill_descendants(spare: int = 0) -> list[int]:
+    """Ends and reaps every process of the run; returns those that would not end. As the
+    subreaper the runner is the parent of the orphans too, also of those that left the
+    step's session."""
+    for sig, grace in ((signal.SIGTERM, TERM_GRACE), (signal.SIGKILL, KILL_GRACE)):
+        deadline = time.monotonic() + grace
         while pids := descendants(spare):
             fds = []
             for pid in pids:
@@ -182,8 +187,7 @@ def kill_descendants(spare: int = 0) -> None:
                     pass  # gone, or setuid like fusermount3: that one is only waited for
             try:
                 for fd in fds:
-                    left = None if grace is None else max(0.0, deadline - time.monotonic())
-                    select.select([fd], [], [], left)
+                    select.select([fd], [], [], max(0.0, deadline - time.monotonic()))
             finally:
                 for fd in fds:
                     os.close(fd)
@@ -191,9 +195,10 @@ def kill_descendants(spare: int = 0) -> None:
                 while os.waitpid(-1, os.WNOHANG)[0]:
                     pass
             except ChildProcessError:
-                return
-            if grace is not None and time.monotonic() >= deadline:
+                return []
+            if time.monotonic() >= deadline:
                 break
+    return descendants(spare)
 
 
 def cpu_seconds() -> tuple[float, float]:
@@ -210,7 +215,7 @@ def unmount_under(path: Path) -> None:
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         point = line.split()[4].encode().decode("unicode_escape")
         if point.startswith(f"{path}/"):
-            subprocess.run(["fusermount3", "-uz", point], check=True)
+            subprocess.run(["fusermount3", "-uz", point], check=True, timeout=COMMAND_TIMEOUT)
 
 
 # --- the run ---------------------------------------------------------------------------
@@ -298,8 +303,10 @@ class Run:
             self.holder.terminate()
             self.leave_heavy()
 
-    def kill_steps(self) -> None:
-        kill_descendants(self.holder.pid if self.holder else 0)
+    def kill_steps(self) -> str:
+        """Ends every process of the steps; returns what went wrong."""
+        left = kill_descendants(self.holder.pid if self.holder else 0)
+        return f"processes that cannot be killed: {left}" if left else ""
 
     def checkout(self, repo: Path) -> None:
         self.src.mkdir(parents=True, exist_ok=True)
@@ -367,7 +374,7 @@ class Run:
                 reason = f"exit {code}" if code else ""
             except subprocess.TimeoutExpired:
                 reason = f"no end after {step.timeout_minutes} min"
-            self.kill_steps()
+            reason = "; ".join(filter(None, (reason, self.kill_steps())))
             seconds = time.monotonic() - started
             busy, own = (b - a for a, b in zip((busy, own), cpu_seconds(), strict=True))
             if reason:
@@ -399,11 +406,11 @@ class Run:
         if not script:
             return ""
         try:
-            code = self.bash(script, env, log, 300)
+            code = self.bash(script, env, log, COMMAND_TIMEOUT)
         except subprocess.TimeoutExpired:
             code = "timeout"
-        self.kill_steps()
-        return f"cleanup: exit {code}" if code else ""
+        problem = f"cleanup: exit {code}" if code else ""
+        return "; ".join(filter(None, (problem, self.kill_steps())))
 
     def keep(self, step: Step, env: dict[str, str]) -> None:
         for pattern in step.keep:
@@ -417,20 +424,19 @@ class Run:
                     shutil.copy2(found, target)
 
     def version(self, command: str) -> str:
-        done = subprocess.run(
-            ["bash", "-c", command],
-            check=False,
-            cwd=self.src,
-            env=self.env,
-            capture_output=True,
-            text=True,
-        )
-        return done.stdout.strip() if done.returncode == 0 else f"exit {done.returncode}"
+        # Into a file: a pipe would stay open as long as any process the command left.
+        path = self.logs / "version.out"
+        with open(path, "w") as out:
+            try:
+                code = self.bash(f"exec 2>/dev/null\n{command}", self.env, out, COMMAND_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                code = "timeout"
+        self.kill_steps()
+        return f"exit {code}" if code else path.read_text().strip()
 
     def tidy(self) -> str:
         """Leaves no process, container, mount or temporary file; returns what went wrong."""
-        problems = []
-        self.kill_steps()
+        problems = [problem] if (problem := self.kill_steps()) else []
         try:
             if self.cleanup:
                 with open(self.logs / "cleanup.log", "w") as log:
@@ -605,9 +611,9 @@ def main() -> int:
     run.lock(run.work / "lock")
     run.waited = time.monotonic() - begin
     try:
+        run.checkout(repo)
         if run.heavy and (problem := run.enter_heavy(measure=False)):
             raise Refused(problem)
-        run.checkout(repo)
         result = run.execute(".partial" if only else "" if mode == "full" else f".{mode}")
     finally:
         run.stop_waiting()
