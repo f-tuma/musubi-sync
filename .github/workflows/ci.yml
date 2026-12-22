@@ -1,6 +1,6 @@
-# CI of the workspace (docs/plan/phase1.md, chapter 7).
+# CI on GitHub: each group of steps from scripts/ci/steps.toml in its own job. What is
+# checked, and the versions it needs, is only there; scripts/ci.sh runs the same locally.
 # Actions are pinned to commit SHAs; the comment names the release.
-# The Rust toolchain comes from rust-toolchain.toml.
 
 name: ci
 
@@ -9,7 +9,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "17 3 * * *" # daily: cargo deny (new advisories) and the nightly job
+    - cron: "17 3 * * *" # daily: cargo deny (new advisories) and the other nightly steps
   workflow_dispatch:
 
 permissions:
@@ -20,221 +20,45 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CARGO_TERM_COLOR: always
+  MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--nightly' || '' }}
 
 jobs:
-  fmt:
-    if: github.event_name != 'schedule'
+  plan:
     runs-on: ubuntu-24.04
+    outputs:
+      groups: ${{ steps.list.outputs.groups }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - run: cargo fmt --all --check
+      - id: list
+        run: |
+          groups=$(scripts/ci.sh --list $MODE)
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
-  clippy:
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # `--all-targets` skips the conformance runner (`test = false`).
-      - run: cargo clippy -p musubi-testkit --test conformance --locked -- -D warnings
-      - run: cargo clippy -p musubi-dav --test radicale --locked -- -D warnings
-      - run: cargo clippy -p musubi-syncd --test radicale --locked -- -D warnings
-      # The accept log's crash points and the targets that need them (plan K0).
-      - run: cargo clippy -p musubi-store-sqlite --features crash-points --all-targets --locked -- -D warnings
-      - run: cargo clippy -p musubi-syncd --features crash-points --all-targets --locked -- -D warnings
-
-  test:
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # Includes the dependency-direction check (musubi-testkit/tests/dependency_direction.rs)
-      # and the K9 DAV crash test (musubi-syncd/tests/crash_dav.rs, 20 SIGKILLs during a DAV read).
-      - run: cargo test --workspace --locked
-      # K1: only an optimized build writes fast enough to reach the WAL hard
-      # limit and exercise the TRUNCATE path; the test asserts it in release.
-      - run: cargo test -p musubi-store-sqlite --release --locked --test import -- --nocapture
-      # K7 (6.3): 20 SIGKILLs of the whole musubi-syncd binary. `crash-points` is an
-      # off-by-default feature that only this test target requires.
-      - run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash -- --nocapture
-      # K10: 200 SIGKILLs of the whole binary during write load against the fake
-      # Google and DAV servers (`crash_write`), and replay before ingest after a
-      # kill between the two projection steps (`crash_replay`); a conflict
-      # row settles its delivery after a kill before the stale marks
-      # (`crash_conflict`, R10).
-      - run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash_write --test crash_replay --test crash_conflict -- --nocapture
-      # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
-      # (`accept_crash`), with named crash points; the accept path with a
-      # held applier (`acceptlog`); a killed restore and its rerun (`restore_crash`).
-      - run: cargo test -p musubi-store-sqlite --features crash-points --release --locked --lib --test accept_crash --test acceptlog --test acceptlog_killed --test restore_crash -- --nocapture
-
-  # Phase 2 (plan 8.1, 8.3, 11.1): the conformance suite, with a local Radicale.
-  conformance:
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - run: |
-          python -m venv "$RUNNER_TEMP/radicale"
-          "$RUNNER_TEMP/radicale/bin/pip" install --require-hashes --only-binary :all: \
-            -r crates/musubi-testkit/radicale/requirements.txt
-      # The runner spawns the musubi-syncd binary next to it.
-      - run: cargo build -p musubi-syncd --locked
-      - run: MUSUBI_RADICALE="$RUNNER_TEMP/radicale" cargo test -p musubi-testkit --test conformance --locked -- --nocapture
-      # K4: the DAV adapter on its own against the same Radicale.
-      - run: MUSUBI_RADICALE="$RUNNER_TEMP/radicale" cargo test -p musubi-dav --test radicale --locked
-      # K8: the whole binary with a DAV account on the same Radicale.
-      - run: MUSUBI_RADICALE="$RUNNER_TEMP/radicale" cargo test -p musubi-syncd --test radicale --locked -- --nocapture
-
-  # The container image (docs/ops/container.md): built only, never pushed.
-  # `github.sha` is the commit checked out (the merge commit on a pull request).
-  image:
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: |
-          docker build --build-arg REVISION="$GITHUB_SHA" \
-            -t musubi-syncd:ci .
-      - run: |
-          key=org.opencontainers.image.revision
-          label=$(docker inspect musubi-syncd:ci \
-            -f "{{index .Config.Labels \"$key\"}}")
-          test "$label" = "$GITHUB_SHA"
-
-  deny:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
-        with:
-          command: check
-          arguments: --all-features --locked
-
-  bench-smoke:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # `bench` runs the musubi-syncd binary next to it.
-      - run: cargo build --release --locked -p musubi-syncd -p musubi-testkit --bins
-      - run: target/release/bench --smoke
-      # B8, B9 and D3 are crate benches: musubi-testkit may not depend on google, recurrence or ical.
-      - run: cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches
-        env:
-          MUSUBI_BENCH_SMOKE: "1"
-      # K0, K10: Z1, Z4, Z5 and the Z6 start over the accept path, small scale; report only.
-      - run: cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog
-        env:
-          MUSUBI_BENCH_SMOKE: "1"
-
-  nightly:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+  ci:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.plan.outputs.groups) }}
+    name: ${{ matrix.group }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # K1: kill -9 in the middle of apply_page, 1000 rounds (the PR test runs 200).
-      - run: cargo test -p musubi-store-sqlite --release --locked --test crash
-        env:
-          MUSUBI_CRASH_ROUNDS: "1000"
-      # K0: 1000 SIGKILLs of an accept log writer (the PR test runs 200).
-      - run: cargo test -p musubi-store-sqlite --features crash-points --release --locked --test accept_crash -- --nocapture
-        env:
-          MUSUBI_CRASH_ROUNDS: "1000"
-      # K7 (6.3): 1000 SIGKILLs of the whole binary (50 runs of 20); a failing run prints its seed.
-      - run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash -- --nocapture
-        env:
-          MUSUBI_SYNCD_CRASH_RUNS: "50"
-      # K10: 1000 SIGKILLs during write load (the PR test runs 200).
-      - if: ${{ !cancelled() }}
-        run: cargo test -p musubi-syncd --features crash-points --release --locked --test crash_write -- --nocapture
-        env:
-          MUSUBI_WRITE_CRASH_ROUNDS: "1000"
-      # Phase 2 K9 (8.4, 11.1): 1000 SIGKILLs during a DAV read (50 runs of 20).
-      - if: ${{ !cancelled() }}
-        run: cargo test -p musubi-syncd --release --locked --test crash_dav -- --nocapture
-        env:
-          MUSUBI_DAV_CRASH_RUNS: "50"
-      # K7 (6.5): full-scale benchmarks against their budgets.
-      - if: ${{ !cancelled() }}
-        run: cargo build --release --locked -p musubi-syncd -p musubi-testkit --bins
-      - if: ${{ !cancelled() }}
-        run: target/release/bench
-      - if: ${{ !cancelled() }}
-        run: cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches
-      # K10: the accept path at full scale (Z1, Z4, Z5, Z6 start); report only.
-      - if: ${{ !cancelled() }}
-        run: cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog
-      # The recurrence fuzz harness (K2) is the `fuzz-recurrence` job.
-
-  # K2 (plan 9): power loss on LazyFS (FUSE; the hosted runner mounts it without
-  # root, docs/research/phase3/powerloss.md): the accept log, then the whole
-  # node over the fake Google (K10). 200 rounds each nightly, 30 otherwise.
-  powerloss:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: sudo apt-get update && sudo apt-get install -y libfuse3-dev fuse3
-      - run: ls -l /dev/fuse && id && uname -r
-      - run: scripts/powerloss/build-lazyfs.sh "$RUNNER_TEMP/lazyfs"
-      - run: scripts/powerloss/run.sh "$LAZYFS" "$ROUNDS"
-        env:
-          LAZYFS: ${{ runner.temp }}/lazyfs/src/lazyfs/build/lazyfs
-          ROUNDS: >-
-            ${{ (github.event_name == 'schedule'
-            || github.event_name == 'workflow_dispatch') && '200' || '30' }}
-      # run.sh keeps the work dir (the node under root/, lazyfs.log) and the test log on failure.
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: powerloss-node
-          path: |
-            /tmp/musubi-powerloss-*/lazyfs.log
-            /tmp/musubi-powerloss-*/lazyfs.out
-            /tmp/musubi-powerloss-*/root/node
-            /tmp/musubi-powerloss-*.log
-
-  fuzz-recurrence:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
       # cargo-afl builds with -C target-cpu=native, so a cache from another runner CPU
       # can hold proc-macros that die with SIGILL here. Key the cache by CPU model and flags.
       - id: cpu
         run: echo "model=$(grep -m2 -E '^(model name|flags)' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: crates/musubi-recurrence/fuzz
-          key: cpu-${{ steps.cpu.outputs.model }}
-          # Not true (the default): a cached cargo-afl skips `cargo install`, but rust-cache
-          # prunes registry/src, where `cargo afl config --build` finds the AFL++ sources.
-          cache-bin: false
-      - run: cargo install cargo-afl --locked --version 0.18.2
-      - run: cargo afl config --build --force
-      - run: crates/musubi-recurrence/fuzz/run.sh 600
+          workspaces: ". -> ../../../.cache/musubi-ci/musubi-sync/heavy/src/target"
+          key: ${{ matrix.group }}-cpu-${{ steps.cpu.outputs.model }}
+      - run: pipx install uv==0.13.13
+      - if: matrix.group == 'powerloss'
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev fuse3
+      - run: scripts/ci.sh $MODE --only ${{ matrix.group }}
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: recurrence-fuzz-out
-          path: crates/musubi-recurrence/fuzz/crashes
+          name: ci-${{ matrix.group }}
+          path: ~/.local/state/musubi-ci

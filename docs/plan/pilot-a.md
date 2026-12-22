@@ -68,8 +68,8 @@ All must hold on the exact commit that is deployed (pinned by image digest; Sent
 
 | # | Gate | Evidence |
 | --- | --- | --- |
-| E1 | CI green on the pinned commit: `test`, `conformance`, `bench-smoke` (Z2 core overhead in budget), `deny` | CI run link in the pilot log |
-| E2 | Power loss: LazyFS `powerloss` job green on the pinned commit (200 rounds, `workflow_dispatch` if the last nightly is older) and no `acceptlog`/outbox change since the last dm-log-writes run (#95/#96) | run link; `git log` of `crates/musubi-store-sqlite/src/acceptlog` since #96 |
+| E1 | CI green on the pinned commit: `test`, `conformance`, `bench-smoke` (Z2 core overhead in budget), `deny` | CI run link or `scripts/ci.sh` summary in the pilot log |
+| E2 | Power loss: LazyFS `powerloss` job green on the pinned commit (200 rounds: `scripts/ci.sh --nightly --only powerloss`) and no `acceptlog`/outbox change since the last dm-log-writes run (#95/#96) | run link or summary; `git log` of `crates/musubi-store-sqlite/src/acceptlog` since #96 |
 | E3 | Backup and restore drill **on the pilot host with the pilot image**: start node, connect test accounts, write, `musubi-syncd backup`, copy off-host, stop, `restore` into an empty volume, start, entity and item counts equal, a write after restore gets a position above the marker | `docs/research/pilot-a/restore-drill.md` (A3) |
 | E4 | Scheduled backup running: daily `backup` into a dated dir, off-host copy, retention 14 days; config and keys (`token_key`, `signing_key`) stored separately from backups (without `token_key` a restored node cannot use its tokens) | first two scheduled runs listed |
 | E5 | Error reporting: Sentry DSN to a Rustrak project for the pilot; one forced `error!` arrives; check that an event carries no titles, descriptions, addresses or tokens (scrubbing in `report.rs`, here on real data) | screenshot-free note in the pilot log: event id and the field list seen |
