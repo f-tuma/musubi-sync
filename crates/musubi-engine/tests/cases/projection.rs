@@ -99,6 +99,7 @@ fn set_delivered_hash(h: &H, e: EntityId, hash: [u8; 32]) {
                 gone: false,
                 delivered_hash: Some(musubi_model::RawHash(hash)),
                 delivery: None,
+                versions: None,
             }],
         })
         .unwrap();
@@ -156,4 +157,28 @@ async fn a_stale_delivered_hash_causes_no_write() {
         doc.as_object_mut().unwrap().remove("updated");
     }
     assert_eq!(after, before, "only the title changed");
+}
+
+/// A write recorded as sent under one projection and resolved under
+/// another (an upgrade between the send and the restart) is recognised:
+/// the stored target is projected like the provider's object, so the write
+/// that landed is not sent again.
+#[tokio::test]
+async fn a_sent_write_is_recognised_under_a_newer_projection() {
+    let (mut h, e, _, log) = delivering().await;
+    // The provider's event has a description, so the target recorded under
+    // the full projection holds one.
+    change_remote(&h, "a", "v2", |d| d["description"] = json!("agenda"));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    let m = projected(&h, &log, retitle(e, stored(&h, e).rev, "renamed")).await;
+    sent_and_unresolved(&h).await;
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
+    let applied = h.fake.calls().apply;
+
+    h.engine = h.engine_codecs(h.vault.clone(), without_description());
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(h.fake.calls().apply, applied, "located, not sent again");
 }

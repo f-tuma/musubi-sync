@@ -1,12 +1,13 @@
 //! `project`, `encode` and `lift` of the three Google codecs keep the laws
-//! of `musubi_testkit::canonical::Laws` for any canonical document: what
+//! of `musubi_testkit::laws::Laws` for any canonical document: what
 //! `project` keeps, `encode` writes, and a read lifts to exactly the change.
 
 use musubi_google::{GoogleCodec, PeopleCodec, TasksCodec};
 use musubi_model::patch::Map;
 use musubi_model::remote::MediaType;
 use musubi_model::{CalendarEvent, Contact, Event, Raw, Task};
-use musubi_testkit::canonical::{self, Laws};
+use musubi_testkit::canonical;
+use musubi_testkit::laws::Laws;
 use proptest::prelude::*;
 use serde_json::json;
 

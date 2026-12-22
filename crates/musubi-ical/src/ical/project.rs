@@ -7,7 +7,9 @@
 //! lengths counted between the two instants, overrides as the top-level
 //! members an exception component changes. Next to it comes the list of
 //! what was dropped or changed in value, as JSON pointers: `encode` refuses
-//! a patch that sets one of them.
+//! a patch that sets one of them. Not listed, and so accepted without a
+//! refusal: `useDefaultAlerts` and a task's `hidden` (Google's own, no
+//! iCalendar property), keys of maps, and the unit of a length.
 //!
 //! [`CodecWrite::project`]: musubi_model::write::CodecWrite::project
 

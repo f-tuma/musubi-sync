@@ -266,7 +266,11 @@ fn attendees_have_an_address_one_of_two_roles_and_googles_replies() {
     assert_eq!(got["dan@example.com"]["roles"], json!({"optional": true}));
     assert_eq!(
         refused,
-        ["participants/a", "participants/b", "participants/c"]
+        [
+            "participants/a/roles",
+            "participants/b/participationStatus",
+            "participants/c"
+        ]
     );
 }
 
@@ -426,5 +430,40 @@ fn a_contact_has_one_note_and_one_birthday() {
             "onlineServices",
             "photos"
         ]
+    );
+}
+
+/// An entry is matched by what it is, never by where it stands: with the
+/// first address gone, the second keeps its own `metadata` (it used to take
+/// the first one's), and a changed entry keeps its fields.
+#[test]
+fn a_list_entry_keeps_its_fields_wherever_it_stands() {
+    let person = json!({
+        "resourceName": "people/c1",
+        "addresses": [
+            {"streetAddress": "First 1", "metadata": {"source": {"id": "a"}}},
+            {"streetAddress": "Second 2", "metadata": {"source": {"id": "b"}}, "formattedType": "Home"},
+        ],
+        "emailAddresses": [
+            {"value": "a@example.com", "metadata": {"source": {"id": "c"}}},
+            {"value": "b@example.com", "metadata": {"source": {"id": "d"}}},
+        ],
+    });
+    let base = musubi_model::Raw {
+        media_type: musubi_model::remote::MediaType::Json,
+        body: serde_json::to_vec(&person).expect("JSON"),
+    };
+    let patch = |p: Value| serde_json::from_value(p).expect("patch");
+    let out =
+        PeopleCodec::encode(Some(&base), &patch(json!({"addresses/0": null}))).expect("written");
+    let out: Value = serde_json::from_slice(&out.body).expect("JSON");
+    assert_eq!(out["addresses"], json!([person["addresses"][1]]));
+    assert_eq!(out["emailAddresses"], person["emailAddresses"]);
+    let work = json!({"emails": [{"address": "b@example.com", "contexts": ["work"]}]});
+    let out = PeopleCodec::encode(Some(&base), &patch(work)).expect("written");
+    let out: Value = serde_json::from_slice(&out.body).expect("JSON");
+    assert_eq!(
+        out["emailAddresses"],
+        json!([{"value": "b@example.com", "type": "work", "metadata": {"source": {"id": "d"}}}])
     );
 }

@@ -14,7 +14,8 @@ use musubi_model::patch::{Map, at};
 use musubi_model::provider::{Codec, Decoded};
 use musubi_model::write::{CodecWrite, ContactPatch, EventPatch};
 use musubi_model::{Contact, Event, Raw};
-use musubi_testkit::canonical::{self, Laws, object};
+use musubi_testkit::canonical::{self, object};
+use musubi_testkit::laws::Laws;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use serde_json::{Value, json};
@@ -528,8 +529,13 @@ fn check_card(before: &str, after: &str, d: &Map, patch: &Map) -> Result<(), Tes
                 "" => v.clone(),
                 k => v.get(k).cloned().unwrap_or(Value::Null),
             };
-            // Of two equal items a patch cannot say which it means.
-            if was.iter().filter(|v| *v == item).count() > 1 {
+            // Of two items with one address a patch cannot say which it
+            // means.
+            let twice = |all: &[Value]| {
+                let alike = |v: &&Value| *v == item || (!primary.is_empty() && id(v) == id(item));
+                all.iter().filter(alike).count() > 1
+            };
+            if twice(was) || twice(now) {
                 continue;
             }
             if now.contains(item) {

@@ -1,11 +1,12 @@
 //! `project`, `encode` and `lift` of the iCalendar and vCard codecs (CalDAV,
-//! CardDAV and iCloud) keep the laws of `musubi_testkit::canonical::Laws`
+//! CardDAV and iCloud) keep the laws of `musubi_testkit::laws::Laws`
 //! for any canonical document: what `project` keeps, `encode` writes, and a
 //! read lifts to exactly the change.
 
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::{Contact, Event, Task};
-use musubi_testkit::canonical::{self, Laws};
+use musubi_testkit::canonical;
+use musubi_testkit::laws::Laws;
 use proptest::prelude::*;
 
 fn events() -> Laws<Event, IcalCodec> {

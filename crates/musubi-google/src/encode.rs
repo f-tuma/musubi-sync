@@ -853,31 +853,41 @@ fn write_name(raw: &mut Map, c: &ContactCard) -> Vec<String> {
     bad
 }
 
-/// Replaces the entries of a list field with `items`, each over the old
-/// entry with the same `key` value (or at the same position), so the old
-/// entry's other fields (`metadata`, `formattedType`, …) stay. `null` in an
-/// item removes that field.
+/// Replaces the entries of a list field with `items`. An old entry that
+/// already says what an item says is that item's entry and stays as it is,
+/// wherever it stands; an item between the same unchanged neighbours as an
+/// old entry (or with its `key` value) is that entry changed, and keeps
+/// the entry's other fields (`metadata`, `formattedType`, …); any other
+/// item is a new entry. Entries are matched by what they are, never by
+/// position ([`patch::align`]). `null` in an item removes that field.
 fn list(raw: &mut Map, field: &str, items: Vec<Value>, key: Option<&str>) {
     let old: Vec<Value> = raw
         .get(field)
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let out: Vec<Value> = items
-        .into_iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let prev = match key {
-                Some(k) => old.iter().find(|o| o.get(k) == item.get(k)),
-                None => old.get(i),
-            };
-            let mut entry = prev.cloned().unwrap_or_else(|| json!({}));
-            for (k, v) in item.as_object().into_iter().flatten() {
-                opt(&mut entry, k, (!v.is_null()).then(|| v.clone()));
-            }
-            entry
-        })
-        .collect();
+    let says = |entry: &Value, item: &Value| {
+        let fields = item.as_object().into_iter().flatten();
+        fields
+            .into_iter()
+            .all(|(k, v)| entry.get(k).unwrap_or(&Value::Null) == v)
+    };
+    let alike = |entry: &Value, item: &Value| {
+        key.is_some_and(|k| entry.get(k).is_some() && entry.get(k) == item.get(k))
+    };
+    let mut out: Vec<Value> = vec![Value::Null; items.len()];
+    for op in patch::align(&old, &items, says, alike) {
+        let (prev, j) = match op {
+            patch::Aligned::Kept(i, j) | patch::Aligned::Changed(i, j) => (Some(&old[i]), j),
+            patch::Aligned::Added(j) => (None, j),
+            patch::Aligned::Removed(_) => continue,
+        };
+        let mut entry = prev.cloned().unwrap_or_else(|| json!({}));
+        for (k, v) in items[j].as_object().into_iter().flatten() {
+            opt(&mut entry, k, (!v.is_null()).then(|| v.clone()));
+        }
+        out[j] = entry;
+    }
     if out.is_empty() {
         raw.remove(field);
     } else {

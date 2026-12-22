@@ -10,12 +10,18 @@
 //! (`unsupported`), while a projection diffed against another has nothing
 //! to refuse.
 //!
-//! Not listed, because no client can set them or because the form alone
-//! changes: the members the server sets (stamps, `sequence`, ids, the
-//! organizer), keys of maps (participants by e-mail, alerts by position,
-//! the one location as `location`), `pref` (People marks the primary entry
-//! itself), the order of name components, a floating time (kept as wall
-//! time in `Etc/UTC`) and the unit of a duration.
+//! Not listed, and so accepted without a refusal, because no client can
+//! set them or because the form alone changes:
+//!
+//! - the members the server sets: stamps, `sequence`, ids, a task's
+//!   `hidden`, the organizer (an organizer-only participant and the `owner`
+//!   role), and `expectReply` (Google asks every attendee);
+//! - keys of maps: participants by e-mail, alerts by position, the one
+//!   location as `location`;
+//! - `pref` of e-mails, phones, addresses and links (People marks the
+//!   primary entry itself) and the order of name components;
+//! - a floating time, kept as wall time in `Etc/UTC`, and the unit of a
+//!   duration.
 //!
 //! [`CodecWrite::project`]: musubi_model::write::CodecWrite::project
 
@@ -301,7 +307,11 @@ fn alerts(c: &mut CalendarEvent, lost: &mut Lost) {
         .and_then(|tz| c.start.to_zoned(tz).ok())
         .map(|z| z.timestamp());
     let mut kept = Vec::new();
-    for (k, a) in std::mem::take(&mut c.alerts) {
+    // Numbers by value: the decoder's keys are positions, and `10` comes
+    // after `9`.
+    let mut all: Vec<(String, Alert)> = std::mem::take(&mut c.alerts).into_iter().collect();
+    all.sort_by_key(|(k, _)| (k.parse::<u64>().is_err(), k.parse::<u64>().unwrap_or(0)));
+    for (k, a) in all {
         let field = format!("alerts/{}", step(&k));
         let from_start = match a.trigger {
             AlertTrigger::Offset {
@@ -389,9 +399,10 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
         );
         if !known {
             p.participation_status = ParticipationStatus::NeedsAction;
+            lost.change(format!("{field}/participationStatus"));
         }
-        if !plain || !known {
-            lost.change(field);
+        if !plain {
+            lost.change(format!("{field}/roles"));
         }
         p.expect_reply = false;
         out.insert(email, p);
