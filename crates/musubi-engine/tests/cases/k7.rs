@@ -446,6 +446,40 @@ async fn reauth_after_sent_waits_and_resumes_with_locate() {
     assert_eq!(remote(&h, "a")["title"], "renamed");
 }
 
+/// Edits accepted while the account needs a sign-in: told so at once, never
+/// left `pending`, and sent once by the sign-in. A write that may have
+/// reached the provider keeps waiting for its `locate`.
+#[tokio::test]
+async fn an_edit_accepted_without_a_sign_in_fails_until_the_sign_in() {
+    let (h, e, rev, log) = delivering().await;
+    let sent = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    let refused = SyncError::ReauthRequired {
+        reason: ReauthReason::Rejected,
+    };
+    h.fake.fail(Op::Apply, refused);
+    h.engine.deliver(TENANT).await.unwrap();
+    let edit = projected(&h, &log, retitle(e, stored(&h, e).rev, "again")).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    let records = log.0.lock().unwrap().len();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(log.0.lock().unwrap().len(), records, "failed once, not on each pass");
+    assert_eq!(states(&h, sent), vec![DeliveryState::Sent]);
+    let d = h.store().deliveries_of(edit).unwrap().remove(0);
+    assert_eq!(d.state, DeliveryState::Failed);
+    let outcome: serde_json::Value =
+        serde_json::from_str(&d.outcome.expect("a reason")).unwrap();
+    assert_eq!(outcome["reason"], "reauth_required");
+    assert_eq!(delivery(&h, e), Delivery::Failed);
+    assert_eq!(h.fake.calls().apply, 1, "nothing more was tried");
+
+    sign_in_again(&h).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, sent), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, edit), vec![DeliveryState::Synced]);
+    assert_eq!(delivery(&h, e), Delivery::Synced);
+    assert_eq!(remote(&h, "a")["title"], "again");
+}
+
 async fn sign_in_again(h: &H) {
     h.control
         .set_account_state(ACCOUNT, musubi_model::control::AccountState::Connecting)
