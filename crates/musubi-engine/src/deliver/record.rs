@@ -1,0 +1,157 @@
+//! What a delivery leaves in `main.db`: the provider's state of the item and
+//! the projection it was sent, before its outcome goes to the accept log.
+
+use musubi_model::control::AccountRecord;
+use musubi_model::patch;
+use musubi_model::placement::Delivery;
+use musubi_model::store::{
+    DeliveryState, Include, PlacementWrite, Pos, ProjectionWrite, StoredObject,
+};
+use musubi_model::{
+    PlacementId, RemoteObject, Storage, StoreError, TenantId, TenantStore, Validator,
+};
+
+use super::{BATCH, Step, Stored, Target, echo};
+use crate::{Engine, EngineError, blocking, ingest};
+
+impl<S: Storage + 'static> Engine<S> {
+    /// Records the delivery: the provider's state of the item (`object`, or
+    /// `gone`), `delivered_hash` = the projection sent, then `synced`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn delivered(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        t: &Target,
+        object: Option<RemoteObject>,
+        gone: bool,
+        target: Option<&patch::Map>,
+        rec: &AccountRecord,
+    ) -> Result<Step, EngineError> {
+        let state = object.clone();
+        match self
+            .store_state(tenant, p, t, state, gone, target, rec, true, None)
+            .await?
+        {
+            Stored::Yes => {}
+            Stored::PlacementGone => {
+                return self.fail(tenant, p, t, "placement_gone", None).await;
+            }
+            Stored::Echo => {
+                let o = object.ok_or_else(|| StoreError::Corrupt("an echo of no object".into()))?;
+                return self.answered(tenant, p, t, o.key, o.validator).await;
+            }
+        }
+        self.settle(tenant, p, &t.rows, DeliveryState::Synced, None)
+            .await?;
+        Ok(Step::Done)
+    }
+
+    /// [`Engine::delivered`]'s record of the provider's state. `synced` lets
+    /// it mark the placement synced when no other mutation waits for it;
+    /// without, its delivery state stays as it is. `known` is the version of
+    /// the item at the object's key that the caller has taken in; `None`:
+    /// the object's own.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn store_state(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        t: &Target,
+        object: Option<RemoteObject>,
+        gone: bool,
+        target: Option<&patch::Map>,
+        rec: &AccountRecord,
+        synced: bool,
+        known: Option<Validator>,
+    ) -> Result<Stored, EngineError> {
+        let stored = match object {
+            Some(o) => {
+                let codecs = self
+                    .inner
+                    .providers
+                    .get(&rec.provider)
+                    .map(|(_, c)| *c)
+                    .unwrap_or_default();
+                let index = self.index();
+                let (mut w, _) =
+                    blocking(move || Ok(ingest::prepare(vec![o], Vec::new(), &codecs, index)))
+                        .await?;
+                w.pop().map(|w| StoredObject {
+                    key: w.key,
+                    validator: w.validator,
+                    raw: w.raw,
+                    schema_version: w.schema_version,
+                    mapping_version: w.mapping_version,
+                })
+            }
+            None => None,
+        };
+        let hash = target.map(|m| {
+            let v = serde_json::to_vec(m).unwrap_or_default();
+            musubi_model::Raw {
+                media_type: musubi_model::remote::MediaType::Json,
+                body: v,
+            }
+            .hash()
+        });
+        // The provider named the object of our create itself.
+        let named = match (&stored, &t.item) {
+            (Some(o), Some(item)) if o.key != item.key => Some(echo::Named {
+                col: item.collection,
+                key: o.key.clone(),
+                ours: item.id,
+                known: known.unwrap_or_else(|| o.validator.clone()),
+            }),
+            _ => None,
+        };
+        let (ov, worker) = (self.inner.overlays.of(tenant), self.inner.delivery.clone());
+        let ours: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
+        let e = t.entity.id;
+        if let Some(c) = &t.col {
+            self.recording(c.id);
+        }
+        self.write(tenant, move |s| {
+            // The placement went while we sent (deleted at the provider):
+            // the answer is late and records nothing.
+            let inc = Include {
+                placements: true,
+                raw: false,
+            };
+            let on = s
+                .entity(e, inc)?
+                .is_some_and(|v| v.placements.iter().any(|x| x.id == p));
+            if !gone && !on {
+                return Ok(Stored::PlacementGone);
+            }
+            // Held to the commit: no edit of the echo is accepted between
+            // the check and its end.
+            let st = named.as_ref().map(|_| ov.lock());
+            if let (Some(n), Some(st)) = (&named, &st)
+                && !n.free(s, st, &worker, tenant)?
+            {
+                return Ok(Stored::Echo);
+            }
+            // Synced unless newer mutations wait for the placement.
+            let done = synced
+                && !s
+                    .due_deliveries(BATCH)?
+                    .iter()
+                    .any(|r| r.placement == p && !ours.contains(&r.mutation));
+            let w = ProjectionWrite {
+                through: None,
+                entities: Vec::new(),
+                conflicts: Vec::new(),
+                placements: vec![PlacementWrite {
+                    placement: p,
+                    stored,
+                    gone,
+                    delivered_hash: hash,
+                    delivery: done.then_some(Delivery::Synced),
+                }],
+            };
+            s.project(&w).map(|_| Stored::Yes)
+        })
+        .await
+    }
+}

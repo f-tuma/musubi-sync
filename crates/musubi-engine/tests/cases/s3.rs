@@ -165,6 +165,29 @@ async fn an_outage_of_two_placements_is_logged_once() {
     assert_eq!(warnings.outages(), (1, 1));
 }
 
+/// An attempt that only learns to ask again later does not end an outage;
+/// one that leaves the delivery to the application does.
+#[tokio::test]
+async fn an_outage_lasts_until_a_delivery_is_settled_or_given_up() {
+    let (h, e, rev, log) = delivering().await;
+    let (warnings, _guard) = Warnings::capture();
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    h.fake.lose_apply_reply();
+    h.fake.fail(Op::Locate, down());
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(warnings.outages(), (1, 0));
+    h.fake.script_locate(Located::NotVisibleYet);
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(warnings.outages(), (1, 0));
+    fails(&h, Op::Locate, 1).await;
+    assert_eq!(warnings.outages(), (1, 0));
+    h.advance(Duration::from_secs(30));
+    h.fake.script_locate(Located::ambiguous(Vec::new()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Uncertain]);
+    assert_eq!(warnings.outages(), (1, 1));
+}
+
 /// `Retry-After` replaces the placement's own delay, here a shorter one.
 #[tokio::test]
 async fn retry_after_wins_over_the_backoff() {

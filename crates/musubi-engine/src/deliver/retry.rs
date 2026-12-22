@@ -89,7 +89,9 @@ impl<S: Storage + 'static> Engine<S> {
                     r.until = None;
                 }
             }
-            Step::Done | Step::Again | Step::Answered | Step::Wait => {
+            // Neither delivered nor given up: an outage goes on.
+            Step::Wait => {}
+            Step::Done | Step::Again | Step::Answered | Step::GivenUp => {
                 if m.remove(&(tenant, p)).is_some() && !failing(&m, account) {
                     ended(account);
                 }
