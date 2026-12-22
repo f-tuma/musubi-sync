@@ -438,7 +438,8 @@ Scénáře přibudou jako JSON do `crates/musubi-testkit/conformance/` (vedle dn
 | `write_conflict_same_field` | příchozí vyhrává, záznam v `conflicts` | ✔ | ✔ | ✔ |
 | `write_uncertain_create` | „timeout po commitu" → `locate` → `synced`, jeden objekt; zvlášť pro události, úkoly a kontakty (Google: Calendar, Tasks s jedinou shodou, People; DAV: VEVENT, VTODO, vCard) | ✔ | ✔ | — (chybu nejde vyvolat) |
 | `write_uncertain_update` | totéž pro úpravu | ✔ | ✔ | — |
-| `write_uncertain_tasks_ambiguous` | dvě shodné kopie → `uncertain`, nic se neposílá | ✔ (Tasks) | — | — |
+| `write_uncertain_tasks_ambiguous` | dvě shodné kopie, obě vzniklé po odeslání (naše a uživatelova) → `uncertain` s oběma jako kandidáty, nic se neposílá | ✔ (Tasks) | — | — |
+| `write_uncertain_tasks_known_twin` | shodný úkol, který dočtený výpis uložil už před odesláním, prokazatelně není náš → `synced` se zbylým úkolem, jedno odeslání; další úprava jde jen do něj | ✔ (Tasks) | — | — |
 | neznámý úkol po ztracené odpovědi (`musubi-engine/tests/cases/unknown.rs`, `musubi-syncd/tests/write.rs`) | náš úkol změněný nebo smazaný v aplikaci Google Tasks, nebo cizí nový úkol → `uncertain` s kandidátem; `adopt` i `resend` bez ztráty a bez duplicity; bez neznámého úkolu jedno nové odeslání; restart mezitím; vytvoření po startu čeká na první dočtený výpis, i když výpis opakovaně selhává; delta přerušená před odesláním; několik ztracených vytvoření v seznamu; smazaný seznam → `failed` s `collection_gone` | ✔ (Tasks) | — | — |
 | `write_collision` | Google id existuje s jiným obsahem → `failed remote_id_collision` | ✔ | — | — |
 | `write_icloud_stars` | profil `icloud` nepošle `If-None-Match: *` ani `If-Match: *` | — | ✔ (`icloud`) | — |
@@ -793,7 +794,7 @@ Měří binárka `crates/musubi-testkit/src/bin/bench.rs` (nové podpříkazy `z
 | --- | --- | --- | --- |
 | 1 | Jméno verze kontraktu | **v0.1**, aditivní. Test zmrazení dostane `write.rs`, test `contract_additive` zůstává. `v1.md` jen při lámající změně | kapitola 6, K1, K12 |
 | 2 | Délka okna deduplikace | **24 h** | kapitola 3.3, K0 (`acceptlog_rotation`) |
-| 3 | Google Tasks: nejisté vytvoření se dvěma shodnými kopiemi | **`uncertain` pro aplikaci**, engine nikdy nevybírá sám. Aplikace rozhodne přes `resolve` (`adopt`, `resend`) | kapitoly 5.3 a 6 (`Located::Ambiguous`), K5, K9, R6 |
+| 3 | Google Tasks: nejisté vytvoření se dvěma shodnými kopiemi | **`uncertain` pro aplikaci**, engine nikdy nevybírá sám. Aplikace rozhodne přes `resolve` (`adopt`, `resend`). Platí pro kopie, které mohou být naše: úkol, který dočtený výpis uložil před odesláním, naše prokazatelně není a kandidátem se nestane; zbude-li jediná shoda, je to naše vytvoření a nic se nevybírá (upřesněno 23. 12. 2026) | kapitoly 5.3 a 6 (`Located::Ambiguous`), K5, K9, R6 |
 | 4 | „Tento a následující" | **mimo fázi 3** | kapitoly 5.4 a 11 |
 | 5 | CRC-32, nebo CRC-32C | **CRC-32 ze spiku**, žádná nová závislost | kapitola 2 |
 | 6 | Výchozí čekání `?after=` | **2 s**, pak `503 projection_lagging`. `?after=` je implementované jako `?position=`, protože `after` je už stránkovací kurzor `GET /v1/entities` | kapitola 4.4 |
