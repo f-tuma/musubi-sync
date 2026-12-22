@@ -543,8 +543,9 @@ of the volume's filesystem and failed `musubi-pilot*` units to
 Problems are: `reset_failures` above 0, an account that is not `active`, disk use above 80 %, a
 failed unit, and the stop thresholds of gate G8 (`docs/research/pilot-a/shortcuts.md`,
 `jobs.rs:126`): `wal_bytes` above 64 MB, or `main_bytes` above twice its value in the last
-capture of `day1` while `items` grew less than 20 %. From the day after `day1` on, a missing
-`day1` or a `day1` file without stats is a problem too, so the growth is never left unjudged.
+capture of `day1` while `items` grew less than 20 %. Only on `day1` itself there is nothing to
+compare. A missing or unreadable `day1`, a `day1` after today and a `day1` file without stats
+are problems too, so the growth is never left unjudged.
 The script's tests: `python3 -m unittest discover -s scripts/pilot-a`.
 
 **Verifier and canary (A4, A6).** They live outside the repository (`f-tuma/musubi-pilot`, plan

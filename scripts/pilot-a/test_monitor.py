@@ -1,5 +1,6 @@
 """The monitor's resource bounds (G8): `python3 -m unittest discover -s scripts/pilot-a`."""
 
+import datetime
 import json
 import os
 import sys
@@ -49,26 +50,25 @@ class Baseline(unittest.TestCase):
 
 class Bounds(unittest.TestCase):
     def test_under_twice_day_1_is_no_problem(self):
-        self.assertEqual(monitor.bounds(stats(2.26, 239), DAY1), [])  # 2026-12-16
-        self.assertEqual(monitor.bounds(stats(2.46, 239), DAY1), [])  # exactly twice
+        self.assertEqual(monitor.grown(stats(2.26, 239), DAY1), [])  # 2026-12-16
+        self.assertEqual(monitor.grown(stats(2.46, 239), DAY1), [])  # exactly twice
 
     def test_over_twice_day_1_without_new_items_is_a_problem(self):
-        self.assertEqual(monitor.bounds(stats(2.80, 240), DAY1),  # 2026-12-17
+        self.assertEqual(monitor.grown(stats(2.80, 240), DAY1),  # 2026-12-17
                          ["main_bytes 2.28 times day 1, items 1.01 times"])
 
     def test_over_twice_day_1_with_a_fifth_more_items_is_growth_with_the_data(self):
-        self.assertEqual(monitor.bounds(stats(2.80, 286), DAY1), [])  # 1.2 times the items
-        self.assertEqual(len(monitor.bounds(stats(2.80, 285), DAY1)), 1)
+        self.assertEqual(monitor.grown(stats(2.80, 286), DAY1), [])  # 1.2 times the items
+        self.assertEqual(len(monitor.grown(stats(2.80, 285), DAY1)), 1)
 
-    def test_a_wal_over_64_mb_is_a_problem_with_or_without_a_baseline(self):
-        big = stats(1.3, 238, wal=64 * MB + 1)
-        want = [f"wal_bytes {64 * MB + 1} above {64 * MB}"]
-        self.assertEqual(monitor.bounds(big, None), want)
-        self.assertEqual(monitor.bounds(big, DAY1), want)
-        self.assertEqual(monitor.bounds(stats(1.3, 238, wal=64 * MB), DAY1), [])
+    def test_a_wal_over_64_mb_is_a_problem(self):
+        self.assertEqual(monitor.wal(stats(1.3, 238, wal=64 * MB + 1)),
+                         [f"wal_bytes {64 * MB + 1} above {64 * MB}"])
+        self.assertEqual(monitor.wal(stats(1.3, 238, wal=64 * MB)), [])
 
-    def test_both_thresholds_are_reported_together(self):
-        self.assertEqual(len(monitor.bounds(stats(5.27, 242, wal=65 * MB), DAY1)), 2)
+
+def day(iso: str) -> datetime.date:
+    return datetime.date.fromisoformat(iso)
 
 
 class Growth(unittest.TestCase):
@@ -88,44 +88,60 @@ class Growth(unittest.TestCase):
 
     def test_the_baseline_comes_from_day_1s_file(self):
         self.day1(line("2026-12-14T23:05:00+00:00", DAY1))
-        self.assertEqual(monitor.growth(stats(2.26, 239), "2026-12-16"), [])
-        self.assertEqual(monitor.growth(stats(5.27, 242), "2026-12-22"),
+        self.assertEqual(monitor.growth(stats(2.26, 239), day("2026-12-16")), [])
+        self.assertEqual(monitor.growth(stats(5.27, 242), day("2026-12-22")),
                          ["main_bytes 4.28 times day 1, items 1.02 times"])
 
     def test_day_1_itself_has_no_baseline_yet(self):
         self.day1(line("2026-12-14T00:05:00+00:00", stats(0.1, 3)))
-        self.assertEqual(monitor.growth(stats(1.2, 238), "2026-12-14"), [])
-        self.assertEqual(monitor.growth(stats(1.2, 238, wal=65 * MB), "2026-12-14"),
-                         [f"wal_bytes {65 * MB} above {64 * MB}"])
+        self.assertEqual(monitor.growth(stats(1.2, 238), day("2026-12-14")), [])
 
     def test_no_day1_in_the_config_is_a_problem(self):
         del self.watch["day1"]
-        self.assertEqual(monitor.growth(stats(1.2, 238), "2026-12-16"),
+        self.assertEqual(monitor.growth(stats(1.2, 238), day("2026-12-16")),
                          ["growth: no day1 in monitor.json"])
+
+    def test_a_day1_after_today_is_a_problem_not_a_day_1_still_running(self):
+        self.day1(line("2026-12-14T23:05:00+00:00", DAY1))
+        self.watch["day1"] = "2027-12-14"  # a typo in the year
+        self.assertEqual(monitor.growth(stats(50.0, 242), day("2026-12-22")),
+                         ["growth: day1 2027-12-14 is after today"])
+
+    def test_another_spelling_of_day1_names_the_same_day_and_file(self):
+        # `date.fromisoformat` reads these from Python 3.11 on; as strings both sort after
+        # today and would have passed as "day 1 still running".
+        self.day1(line("2026-12-14T23:05:00+00:00", DAY1))
+        for spelled in ("20261214", "2026-W51-1"):
+            self.watch["day1"] = spelled
+            self.assertEqual(monitor.growth(stats(5.27, 242), day("2026-12-22")),
+                             ["main_bytes 4.28 times day 1, items 1.02 times"], spelled)
 
     def test_a_missing_baseline_after_day_1_is_a_problem(self):
         want = ["growth: no stats captured on day 1 (2026-12-14)"]
-        self.assertEqual(monitor.growth(stats(1.2, 238), "2026-12-16"), want)
+        self.assertEqual(monitor.growth(stats(1.2, 238), day("2026-12-16")), want)
         self.day1(line("2026-12-14T23:05:00+00:00", None))
-        self.assertEqual(monitor.growth(stats(1.2, 238), "2026-12-16"), want)
+        self.assertEqual(monitor.growth(stats(1.2, 238), day("2026-12-16")), want)
 
     def test_a_bad_day1_or_baseline_file_raises(self):
-        self.day1("not json\n")
-        with self.assertRaises(ValueError):
-            monitor.growth(stats(1.2, 238), "2026-12-16")
+        for bad, error in (("not json\n", ValueError), ("[]\n", TypeError)):
+            self.day1(bad)
+            with self.assertRaises(error):
+                monitor.growth(stats(1.2, 238), day("2026-12-16"))
         self.watch["day1"] = "14.12.2026"
         with self.assertRaises(ValueError):
-            monitor.growth(stats(1.2, 238), "2026-12-16")
+            monitor.growth(stats(1.2, 238), day("2026-12-16"))
 
 
 class Main(unittest.TestCase):
     """The whole run with the node, docker, systemctl and Rustrak replaced."""
 
-    def run_main(self, now_stats: dict | None, watch: dict) -> tuple[int, dict, str]:
+    def run_main(self, now_stats: dict | None, watch: dict,
+                 day1_line: str = line("2026-12-14T23:05:00+00:00", DAY1)
+                 ) -> tuple[int, dict, str]:
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         with open(f"{d.name}/2026-12-14.jsonl", "w") as f:
-            f.write(line("2026-12-14T23:05:00+00:00", DAY1))
+            f.write(day1_line)
 
         def node(rec, problems):
             if now_stats is None:
@@ -164,6 +180,19 @@ class Main(unittest.TestCase):
         del broken["main_bytes"]
         code, rec, status = self.run_main(broken, WATCH)
         self.assertEqual((code, status, rec["problems"]), (1, "error", ["growth: KeyError"]))
+
+    def test_a_baseline_that_cannot_be_read_keeps_the_wal_problem(self):
+        big = stats(2.26, 239, wal=65 * MB)
+        for bad, error in (("not json\n", "JSONDecodeError"), ("[]\n", "TypeError")):
+            code, rec, status = self.run_main(big, WATCH, bad)
+            self.assertEqual((code, status), (1, "error"))
+            self.assertEqual(rec["problems"],
+                             [f"wal_bytes {65 * MB} above {64 * MB}", f"growth: {error}"])
+
+    def test_a_day1_after_today_is_an_error_check_in(self):
+        code, rec, status = self.run_main(stats(50.0, 242), dict(WATCH, day1="2027-12-14"))
+        self.assertEqual((code, status), (1, "error"))
+        self.assertEqual(rec["problems"], ["growth: day1 2027-12-14 is after today"])
 
     def test_an_unreachable_node_is_reported_once(self):
         code, rec, status = self.run_main(None, WATCH)

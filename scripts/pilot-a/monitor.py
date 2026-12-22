@@ -76,40 +76,50 @@ def baseline(lines: Iterable[str]) -> dict[str, Any] | None:
     state after the initial sync. A capture taken while the node was unreachable has none."""
     stats = None
     for line in lines:
-        stats = json.loads(line).get("stats", stats)
+        rec = json.loads(line)
+        if not isinstance(rec, dict):
+            raise TypeError("a monitor line is not an object")
+        stats = rec.get("stats", stats)
     return stats
 
 
-def bounds(stats: dict[str, Any], base: dict[str, Any] | None) -> list[str]:
-    """The G8 thresholds `stats` crosses; `base` is day 1's baseline, None while day 1 runs."""
-    problems = []
+def wal(stats: dict[str, Any]) -> list[str]:
+    """The WAL bound of G8, if `stats` crosses it."""
     if stats["wal_bytes"] > WAL_MAX:
-        problems.append(f"wal_bytes {stats['wal_bytes']} above {WAL_MAX}")
-    if base is not None:
-        main = stats["main_bytes"] / base["main_bytes"]
-        items = stats["items"] / base["items"]
-        if main > MAIN_GROWTH and items < ITEMS_GROWTH:
-            problems.append(f"main_bytes {main:.2f} times day 1, items {items:.2f} times")
-    return problems
+        return [f"wal_bytes {stats['wal_bytes']} above {WAL_MAX}"]
+    return []
 
 
-def growth(stats: dict[str, Any], today: str) -> list[str]:
-    """`bounds` against the baseline in day 1's monitor file. After day 1 a missing baseline is
-    a problem of its own: without it the growth cannot be judged."""
-    day1 = json.loads(read("monitor.json")).get("day1")
-    if day1 is None:
-        return bounds(stats, None) + ["growth: no day1 in monitor.json"]
-    datetime.date.fromisoformat(day1)
-    if today <= day1:
-        return bounds(stats, None)
+def grown(stats: dict[str, Any], base: dict[str, Any]) -> list[str]:
+    """The growth bound of G8, if `stats` crosses it against day 1's baseline `base`."""
+    main = stats["main_bytes"] / base["main_bytes"]
+    items = stats["items"] / base["items"]
+    if main > MAIN_GROWTH and items < ITEMS_GROWTH:
+        return [f"main_bytes {main:.2f} times day 1, items {items:.2f} times"]
+    return []
+
+
+def growth(stats: dict[str, Any], today: datetime.date) -> list[str]:
+    """`grown` against the baseline in day 1's monitor file. Only on day 1 itself there is
+    nothing to judge yet. A `day1` that is missing or after today, and a day 1 without
+    captured stats, are problems of their own: the growth must not go unjudged."""
+    raw = json.loads(read("monitor.json")).get("day1")
+    if raw is None:
+        return ["growth: no day1 in monitor.json"]
+    # Dates, not strings: any other spelling that parses names the same day and file.
+    day1 = datetime.date.fromisoformat(raw)
+    if today < day1:
+        return [f"growth: day1 {day1} is after today"]
+    if today == day1:
+        return []
     try:
         with open(f"{OUT}/{day1}.jsonl") as f:
             base = baseline(f)
     except FileNotFoundError:
         base = None
     if base is None:
-        return bounds(stats, None) + [f"growth: no stats captured on day 1 ({day1})"]
-    return bounds(stats, base)
+        return [f"growth: no stats captured on day 1 ({day1})"]
+    return grown(stats, base)
 
 
 def run(args: list[str]) -> str:
@@ -142,10 +152,12 @@ def main() -> int:
     except (OSError, ValueError, KeyError) as e:  # the node unreachable is itself the finding
         problems.append(f"node: {type(e).__name__}")
     if "stats" in rec:
+        # The WAL first, so a baseline that cannot be read does not hide it. An unreadable
+        # baseline or stats without a field must not pass as "no growth".
         try:
-            problems += growth(rec["stats"], f"{now:%Y-%m-%d}")
+            problems += wal(rec["stats"])
+            problems += growth(rec["stats"], now.date())
         except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError) as e:
-            # An unreadable baseline or stats without a field must not pass as "no growth".
             problems.append(f"growth: {type(e).__name__}")
     mount = run(["docker", "volume", "inspect", VOLUME, "--format", "{{.Mountpoint}}"]).strip()
     du = shutil.disk_usage(mount)
