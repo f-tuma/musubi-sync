@@ -48,11 +48,21 @@ impl Drop for Held<'_> {
     }
 }
 
-/// The candidates of an `uncertain` outcome (`{"reason": "ambiguous", "candidates": [key, …]}`).
+/// The candidates of an `uncertain` outcome
+/// (`{"reason": "ambiguous", "candidates": [key, …], "deleted": [key, …]}`).
 pub fn candidates(outcome: Option<&str>) -> Vec<String> {
+    keys(outcome, "candidates")
+}
+
+/// Those of [`candidates`] the provider no longer had when they were found.
+pub fn deleted_candidates(outcome: Option<&str>) -> Vec<String> {
+    keys(outcome, "deleted")
+}
+
+fn keys(outcome: Option<&str>, field: &str) -> Vec<String> {
     let v: Option<Value> = outcome.and_then(|o| serde_json::from_str(o).ok());
     v.as_ref()
-        .and_then(|v| v["candidates"].as_array())
+        .and_then(|v| v[field].as_array())
         .map(|c| {
             c.iter()
                 .filter_map(|k| k.as_str().map(str::to_owned))

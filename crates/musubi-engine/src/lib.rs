@@ -47,7 +47,7 @@ mod writer;
 
 pub use accept::{Acceptance, Body, Proposal, Submitted};
 pub use deliver::RecordLog;
-pub use deliver::resolve::{Resolve, Resolved, candidates};
+pub use deliver::resolve::{Resolve, Resolved, candidates, deleted_candidates};
 pub use deliver::status::MutationStatus;
 pub use overlay::OVERLAY_CAP;
 

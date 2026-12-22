@@ -557,7 +557,11 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Step::Done);
         }
         let (Some(item), Some(col)) = (&t.item, &t.col) else {
-            return self.fail(tenant, p, t, "placement_gone", None).await;
+            let reason = match self.sent_to_gone(tenant, p, t).await? {
+                true => "collection_gone",
+                false => "placement_gone",
+            };
+            return self.fail(tenant, p, t, reason, None).await;
         };
         if col.gone {
             return self.fail(tenant, p, t, "collection_gone", None).await;
@@ -619,6 +623,35 @@ impl<S: Storage + 'static> Engine<S> {
         let step = self.exchange(&r).await?;
         self.note_attempt(tenant, p, r.rec.id, &step);
         Ok(step)
+    }
+
+    /// The write last sent for one of the rows went to a collection the store
+    /// has dropped since: its items went with it, so the write alone tells.
+    async fn sent_to_gone(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        t: &Target,
+    ) -> Result<bool, EngineError> {
+        let to: Vec<CollectionRef> = {
+            let seen = lock(&self.inner.delivery.seen);
+            let write = |r: &DueDelivery| match seen.get(&(tenant, r.mutation, p)) {
+                Some(Seen::Sent { write: Some(w), .. }) => SentWrite::of(w),
+                _ => serde_json::from_str(r.sent.as_deref()?).ok(),
+            };
+            t.rows
+                .iter()
+                .filter_map(write)
+                .map(|w| w.collection)
+                .collect()
+        };
+        if to.is_empty() {
+            return Ok(false);
+        }
+        let all = self.read(tenant, |s| s.collections()).await?;
+        Ok(to
+            .iter()
+            .any(|c| !all.iter().any(|a| a.remote.remote == *c)))
     }
 
     /// The provider calls of one attempt.
@@ -1159,17 +1192,20 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(Step::GivenUp)
     }
 
-    /// `locate` found several objects that may be the write of `rows`: the
-    /// application picks one or sends again (K9).
+    /// `locate` found objects that may be the write of `rows`: the
+    /// application picks one or sends again (K9). It is told which of them
+    /// are deleted: of those it has nothing to show.
     async fn ambiguous(
         &self,
         tenant: TenantId,
         p: PlacementId,
         rows: &[DueDelivery],
-        candidates: &[RemoteRef],
+        candidates: &[Candidate],
     ) -> Result<Step, EngineError> {
-        let keys: Vec<&str> = candidates.iter().map(|c| c.key.0.as_str()).collect();
-        let o = json!({ "reason": "ambiguous", "candidates": keys });
+        let key = |c: &Candidate| c.key.0.clone();
+        let keys: Vec<String> = candidates.iter().map(key).collect();
+        let deleted: Vec<String> = candidates.iter().filter(|c| c.deleted).map(key).collect();
+        let o = json!({ "reason": "ambiguous", "candidates": keys, "deleted": deleted });
         self.uncertain(tenant, p, rows, o).await
     }
 
@@ -1362,7 +1398,13 @@ impl<S: Storage + 'static> Engine<S> {
             // Someone else's object on our key; an update that did not go through.
             Located::Found { .. } if create => Resume::Collision,
             Located::Found { .. } | Located::Absent => Resume::Send,
-            Located::Ambiguous { candidates, .. } => Resume::Ambiguous(candidates),
+            Located::Ambiguous { candidates, .. } => {
+                let live = |c: RemoteRef| Candidate {
+                    key: c.key,
+                    deleted: false,
+                };
+                Resume::Ambiguous(candidates.into_iter().map(live).collect())
+            }
             _ => Resume::Later,
         })
     }
@@ -1479,10 +1521,12 @@ impl<S: Storage + 'static> Engine<S> {
                 self.with_rt(rec, |rt| rt.blocked_until = Some(until));
                 Ok(Step::Limited)
             }
-            EngineError::Sync(SyncError::Rediscover) => {
+            // The discovery wakes the delivery. A collection it still lists,
+            // though it answers as gone, is asked again with a growing delay.
+            e @ EngineError::Sync(SyncError::Rediscover) => {
                 self.enqueue(crate::discover_job(tenant, rec.id, self.now()))
                     .await?;
-                Ok(Step::Wait)
+                Ok(Step::Down(e))
             }
             EngineError::Stopped => Ok(Step::Wait),
             e @ (EngineError::Sync(SyncError::Transient(_)) | EngineError::Store(_)) => {
@@ -1644,9 +1688,16 @@ enum Resume {
     Changed(RemoteKey),
     Deleted,
     Collision,
-    Ambiguous(Vec<RemoteRef>),
+    Ambiguous(Vec<Candidate>),
     Send,
     Later,
+}
+
+/// An object that may be a write of ours.
+struct Candidate {
+    key: RemoteKey,
+    /// The provider no longer has it.
+    deleted: bool,
 }
 
 fn rec_oauth<S: Storage + 'static>(e: &Engine<S>, rec: &AccountRecord) -> bool {

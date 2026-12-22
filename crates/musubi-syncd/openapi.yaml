@@ -877,6 +877,7 @@ components:
               reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported" }
               message: { type: [string, "null"] }
               candidates: { type: array, items: { type: string }, description: "Uncertain only: remote keys that may be the write" }
+              deleted_candidates: { type: array, items: { type: string }, description: "Uncertain only: those of `candidates` that were deleted at the provider when they were found, so no entity shows them; adopting one deletes the entity" }
     Conflict:
       type: object
       properties:

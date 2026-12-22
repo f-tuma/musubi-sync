@@ -56,7 +56,10 @@ use serde_json::{Map, Value};
 
 use crate::encode::{INSTANCES, event_view, same_task};
 use crate::people::PERSON_FIELDS;
-use crate::provider::{GoogleProvider, Target, classify, join, permanent, raw_object, retry_after};
+use crate::provider::{
+    GoogleProvider, Target, body, classify, join, permanent, raw_object, retry_after,
+};
+use crate::tasks::list_error;
 
 /// `clientData` key of the People marker; its value is the client key, the
 /// placement id in text form (plan 5.3).
@@ -847,11 +850,12 @@ impl GoogleProvider {
                     p.append_pair("pageToken", t);
                 }
             }
-            let body = self
-                .call(cx, self.http.get(url), Some(EntityKind::Task))
-                .await?;
-            let resp: Page =
-                serde_json::from_slice(&body).map_err(|e| permanent(format!("tasks.list: {e}")))?;
+            let resp = self.send(cx, self.http.get(url)).await?;
+            if !resp.status().is_success() {
+                return Err(list_error(resp, cx.clock.now()).await);
+            }
+            let resp: Page = serde_json::from_slice(&body(resp).await?)
+                .map_err(|e| permanent(format!("tasks.list: {e}")))?;
             for item in resp.items {
                 let raw = Raw {
                     media_type: sent.media_type,

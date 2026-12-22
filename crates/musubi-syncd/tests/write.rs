@@ -759,6 +759,18 @@ impl Todo {
         let entity = v["entity"].as_str().expect("entity").to_owned();
         (entity, format!("/v1/mutations/{pos}"))
     }
+
+    /// The mutation at `path` once its delivery waits for no answer.
+    async fn answered(&self, path: &str) -> Value {
+        let engine = self.n.app.engine();
+        until("the answer", async || {
+            engine.run_until_idle().await.expect("poll");
+            engine.deliver(self.t).await.expect("deliver");
+            let (_, v) = get(&self.api, &self.read, path).await;
+            (v["state"] != "sent").then_some(v)
+        })
+        .await
+    }
 }
 
 /// The answer of a task insert is lost and an ingest brings the task in as
@@ -846,13 +858,7 @@ async fn a_lost_task_insert_beside_an_unknown_task_is_left_to_the_application() 
         assert_eq!(n.google.tasks(&w.list).len(), 1);
         n.google.clear_faults();
 
-        let v = until("the question", async || {
-            engine.run_until_idle().await.expect("poll");
-            engine.deliver(w.t).await.expect("deliver");
-            let (_, v) = get(api, read, &create).await;
-            (v["state"] != "sent").then_some(v)
-        })
-        .await;
+        let v = w.answered(&create).await;
         assert_eq!(v["state"], "uncertain", "{v}");
         assert_eq!(v["deliveries"][0]["candidates"], json!([unknown]), "{v}");
         assert_eq!(n.google.tasks(&w.list).len(), 1, "not sent again");
@@ -893,6 +899,47 @@ async fn a_lost_task_insert_beside_an_unknown_task_is_left_to_the_application() 
         let (_, e) = get(api, read, &format!("/v1/entities/{ours}")).await;
         assert_eq!(e["canonical"]["title"], *titles.last().unwrap(), "{e}");
     }
+}
+
+/// The answer of a task insert is lost and the user deletes the task in
+/// Google's app before it is located: the question says that it is deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_candidate_of_a_lost_task_insert_is_marked() {
+    let w = Todo::start().await;
+    let n = &w.n;
+    n.google.lose_answers(Endpoint::TasksInsert, 1);
+    n.google
+        .fail(Endpoint::TasksList, Fault::backend_error(), u32::MAX);
+    let (_, create) = w.buy_milk().await;
+    let task = n.google.tasks(&w.list)[0]["id"].clone();
+    n.google
+        .delete_task(&w.list, task.as_str().expect("task id"));
+    n.google.clear_faults();
+    let v = w.answered(&create).await;
+    assert_eq!(v["state"], "uncertain", "{v}");
+    let d = &v["deliveries"][0];
+    assert_eq!(d["candidates"], json!([task]), "{v}");
+    assert_eq!(d["deleted_candidates"], json!([task]), "{v}");
+    assert_eq!(n.google.tasks(&w.list).len(), 1, "not sent again");
+}
+
+/// The answer of a task insert is lost and the user deletes the whole list:
+/// nothing is left to ask about, the delivery fails for the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_task_insert_into_a_deleted_list_fails_for_the_list() {
+    let w = Todo::start().await;
+    let Todo { n, api, read, .. } = &w;
+    n.google.lose_answers(Endpoint::TasksInsert, 1);
+    n.google
+        .fail(Endpoint::TasksList, Fault::backend_error(), u32::MAX);
+    let (_, create) = w.buy_milk().await;
+    n.google.delete_task_list(&w.list);
+    n.google.clear_faults();
+    let v = w.answered(&create).await;
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["deliveries"][0]["reason"], "collection_gone", "{v}");
+    let (_, c) = get(api, read, "/v1/collections").await;
+    assert!(!c.to_string().contains(&w.list), "{c}");
 }
 
 /// The entity of the event titled `title`, once ingested.

@@ -56,6 +56,12 @@ fn asked(h: &H, m: Pos) -> Vec<String> {
     musubi_engine::candidates(d[0].outcome.as_deref())
 }
 
+/// Those of [`asked`] the question says are deleted.
+fn deleted(h: &H, m: Pos) -> Vec<String> {
+    let d = h.store().deliveries_of(m).unwrap();
+    musubi_engine::deleted_candidates(d[0].outcome.as_deref())
+}
+
 async fn adopt(h: &H, m: Pos, key: &str) -> Resolved {
     let how = Resolve::Adopt(RemoteKey(key.into()));
     h.engine.resolve(TENANT, m, how).await.unwrap()
@@ -91,6 +97,7 @@ async fn a_lost_create_changed_in_the_providers_app_is_asked_about() {
     pass(&c.h).await;
     assert_eq!(c.created(), vec![c.key.clone()], "sent again");
     assert_eq!(asked(&c.h, c.m), [c.key.0.as_str()]);
+    assert_eq!(deleted(&c.h, c.m), [""; 0]);
     assert_eq!(adopt(&c.h, c.m, &c.key.0).await, Resolved::Done);
     pass(&c.h).await;
     poll(&c.h).await;
@@ -127,6 +134,7 @@ async fn a_lost_create_deleted_in_the_providers_app_is_asked_about() {
     pass(&c.h).await;
     assert_eq!(c.created(), vec![], "not brought back");
     assert_eq!(asked(&c.h, c.m), [c.key.0.as_str()]);
+    assert_eq!(deleted(&c.h, c.m), [c.key.0.as_str()]);
     assert_eq!(adopt(&c.h, c.m, &c.key.0).await, Resolved::Done);
     pass(&c.h).await;
     poll(&c.h).await;
@@ -446,4 +454,29 @@ async fn a_delta_that_broke_off_before_the_create_hides_no_change_of_it() {
         let left: &[&str] = if deleted { &[] } else { &["edited there"] };
         assert_eq!(titles(&h), left, "not sent again");
     }
+}
+
+/// The provider answers that the collection is gone while it still lists it:
+/// every discovery wakes the delivery, which asks again only after a growing
+/// delay, and sends once the answer is there.
+#[tokio::test]
+async fn a_collection_gone_but_listed_is_not_asked_about_in_a_loop() {
+    let (h, log) = naming().await;
+    let m = lost(&h, &log, 0x5412, "new", false).await;
+    let asked = h.fake.calls().locate;
+    for _ in 0..10 {
+        h.fake.fail(Op::Locate, SyncError::Rediscover);
+    }
+    for _ in 0..10 {
+        h.engine.deliver(TENANT).await.unwrap();
+        h.engine.run_until_idle().await.unwrap();
+    }
+    assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
+    assert!(h.fake.calls().locate <= asked + 2, "{:?}", h.fake.calls());
+    for _ in 0..10 {
+        h.advance(Duration::from_secs(20 * 60));
+        h.engine.deliver(TENANT).await.unwrap();
+    }
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(titles(&h), ["new"]);
 }

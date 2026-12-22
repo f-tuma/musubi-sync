@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
-use super::{Ready, Resume, Seen, Sent, SentWrite, decode, lock, unstamped};
+use super::{Candidate, Ready, Resume, Seen, Sent, SentWrite, decode, lock, unstamped};
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, merge};
 
@@ -189,16 +189,16 @@ impl<S: Storage + 'static> Engine<S> {
         if !matches!(found, Resume::Ambiguous(_)) {
             return Ok(found);
         }
-        let all = refs(r.col, keys);
-        if all.len() > 1 {
-            return Ok(Resume::Ambiguous(all));
+        if keys.len() > 1 {
+            return Ok(Resume::Ambiguous(candidates(keys, false)));
         }
-        Ok(match self.read_applied(r, cx, all.clone()).await?.pop() {
+        let one = refs(r.col, keys.clone());
+        Ok(match self.read_applied(r, cx, one).await?.pop() {
             Some(o) if self.matches(&r.wf, cx, &o, sent.target.as_ref()) => {
                 Resume::Applied(Some(o))
             }
             Some(o) => Resume::Changed(o.key),
-            None => Resume::Ambiguous(all),
+            None => Resume::Ambiguous(candidates(keys, true)),
         })
     }
 
@@ -243,7 +243,7 @@ impl<S: Storage + 'static> Engine<S> {
             .collect();
         if same.len() > 1 {
             let keys = same.into_iter().map(|o| o.key).collect();
-            return Ok(Resume::Ambiguous(refs(r.col, keys)));
+            return Ok(Resume::Ambiguous(candidates(keys, false)));
         }
         if let Some(o) = same.pop() {
             return Ok(Resume::Applied(Some(o)));
@@ -256,7 +256,11 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Resume::Send);
         }
         let (id, keys) = (r.col.id, found.keys().cloned().collect::<Vec<_>>());
-        let all = refs(r.col, keys.clone());
+        let candidate = |(key, o): (&RemoteKey, &Option<RemoteObject>)| Candidate {
+            key: key.clone(),
+            deleted: o.is_none(),
+        };
+        let all = found.iter().map(candidate).collect();
         let stored = self
             .read(r.tenant, move |s| s.items_by_remote(id, &keys))
             .await?;
@@ -426,6 +430,11 @@ impl OtherCreate {
     pub(super) fn lost_with(&self, content: &patch::Map) -> bool {
         !self.answered && self.target.clone().map(unstamped).as_ref() == Some(content)
     }
+}
+
+fn candidates(keys: Vec<RemoteKey>, deleted: bool) -> Vec<Candidate> {
+    let of = |key| Candidate { key, deleted };
+    keys.into_iter().map(of).collect()
 }
 
 fn refs(col: &CollectionState, keys: Vec<RemoteKey>) -> Vec<RemoteRef> {

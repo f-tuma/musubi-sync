@@ -10,6 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use musubi_engine::{
     Body, EngineError, MutationStatus, Proposal, Resolve, Resolved, Submitted, candidates,
+    deleted_candidates,
 };
 use musubi_model::control::Scope;
 use musubi_model::event::PatchObject;
@@ -434,6 +435,7 @@ fn delivery_json(d: &DueDelivery) -> Value {
     });
     if d.state == DeliveryState::Uncertain {
         v["candidates"] = json!(candidates(d.outcome.as_deref()));
+        v["deleted_candidates"] = json!(deleted_candidates(d.outcome.as_deref()));
     }
     v
 }
