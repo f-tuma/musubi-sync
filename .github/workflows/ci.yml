@@ -22,6 +22,8 @@ concurrency:
 env:
   MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--nightly' || '' }}
 
+  HEAVY_HELD: measure # each job has its machine alone, so there is no `heavy` to take
+
 jobs:
   plan:
     runs-on: ubuntu-24.04

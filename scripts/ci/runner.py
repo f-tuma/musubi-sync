@@ -27,10 +27,13 @@ import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# The lock inside `heavy`. A run started under a plain `flock` on it would never get in.
 HEAVY_LOCK = Path("/tmp/heavy-gate.lock")
+# Set by `heavy` for its command: "run" beside one other heavy run, "measure" alone.
+HEAVY_HELD = "HEAVY_HELD"
 # Every step inherits this CPU affinity, and nproc, cargo, the Rust test harness and
-# tokio size themselves by it.
-MAX_CPUS = 12
+# tokio size themselves by it. Another heavy run may work beside this one.
+MAX_CPUS = 8
 # A `timing` step is judged only if processes outside the run used at most this share
 # of the machine's CPU time while it ran.
 MAX_OTHER_LOAD = 0.10
@@ -62,7 +65,7 @@ class Step:
     modes: list[str]  # of fast, full, nightly
     group: str = ""  # one name for several steps, for --only
     always: bool = False  # also part of every --only selection
-    timing: bool = False  # not valid on a loaded machine
+    timing: bool = False  # runs last and alone; not valid on a loaded machine
     timeout_minutes: int = 60
     requires: list[str] = dataclasses.field(default_factory=list)  # commands or /paths
     needs: list[str] = dataclasses.field(default_factory=list)  # steps that must have passed
@@ -98,7 +101,7 @@ class Config:
         return config
 
     def select(self, mode: str, only: list[str]) -> list[Step]:
-        steps = [s for s in self.step if mode in s.modes]
+        steps = sorted((s for s in self.step if mode in s.modes), key=lambda s: s.timing)
         unknown = set(only) - {s.name for s in steps} - {s.group for s in steps}
         if unknown:
             raise Refused(f"no {mode} step {', '.join(sorted(unknown))}")
@@ -150,25 +153,26 @@ def stat_fields(pid: str | int) -> list[str] | None:
         return None
 
 
-def descendants() -> list[int]:
+def descendants(spare: int = 0) -> list[int]:
+    """Every process below this one, without the subtree of `spare`."""
     children: dict[int, list[int]] = {}
     for entry in os.listdir("/proc"):
         if entry.isdigit() and (fields := stat_fields(entry)):
             children.setdefault(int(fields[1]), []).append(int(entry))
     found, queue = [], [os.getpid()]
     while queue:
-        kids = children.get(queue.pop(), [])
+        kids = [k for k in children.get(queue.pop(), []) if k != spare]
         found += kids
         queue += kids
     return found
 
 
-def kill_descendants() -> None:
+def kill_descendants(spare: int = 0) -> None:
     """Ends and reaps every process of the run. As the subreaper the runner is the
     parent of the orphans too, also of those that left the step's session."""
     for sig, grace in ((signal.SIGTERM, TERM_GRACE), (signal.SIGKILL, None)):
         deadline = time.monotonic() + (grace or 0)
-        while pids := descendants():
+        while pids := descendants(spare):
             fds = []
             for pid in pids:
                 try:
@@ -218,10 +222,12 @@ class Run:
         self.cache = Path.home() / ".cache/musubi-ci" / config.repo
         self.state = Path.home() / ".local/state/musubi-ci" / config.repo
         # Seconds-long steps do not queue behind the heavy runs.
-        self.heavy = any("fast" not in s.modes for s in steps)
+        self.heavy = any("fast" not in s.modes or s.timing for s in steps)
         self.work = self.cache / ("heavy" if self.heavy else "light")
         self.src, self.tmp = self.work / "src", self.work / "tmp"
         self.locks = []
+        self.holder: subprocess.Popen | None = None  # `heavy`, while this run holds it
+        self.held = os.environ.get(HEAVY_HELD, "")
         self.waited = 0.0
         self.cleanup = ""
         self.results: list[dict] = []
@@ -242,8 +248,58 @@ class Run:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            # The run in this checkout may itself wait for `heavy`, which the caller holds.
+            if self.heavy and self.held:
+                raise Refused(
+                    "another run uses the checkout; start it without heavy to wait"
+                ) from None
             say(f"waiting for {path}")
             fcntl.flock(f, fcntl.LOCK_EX)
+
+    def enter_heavy(self, measure: bool) -> str:
+        """Holds the machine through `heavy` until leave_heavy; returns what went wrong.
+        The holder ends with its stdin, so also when this process is killed."""
+        self.env[HEAVY_HELD] = self.held or ("measure" if measure else "run")
+        if self.held:
+            return ""
+        begin = time.monotonic()
+        name = f"{self.config.repo} scripts/ci.sh {self.sha[:12]}"
+        say(f"waiting for heavy{' --measure' if measure else ''} (queue: heavy --status)")
+        self.holder = subprocess.Popen(
+            ["heavy", *(["--measure"] if measure else []), "sh", "-c", "echo in; exec cat", name],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            start_new_session=True,
+        )
+        entered = self.holder.stdout.readline() == b"in\n"
+        self.waited += time.monotonic() - begin
+        return "" if entered else self.leave_heavy() or "heavy did not start"
+
+    def leave_heavy(self) -> str:
+        """Lets the machine go; an error if `heavy` had ended before."""
+        holder, self.holder = self.holder, None
+        if not holder:
+            return ""
+        lost = holder.poll() is not None
+        holder.stdin.close()
+        if holder.wait() or lost:
+            return f"heavy ended early: exit {holder.returncode}"
+        return ""
+
+    def enter_alone(self) -> str:
+        """Changes the shared hold for one of the whole machine; returns why it cannot."""
+        if self.held == "run":
+            return "needs the machine alone: start scripts/ci.sh without heavy"
+        return self.leave_heavy() or self.enter_heavy(measure=True)
+
+    def stop_waiting(self) -> None:
+        """Ends `heavy` at once, also while it waits in the queue."""
+        if self.holder:
+            self.holder.terminate()
+            self.leave_heavy()
+
+    def kill_steps(self) -> None:
+        kill_descendants(self.holder.pid if self.holder else 0)
 
     def checkout(self, repo: Path) -> None:
         self.src.mkdir(parents=True, exist_ok=True)
@@ -295,11 +351,11 @@ class Run:
         broken = [n for n in step.needs if n in selected and n not in passed]
         return f"{', '.join(broken)} did not pass" if broken else ""
 
-    def step(self, step: Step) -> dict:
+    def step(self, step: Step, blocked: str | None) -> dict:
         out = {"name": step.name, "result": NOT_RUN, "seconds": 0.0, "reason": ""}
         if step.exists and not glob.glob(step.exists, root_dir=self.src):
             return out | {"result": ABSENT, "reason": f"no {step.exists}"}
-        if reason := self.blocked(step):
+        if reason := blocked or self.blocked(step):
             return out | {"reason": reason}
         path = self.logs / f"{step.name}.log"
         env = self.env | self.config.env | step.env
@@ -311,7 +367,7 @@ class Run:
                 reason = f"exit {code}" if code else ""
             except subprocess.TimeoutExpired:
                 reason = f"no end after {step.timeout_minutes} min"
-            kill_descendants()
+            self.kill_steps()
             seconds = time.monotonic() - started
             busy, own = (b - a for a, b in zip((busy, own), cpu_seconds(), strict=True))
             if reason:
@@ -346,7 +402,7 @@ class Run:
             code = self.bash(script, env, log, 300)
         except subprocess.TimeoutExpired:
             code = "timeout"
-        kill_descendants()
+        self.kill_steps()
         return f"cleanup: exit {code}" if code else ""
 
     def keep(self, step: Step, env: dict[str, str]) -> None:
@@ -374,7 +430,7 @@ class Run:
     def tidy(self) -> str:
         """Leaves no process, container, mount or temporary file; returns what went wrong."""
         problems = []
-        kill_descendants()
+        self.kill_steps()
         try:
             if self.cleanup:
                 with open(self.logs / "cleanup.log", "w") as log:
@@ -395,13 +451,17 @@ class Run:
         path.unlink(missing_ok=True)
         start, started, result, current = now(), time.monotonic(), "", ""
         versions: dict[str, str] = {}
+        waited = self.waited
+        alone: str | None = None  # why the timing steps cannot run, once known
         try:
             self.clear_tmp()
             self.tmp.mkdir()
             for step in self.steps:
-                say(f"{step.name} …")
                 current = step.name
-                self.results.append(done := self.step(step))
+                if step.timing and alone is None:
+                    alone = self.enter_alone()
+                say(f"{step.name} …")
+                self.results.append(done := self.step(step, step.timing and alone))
                 say(f"{step.name}: {done['result']} {done['seconds']:.0f} s {done['reason']}")
                 if done["result"] == FAILED:
                     say(
@@ -423,6 +483,8 @@ class Run:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, lambda *_: None)
             problem = self.tidy()
+            if not result:  # else main ends it: an interrupted run may still be queued
+                problem = "; ".join(filter(None, (problem, self.leave_heavy())))
         kinds = {r["result"] for r in self.results}
         if not result:
             if FAILED in kinds or problem:
@@ -437,8 +499,8 @@ class Run:
             "problem": problem,
             "start": start,
             "end": now(),
-            "seconds": round(time.monotonic() - started, 1),
-            "waited_seconds": self.waited,
+            "seconds": round(time.monotonic() - started - (self.waited - waited), 1),
+            "waited_seconds": round(self.waited, 1),
             "cpus": len(os.sched_getaffinity(0)),
             "steps": self.results,
             "steps_file": str(self.steps_dir / "steps.toml"),
@@ -531,15 +593,24 @@ def main() -> int:
     os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:MAX_CPUS])
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupt)
-    begin = time.monotonic()
-    if run.heavy:
+    if run.heavy and not run.held:
         refuse_flock_parent()
-        run.lock(HEAVY_LOCK)
+        if not shutil.which("heavy"):
+            raise Refused("this machine has no `heavy`; without it the run would be unprotected")
+    if run.held == "run" and any(s.timing for s in run.steps):
+        say("the timing steps will not run inside heavy; start scripts/ci.sh without it")
+    # The checkout first: a run that waits for it must not hold the machine.
+    begin = time.monotonic()
     run.work.mkdir(parents=True, exist_ok=True)
     run.lock(run.work / "lock")
-    run.waited = round(time.monotonic() - begin, 1)
-    run.checkout(repo)
-    result = run.execute(".partial" if only else "" if mode == "full" else f".{mode}")
+    run.waited = time.monotonic() - begin
+    try:
+        if run.heavy and (problem := run.enter_heavy(measure=False)):
+            raise Refused(problem)
+        run.checkout(repo)
+        result = run.execute(".partial" if only else "" if mode == "full" else f".{mode}")
+    finally:
+        run.stop_waiting()
     print(summary(result))
     return {PASSED: 0, FAILED: 1, INCOMPLETE: 3, INTERRUPTED: 130}[result["result"]]
 

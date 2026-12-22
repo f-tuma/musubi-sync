@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -25,6 +24,15 @@ sys.exit(runner.cli())
 """
 
 
+# `heavy` for the tests: one shared or exclusive lock, and a line per call.
+HEAVY = """#!/bin/sh
+kind=-s held=run
+if [ "$1" = --measure ]; then kind=-x held=measure; shift; fi
+echo $held >> "$HOME/heavy.calls"
+exec flock $kind "$HOME/heavy.lock" env HEAVY_HELD=$held "$@"
+"""
+
+
 def step(name: str, run: str, **more) -> str:
     fields = {"name": name, "run": run, "modes": ["full"]} | more
     lines = [f"{k} = {json.dumps(v)}" for k, v in fields.items()]
@@ -35,15 +43,19 @@ class RunnerTest(unittest.TestCase):
     def setUp(self):
         root = Path(tempfile.mkdtemp(prefix="musubi-ci-test."))
         self.addCleanup(shutil.rmtree, root)
-        self.home, self.repo, self.lock = root / "home", root / "repo", root / "heavy.lock"
+        self.home, self.repo = root / "home", root / "repo"
+        self.lock, self.calls = self.home / "heavy.lock", self.home / "heavy.calls"
+        self.heavy = root / "bin/heavy"
         self.out = root / "out"
-        for d in (self.home, self.out, self.repo / "scripts/ci"):
+        for d in (self.home, self.out, root / "bin", self.repo / "scripts/ci"):
             d.mkdir(parents=True)
         shutil.copy(HERE / "runner.py", self.repo / "scripts/ci")
         (self.repo / ".gitignore").write_text("__pycache__/\n")
+        self.heavy.write_text(HEAVY)
+        self.heavy.chmod(0o755)
         self.env = {
             "HOME": str(self.home),
-            "PATH": os.environ["PATH"],
+            "PATH": f"{root}/bin:{os.environ['PATH']}",
             "GIT_AUTHOR_NAME": "t",
             "GIT_AUTHOR_EMAIL": "t@example.invalid",
             "GIT_COMMITTER_NAME": "t",
@@ -205,7 +217,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.results(sha, ".partial"), {"b": "passed"})
         self.assertEqual(self.ci("--fast")[0], 0)
         self.assertEqual(self.results(sha, ".fast"), {"b": "passed"})
-        self.assertFalse(self.lock.exists())
+        self.assertFalse(self.calls.exists())
         self.assertEqual(self.ci("--nightly")[0], 0)
         self.assertEqual(self.results(sha, ".nightly"), {"c": "passed"})
         self.assertFalse((self.home / f".local/state/musubi-ci/t/{sha}.json").exists())
@@ -232,19 +244,87 @@ class RunnerTest(unittest.TestCase):
             self.assertIn(f"runs={n}", (logs / "b.log").read_text())
             self.assertNotIn("other", (logs / "a.log").read_text())
 
-    def test_it_waits_for_the_heavy_lock_and_no_step_inherits_it(self):
-        self.commit(step("a", f"! ls -l /proc/$$/fd | grep -F {self.lock}"))
+    def hold_heavy(self, kind: str) -> subprocess.Popen:
         holder = subprocess.Popen(
-            ["flock", str(self.lock), "sh", "-c", "echo; read _"],
+            ["flock", kind, str(self.lock), "sh", "-c", "echo; read _"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )  # fmt: skip
         holder.stdout.readline()
-        process = self.start()
-        self.assertRegex(process.stderr.readline(), f"waiting for {re.escape(str(self.lock))}")
-        self.assertIsNone(process.poll())
-        holder.communicate("\n")
-        process.communicate()
-        self.assertEqual(process.returncode, 0)
+        return holder
+
+    def test_the_steps_share_the_machine_and_the_timing_steps_have_it_alone(self):
+        free = f"flock -n -x {self.lock} true"
+        shared = f"flock -n -s {self.lock} true"
+        sha = self.commit(
+            step("timed", f'test "$HEAVY_HELD" = measure; ! {shared}', timing=True),
+            step("built", f'test "$HEAVY_HELD" = run; ! {free}; {shared}'),
+            step("no_lock_inherited", f"! ls -l /proc/$$/fd | grep -F {self.lock}"),
+        )
+        code, out, err = self.ci()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([*self.results(sha)], ["built", "no_lock_inherited", "timed"])
+        self.assertEqual(self.calls.read_text(), "run\nmeasure\n")
+        self.assertEqual(subprocess.run(free.split(), check=False).returncode, 0)
+
+    def test_it_waits_for_heavy_and_an_interrupt_ends_the_wait(self):
+        sha = self.commit(step("a", "true"), step("timed", "true", timing=True))
+        for kind, steps in (("-x", None), ("-s", {"a": "passed", "timed": "NOT RUN"})):
+            with self.subTest(kind):
+                holder = self.hold_heavy(kind)
+                process = self.start()
+                lines = iter(process.stderr.readline, "")
+                wanted = "waiting for heavy --measure" if steps else "waiting for heavy "
+                self.assertTrue(any(line.startswith(wanted) for line in lines))
+                process.send_signal(signal.SIGINT)
+                process.communicate()
+                self.assertEqual(process.returncode, 130)
+                if steps:
+                    self.assertEqual(self.results(sha), steps)
+                holder.communicate("\n")
+                self.assert_nothing_left()
+
+    def test_inside_heavy_it_runs_all_but_the_timing_steps(self):
+        sha = self.commit(step("a", "true"), step("timed", "true", timing=True))
+        self.env["HEAVY_HELD"] = "run"
+        code, out, _ = self.ci()
+        self.assertEqual(code, 3)
+        self.assertEqual(self.results(sha), {"a": "passed", "timed": "NOT RUN"})
+        self.assertIn("start scripts/ci.sh without heavy", out)
+        self.env["HEAVY_HELD"] = "measure"
+        self.assertEqual(self.ci()[0], 0)
+        self.assertFalse(self.calls.exists())
+
+    def test_inside_heavy_it_never_waits_for_a_run_that_may_wait_for_heavy(self):
+        self.commit(step("a", "true"))
+        self.assertEqual(self.ci()[0], 0)
+        self.env["HEAVY_HELD"] = "run"
+        lock = self.home / ".cache/musubi-ci/t/heavy/lock"
+        with subprocess.Popen(
+            ["flock", str(lock), "sh", "-c", "echo; read _"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as holder:  # fmt: skip
+            holder.stdout.readline()
+            self.assertEqual(self.ci()[0], 2)
+            holder.communicate("\n")
+
+    def test_without_heavy_it_refuses(self):
+        self.commit(step("a", "true"), step("b", "true", modes=["fast"]))
+        self.heavy.unlink()
+        path = self.env["PATH"].split(":")
+        links = self.heavy.parent
+        for name in ("git", "python3", "bash", "du"):
+            (links / name).symlink_to(shutil.which(name, path=":".join(path[1:])))
+        self.env["PATH"] = str(links)
+        code, _, err = self.ci()
+        self.assertEqual(code, 2)
+        self.assertIn("no `heavy`", err)
+        self.assertEqual(self.ci("--fast")[0], 0)
+
+    def test_losing_heavy_during_the_run_fails_it(self):
+        self.commit(step("a", f"fuser -k -TERM {self.lock} >/dev/null 2>&1 || true"))
+        code, out, _ = self.ci()
+        self.assertEqual(code, 1, out)
+        self.assertIn("heavy ended early", out)
 
     def test_it_refuses_to_wait_for_a_lock_its_own_parent_holds(self):
         self.commit(step("a", "true"))

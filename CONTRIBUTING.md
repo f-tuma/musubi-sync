@@ -5,7 +5,7 @@
 GitHub Actions is switched off for now; the checks run on the development machine:
 
 ```sh
-scripts/ci.sh --fast        # fmt, cargo-deny, script tests: seconds, no lock
+scripts/ci.sh --fast        # fmt, cargo-deny, script tests: seconds, no queue
 scripts/ci.sh               # everything a pull request needs; paste the summary into it
 scripts/ci.sh --nightly     # long crash tests, full benchmarks, fuzzing
 scripts/ci.sh --only test   # one step or group; writes only a .partial.json result
@@ -14,7 +14,9 @@ scripts/ci.sh --only test   # one step or group; writes only a .partial.json res
 - It tests a commit (default `HEAD`; `scripts/ci.sh <commit>` for another) in its own clean
   checkout and refuses a dirty tree. The checks are listed once, in
   [scripts/ci/steps.toml](scripts/ci/steps.toml); `.github/workflows/ci.yml` calls the script.
-- It takes `/tmp/heavy-gate.lock` itself, so run it without `flock`. It uses at most 12 CPUs.
+- It takes the machine itself through `heavy`, on at most 8 CPUs: builds and tests share the
+  machine with one other heavy run, then the benchmarks wait to have it alone. So start it
+  without `heavy`: inside it the benchmarks are `NOT RUN`. Without `heavy` installed it refuses.
 - Exit status: 0 passed, 1 failed, 2 refused, 3 incomplete, 130 interrupted. Incomplete means
   that nothing failed, but a step was `NOT RUN` (the machine lacks something) or a benchmark is
   `NOT VALID`: other processes used more than 10 % of the CPU time while it ran.
