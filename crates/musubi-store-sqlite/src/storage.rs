@@ -33,7 +33,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use crate::lost::{LostOutboxes, never_had_outbox, projected};
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
-use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, sync_dir};
+use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, connect_new, sync_dir};
 
 const WAL_SOFT: u64 = 8 << 20;
 const WAL_HARD: u64 = 64 << 20;
@@ -258,7 +258,7 @@ impl Storage for SqliteStorage {
         let tmp = self.inner.tenants.join(format!(".{t}.{nanos}{TMP_SUFFIX}"));
         let built = (|| {
             fs::create_dir(&tmp)?;
-            let mut c = connect(&tmp.join("main.db"), "NORMAL", TENANT_AUTOCHECKPOINT)?;
+            let mut c = connect_new(&tmp.join("main.db"), "NORMAL", TENANT_AUTOCHECKPOINT)?;
             migrate(&mut c, MAIN_MIGRATIONS)?;
             checkpoint_close(c)?;
             // Synced inside.
@@ -290,14 +290,30 @@ impl Storage for SqliteStorage {
         // directory would look like a tenant that lost its outbox. `new`
         // removes what a crash leaves. Handles still held elsewhere keep
         // working on the unlinked files until dropped.
+        let tenants = &self.inner.tenants;
         let nanos = jiff::Timestamp::now().as_nanosecond();
-        let tmp = self.inner.tenants.join(format!(".{t}.{nanos}{TMP_SUFFIX}"));
-        fs::rename(self.inner.dir(t), &tmp).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => StoreError::NotFound,
-            _ => StoreError::Io(e),
-        })?;
-        sync_dir(&self.inner.tenants).map_err(StoreError::Io)?;
-        fs::remove_dir_all(&tmp).map_err(StoreError::Io)
+        let tmp = tenants.join(format!(".{t}.{nanos}{TMP_SUFFIX}"));
+        match fs::rename(self.inner.dir(t), &tmp) {
+            Ok(()) => sync_dir(tenants).map_err(StoreError::Io)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+        // Also what an earlier call renamed and failed to remove.
+        let mut found = false;
+        for e in fs::read_dir(tenants).map_err(StoreError::Io)? {
+            let e = e.map_err(StoreError::Io)?;
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&format!(".{t}.")) && name.ends_with(TMP_SUFFIX) {
+                fs::remove_dir_all(e.path()).map_err(StoreError::Io)?;
+                found = true;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(StoreError::NotFound)
+        }
     }
 
     fn backup(&self, t: TenantId, dest: &Path) -> Result<BackupInfo, StoreError> {

@@ -22,7 +22,9 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, pa
 use serde_json::value::RawValue;
 
 use crate::schema::{OUTBOX_MIGRATIONS, main_version, migrate, open_probe};
-use crate::{Result, checkpoint_close, connect, corrupt, enum_text, parse_enum, sync_dir, us};
+use crate::{
+    Result, checkpoint_close, connect, connect_new, corrupt, enum_text, parse_enum, sync_dir, us,
+};
 
 /// The positions an outbox records (plan 3.5 and 4.2); a missing key is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -366,7 +368,7 @@ impl Outbox {
         name.push(format!(".{}.{n}.new", std::process::id()));
         let tmp = path.with_file_name(name);
         let built = (|| -> Result<()> {
-            let mut c = connect(&tmp, "NORMAL", 1000)?;
+            let mut c = connect_new(&tmp, "NORMAL", 1000)?;
             migrate(&mut c, OUTBOX_MIGRATIONS)?;
             checkpoint_close(c)?;
             finish(&tmp)?;

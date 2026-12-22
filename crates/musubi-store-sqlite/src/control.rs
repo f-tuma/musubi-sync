@@ -32,7 +32,7 @@ use rusqlite::{
 };
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::{Result, connect, enum_text, opt_ts, parse_enum, ts, us};
+use crate::{Result, connect, connect_new, enum_text, opt_ts, parse_enum, ts, us};
 
 /// The instance's control plane (`control.db`).
 pub struct SqliteControl {
@@ -84,7 +84,7 @@ impl SqliteControl {
         if found > supported {
             return Err(StoreError::SchemaTooNew { found, supported });
         }
-        let mut writer = connect(path, "FULL", 1000)?;
+        let mut writer = connect_new(path, "FULL", 1000)?;
         crate::schema::migrate_control(&mut writer)?;
         let reader = connect(path, "FULL", 1000)?;
         Ok(Self {
