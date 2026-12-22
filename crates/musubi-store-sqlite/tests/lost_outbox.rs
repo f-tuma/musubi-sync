@@ -8,6 +8,7 @@ include!("acceptlog/node.rs");
 mod common;
 
 use common::{collection, event, page};
+use musubi_model::control::{JobKind, JobSpec, Lane};
 use musubi_model::{Storage, StoreError, TenantStore};
 use musubi_store_sqlite::SqliteStorage;
 use musubi_store_sqlite::acceptlog::Acceptor as Log;
@@ -181,7 +182,7 @@ fn accept(n: &Node, t: TenantId) -> Result<musubi_store_sqlite::outbox_loss::Los
 
 /// The operator command: only for a tenant that lost its outbox; then its
 /// lost keys are refused as lost, new ones work, and every collection is read
-/// again from the start.
+/// again from the start, by jobs that wait for no backoff.
 #[test]
 fn accepting_the_loss_reopens_the_tenant_and_reads_everything_again() {
     let d = TempDir::new().unwrap();
@@ -207,7 +208,29 @@ fn accepting_the_loss_reopens_the_tenant_and_reads_everything_again() {
         ),
     );
     lose(&n, A, &d.path().join("away"));
+    // Both tenants have a job that failed five times and waits past `accept`.
+    let later = "2026-11-29T13:00:00Z".parse().unwrap();
+    for tenant in [A, B] {
+        let job = JobSpec {
+            tenant,
+            lane: Lane::Sync,
+            kind: JobKind::ExtendIndex,
+            priority: 0,
+            due: later,
+            dedup: None,
+        };
+        n.control.enqueue(&job).unwrap();
+    }
+    let control = d.path().join("control.db");
+    sql(&control, "UPDATE jobs SET attempts = 5");
     let done = accept(&n, A).unwrap();
+    let due = "2026-11-29T12:00:00Z".parse().unwrap();
+    let jobs = n.control.lease_due(Lane::Sync, due, 9, LEASE).unwrap();
+    let jobs: Vec<_> = jobs.iter().map(|j| (j.spec.tenant, j.attempts)).collect();
+    assert_eq!(jobs, [(A, 0)], "due at once, without the failures");
+    let jobs = n.control.lease_due(Lane::Sync, later, 9, LEASE).unwrap();
+    let jobs: Vec<_> = jobs.iter().map(|j| (j.spec.tenant, j.attempts)).collect();
+    assert_eq!(jobs, [(B, 5)], "the other tenant's job is as it was");
     assert_eq!((done.keys, done.placements, done.collections), (1, 1, 1));
     assert!(matches!(accept(&n, A), Err(LossError::NotLost(A))));
     let unread = "SELECT count(*) FROM collections WHERE cursor IS NULL AND read_complete = 0";
@@ -296,3 +319,4 @@ fn interrupted_creation_and_deletion_are_cleared() {
 }
 
 const C: TenantId = TenantId::from_u128(0xC);
+const LEASE: std::time::Duration = std::time::Duration::from_secs(7200);

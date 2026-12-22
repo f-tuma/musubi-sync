@@ -117,6 +117,18 @@ impl SqliteControl {
         })
     }
 
+    /// Makes every job of `t` due at `now` at the latest, with no failed
+    /// attempts: the retry backoff from before says nothing about the next run.
+    pub(crate) fn run_now(&self, t: TenantId, now: Timestamp) -> Result<(), StoreError> {
+        self.write(|c| {
+            c.execute(
+                "UPDATE jobs SET due = min(due, ?2), attempts = 0 WHERE tenant = ?1",
+                params![t.to_bytes(), us(now)],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Tenants deleted by `delete_tenant` whose tombstone is still there (plan 3.4).
     pub fn tombstones(&self) -> Result<Vec<TenantId>, StoreError> {
         self.read(|c| {

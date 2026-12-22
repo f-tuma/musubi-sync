@@ -588,7 +588,7 @@ still running.
      ```
      It prints what was given up and refuses a tenant that lost nothing. The changes that had not
      reached the provider are gone; the accounts stay connected and every collection is read again in
-     full, the last ones within about an hour. The ids of the lost changes answer `410 lost_in_restore`,
+     full right after the start: retries that were waiting are due at once. The ids of the lost changes answer `410 lost_in_restore`,
      and so do their idempotency keys that the accept log still has; for the others step 10 of section
      10.1 applies. An empty outbox is kept as `outbox.db.lost-<seconds>`.
 

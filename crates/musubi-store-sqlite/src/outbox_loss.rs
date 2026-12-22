@@ -5,7 +5,8 @@
 //! `main.db` still shows those changes, though the provider never got them,
 //! so every collection is read again in full: the provider's state replaces
 //! an undelivered edit, brings back an object whose deletion was not
-//! delivered and removes a created one it never got.
+//! delivered and removes a created one it never got. The tenant's jobs, which
+//! failed and backed off while it was refused, are due at once.
 //!
 //! A crash at any point leaves the tenant without an outbox, still refused,
 //! and a rerun does the rest: the new outbox appears last and complete.
@@ -113,6 +114,7 @@ pub fn accept_outbox_loss(
         Some(set_aside(&outbox, now)?)
     };
     let (placements, collections) = read_again(&main, now)?;
+    control.run_now(t, now)?;
     let r = Pos(log.head);
     Outbox::create_with(&outbox, |new| {
         Outbox::mark_restored(new, r, &log.keys, Pos(log.first), now).map(drop)
