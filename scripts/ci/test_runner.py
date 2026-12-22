@@ -28,7 +28,8 @@ sys.exit(runner.cli())
 HEAVY = """#!/bin/sh
 kind=-s held=run
 if [ "$1" = --measure ]; then kind=-x held=measure; shift; fi
-echo $held >> "$HOME/heavy.calls"
+for name; do :; done
+echo "$held ${name#*: }" >> "$HOME/heavy.calls"
 exec flock $kind "$HOME/heavy.lock" env HEAVY_HELD=$held "$@"
 """
 
@@ -306,7 +307,9 @@ class RunnerTest(unittest.TestCase):
         code, out, err = self.ci()
         self.assertEqual(code, 0, out + err)
         self.assertEqual([*self.results(sha)], ["built", "no_lock_inherited", "timed"])
-        self.assertEqual(self.calls.read_text(), "run\nmeasure\n")
+        self.assertEqual(
+            self.calls.read_text(), "run builds and tests\nmeasure only the timing steps\n"
+        )
         self.assertEqual(subprocess.run(free.split(), check=False).returncode, 0)
 
     def test_it_waits_for_heavy_and_an_interrupt_ends_the_wait(self):

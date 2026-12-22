@@ -268,7 +268,9 @@ class Run:
         if self.held:
             return ""
         begin = time.monotonic()
-        name = f"{self.config.repo} scripts/ci.sh {self.sha[:12]}"
+        # What `heavy --status` shows to the others in the queue.
+        part = "only the timing steps" if measure else "builds and tests"
+        name = f"{self.config.repo} scripts/ci.sh {self.sha[:12]}: {part}"
         say(f"waiting for heavy{' --measure' if measure else ''} (queue: heavy --status)")
         self.holder = subprocess.Popen(
             ["heavy", *(["--measure"] if measure else []), "sh", "-c", "echo in; exec cat", name],
