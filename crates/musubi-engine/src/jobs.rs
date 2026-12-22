@@ -96,7 +96,7 @@ const FETCH_BATCH: u32 = 100;
 const HASH_VALIDATOR: &str = "musubi:sha256:";
 
 /// `base` doubled `n` times, at most [`BACKOFF_CAP`].
-fn backoff(base: Duration, n: u32) -> Duration {
+pub(crate) fn backoff(base: Duration, n: u32) -> Duration {
     base.saturating_mul(1 << n.min(12)).min(BACKOFF_CAP)
 }
 

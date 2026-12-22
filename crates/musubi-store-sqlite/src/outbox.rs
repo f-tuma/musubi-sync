@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use jiff::Timestamp;
 use musubi_model::error::StoreError;
 use musubi_model::id::{CollectionId, EntityId, PlacementId, TenantId};
+use musubi_model::kind::EntityKind;
 use musubi_model::remote::RemoteKey;
 use musubi_model::store::{
     AcceptBody, Cmd, CmdKind, DeliveryState, DeliveryWrite, DueDelivery, Mutation, MutationOp,
@@ -185,6 +186,21 @@ fn delivery_state(
         ))
     })?;
     parse_enum(s)
+}
+
+/// [`Outbox::sent_deliveries`]. The list of states is the condition of the
+/// index `deliveries_due`, which SQLite does not infer from `= 'sent'`.
+const SENT_OF_KIND: &str = "d.state IN ('pending','sent','uncertain') AND d.state = 'sent'
+     AND m.kind = ?1 ORDER BY d.mutation, d.id";
+
+fn deliveries_sql(filter: &str) -> String {
+    format!(
+        "SELECT d.id, d.mutation, d.placement, d.remote_key, d.state, d.attempts, d.sent_at,
+           m.entity, m.kind,
+           COALESCE(json_extract(CAST(d.outcome AS TEXT), '$.stale'), 0),
+           CAST(d.sent AS TEXT), CAST(d.outcome AS TEXT)
+         FROM deliveries d JOIN mutations m ON m.pos = d.mutation WHERE {filter}"
+    )
 }
 
 /// SQL: the delivery `d` failed for a reason in [`REVIVABLE`], whose JSON
@@ -526,6 +542,14 @@ impl Outbox {
         )
     }
 
+    /// The `sent` deliveries of entities of `kind`
+    /// ([`TenantStore::sent_deliveries`]).
+    ///
+    /// [`TenantStore::sent_deliveries`]: musubi_model::store::TenantStore::sent_deliveries
+    pub fn sent_deliveries(&self, kind: EntityKind) -> Result<Vec<DueDelivery>, StoreError> {
+        self.deliveries(SENT_OF_KIND, params![kind.as_str()])
+    }
+
     /// Every delivery of `mutation`, whatever its state
     /// ([`TenantStore::deliveries_of`]).
     ///
@@ -554,13 +578,7 @@ impl Outbox {
         p: impl rusqlite::Params,
     ) -> Result<Vec<DueDelivery>, StoreError> {
         let r = (|| -> Result<Vec<DueDelivery>> {
-            let mut st = self.c.prepare_cached(&format!(
-                "SELECT d.id, d.mutation, d.placement, d.remote_key, d.state, d.attempts, d.sent_at,
-                   m.entity, m.kind,
-                   COALESCE(json_extract(CAST(d.outcome AS TEXT), '$.stale'), 0),
-                   CAST(d.sent AS TEXT), CAST(d.outcome AS TEXT)
-                 FROM deliveries d JOIN mutations m ON m.pos = d.mutation WHERE {filter}"
-            ))?;
+            let mut st = self.c.prepare_cached(&deliveries_sql(filter))?;
             let rows = st
                 .query_map(p, |r| {
                     Ok((
@@ -867,5 +885,30 @@ impl Outbox {
             .and_then(|f| f.sync_all())
             .map_err(StoreError::Io)?;
         Ok(before)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// It reads the `sent` rows only, however many are pending.
+    #[test]
+    fn sent_deliveries_are_looked_up_by_state() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&OUTBOX_MIGRATIONS.concat()).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", deliveries_sql(SENT_OF_KIND));
+        let plan: Vec<String> = c
+            .prepare(&sql)
+            .unwrap()
+            .query_map(params!["task"], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan[0].contains("SEARCH d USING INDEX deliveries_due (state=?"),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|l| l.contains("SCAN")), "{plan:?}");
     }
 }

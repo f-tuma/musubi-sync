@@ -1583,6 +1583,10 @@ impl TenantStore for SqliteTenant {
         self.shared.outbox(|o| o.due_deliveries(projected, limit))
     }
 
+    fn sent_deliveries(&self, kind: EntityKind) -> Result<Vec<DueDelivery>, StoreError> {
+        self.shared.outbox(|o| o.sent_deliveries(kind))
+    }
+
     fn mutation(&self, pos: Pos) -> Result<Option<Mutation>, StoreError> {
         self.shared.outbox(|o| o.mutation(pos))
     }
@@ -1729,7 +1733,7 @@ fn conflict_row(
 /// made another item and entity of it: that entity goes, and its item takes
 /// the reserved key `item` frees, so `key` moves to `item` and the provider
 /// keeps one object behind one placement (docs/plan/phase3.md 5.2, K10). The
-/// engine failed that entity's deliveries before (`absorbed`). Only a create
+/// engine records this only once that entity has no edit on its way. Only a create
 /// (`item` provisional) absorbs: an ingested item never takes another's key.
 fn absorb_echo(
     c: &Connection,

@@ -365,6 +365,7 @@ fn engine_for(
     commits: &Arc<Mutex<Vec<Seq>>>,
     config: &Config,
 ) -> TestEngine {
+    PerThread::install();
     let commits = commits.clone();
     let sink: CommitSink = Arc::new(move |tenant, head| {
         assert_eq!(tenant, TENANT);
