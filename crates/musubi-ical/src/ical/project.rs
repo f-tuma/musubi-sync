@@ -27,6 +27,7 @@ use musubi_model::{CalendarEvent, CalendarTask};
 use serde_json::Value;
 
 use super::NOT_PATCHED;
+use crate::patch::parameter_text;
 
 /// One step of a JSON pointer.
 fn step(key: &str) -> String {
@@ -145,23 +146,6 @@ fn length(start: DateTime, d: Span, date: bool, tz: Option<&TimeZone>) -> Option
     Some(if s.is_negative() { Span::new() } else { s })
 }
 
-/// A display name as a `CN` parameter holds it for every reader: a quote, a
-/// backslash and a caret are read differently by RFC 6868 readers and by
-/// calcard, so they are replaced or left out, and so are line breaks.
-fn parameter_text(name: &str) -> String {
-    let text: String = name
-        .chars()
-        .filter(|c| *c != '^')
-        .map(|c| match c {
-            '"' => '\'',
-            '\\' => '/',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect();
-    text.trim().to_owned()
-}
-
 /// One `ATTENDEE` per address and the `ORGANIZER`.
 fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
     let mut out: BTreeMap<String, Participant> = BTreeMap::new();
@@ -169,7 +153,7 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
     for (k, mut p) in std::mem::take(&mut c.participants) {
         let field = format!("participants/{}", step(&k));
         p.roles.retain(|_, on| *on);
-        let name = p.name.take().map(|n| (parameter_text(&n), n));
+        let name = p.name.take().map(|n| (parameter_text(&n, false), n));
         let renamed = name.as_ref().is_some_and(|(held, given)| held != given);
         p.name = name.map(|(held, _)| held).filter(|n| !n.is_empty());
         p.email = p.email.take().filter(|e| !e.is_empty());

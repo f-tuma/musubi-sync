@@ -585,6 +585,26 @@ pub(crate) fn param_value(v: &str) -> String {
     }
 }
 
+/// A text as a parameter value holds it for every reader: a quote, a
+/// backslash and a caret are read differently by RFC 6868 readers and by
+/// calcard, so they are replaced or left out, and so are control
+/// characters; a line break stays where `lines` (an address label, written
+/// `\n` as RFC 6350 shows it).
+pub(crate) fn parameter_text(text: &str, lines: bool) -> String {
+    let text: String = text
+        .chars()
+        .filter(|c| *c != '^' && *c != '\r')
+        .map(|c| match c {
+            '"' => '\'',
+            '\\' => '/',
+            '\n' if lines => '\n',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    text.trim().to_owned()
+}
+
 /// A TEXT value escaped (RFC 5545 3.3.11, RFC 6350 3.4).
 pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

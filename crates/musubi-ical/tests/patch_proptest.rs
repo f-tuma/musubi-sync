@@ -197,7 +197,7 @@ fn contact_edit() -> impl Strategy<Value = Edit> {
             &["EMAIL"]
         )),
         "\\+1 555 0[0-9]{3}".prop_map(|v| Edit::new("phones/0/number", v.into(), &["TEL"])),
-        Just(Edit::new("photos", Value::Null, &[])),
+        Just(Edit::new("photos", Value::Null, &["PHOTO"])),
     ]
 }
 

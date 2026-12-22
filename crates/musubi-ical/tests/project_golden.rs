@@ -1,11 +1,11 @@
-//! What the iCalendar codecs' `project` keeps, and shapes it keeps that
+//! What the iCalendar and vCard codecs' `project` keeps, and shapes it keeps that
 //! `encode` did not write: each case was a counterexample of
 //! `project_proptest.rs`.
 
-use musubi_ical::IcalCodec;
+use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::patch::{Map, diff};
-use musubi_model::write::{CodecWrite, EventPatch, KindWrite};
-use musubi_model::{Event, Raw, Task};
+use musubi_model::write::{CodecWrite, ContactPatch, EventPatch, KindWrite};
+use musubi_model::{Contact, ContactCard, Event, Raw, Task};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -323,4 +323,129 @@ fn a_task_keeps_its_parent_and_repeats_from_its_due_time() {
         "{out}"
     );
     assert!(out.contains("BEGIN:VTIMEZONE"), "{out}");
+}
+
+fn card(doc: Value) -> (Value, String) {
+    let c: ContactCard = serde_json::from_value(doc).expect("a contact");
+    let p = <VCardCodec as CodecWrite<Contact>>::project(&c);
+    let v = serde_json::to_value(&p).expect("JSON");
+    let patch = ContactPatch(diff(&Map::new(), &object(v.clone())));
+    let raw = VCardCodec::encode(None, &patch).expect("the projection is written");
+    let lifted = VCardCodec::lift(&p, &raw).expect("lifts");
+    assert_eq!(
+        lifted,
+        ContactPatch::default(),
+        "reads back as the projection"
+    );
+    (v, String::from_utf8(raw.body).expect("utf-8"))
+}
+
+fn card_update(base: &str, patch: Value) -> Result<String, Vec<String>> {
+    let raw = Raw {
+        media_type: musubi_model::remote::MediaType::VCard,
+        body: base.as_bytes().to_vec(),
+    };
+    match VCardCodec::encode(Some(&raw), &ContactPatch(object(patch))) {
+        Ok(out) => Ok(String::from_utf8(out.body).expect("utf-8")),
+        Err(e) => Err(e.fields),
+    }
+}
+
+#[test]
+fn a_new_card_holds_labels_ranks_dates_services_and_a_photo_address() {
+    let (p, body) = card(json!({
+        "uid": "c1", "kind": "org", "name": {"full": " Acme "},
+        "emails": [
+            {"address": "a@example.com", "contexts": ["home"], "pref": 2, "label": "Club"},
+            {"address": "b@example.com", "pref": 1},
+        ],
+        "phones": [{"number": "+1", "features": ["cell", "satellite"], "contexts": ["work"]}],
+        "addresses": [{"full": "1 Main St\nSpringfield", "street": "1 Main St", "contexts": ["work"]}, {}],
+        "links": [{"uri": "https://example.org/a", "label": "Blog"}],
+        "onlineServices": [{"uri": "xmpp:a@example.org", "service": "Jabber"}],
+        "anniversaries": [
+            {"kind": "wedding", "date": {"year": 2010, "month": 5, "day": 6}},
+            {"kind": "birth", "date": {"month": 3, "day": 6}},
+            {"kind": "death", "date": {"year": 2020}},
+        ],
+        "photos": [
+            {"source": "embedded", "size": 10, "mediaType": "image/jpeg"},
+            {"source": "uri", "uri": "https://example.org/p.jpg"},
+        ],
+        "notes": ["", " kept "],
+    }));
+    assert_eq!(p["name"], json!({"full": "Acme"}));
+    assert_eq!(p["emails"][0]["contexts"], json!(["private"]));
+    assert_eq!(p["phones"][0]["features"], json!(["cell"]));
+    assert_eq!(p["addresses"].as_array().map(Vec::len), Some(1));
+    assert_eq!(p["anniversaries"].as_array().map(Vec::len), Some(2));
+    assert_eq!(p["anniversaries"][0]["kind"], "birth");
+    assert_eq!(
+        p["photos"],
+        json!([{"source": "uri", "uri": "https://example.org/p.jpg"}])
+    );
+    assert_eq!(p["notes"], json!(["kept"]));
+    for line in [
+        "X-ADDRESSBOOKSERVER-KIND:org",
+        "item1.EMAIL;TYPE=INTERNET;TYPE=HOME;PREF=2:a@example.com",
+        "item1.X-ABLabel:Club",
+        "EMAIL;TYPE=INTERNET;TYPE=pref:b@example.com",
+        "TEL;TYPE=CELL;TYPE=WORK:+1",
+        "ADR;LABEL=\"1 Main St\\nSpringfield\";TYPE=WORK:;;1 Main St;;;;",
+        "item2.URL:https://example.org/a",
+        "IMPP;X-SERVICE-TYPE=Jabber:xmpp:a@example.org",
+        "BDAY;X-APPLE-OMIT-YEAR=1604:16040306",
+        "ANNIVERSARY:20100506",
+        "PHOTO;VALUE=uri:https://example.org/p.jpg",
+    ] {
+        assert!(body.contains(&format!("{line}\r\n")), "{line}\n{body}");
+    }
+}
+
+/// Types, a preference and a label change on the item's own line; the
+/// other lines stay byte for byte. The bytes of an embedded photo are not
+/// in the document, so no edit of one reaches the card.
+#[test]
+fn a_changed_entry_gets_its_line_anew_and_the_others_stay() {
+    let base = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Ann\r\nN:;Ann;;;\r\n\
+        EMAIL;TYPE=INTERNET;X-KEEP=1:a@example.com\r\n\
+        EMAIL;TYPE=INTERNET;TYPE=WORK:b@example.com\r\n\
+        PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\nEND:VCARD\r\n";
+    let out = card_update(
+        base,
+        json!({
+            "emails/1": {"address": "b@example.com", "contexts": ["private"], "label": "Club"},
+            "emails/2": {"address": "c@example.com"},
+            "kind": "location",
+        }),
+    )
+    .expect("written");
+    assert!(
+        out.contains("EMAIL;TYPE=INTERNET;X-KEEP=1:a@example.com\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "item1.EMAIL;TYPE=INTERNET;TYPE=HOME:b@example.com\r\nitem1.X-ABLabel:Club\r\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("EMAIL;TYPE=INTERNET:c@example.com\r\n") && !out.contains("TYPE=WORK"),
+        "{out}"
+    );
+    assert!(
+        out.contains("PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("X-ADDRESSBOOKSERVER-KIND:location\r\n"),
+        "{out}"
+    );
+    assert_eq!(
+        card_update(base, json!({"photos": null})),
+        Err(vec!["photos/0".to_owned()])
+    );
+    let more = json!({"photos/1": {"source": "embedded", "size": 3}});
+    assert_eq!(card_update(base, more), Err(vec!["photos/1".to_owned()]));
 }

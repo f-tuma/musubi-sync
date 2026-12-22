@@ -194,8 +194,10 @@ fn unwritable_fields_are_refused_with_their_names() {
     let nobody = json!({"name": "N. N.", "roles": {"attendee": true}});
     let e = refused("events/timed.ics", json!({"participants/x": nobody}));
     assert_eq!(e.fields, ["participants/x"]);
+    // The bytes of an embedded photo are not in the document: no edit of
+    // it would reach the card.
     let e = refused("contacts/vcard3_apple.vcf", json!({"photos": null}));
-    assert_eq!(e.fields, ["photos"]);
+    assert_eq!(e.fields, ["photos/0"]);
     let e = refused(
         "contacts/vcard3_apple.vcf",
         json!({"emails/0/contexts": ["home"]}),
