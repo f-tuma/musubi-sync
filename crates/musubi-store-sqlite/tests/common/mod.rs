@@ -203,3 +203,11 @@ pub fn journal(
         }
     }
 }
+
+/// Whether every frame of the WAL whose index file is `shm` is in the
+/// database: `mxFrame` against `nBackfill` of the WAL index header.
+pub fn all_moved(shm: &std::path::Path) -> bool {
+    let b = std::fs::read(shm).unwrap();
+    let at = |i: usize| u32::from_ne_bytes(b[i..i + 4].try_into().unwrap());
+    at(16) == at(96)
+}
