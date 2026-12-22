@@ -182,6 +182,8 @@ struct State {
     full_on_delta: bool,
     /// Every `unsubscribe` call: channel and resource id.
     unsubscribed: Vec<(ChannelId, String)>,
+    /// Creates get a key of ours (see [`FakeProvider::name_objects`]).
+    names_objects: bool,
     /// The account context's endpoint of every `changes` call.
     read_endpoints: Vec<Option<Endpoint>>,
 }
@@ -278,6 +280,17 @@ impl FakeProvider {
         Some(s.collections.get(col)?.objects.get(key)?.object.clone())
     }
 
+    /// The keys of the objects of `col`.
+    pub fn keys(&self, col: &CollectionRef) -> Vec<RemoteKey> {
+        let s = self.lock();
+        let objects = s.collections.get(col).map(|c| &c.objects);
+        objects
+            .into_iter()
+            .flatten()
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// Deletes an object; a later delta reports it in `removals`.
     pub fn delete(&self, col: &CollectionRef, key: &RemoteKey) {
         let mut s = self.lock();
@@ -305,6 +318,13 @@ impl FakeProvider {
     /// the write (queued: each call adds one).
     pub fn lose_apply_reply(&self) {
         self.lock().lost_apply += 1;
+    }
+
+    /// From now on created objects get a key this provider assigns, whatever
+    /// the client key, and `locate` of a create searches by content, as
+    /// Google Tasks does: no kind has a [`KindCapabilities::client_id`].
+    pub fn name_objects(&self) {
+        self.lock().names_objects = true;
     }
 
     /// The next `locate` answers `l` without looking (queued): an ambiguous
@@ -397,6 +417,23 @@ impl FakeProvider {
             }
         };
         let c = s.collections.get(collection).ok_or(SyncError::Rediscover)?;
+        if let (true, WriteOp::Create { body, .. }) = (s.names_objects, &req.op) {
+            let mut hits = c.objects.values().filter(|o| o.object.raw == *body);
+            return Ok(match (hits.next(), hits.next()) {
+                (None, _) => Located::Absent,
+                (Some(o), None) => Located::found(o.object.clone()),
+                (Some(a), Some(b)) => Located::ambiguous(
+                    [a, b]
+                        .into_iter()
+                        .chain(hits)
+                        .map(|o| RemoteRef {
+                            collection: collection.clone(),
+                            key: o.object.key.clone(),
+                        })
+                        .collect(),
+                ),
+            });
+        }
         Ok(c.objects
             .get(key)
             .map_or(Located::Absent, |o| Located::found(o.object.clone())))
@@ -848,6 +885,9 @@ impl Provider for FakeProvider {
     fn descriptor(&self) -> ProviderDescriptor {
         let mut d = (*self.describe()).clone();
         d.limits.max_page_size = self.page_size;
+        if self.lock().names_objects {
+            d.kinds.iter_mut().for_each(|k| k.client_id = None);
+        }
         d
     }
 
@@ -991,26 +1031,30 @@ impl ProviderWrite for FakeProvider {
         let validator = Validator(format!("w{v}"));
         let lost = s.lost_apply > 0;
         s.lost_apply = s.lost_apply.saturating_sub(1);
+        let assigned = s.names_objects.then(|| RemoteKey(format!("srv{v}")));
         let c = s.collections.entry(collection.clone()).or_default();
         let outcome = match &req.op {
             WriteOp::Create {
                 client_key, body, ..
-            } => match c.objects.get(client_key) {
-                Some(o) => ApplyOutcome::key_taken(Some(o.object.clone())),
-                None => {
-                    let object =
-                        RemoteObject::new(client_key.clone(), req.kind, validator, body.clone());
-                    c.log.insert(client_key.clone(), v);
-                    c.objects.insert(
-                        client_key.clone(),
-                        FakeObject {
-                            span: canonical_span(body),
-                            object: object.clone(),
-                        },
-                    );
-                    ApplyOutcome::applied(object)
+            } => {
+                let key = assigned.as_ref().unwrap_or(client_key);
+                match c.objects.get(key) {
+                    Some(o) => ApplyOutcome::key_taken(Some(o.object.clone())),
+                    None => {
+                        let object =
+                            RemoteObject::new(key.clone(), req.kind, validator, body.clone());
+                        c.log.insert(key.clone(), v);
+                        c.objects.insert(
+                            key.clone(),
+                            FakeObject {
+                                span: canonical_span(body),
+                                object: object.clone(),
+                            },
+                        );
+                        ApplyOutcome::applied(object)
+                    }
                 }
-            },
+            }
             WriteOp::Update {
                 target, base, body, ..
             } => match c.objects.get_mut(&target.key) {

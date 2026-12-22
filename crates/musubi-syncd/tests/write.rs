@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::Node;
 use common::whole::World;
+use jiff::Timestamp;
 use musubi_model::store::{ConflictRow, ProjectionWrite};
 use musubi_model::{EntityId, Storage, TenantId, TenantStore};
 use musubi_testkit::dav::{Config as DavConfig, FakeDav, Host, Kind, Profile};
@@ -732,6 +733,98 @@ async fn a_task_write_is_one_request_unless_an_insert_moved_the_task() {
         .map(|t| t["title"].clone())
         .collect();
     assert_eq!(live, [json!("foreign")]);
+}
+
+/// The answer of a task insert is lost and an ingest brings the task in as
+/// an entity of its own, which is edited or deleted before the insert is
+/// located (by content: Google names tasks itself): the change waits for
+/// that, so the task is not inserted again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_a_task_whose_insert_answer_is_lost_makes_no_second_task() {
+    for op in ["update", "delete"] {
+        let polls = json!({ "min": 0.1, "max": 0.1 });
+        let n = Node::start_with(|c| {
+            c["sync"] = json!({ "active": polls, "normal": polls, "sleeping": polls });
+        })
+        .await;
+        let api = Api {
+            base: n.base.clone(),
+            http: n.http.clone(),
+        };
+        // The search asks for what changed since the insert was sent.
+        let epoch = google::Config::default().epoch;
+        let behind = Timestamp::now().duration_since(epoch);
+        n.google.advance(behind.unsigned_abs());
+        let list = n.google.put_task_list("todo");
+        let t = n.tenant().await;
+        let (admin, _) = n.key(t, "admin").await;
+        let (read, _) = n.key(t, "read").await;
+        api.connect(&admin).await;
+        let engine = n.app.engine();
+        engine.run_until_idle().await.expect("import");
+        let col = collection(&api, &read, "task").await;
+
+        // Until the mutation is in the outbox: accepted ones get there on
+        // their own.
+        let queued = async |v: &Value| {
+            let at: u64 = v["position"].as_str().expect("pos").parse().expect("pos");
+            until("the queued delivery", async || {
+                (engine.project(t).await.expect("project").0 >= at).then_some(())
+            })
+            .await
+        };
+
+        n.google.lose_answers(Endpoint::TasksInsert, 1);
+        n.google
+            .fail(Endpoint::TasksList, Fault::backend_error(), u32::MAX);
+        let body = json!({
+            "op": "create", "kind": "task", "collection": col,
+            "patch": { "uid": "t1@musubi.test", "title": "buy milk", "description": "two" },
+        });
+        let (_, v) = post(&api, &admin, Some("create"), "", &body).await;
+        let ours = v["entity"].as_str().expect("entity").to_owned();
+        let create = format!("/v1/mutations/{}", v["position"].as_str().expect("pos"));
+        queued(&v).await;
+        engine.deliver(t).await.expect("deliver");
+        let (_, v) = get(&api, &read, &create).await;
+        assert_eq!(n.google.tasks(&list).len(), 1, "inserted: {v}");
+        assert_eq!(v["state"], "sent", "{v}");
+
+        n.google.clear_faults();
+        let echo = until("the task ingested as another entity", async || {
+            engine.run_until_idle().await.expect("poll");
+            let (_, v) = get(&api, &read, "/v1/entities?kind=task").await;
+            let mut all = v["entities"].as_array()?.iter();
+            all.find(|e| e["id"] != *ours).cloned()
+        })
+        .await;
+        let mut body = json!({ "op": op, "kind": "task", "entity": echo["id"],
+                               "base_rev": echo["rev"] });
+        if op == "update" {
+            body["patch"] = json!({ "title": "buy bread" });
+        }
+        // The change would reach Google long before the search answers.
+        let slow = Duration::from_secs(1);
+        n.google
+            .set_endpoint_latency(Endpoint::TasksList, slow, Duration::ZERO);
+        let (_, v) = post(&api, &admin, Some("change"), "", &body).await;
+        let change = format!("/v1/mutations/{}", v["position"].as_str().expect("pos"));
+        queued(&v).await;
+        engine.deliver(t).await.expect("deliver");
+        for m in [&create, &change] {
+            let (_, v) = get(&api, &read, m).await;
+            assert_eq!(v["state"], "synced", "{op}: {v}");
+        }
+        let tasks = n.google.tasks(&list);
+        assert_eq!(tasks.len(), 1, "{op}: {tasks:?}");
+        let (_, e) = get(&api, &read, &format!("/v1/entities/{ours}")).await;
+        if op == "update" {
+            assert_eq!(tasks[0]["title"], "buy bread");
+            assert_eq!(e["canonical"]["title"], "buy bread", "{e}");
+        } else {
+            assert_eq!(tasks[0]["deleted"], true, "{tasks:?}");
+        }
+    }
 }
 
 /// The entity of the event titled `title`, once ingested.

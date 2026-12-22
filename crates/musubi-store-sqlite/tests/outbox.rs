@@ -694,15 +694,12 @@ fn main_rows(dir: &TempDir) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
         .collect()
 }
 
-/// docs/plan/phase3.md R10: a `MAIN_V4` file with an entity, its placement,
-/// occurrences, journal and an open conflict migrates to `MAIN_V5` on open
-/// and keeps every row; the old conflict names no mutation, and a new
-/// conflict stores and reports the mutations it settles.
-#[test]
-fn main_v4_file_with_a_conflict_migrates_to_v5() {
-    let dir = TempDir::new();
+/// Leaves a `MAIN_V4` `main.db` in `dir`, checkpointed and closed, with an
+/// entity, its placement, occurrences, journal and an open conflict on
+/// `title`. Returns its path and the entity.
+fn main_v4_file(dir: &TempDir) -> (PathBuf, EntityId) {
     let entity = {
-        let (_s, mut tenant, _o) = open(&dir);
+        let (_s, mut tenant, _o) = open(dir);
         let (col, entity) = project_create(&mut tenant);
         tenant
             .apply_page(&page(col, vec![event("e", "1", 1)]))
@@ -724,13 +721,27 @@ fn main_v4_file_with_a_conflict_migrates_to_v5() {
         .join(TENANT.to_string())
         .join("main.db");
     // The `MAIN_V4` file: no `conflict_mutations`, schema 4.
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch(
-            "DROP TABLE conflict_mutations;
-             UPDATE meta SET v = 4 WHERE k = 'schema';",
-        )
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(
+        "DROP TABLE conflict_mutations;
+         UPDATE meta SET v = 4 WHERE k = 'schema';",
+    )
+    .unwrap();
+    let busy: i64 = c
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
         .unwrap();
+    assert_eq!(busy, 0);
+    (path, entity)
+}
+
+/// docs/plan/phase3.md R10: a `MAIN_V4` file with an entity, its placement,
+/// occurrences, journal and an open conflict migrates to `MAIN_V5` on open
+/// and keeps every row; the old conflict names no mutation, and a new
+/// conflict stores and reports the mutations it settles.
+#[test]
+fn main_v4_file_with_a_conflict_migrates_to_v5() {
+    let dir = TempDir::new();
+    let (_path, entity) = main_v4_file(&dir);
     let mut v4 = main_rows(&dir);
     for (t, rows) in &v4 {
         assert!(!rows.is_empty() || t == "sqlite_sequence", "{t} has data");
@@ -779,6 +790,60 @@ fn main_v4_file_with_a_conflict_migrates_to_v5() {
     assert_eq!(tenant.conflicted(&[Pos(2), Pos(3)]).unwrap(), [Pos(3)]);
     assert!(tenant.resolve_conflict(old[0].0).unwrap());
     assert_eq!(tenant.conflicts(entity).unwrap().len(), 1);
+}
+
+/// A file stamped `MAIN_V4` on which the `MAIN_V5` step fails half-way (it
+/// already holds an index named `conflict_mutations_conflict`, so the table
+/// is created and its index is not) is an error on every open, not a file
+/// adopted half-migrated: the step rolls back, and the file keeps schema 4,
+/// every row and no `conflict_mutations`.
+#[test]
+fn main_v4_file_that_fails_the_v5_step_is_refused_and_stays_v4() {
+    use musubi_model::Storage as _;
+    let dir = TempDir::new();
+    let (path, _entity) = main_v4_file(&dir);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE INDEX conflict_mutations_conflict ON conflicts(at);")
+        .unwrap();
+    let before = main_rows(&dir);
+    assert!(before.iter().all(|(t, _)| t != "conflict_mutations"));
+
+    let s = SqliteStorage::new(dir.path(), 8).unwrap();
+    for _ in 0..2 {
+        let err = s.open(TENANT).err().expect("a damaged file opens");
+        assert!(
+            matches!(err, musubi_model::error::StoreError::Backend(_)),
+            "{err:?}"
+        );
+    }
+    assert_eq!(main_rows(&dir), before, "nothing of the migration stays");
+}
+
+/// A `MAIN_V4` file cut off in the middle is an error on open, never a
+/// tenant that starts empty: the bytes that are left stay as they were and
+/// no new file appears beside them.
+#[test]
+fn truncated_main_v4_file_is_an_error_and_stays_untouched() {
+    use musubi_model::Storage as _;
+    let dir = TempDir::new();
+    let (path, _entity) = main_v4_file(&dir);
+    let whole = std::fs::read(&path).unwrap();
+    let wal = path.with_extension("db-wal");
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
+    let _ = std::fs::remove_file(&wal);
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    let cut = &whole[..whole.len() / 2];
+    std::fs::write(&path, cut).unwrap();
+
+    let s = SqliteStorage::new(dir.path(), 8).unwrap();
+    let err = s.open(TENANT).err().expect("a truncated file opens");
+    assert!(
+        matches!(err, musubi_model::error::StoreError::Backend(_)),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), cut, "file untouched");
+    assert_eq!(std::fs::metadata(&wal).map_or(0, |m| m.len()), 0);
 }
 
 /// A conflict of every placement of `entity` on `field`, settling `mutations`.

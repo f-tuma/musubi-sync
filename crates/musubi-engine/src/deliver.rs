@@ -2,7 +2,8 @@
 //! mutations of each placement to its provider and records what happened.
 //!
 //! A projection that inserted deliveries wakes it (plus a pass every 15 s
-//! that recovers what a wake missed, such as a retry after a transient error).
+//! that recovers what a wake missed and retries what failed in passing, each
+//! placement after its own growing delay, `retry`).
 //! Placements run concurrently, each serially; contacts of one account one
 //! at a time (Google People O8); at most `max_concurrency_per_account`
 //! deliveries of an account at once.
@@ -34,7 +35,6 @@ use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::store::{
     CanonicalJson, CollectionState, DeliveryState, DueDelivery, EntityView, Include, ItemView,
     MAX_CMD_BODY, OutcomeBody, PageWrite, PlacementWrite, Pos, ProjectionWrite, SentBody,
-    StoredObject,
 };
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
@@ -46,8 +46,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+mod echo;
 pub(crate) mod flight;
+mod record;
 pub mod resolve;
+mod retry;
 pub mod status;
 
 use crate::asof::AsOf;
@@ -76,6 +79,8 @@ pub(crate) struct Worker {
     /// What this process recorded of deliveries the outbox may not show yet
     /// (the applier applies records after they are durable).
     seen: Mutex<HashMap<(TenantId, Pos, PlacementId), Seen>>,
+    /// Placements whose last attempt failed in passing.
+    retries: Mutex<retry::Retries>,
     /// Contact deliveries of an account, one at a time.
     people: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Woken after every outcome recorded ([`Engine::wait_delivered`]).
@@ -100,6 +105,11 @@ enum Seen {
 struct Sent {
     req: WriteRequest,
     target: Option<patch::Map>,
+    /// For a create the provider is known to have made under the key `req`
+    /// names, while the item at that key was not ours to take yet
+    /// ([`echo`]): the version our create made, [`echo::UNKNOWN`] if only a
+    /// later one was seen. Nothing is left to locate.
+    answered: Option<Validator>,
 }
 
 impl Worker {
@@ -141,8 +151,31 @@ enum Step {
     Done,
     /// The provider had a newer state, merged in: send again.
     Again,
-    /// Nothing to do now (waits for a retry, the application or a sign-in).
+    /// Nothing to do now (waits for a retry or a sign-in).
     Wait,
+    /// Recorded as failed or uncertain: not sent again unless it is revived
+    /// or the application decides.
+    GivenUp,
+    /// Our create's answer is recorded and waits for its echo ([`echo`]):
+    /// again from a fresh read, not a round of a conflict.
+    Answered,
+    /// The provider asked to wait ([`crate::AccountRt::blocked_until`]).
+    Limited,
+    /// Failed in passing: tried again after the placement's delay.
+    Down(EngineError),
+}
+
+/// What [`Engine::store_state`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    Yes,
+    /// Nothing: the placement went while we sent.
+    PlacementGone,
+    /// Nothing: a sync recorded another state of the item since it was read.
+    Raced,
+    /// Nothing: an ingest made an entity of our created object, and that
+    /// entity has edits on their way or moved past the object's version.
+    Echo,
 }
 
 /// A placement's state for one attempt.
@@ -192,8 +225,10 @@ struct SentWrite {
     /// `create`, `update` or `delete`.
     op: String,
     collection: CollectionRef,
+    /// A create's: the reserved key, or the provider's once it answered.
     key: RemoteKey,
-    /// The update's base or the delete's `If-Match`.
+    /// The update's base or the delete's `If-Match`; on a create only
+    /// [`Sent::answered`].
     validator: Option<Validator>,
     media_type: Option<MediaType>,
     body: Option<String>,
@@ -216,7 +251,7 @@ impl SentWrite {
                     collection: collection.clone(),
                     key: client_key.clone(),
                 };
-                ("create", t, None, Some(body))
+                ("create", t, s.answered.clone(), Some(body))
             }
             WriteOp::Update {
                 target, base, body, ..
@@ -339,15 +374,19 @@ impl<S: Storage + 'static> Engine<S> {
         &self,
         tenant: TenantId,
     ) -> Result<Vec<tokio::task::JoinHandle<bool>>, EngineError> {
-        let listed = self
+        let (listed, all) = self
             .read(tenant, |s| {
                 let mut v = s.due_deliveries(BATCH)?;
+                let all = v.len() < BATCH as usize;
                 v.extend(s.revivable()?);
-                Ok(v)
+                Ok((v, all))
             })
             .await?;
         let d = &self.inner.delivery;
         forget_shown(&mut lock(&d.seen), tenant, &listed);
+        if all {
+            self.keep_retries(tenant, &listed);
+        }
         let mut placements: Vec<PlacementId> = Vec::new();
         for r in &listed {
             if !placements.contains(&r.placement) {
@@ -382,13 +421,19 @@ impl<S: Storage + 'static> Engine<S> {
         p: PlacementId,
     ) -> Result<bool, EngineError> {
         let mut conflicts = 0;
+        // An answered create lets the edits of its echo go, which another
+        // pass sends ([`Engine::may_be_unlocated`]).
+        let mut answered = false;
         loop {
             let Some(t) = self.target(tenant, p).await? else {
-                return Ok(false);
+                return Ok(answered);
             };
             match self.attempt(tenant, p, &t).await? {
                 Step::Done => return Ok(true),
-                Step::Wait => return Ok(false),
+                Step::Wait | Step::GivenUp | Step::Limited | Step::Down(_) => {
+                    return Ok(answered);
+                }
+                Step::Answered => answered = true,
                 Step::Again if conflicts + 1 >= ROUNDS => {
                     let reason = json!({ "reason": "merge_rounds" });
                     self.settle(tenant, p, &t.rows, DeliveryState::Conflict, Some(reason))
@@ -525,6 +570,9 @@ impl<S: Storage + 'static> Engine<S> {
         if self.rt(&rec).blocked_until.is_some_and(|u| u > self.now()) {
             return Ok(Step::Wait);
         }
+        if self.backing_off(tenant, p) {
+            return Ok(Step::Wait);
+        }
         let Some((provider, codecs)) = self.inner.providers.get(&rec.provider).cloned() else {
             return Ok(Step::Wait);
         };
@@ -561,29 +609,37 @@ impl<S: Storage + 'static> Engine<S> {
             codecs,
             wf,
         };
+        let step = self.exchange(&r).await?;
+        self.note_attempt(tenant, p, r.rec.id, &step);
+        Ok(step)
+    }
+
+    /// The provider calls of one attempt.
+    async fn exchange(&self, r: &Ready<'_>) -> Result<Step, EngineError> {
         let mut cx = match self.cx(&r.rec, r.rev, false).await {
             Ok(cx) => cx,
             Err(e) => {
                 return self
-                    .provider_error(tenant, p, t, &r.rec, r.rev, e, false)
+                    .provider_error(r.tenant, r.p, r.t, &r.rec, r.rev, e, false)
                     .await;
             }
         };
         // What may have reached the provider is resolved first, by `locate`
         // of the write that was sent; only then is the entity diffed again.
-        let step = match self.resolve_unsure(&r, &mut cx).await {
+        let step = match self.resolve_unsure(r, &mut cx).await {
             Ok(Some(step)) => Ok(step),
-            Ok(None) => self.send(&r, cx).await,
+            Ok(None) if self.may_be_unlocated(r).await? => Ok(Step::Wait),
+            Ok(None) => self.send(r, cx).await,
             Err(e) => Err(e),
         };
         match step {
             // Reading an object again failed: what may have been written
             // stays `sent`, resumed by `locate`, which refreshes the token.
             Err(e @ EngineError::Sync(SyncError::Unauthorized)) => {
-                self.provider_error(tenant, p, t, &r.rec, r.rev, e, false)
+                self.provider_error(r.tenant, r.p, r.t, &r.rec, r.rev, e, false)
                     .await
             }
-            Err(e @ EngineError::Sync(_)) => self.locate_error(&r, t, e).await,
+            Err(e @ EngineError::Sync(_)) => self.locate_error(r, r.t, e).await,
             step => step,
         }
     }
@@ -606,6 +662,9 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(None);
         }
         let sent = self.sent_write(tenant, p, &unsure, t, r.item)?;
+        if let Some(v) = &sent.answered {
+            return self.rejoin(r, cx, &sent, v, unsure).await.map(Some);
+        }
         let found = self
             .locate(cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
             .await;
@@ -620,6 +679,11 @@ impl<S: Storage + 'static> Engine<S> {
             }
             Ok(Resume::Ambiguous(c)) => {
                 return self.ambiguous(tenant, p, &unsure, &c).await.map(Some);
+            }
+            Ok(Resume::Changed(key)) => {
+                let sub = t.with(unsure);
+                let step = self.answered(tenant, p, &sub, key, echo::unknown());
+                return step.await.map(Some);
             }
             Ok(Resume::Later) => return Ok(Some(Step::Wait)),
             Err(e) => {
@@ -649,11 +713,19 @@ impl<S: Storage + 'static> Engine<S> {
                 return Ok(Some(step));
             }
             let target = sent.target.as_ref();
-            self.delivered(tenant, p, &sub, object, gone, target, cx)
+            let step = self
+                .delivered(tenant, p, &sub, object, gone, target, cx)
                 .await?;
+            if !matches!(step, Step::Done) {
+                return Ok(Some(step));
+            }
         } else if let Some(o) = object {
             // Applied after the entity moved on: the provider's state comes in.
-            self.bind_created(r, cx, o.clone()).await?;
+            if !self.bind_created(r, cx, o.clone(), None).await? {
+                let sub = t.with(stale);
+                let step = self.answered(tenant, p, &sub, o.key, o.validator);
+                return step.await.map(Some);
+            }
             self.incoming(tenant, cx, r.col, r.item, o).await?;
         }
         if !stale.is_empty() {
@@ -678,7 +750,11 @@ impl<S: Storage + 'static> Engine<S> {
             let gone = t.entity.tombstone;
             return self.delivered(tenant, p, t, None, gone, None, &cx).await;
         };
-        let sent = Arc::new(Sent { req, target });
+        let sent = Arc::new(Sent {
+            req,
+            target,
+            answered: None,
+        });
         if let Err(why) = self.sent(tenant, p, &t.rows, Some(sent.clone())).await? {
             return self.fail(tenant, p, t, "unsupported", Some(why)).await;
         }
@@ -770,6 +846,9 @@ impl<S: Storage + 'static> Engine<S> {
                         self.fail(tenant, p, t, "remote_id_collision", None).await
                     }
                     Ok(Resume::Ambiguous(c)) => self.ambiguous(tenant, p, &t.rows, &c).await,
+                    Ok(Resume::Changed(key)) => {
+                        self.answered(tenant, p, t, key, echo::unknown()).await
+                    }
                     Err(e) => self.locate_error(r, t, e).await,
                     _ => Ok(Step::Wait),
                 }
@@ -821,7 +900,9 @@ impl<S: Storage + 'static> Engine<S> {
                 if let Some(v) = validator.filter(|v| o.validator != *v) {
                     if let WriteOp::Create { body, .. } = &sent.req.op {
                         let ours = RemoteObject::new(o.key.clone(), t.entity.kind, v, body.clone());
-                        self.bind_created(r, cx, ours).await?;
+                        if !self.bind_created(r, cx, ours.clone(), None).await? {
+                            return self.answered(tenant, p, t, ours.key, ours.validator).await;
+                        }
                     }
                     let lost = self.incoming(tenant, cx, r.col, r.item, o).await?;
                     let t = &self.superseded(tenant, p, t, &lost).await?;
@@ -970,22 +1051,34 @@ impl<S: Storage + 'static> Engine<S> {
     /// it first, under its key (the provider may have named it, Google Tasks,
     /// People), so a page of that key lands on our item as a change over what
     /// we wrote, not as the echo of our create, and makes no second entity of
-    /// it. The rows stay as they are.
+    /// it. The rows stay as they are. `false` when nothing was recorded for
+    /// [`Stored::Echo`]; `known` as in [`Engine::store_state`].
     async fn bind_created(
         &self,
         r: &Ready<'_>,
         cx: &Cx,
         state: RemoteObject,
-    ) -> Result<(), EngineError> {
+        known: Option<Validator>,
+    ) -> Result<bool, EngineError> {
         if !r.item.validator.0.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         // Never `synced`: the create's own answer is recorded after this.
         let none = r.t.with(Vec::new());
         // A newer state it met stays: the caller brings in what it read.
-        self.store_state(r.tenant, r.p, &none, Some(state), false, None, cx, false)
-            .await
-            .map(drop)
+        self.store_state(
+            r.tenant,
+            r.p,
+            &none,
+            Some(state),
+            false,
+            None,
+            cx,
+            false,
+            known,
+        )
+        .await
+        .map(|s| s != Stored::Echo)
     }
 
     /// `apply` met a newer state (`current`, read back when the answer has
@@ -1068,7 +1161,7 @@ impl<S: Storage + 'static> Engine<S> {
         self.settle(tenant, p, rows, DeliveryState::Uncertain, Some(outcome))
             .await?;
         self.mark(tenant, p, Delivery::Uncertain).await?;
-        Ok(Step::Wait)
+        Ok(Step::GivenUp)
     }
 
     /// `locate` found several objects that may be the write of `rows`: the
@@ -1098,7 +1191,8 @@ impl<S: Storage + 'static> Engine<S> {
 
     /// The write last sent for `rows`: as this process sent it, or as the
     /// accept log keeps it (`DueDelivery::sent`, at the durable `sent_at`).
-    /// `rows` are [`Self::unsure`]: each has one or the other.
+    /// `rows` are [`Self::unsure`]: each has one or the other. A create's
+    /// answer ([`Sent::answered`]) goes before what other rows still hold.
     fn sent_write(
         &self,
         tenant: TenantId,
@@ -1109,20 +1203,25 @@ impl<S: Storage + 'static> Engine<S> {
     ) -> Result<Sent, EngineError> {
         {
             let seen = lock(&self.inner.delivery.seen);
-            let mine = rows
-                .iter()
-                .find_map(|r| match seen.get(&(tenant, r.mutation, p)) {
-                    Some(Seen::Sent { write: Some(w), .. }) => Some(w.clone()),
-                    _ => None,
-                });
-            if let Some(w) = mine {
-                return Ok((*w).clone());
+            let mine = || {
+                rows.iter()
+                    .filter_map(|r| match seen.get(&(tenant, r.mutation, p)) {
+                        Some(Seen::Sent { write: Some(w), .. }) => Some(w),
+                        _ => None,
+                    })
+            };
+            if let Some(w) = mine().find(|w| w.answered.is_some()).or(mine().next()) {
+                return Ok((**w).clone());
             }
         }
         let bad = |why: String| StoreError::Corrupt(format!("the `Sent` to placement {p}: {why}"));
+        let answered = |r: &DueDelivery| {
+            let w: Option<SentWrite> = r.sent.as_deref().and_then(|j| serde_json::from_str(j).ok());
+            w.is_some_and(|w| w.op == "create" && w.validator.is_some())
+        };
         let last = rows
             .iter()
-            .max_by_key(|r| r.sent_at)
+            .max_by_key(|r| (answered(r), r.sent_at))
             .ok_or_else(|| bad("no delivery".into()))?;
         let json = last.sent.as_deref().ok_or_else(|| bad("no write".into()))?;
         let w: SentWrite = serde_json::from_str(json).map_err(|e| bad(e.to_string()))?;
@@ -1149,9 +1248,13 @@ impl<S: Storage + 'static> Engine<S> {
                 body(&w),
             ),
         };
+        let answered = matches!(op, WriteOp::Create { .. })
+            .then_some(w.validator)
+            .flatten();
         Ok(Sent {
             req: WriteRequest::new(t.entity.kind, op, at),
             target: w.target,
+            answered,
         })
     }
 
@@ -1221,17 +1324,13 @@ impl<S: Storage + 'static> Engine<S> {
         };
         // `updated` is the engine's to set: the provider's (or the one our
         // create carried) is no change of ours.
-        let strip = |mut m: patch::Map| {
-            m.remove(merge::STAMP);
-            m
-        };
-        let ours = strip(projected(wf, doc).ok_or("the entity does not project")?);
+        let ours = unstamped(projected(wf, doc).ok_or("the entity does not project")?);
         // The provider's last state is the raw layer (`observed` is the entity's).
         let base = match provisional {
             false => {
                 let o = ingest::provider_state(item, codecs, self.index())
                     .ok_or("the item does not decode")?;
-                strip(projected(wf, &o).ok_or("the item does not project")?)
+                unstamped(projected(wf, &o).ok_or("the item does not project")?)
             }
             true => patch::Map::new(),
         };
@@ -1278,6 +1377,12 @@ impl<S: Storage + 'static> Engine<S> {
             Located::Found { object, .. } if self.matches(wf, cx, &object, target.as_ref()) => {
                 Resume::Applied(Some(object))
             }
+            // Named by the provider and found all the same: by our marker
+            // (People), changed since, or by its content as the adapter
+            // compares it (Tasks), but decoded it differs from what we sent.
+            Located::Found { object, .. } if matches!(&req.op, WriteOp::Create { client_key, .. } if *client_key != object.key) => {
+                Resume::Changed(object.key)
+            }
             // Someone else's object on our key; an update that did not go through.
             Located::Found { .. } if create => Resume::Collision,
             Located::Found { .. } | Located::Absent => Resume::Send,
@@ -1297,11 +1402,7 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(target), Some(doc)) = (target, decode(cx, o, self.index())) else {
             return false;
         };
-        let strip = |mut m: patch::Map| {
-            m.remove(merge::STAMP);
-            m
-        };
-        projected(wf, &doc).map(strip) == Some(strip(target.clone()))
+        projected(wf, &doc).map(unstamped) == Some(unstamped(target.clone()))
     }
 
     /// The provider's state `o`, asked for since `item` was read, as an
@@ -1358,225 +1459,6 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(t.with(rest))
     }
 
-    /// Records the delivery: the provider's state of the item (`object`, or
-    /// `gone`), `delivered_hash` = the projection sent, then `synced`. Where
-    /// a sync recorded another state of the item since `t` was read, which of
-    /// the two is newer is unknown: the item is read again and comes in as an
-    /// incoming change.
-    #[allow(clippy::too_many_arguments)]
-    async fn delivered(
-        &self,
-        tenant: TenantId,
-        p: PlacementId,
-        t: &Target,
-        object: Option<RemoteObject>,
-        gone: bool,
-        target: Option<&patch::Map>,
-        cx: &Cx,
-    ) -> Result<Step, EngineError> {
-        let key = object.as_ref().map(|o| o.key.clone());
-        let mut done = self
-            .store_state(tenant, p, t, object, gone, target, cx, true)
-            .await?;
-        let mut rest = None;
-        if let (Record::Raced, Some(item), Some(col)) = (&done, &t.item, &t.col) {
-            let at = RemoteRef {
-                collection: col.remote.remote.clone(),
-                key: key.unwrap_or_else(|| item.key.clone()),
-            };
-            // The state to compare with is the one stored before the read.
-            let now = self.load_item(tenant, item).await?;
-            let lost = match self.fetch(cx, vec![at]).await {
-                Ok(mut v) => match v.pop() {
-                    Some(o) => self.incoming(tenant, cx, col, &now, o).await?,
-                    None => self.removed(tenant, cx, col, &now).await?,
-                },
-                // Delivered without its state, as in `on_applied`.
-                Err(EngineError::Sync(SyncError::Permanent(m))) => {
-                    tracing::warn!(%tenant, placement = %p, error = %m, "an applied write cannot be read back; delivered without its state");
-                    Vec::new()
-                }
-                Err(e) => return Err(e),
-            };
-            let t = self.superseded(tenant, p, t, &lost).await?;
-            done = self
-                .store_state(tenant, p, &t, None, false, target, cx, true)
-                .await?;
-            rest = Some(t);
-        }
-        let t = rest.as_ref().unwrap_or(t);
-        if matches!(done, Record::Gone) {
-            return self.fail(tenant, p, t, "placement_gone", None).await;
-        }
-        self.settle(tenant, p, &t.rows, DeliveryState::Synced, None)
-            .await?;
-        Ok(Step::Done)
-    }
-
-    /// `item` as stored now; as it was if the store no longer has it.
-    async fn load_item(&self, tenant: TenantId, item: &ItemView) -> Result<ItemView, EngineError> {
-        let id = item.id;
-        let inc = Include {
-            placements: false,
-            raw: false,
-        };
-        let now = self.read(tenant, move |s| s.item(id, inc)).await?;
-        Ok(now.unwrap_or_else(|| item.clone()))
-    }
-
-    /// [`Engine::delivered`]'s record of the provider's state, unless a sync
-    /// recorded one since `t` was read ([`Record`]). `synced` lets it mark
-    /// the placement synced when no other mutation waits for it; without, its
-    /// delivery state stays as it is.
-    #[allow(clippy::too_many_arguments)]
-    async fn store_state(
-        &self,
-        tenant: TenantId,
-        p: PlacementId,
-        t: &Target,
-        object: Option<RemoteObject>,
-        gone: bool,
-        target: Option<&patch::Map>,
-        cx: &Cx,
-        synced: bool,
-    ) -> Result<Record, EngineError> {
-        let stored = match object {
-            Some(o) => {
-                let (codecs, index) = (cx.codecs, self.index());
-                let (mut w, _) =
-                    blocking(move || Ok(ingest::prepare(vec![o], Vec::new(), &codecs, index)))
-                        .await?;
-                w.pop().map(|w| StoredObject {
-                    key: w.key,
-                    validator: w.validator,
-                    raw: w.raw,
-                    schema_version: w.schema_version,
-                    mapping_version: w.mapping_version,
-                })
-            }
-            None => None,
-        };
-        let hash = target.map(|m| {
-            let v = serde_json::to_vec(m).unwrap_or_default();
-            musubi_model::Raw {
-                media_type: musubi_model::remote::MediaType::Json,
-                body: v,
-            }
-            .hash()
-        });
-        if let (Some(o), Some(item)) = (&stored, &t.item)
-            && o.key != item.key
-        {
-            self.absorbed(tenant, item, o.key.clone()).await?;
-        }
-        let ours: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
-        let e = t.entity.id;
-        let was = t.item.as_ref().map(|i| (i.id, i.validator.clone()));
-        if let Some(i) = &t.item {
-            let named = stored.iter().map(|o| o.key.clone());
-            self.recording(i.collection, named.chain([i.key.clone()]));
-        }
-        let col = t.item.as_ref().map(|i| i.collection);
-        self.write(tenant, move |s| {
-            // The placement went while we sent (absorbed, deleted at the
-            // provider): the answer is late and records nothing.
-            let inc = Include {
-                placements: true,
-                raw: false,
-            };
-            let on = s
-                .entity(e, inc)?
-                .is_some_and(|v| v.placements.iter().any(|x| x.id == p));
-            if !gone && !on {
-                return Ok(Record::Gone);
-            }
-            let mut record = Record::Done;
-            if let (Some((id, was)), Some(col)) = (was, col)
-                && (stored.is_some() || gone)
-            {
-                let inc = Include {
-                    placements: false,
-                    raw: false,
-                };
-                let to = stored.as_ref().map(|o| &o.validator);
-                let now = s.item(id, inc)?.filter(|i| !i.tombstone);
-                if now.is_some_and(|i| i.validator != was && Some(&i.validator) != to) {
-                    return Ok(Record::Raced);
-                }
-                // An ingest's own item of the object our create made: it is
-                // absorbed below, its state read again.
-                if let Some(o) = &stored {
-                    let at = s.items_by_remote(col, std::slice::from_ref(&o.key))?;
-                    let other = |e: &musubi_model::store::ItemState| {
-                        e.item != id && !e.tombstone && e.validator != o.validator
-                    };
-                    if at.iter().any(other) {
-                        record = Record::Raced;
-                    }
-                }
-            }
-            // Synced unless newer mutations wait for the placement.
-            let done = synced
-                && !s
-                    .due_deliveries(BATCH)?
-                    .iter()
-                    .any(|r| r.placement == p && !ours.contains(&r.mutation));
-            let w = ProjectionWrite {
-                through: None,
-                entities: Vec::new(),
-                conflicts: Vec::new(),
-                placements: vec![PlacementWrite {
-                    placement: p,
-                    stored,
-                    gone,
-                    delivered_hash: hash,
-                    delivery: done.then_some(Delivery::Synced),
-                }],
-            };
-            s.project(&w).map(|_| record)
-        })
-        .await
-    }
-
-    /// The provider named the object of our create `item` itself (Google
-    /// Tasks, People) and an ingest saw it at `key` before the answer: it made
-    /// another entity of it, which recording the answer removes (the store
-    /// moves `key` to `item`). Mutations of that entity never reach the
-    /// provider as its own: their deliveries fail first, `absorbed`, and none
-    /// is reported `synced`.
-    // shortcut: failed, not rebased onto our entity, and an uncertain or mid-send edit that did land is reported failed too; rebase them if clients edit such echoes in that window.
-    async fn absorbed(
-        &self,
-        tenant: TenantId,
-        item: &ItemView,
-        key: RemoteKey,
-    ) -> Result<(), EngineError> {
-        let (col, ours) = (item.collection, item.id);
-        let rows = self
-            .read(tenant, move |s| {
-                let echo = s.items_by_remote(col, &[key])?.into_iter();
-                let Some(echo) = echo.rev().find(|e| e.item != ours && !e.tombstone) else {
-                    return Ok(Vec::new());
-                };
-                let mut rows: Vec<DueDelivery> = s.due_deliveries(BATCH)?;
-                rows.retain(|r| r.entity == echo.entity);
-                Ok(rows)
-            })
-            .await?;
-        let mut by: HashMap<PlacementId, Vec<DueDelivery>> = HashMap::new();
-        for r in rows {
-            by.entry(r.placement).or_default().push(r);
-        }
-        let o = json!({ "reason": "absorbed" });
-        for (p, mut rows) in by {
-            rows.sort_by_key(|r| r.mutation);
-            rows.dedup_by_key(|r| r.mutation);
-            self.settle(tenant, p, &rows, DeliveryState::Failed, Some(o.clone()))
-                .await?;
-        }
-        Ok(())
-    }
-
     /// The deliveries failed with `reason` (plan 5.2).
     async fn fail(
         &self,
@@ -1595,7 +1477,7 @@ impl<S: Storage + 'static> Engine<S> {
         if t.item.is_some() {
             self.mark(tenant, p, Delivery::Failed).await?;
         }
-        Ok(Step::Wait)
+        Ok(Step::GivenUp)
     }
 
     /// A provider error of `apply`, of `locate` or of the credentials before
@@ -1640,18 +1522,17 @@ impl<S: Storage + 'static> Engine<S> {
                 let until =
                     crate::after(self.now(), retry_after.unwrap_or(Duration::from_secs(30)));
                 self.with_rt(rec, |rt| rt.blocked_until = Some(until));
-                Ok(Step::Wait)
+                Ok(Step::Limited)
             }
             EngineError::Sync(SyncError::Rediscover) => {
                 self.enqueue(crate::discover_job(tenant, rec.id, self.now()))
                     .await?;
                 Ok(Step::Wait)
             }
-            // shortcut: retried by the 15 s recovery pass, without a
-            // per-placement backoff; add one if a provider outage floods the log.
-            EngineError::Sync(SyncError::Transient(_))
-            | EngineError::Store(_)
-            | EngineError::Stopped => Ok(Step::Wait),
+            EngineError::Stopped => Ok(Step::Wait),
+            e @ (EngineError::Sync(SyncError::Transient(_)) | EngineError::Store(_)) => {
+                Ok(Step::Down(e))
+            }
             _ if unsure => Ok(Step::Wait),
             // `Permanent` and the rest: refused like `Rejected` (`ProviderWrite::apply`).
             e => {
@@ -1801,17 +1682,6 @@ impl<S: Storage + 'static> Engine<S> {
     }
 }
 
-/// What [`Engine::store_state`] did.
-enum Record {
-    /// Recorded.
-    Done,
-    /// The placement went while we sent: nothing recorded.
-    Gone,
-    /// A sync recorded another state of the object meanwhile, which may be
-    /// the newer one: it must be read again.
-    Raced,
-}
-
 /// Answers asked for since `item` was read.
 fn since(item: &ItemView) -> AsOf {
     AsOf::answer([(item.key.clone(), (item.validator.clone(), item.tombstone))])
@@ -1820,6 +1690,8 @@ fn since(item: &ItemView) -> AsOf {
 /// What `locate` found out.
 enum Resume {
     Applied(Option<RemoteObject>),
+    /// Our create made the object at this key; its content changed since.
+    Changed(RemoteKey),
     Deleted,
     Collision,
     Ambiguous(Vec<RemoteRef>),
@@ -1860,6 +1732,12 @@ fn projected(wf: &WriteFn, doc: &CanonicalJson) -> Option<patch::Map> {
         Value::Object(m) => Some(m),
         _ => None,
     }
+}
+
+/// A projection without the time of the last change, which every write moves.
+fn unstamped(mut m: patch::Map) -> patch::Map {
+    m.remove(merge::STAMP);
+    m
 }
 
 fn decode(cx: &Cx, o: &RemoteObject, index: ingest::Index) -> Option<CanonicalJson> {

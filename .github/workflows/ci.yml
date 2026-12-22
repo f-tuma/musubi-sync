@@ -74,6 +74,14 @@ jobs:
       # held applier (`acceptlog`); a killed restore and its rerun (`restore_crash`).
       - run: cargo test -p musubi-store-sqlite --features crash-points --release --locked --lib --test accept_crash --test acceptlog --test acceptlog_killed --test restore_crash -- --nocapture
 
+  # The Pilot A host scripts (standard library only).
+  scripts:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python3 -m unittest discover -s scripts/pilot-a
+
   # Phase 2 (plan 8.1, 8.3, 11.1): the conformance suite, with a local Radicale.
   conformance:
     if: github.event_name != 'schedule'
