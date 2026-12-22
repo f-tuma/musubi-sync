@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+mod candidates;
 mod echo;
 mod record;
 pub mod resolve;
@@ -54,6 +55,7 @@ pub mod status;
 
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, merge, project};
+use candidates::Since;
 
 /// Appends a `Sent` or `Outcome` record to the accept log and returns once it
 /// is durable (`Ticket::wait` of `musubi-store-sqlite`). Blocking.
@@ -81,6 +83,9 @@ pub(crate) struct Worker {
     retries: Mutex<retry::Retries>,
     /// Contact deliveries of an account, one at a time.
     people: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Creates of an account that are found by content: shared by those being
+    /// sent, exclusive for one being located (`candidates`).
+    naming: Mutex<HashMap<AccountId, Arc<tokio::sync::RwLock<()>>>>,
     /// Woken after every outcome recorded ([`Engine::wait_delivered`]).
     settled: Notify,
 }
@@ -108,6 +113,8 @@ struct Sent {
     /// ([`echo`]): the version our create made, [`echo::UNKNOWN`] if only a
     /// later one was seen. Nothing is left to locate.
     answered: Option<Validator>,
+    /// Where the search for a create found by its content starts.
+    since: Option<Since>,
 }
 
 impl Worker {
@@ -230,6 +237,9 @@ struct SentWrite {
     body: Option<String>,
     /// [`Sent::target`].
     target: Option<patch::Map>,
+    /// [`Sent::since`]; `None` as well in what older versions recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<Since>,
 }
 
 impl SentWrite {
@@ -274,6 +284,7 @@ impl SentWrite {
             media_type: body.map(|b| b.media_type),
             body: text,
             target: s.target.clone(),
+            since: s.since.clone(),
         })
     }
 }
@@ -652,9 +663,10 @@ impl<S: Storage + 'static> Engine<S> {
         if let Some(v) = &sent.answered {
             return self.rejoin(r, cx, &sent, v, unsure).await.map(Some);
         }
-        let found = self
-            .locate(cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
+        let _turn = self
+            .locating(&*r.provider, r.rec.id, r.item.kind, &sent.req.op)
             .await;
+        let found = self.locate(r, cx, &sent).await;
         let (applied, object) = match found {
             Ok(Resume::Applied(o)) => (true, o),
             Ok(Resume::Deleted) => (true, None),
@@ -737,10 +749,17 @@ impl<S: Storage + 'static> Engine<S> {
             let gone = t.entity.tombstone;
             return self.delivered(tenant, p, t, None, gone, None, &r.rec).await;
         };
+        // Before `Sent`: a create that waits here is not lost to a search.
+        let turn = self.creating(r, &req.op).await;
+        let since = match turn {
+            Some(_) => Some(self.since(r).await?),
+            None => None,
+        };
         let sent = Arc::new(Sent {
             req,
             target,
             answered: None,
+            since,
         });
         if let Err(why) = self.sent(tenant, p, &t.rows, Some(sent.clone())).await? {
             return self.fail(tenant, p, t, "unsupported", Some(why)).await;
@@ -790,22 +809,17 @@ impl<S: Storage + 'static> Engine<S> {
             ApplyOutcome::Conflict { current, .. } => {
                 self.on_conflict(r, &cx, current, refreshed).await
             }
-            ApplyOutcome::KeyTaken { .. } => {
-                match self
-                    .locate(&mut cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
-                    .await
-                {
-                    Ok(Resume::Applied(object)) => {
-                        self.delivered(tenant, p, t, object, false, target, &r.rec)
-                            .await
-                    }
-                    Ok(Resume::Collision | Resume::Send) => {
-                        self.fail(tenant, p, t, "remote_id_collision", None).await
-                    }
-                    Err(e) => self.locate_error(r, t, e).await,
-                    Ok(_) => Ok(Step::Wait),
+            ApplyOutcome::KeyTaken { .. } => match self.locate(r, &mut cx, &sent).await {
+                Ok(Resume::Applied(object)) => {
+                    self.delivered(tenant, p, t, object, false, target, &r.rec)
+                        .await
                 }
-            }
+                Ok(Resume::Collision | Resume::Send) => {
+                    self.fail(tenant, p, t, "remote_id_collision", None).await
+                }
+                Err(e) => self.locate_error(r, t, e).await,
+                Ok(_) => Ok(Step::Wait),
+            },
             ApplyOutcome::Rejected { rejection, .. } => {
                 let (reason, msg) = match rejection {
                     Rejection::RemoteIdCollision => ("remote_id_collision", None),
@@ -816,10 +830,11 @@ impl<S: Storage + 'static> Engine<S> {
             }
             // The write may have gone through: find out, never apply again.
             ApplyOutcome::Uncertain | _ => {
-                match self
-                    .locate(&mut cx, &r.rec, r.rev, r.writer(), &sent, &r.wf)
-                    .await
-                {
+                drop(turn);
+                let _turn = self
+                    .locating(&*r.provider, r.rec.id, r.item.kind, &sent.req.op)
+                    .await;
+                match self.locate(r, &mut cx, &sent).await {
                     Ok(Resume::Applied(obj)) => {
                         if let Some(step) = self.hand_over(r, &mut cx, &sent.req, t).await? {
                             return Ok(step);
@@ -1235,27 +1250,8 @@ impl<S: Storage + 'static> Engine<S> {
             req: WriteRequest::new(t.entity.kind, op, at),
             target: w.target,
             answered,
+            since: w.since,
         })
-    }
-
-    /// `locate` of `sent` (plan 5.3), with one token refresh on
-    /// `Unauthorized` like `apply`.
-    async fn locate(
-        &self,
-        cx: &mut Cx,
-        rec: &AccountRecord,
-        rev: u64,
-        writer: &dyn musubi_model::write::ProviderWrite,
-        sent: &Sent,
-        wf: &WriteFn,
-    ) -> Result<Resume, EngineError> {
-        match self.resume(cx, writer, &sent.req, &sent.target, wf).await {
-            Err(SyncError::Unauthorized) if cx.provider.oauth().is_some() => {
-                *cx = self.cx(rec, rev, true).await?;
-                Ok(self.resume(cx, writer, &sent.req, &sent.target, wf).await?)
-            }
-            r => Ok(r?),
-        }
     }
 
     /// The deliveries failed for good: `reason`, and the entity goes back to

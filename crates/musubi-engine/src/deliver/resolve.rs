@@ -10,6 +10,7 @@ use musubi_model::write::WriteOp;
 use musubi_model::{PlacementId, RemoteKey, Storage, StoreError, TenantId, TenantStore};
 use serde_json::Value;
 
+use super::candidates::{Lost, by_content};
 use super::echo::unknown;
 use super::{Seen, lock};
 use crate::{Engine, EngineError};
@@ -30,8 +31,9 @@ pub enum Resolved {
     Done,
     /// The mutation has no `uncertain` delivery.
     NotUncertain,
-    /// `Adopt` of a key that is no candidate of the delivery, or that the
-    /// provider no longer has.
+    /// `Adopt` of a key that is no candidate of the delivery, that another
+    /// create of ours holds by now, or that the provider no longer has: but a
+    /// create found by its content is adopted with the deletion of its object.
     NoSuchCandidate,
     /// A delivery task holds the placement; ask again.
     Busy,
@@ -140,6 +142,32 @@ impl<S: Storage + 'static> Engine<S> {
             .await?
             .ok_or(StoreError::NotFound)?;
         let cx = self.cx(&rec, self.revision(rec.id), false).await?;
+        let sub = t.with(rows);
+        let sent = self.sent_write(tenant, p, &sub.rows, &sub, item)?;
+        let _turn = self
+            .locating(&*cx.provider, rec.id, item.kind, &sent.req.op)
+            .await;
+        let searched =
+            matches!(sent.req.op, WriteOp::Create { .. }) && by_content(&*cx.provider, item.kind);
+        if searched {
+            let lost = Lost {
+                tenant,
+                item,
+                col,
+                rows: &sub.rows,
+                sent: &sent,
+            };
+            let others = self
+                .other_creates(tenant, p, item.kind, &col.remote.remote)
+                .await?;
+            if self
+                .placed(&lost, &others, vec![key.clone()])
+                .await?
+                .contains(key)
+            {
+                return Ok(Resolved::NoSuchCandidate);
+            }
+        }
         let want = RemoteRef {
             collection: col.remote.remote.clone(),
             key: key.clone(),
@@ -150,12 +178,17 @@ impl<S: Storage + 'static> Engine<S> {
             .into_iter()
             .find(|o| &o.key == key)
         else {
-            return Ok(Resolved::NoSuchCandidate);
+            if !searched {
+                return Ok(Resolved::NoSuchCandidate);
+            }
+            // Ours, and deleted at the provider since: so is the entity.
+            let target = sent.target.as_ref();
+            self.delivered(tenant, p, &sub, None, true, target, &rec)
+                .await?;
+            return Ok(Resolved::Done);
         };
         // Adopted either way: while an echo of the object has edits on their
         // way, the delivery worker finishes the record (`echo`).
-        let sub = t.with(rows);
-        let sent = self.sent_write(tenant, p, &sub.rows, &sub, item)?;
         let wf = cx.codecs.writer(object.kind);
         let named =
             matches!(&sent.req.op, WriteOp::Create { client_key, .. } if *client_key != object.key);

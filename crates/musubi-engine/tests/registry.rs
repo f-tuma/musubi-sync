@@ -12,3 +12,4 @@ include!("cases/k3.rs");
 include!("cases/k7.rs");
 include!("cases/k9.rs");
 include!("cases/s3.rs");
+include!("cases/unknown.rs");

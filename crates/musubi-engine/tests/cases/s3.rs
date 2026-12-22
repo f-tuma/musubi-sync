@@ -383,7 +383,8 @@ async fn a_landed_edit_of_the_echo_moves_to_our_entity() {
 }
 
 /// `locate` finds our create by its marker (People) after an edit of its
-/// echo landed: it is our create, not someone else's object on our key.
+/// echo landed: it is our create, not someone else's object on our key. A
+/// provider without markers sends the create the user asked for again.
 #[tokio::test]
 async fn a_create_located_after_its_echo_was_edited_is_ours() {
     let c = EchoCase::new().await;
@@ -397,6 +398,14 @@ async fn a_create_located_after_its_echo_was_edited_is_ours() {
     c.settle().await;
     assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced]);
     assert_eq!(states(&c.h, edit), vec![DeliveryState::Synced]);
+    if SECOND {
+        // Without a marker the store tells: `srv` was there before the second
+        // send, and the user said it is not ours.
+        assert_eq!(c.h.item("cal1", "srv").entity, c.echo);
+        assert!(!stored(&c.h, c.echo).tombstone);
+        assert!(!stored(&c.h, c.id).tombstone);
+        return;
+    }
     assert_eq!(c.h.item("cal1", "srv").entity, c.id);
     assert_eq!(title(&stored(&c.h, c.id)), "echo edit");
     assert!(stored(&c.h, c.echo).tombstone);
