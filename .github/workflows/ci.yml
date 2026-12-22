@@ -22,7 +22,7 @@ concurrency:
 env:
   MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '--nightly' || '' }}
 
-  HEAVY_HELD: measure # each job has its machine alone, so there is no `heavy` to take
+  HEAVY_HELD: measure # each job has its machine alone, so no `heavy` is installed
 
 jobs:
   plan:
@@ -44,7 +44,7 @@ jobs:
         group: ${{ fromJSON(needs.plan.outputs.groups) }}
     name: ${{ matrix.group }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 360 # GitHub's most; above the limits of the steps of any one group
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # cargo-afl builds with -C target-cpu=native, so a cache from another runner CPU

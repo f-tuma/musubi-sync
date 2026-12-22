@@ -5,6 +5,9 @@
 
 repo = "musubi-sync"
 cache = ["/target", "/crates/musubi-recurrence/fuzz/target"]
+# The binaries cargo links to where a step can start them. The build of the commit under
+# test puts them back, from the cache if nothing in them changed.
+outputs = ["target/*/*", "crates/musubi-recurrence/fuzz/target/*/*"]
 
 [env]
 CARGO_TERM_COLOR = "never"
@@ -33,14 +36,12 @@ run = "cargo fmt --all --check"
 name = "ci-script"
 modes = ["fast", "full"]
 run = "python3 scripts/ci/test_runner.py"
-exists = "scripts/ci/test_runner.py"
 
 # The Pilot A host scripts (standard library only), on the Python of the runner image.
 [[step]]
 name = "scripts"
 modes = ["fast", "full"]
 requires = ["uv"]
-exists = "scripts/pilot-a/test_*.py"
 run = "uv run --no-project --python 3.12 python -m unittest discover -s scripts/pilot-a"
 
 [[step]]
@@ -128,20 +129,13 @@ run = "cargo test -p musubi-syncd --features crash-points --release --locked --n
 
 # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
 # (`accept_crash`), with named crash points; the accept path with a
-# held applier (`acceptlog`); a killed restore and its rerun (`restore_crash`).
+# held applier (`acceptlog`); every other `*_crash` target, like a killed restore and its
+# rerun (`restore_crash`).
 [[step]]
 name = "test-acceptlog"
 group = "test"
 modes = ["full"]
-run = "cargo test -p musubi-store-sqlite --features crash-points --release --locked --no-fail-fast --lib --test accept_crash --test acceptlog --test acceptlog_killed --test restore_crash -- --nocapture"
-
-# A prune killed before its commit.
-[[step]]
-name = "test-prune-crash"
-group = "test"
-modes = ["full"]
-exists = "crates/musubi-store-sqlite/tests/prune_crash.rs"
-run = "cargo test -p musubi-store-sqlite --features crash-points --release --locked --test prune_crash -- --nocapture"
+run = "cargo test -p musubi-store-sqlite --features crash-points --release --locked --no-fail-fast --lib --test '*_crash' --test acceptlog --test acceptlog_killed -- --nocapture"
 
 # Phase 2 (plan 8.1, 8.3, 11.1): the conformance suite, with a local Radicale.
 # The runner spawns the musubi-syncd binary next to it, so that is built in the same step.
@@ -180,7 +174,8 @@ cargo test -p musubi-syncd --test radicale --locked -- --nocapture
 
 # The container image (docs/ops/container.md): built only, never pushed. Its own builder,
 # because the build runs in the Docker daemon, outside the CPU affinity of the run. The
-# builder's volume is the build cache; the builder and the image go after the step.
+# builder's volume is the build cache, cut to 10 GB after the build; the builder and the
+# image go after the step.
 [[step]]
 name = "image"
 modes = ["full"]
@@ -190,12 +185,13 @@ docker version >/dev/null
 docker buildx rm --keep-state musubi-ci 2>/dev/null || true
 docker buildx create --name musubi-ci --driver docker-container \
   --driver-opt image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c \
-  --driver-opt "cpuset-cpus=0-$(($(nproc) - 1)),memory=16g"
+  --driver-opt "\"cpuset-cpus=$CI_CPUS\",memory=16g"
 docker buildx build --builder musubi-ci --progress plain --load \
   --build-arg REVISION="$CI_SHA" -t "musubi-ci/musubi-syncd:$CI_SHA" .
 label=$(docker inspect "musubi-ci/musubi-syncd:$CI_SHA" \
   -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')
 test "$label" = "$CI_SHA"
+docker buildx prune --builder musubi-ci --force --max-used-space 10GB
 '''
 cleanup = '''
 if docker image inspect "musubi-ci/musubi-syncd:$CI_SHA" >/dev/null 2>&1; then
@@ -327,6 +323,7 @@ group = "bench"
 modes = ["full"]
 timing = true
 needs = ["bench-build"]
+budget_exit = 101 # a missed budget is a failed assertion
 env = { MUSUBI_BENCH_SMOKE = "1" }
 run = "cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches"
 
@@ -356,6 +353,7 @@ group = "bench"
 modes = ["nightly"]
 timing = true
 needs = ["bench-build"]
+budget_exit = 101 # a missed budget is a failed assertion
 run = "cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches"
 
 # K10: the accept path at full scale (Z1, Z4, Z5, Z6 start); report only.

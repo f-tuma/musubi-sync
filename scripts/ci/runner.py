@@ -27,15 +27,14 @@ import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# The lock inside `heavy`. A run started under a plain `flock` on it would never get in.
-HEAVY_LOCK = Path("/tmp/heavy-gate.lock")
 # Set by `heavy` for its command: "run" beside one other heavy run, "measure" alone.
 HEAVY_HELD = "HEAVY_HELD"
-# Every step inherits this CPU affinity, and nproc, cargo, the Rust test harness and
-# tokio size themselves by it. Another heavy run may work beside this one.
+# Every step inherits the CPU affinity of the run, and nproc, cargo, the Rust test harness
+# and tokio size themselves by it. The machine is divided into sets of this many CPUs; each
+# run inside `heavy` has one to itself, the timing steps always the first.
 MAX_CPUS = 8
-# A `timing` step is judged only if processes outside the run used at most this share
-# of the machine's CPU time while it ran.
+# A `timing` step is judged only if processes outside the run used at most this share of
+# the run's own CPUs while it ran.
 MAX_OTHER_LOAD = 0.10
 # A build cache larger than this is dropped before the run: cargo never shrinks it.
 MAX_CACHE_GB = 60
@@ -44,12 +43,14 @@ TERM_GRACE = 5.0
 KILL_GRACE = 30.0
 # For the runner's own commands: cleanup, version queries, git, unmounting.
 COMMAND_TIMEOUT = 300.0
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER = 1, 36
 # The only variables a step gets from the caller, so a stray RUSTFLAGS cannot change it.
 ENV = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "XDG_RUNTIME_DIR", "RUSTUP_HOME", "CARGO_HOME")
 ENV_PREFIXES = ("DOCKER_",)
 
 PASSED, FAILED, NOT_RUN, NOT_VALID = "passed", "failed", "NOT RUN", "NOT VALID"
-ABSENT, INTERRUPTED, INCOMPLETE = "not in this commit", "interrupted", "incomplete"
+INTERRUPTED, INCOMPLETE = "interrupted", "incomplete"
 
 
 class Refused(Exception):
@@ -70,10 +71,10 @@ class Step:
     group: str = ""  # one name for several steps, for --only
     always: bool = False  # also part of every --only selection
     timing: bool = False  # runs last and alone; not valid on a loaded machine
+    budget_exit: int = 1  # its exit code for a missed budget, the only failure load excuses
     timeout_minutes: float = 15  # then the step fails and its processes are killed
     requires: list[str] = dataclasses.field(default_factory=list)  # commands or /paths
-    needs: list[str] = dataclasses.field(default_factory=list)  # steps that must have passed
-    exists: str = ""  # glob; the step belongs only to commits that have it
+    needs: list[str] = dataclasses.field(default_factory=list)  # steps to pass first, in this run
     env: dict[str, str] = dataclasses.field(default_factory=dict)
     keep: list[str] = dataclasses.field(default_factory=list)  # globs kept with the log on failure
     cleanup: str = ""  # bash, after the step, also when it failed or was interrupted
@@ -89,6 +90,9 @@ class Config:
     repo: str
     step: list[Step]
     cache: list[str] = dataclasses.field(default_factory=list)  # paths kept in the checkout
+    # Globs of the files in the cache that a step may start by path. They are deleted before
+    # every run, so what a step starts was put there by a step of the same run.
+    outputs: list[str] = dataclasses.field(default_factory=list)
     env: dict[str, str] = dataclasses.field(default_factory=dict)
     versions: dict[str, str] = dataclasses.field(default_factory=dict)
 
@@ -109,8 +113,17 @@ class Config:
         unknown = set(only) - {s.name for s in steps} - {s.group for s in steps}
         if unknown:
             raise Refused(f"no {mode} step {', '.join(sorted(unknown))}")
+        by_name = {s.name: s for s in steps}
+        if lost := {n for s in steps for n in s.needs} - by_name.keys():
+            raise Refused(f"steps.toml: no {mode} step {', '.join(sorted(lost))}, but one needs it")
         if only:
-            steps = [s for s in steps if s.always or s.name in only or s.group in only]
+            wanted: set[str] = set()
+            queue = [s for s in steps if s.always or s.name in only or s.group in only]
+            while queue:
+                if (step := queue.pop()).name not in wanted:
+                    wanted.add(step.name)
+                    queue += [by_name[n] for n in step.needs]
+            steps = [s for s in steps if s.name in wanted]
         if not steps:
             raise Refused(f"no {mode} steps")
         return steps
@@ -201,14 +214,45 @@ def kill_descendants(spare: int = 0) -> list[int]:
     return descendants(spare)
 
 
-def cpu_seconds() -> tuple[float, float]:
-    """CPU time used so far by the machine and by the finished processes of this run."""
-    user, nice, system, _idle, _iowait, irq, softirq, steal = (
-        int(v) for v in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]
-    )
-    ticks = user + nice + system + irq + softirq + steal
+def cpu_seconds(cpus: list[int]) -> tuple[float, float]:
+    """CPU time used so far on these CPUs by anyone, and by this run's finished processes."""
+    ticks, names = 0, {f"cpu{n}" for n in cpus}
+    for name, *fields in map(str.split, Path("/proc/stat").read_text().splitlines()):
+        if name in names:
+            user, nice, system, _idle, _iowait, irq, softirq, steal = map(int, fields[:8])
+            ticks += user + nice + system + irq + softirq + steal
     own = resource.getrusage(resource.RUSAGE_CHILDREN)
     return ticks / os.sysconf("SC_CLK_TCK"), own.ru_utime + own.ru_stime
+
+
+def prctl(option: int, value: int) -> None:
+    if ctypes.CDLL(None, use_errno=True).prctl(option, value, 0, 0, 0):
+        raise OSError(ctypes.get_errno(), "prctl")
+
+
+def held_by_caller() -> str:
+    """What the caller holds through `heavy`: "run", "measure" or "". HEAVY_HELD alone is
+    believed only on a machine without `heavy`, like a GitHub runner."""
+    held = os.environ.get(HEAVY_HELD, "")
+    if not shutil.which("heavy"):
+        if not held:
+            raise Refused("this machine has no `heavy`; without it the run would be unprotected")
+        return held
+    status = subprocess.run(["heavy", "--status"], check=True, capture_output=True, text=True)
+    parents, pid = set(), os.getppid()
+    while pid > 1 and (fields := stat_fields(pid)):
+        parents.add(str(pid))
+        pid = int(fields[1])
+    kinds = {
+        row[2]
+        for row in map(str.split, status.stdout.splitlines())
+        if row[:2] == ["gate", "holds"] and row[3] in parents
+    }
+    if kinds and not held:
+        raise Refused("run it without flock: it takes the lock of `heavy` itself")
+    if held and not kinds & ({"WRITE"} if held == "measure" else {"READ", "WRITE"}):
+        raise Refused(f"{HEAVY_HELD}={held}, but no parent process holds that in `heavy`")
+    return held
 
 
 def unmount_under(path: Path) -> None:
@@ -232,7 +276,9 @@ class Run:
         self.src, self.tmp = self.work / "src", self.work / "tmp"
         self.locks = []
         self.holder: subprocess.Popen | None = None  # `heavy`, while this run holds it
-        self.held = os.environ.get(HEAVY_HELD, "")
+        self.held = held_by_caller() if self.heavy else ""
+        self.all_cpus = self.cpus = sorted(os.sched_getaffinity(0))
+        self.cpu_lock = None
         self.waited = 0.0
         self.cleanup = ""
         self.results: list[dict] = []
@@ -261,12 +307,42 @@ class Run:
             say(f"waiting for {path}")
             fcntl.flock(f, fcntl.LOCK_EX)
 
+    def use_cpus(self, cpus: list[int]) -> None:
+        os.sched_setaffinity(0, cpus)
+        self.cpus = cpus
+        self.env["CI_CPUS"] = ",".join(map(str, cpus))
+
+    def take_cpus(self, first: bool) -> None:
+        """Takes a set of CPUs that no other run inside `heavy` uses, until leave_heavy."""
+        starts = range(0, max(1, len(self.all_cpus) - MAX_CPUS + 1), MAX_CPUS)
+        sets = [self.all_cpus[n : n + MAX_CPUS] for n in starts][: 1 if first else None]
+        for wait in (fcntl.LOCK_NB, 0):
+            for cpus in sets:
+                f = (self.cache.parent / f"cpus-{cpus[0]}.lock").open("a")
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | wait)
+                except BlockingIOError:
+                    f.close()
+                    continue
+                self.cpu_lock = f
+                self.use_cpus(cpus)
+                return
+
+    def take_spare_cpus(self) -> None:
+        """For a run outside `heavy`: the CPUs that are in no set, if there are any."""
+        self.use_cpus(self.all_cpus[len(self.all_cpus) // MAX_CPUS * MAX_CPUS :] or self.all_cpus)
+
     def enter_heavy(self, measure: bool) -> str:
-        """Holds the machine through `heavy` until leave_heavy; returns what went wrong.
-        The holder ends with its stdin, so also when this process is killed."""
+        """Holds the machine through `heavy`, and a set of its CPUs, until leave_heavy;
+        returns what went wrong."""
         self.env[HEAVY_HELD] = self.held or ("measure" if measure else "run")
-        if self.held:
-            return ""
+        if not self.held and (problem := self.start_heavy(measure)):
+            return problem
+        self.take_cpus(first=measure)
+        return ""
+
+    def start_heavy(self, measure: bool) -> str:
+        """The holder ends with its stdin, so also when this process is killed."""
         begin = time.monotonic()
         # What `heavy --status` shows to the others in the queue.
         part = "only the timing steps" if measure else "builds and tests"
@@ -284,6 +360,10 @@ class Run:
 
     def leave_heavy(self) -> str:
         """Lets the machine go; an error if `heavy` had ended before."""
+        # The CPUs first: the next run inside `heavy` must find them free.
+        if self.cpu_lock:
+            self.cpu_lock.close()
+            self.cpu_lock = None
         holder, self.holder = self.holder, None
         if not holder:
             return ""
@@ -322,6 +402,10 @@ class Run:
         # cache in it stays usable; everything else that is not in the commit goes.
         keep = [f"--exclude={p}" for p in self.config.cache]
         git("clean", "-ffdxq", *keep, cwd=self.src)
+        for pattern in self.config.outputs:
+            for found in map(Path, glob.glob(str(self.src / pattern))):
+                if not found.is_dir():
+                    found.unlink()
         for path in (self.src / p.strip("/") for p in self.config.cache):
             if path.exists():
                 du = subprocess.run(
@@ -356,36 +440,35 @@ class Run:
         if missing:
             return f"this machine has no {', '.join(missing)}"
         passed = {r["name"] for r in self.results if r["result"] == PASSED}
-        selected = {s.name for s in self.steps}
-        broken = [n for n in step.needs if n in selected and n not in passed]
+        broken = [n for n in step.needs if n not in passed]
         return f"{', '.join(broken)} did not pass" if broken else ""
 
     def step(self, step: Step, blocked: str | None) -> dict:
         out = {"name": step.name, "result": NOT_RUN, "seconds": 0.0, "reason": ""}
-        if step.exists and not glob.glob(step.exists, root_dir=self.src):
-            return out | {"result": ABSENT, "reason": f"no {step.exists}"}
         if reason := blocked or self.blocked(step):
             return out | {"reason": reason}
         path = self.logs / f"{step.name}.log"
         env = self.env | self.config.env | step.env
-        started, load, (busy, own) = time.monotonic(), os.getloadavg()[0], cpu_seconds()
-        self.cleanup = step.cleanup
+        started, load, before = time.monotonic(), os.getloadavg()[0], cpu_seconds(self.cpus)
+        self.cleanup, missed = step.cleanup, False
         with open(path, "w") as log:
             try:
                 code = self.bash(step.run, env, log, step.timeout_minutes * 60)
                 reason = f"exit {code}" if code else ""
+                missed = code == step.budget_exit
             except subprocess.TimeoutExpired:
                 reason = f"no end after {step.timeout_minutes} min"
-            reason = "; ".join(filter(None, (reason, self.kill_steps())))
+            if left := self.kill_steps():
+                reason, missed = f"{reason}; {left}".lstrip("; "), False
             seconds = time.monotonic() - started
-            busy, own = (b - a for a, b in zip((busy, own), cpu_seconds(), strict=True))
+            busy, own = (b - a for a, b in zip(before, cpu_seconds(self.cpus), strict=True))
             if reason:
                 try:
                     self.keep(step, env)
                 except OSError as e:
                     reason += f"; files not kept: {e}"
             if problem := self.clean_up(env, log):
-                reason = f"{reason}; {problem}".lstrip("; ")
+                reason, missed = f"{reason}; {problem}".lstrip("; "), False
         other = max(0.0, busy - own) / seconds
         out |= {
             "result": FAILED if reason else PASSED,
@@ -393,24 +476,26 @@ class Run:
             "reason": reason,
             "log": str(path),
             "load_average": [round(load, 1), round(os.getloadavg()[0], 1)],
-            "other_cpus": round(other, 1),
+            "cpus": self.env["CI_CPUS"],
+            "other_cpus": round(other, 2),
         }
-        limit = MAX_OTHER_LOAD * os.cpu_count()
-        if step.timing and other > limit:
+        limit = MAX_OTHER_LOAD * len(self.cpus)
+        if step.timing and other > limit and (missed or not reason):
             was = f"it had failed: {reason}" if reason else "it had passed"
             out["result"] = NOT_VALID
-            out["reason"] = f"others used {other:.1f} CPUs, limit {limit:.1f} ({was})"
+            out["reason"] = f"others used {other:.2f} of its CPUs, limit {limit:.2f} ({was})"
         return out
 
     def clean_up(self, env: dict[str, str], log) -> str:
-        """Runs the pending cleanup command once; returns what went wrong."""
-        script, self.cleanup = self.cleanup, ""
-        if not script:
+        """Runs the pending cleanup command; returns what went wrong. It stays pending until
+        it has ended: after an interrupt `tidy` runs it again from the start."""
+        if not self.cleanup:
             return ""
         try:
-            code = self.bash(script, env, log, COMMAND_TIMEOUT)
+            code = self.bash(self.cleanup, env, log, COMMAND_TIMEOUT)
         except subprocess.TimeoutExpired:
             code = "timeout"
+        self.cleanup = ""
         problem = f"cleanup: exit {code}" if code else ""
         return "; ".join(filter(None, (problem, self.kill_steps())))
 
@@ -488,8 +573,7 @@ class Run:
                         {"name": step.name, "result": NOT_RUN, "seconds": 0.0, "reason": reason}
                     )
         finally:
-            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                signal.signal(sig, lambda *_: None)
+            ignore_signals()
             problem = self.tidy()
             if not result:  # else main ends it: an interrupted run may still be queued
                 problem = "; ".join(filter(None, (problem, self.leave_heavy())))
@@ -498,7 +582,7 @@ class Run:
             if FAILED in kinds or problem:
                 result = FAILED
             else:
-                result = PASSED if kinds <= {PASSED, ABSENT} and PASSED in kinds else INCOMPLETE
+                result = PASSED if kinds == {PASSED} else INCOMPLETE
         out = {
             "repo": self.config.repo,
             "sha": self.sha,
@@ -509,7 +593,6 @@ class Run:
             "end": now(),
             "seconds": round(time.monotonic() - started - (self.waited - waited), 1),
             "waited_seconds": round(self.waited, 1),
-            "cpus": len(os.sched_getaffinity(0)),
             "steps": self.results,
             "steps_file": str(self.steps_dir / "steps.toml"),
             "versions": versions,
@@ -522,10 +605,10 @@ class Run:
 def summary(r: dict) -> str:
     lines = [
         f"**{r['repo']} local CI ({r['mode']}): {r['result'].upper()}** for `{r['sha']}`",
-        f"{r['start']}, {r['seconds']:.0f} s on {r['cpus']} CPUs, waited"
-        + f" {r['waited_seconds']:.0f} s for the lock. Result: `{r['file']}`",
+        f"{r['start']}, {r['seconds']:.0f} s, waited {r['waited_seconds']:.0f} s"
+        + f" for the lock. Result: `{r['file']}`",
         "",
-        "| Step | Result | s | Load | Other CPUs | |",
+        "| Step | Result | s | Load | Others on its CPUs | |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
     for s in r["steps"]:
@@ -540,19 +623,13 @@ def summary(r: dict) -> str:
     return "\n".join(lines)
 
 
-def refuse_flock_parent() -> None:
-    """`flock heavy-gate.lock scripts/ci.sh` would wait for itself forever."""
-    pid = os.getppid()
-    while pid > 1 and (fields := stat_fields(pid)):
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
-        if Path(argv[0]).name == "flock" and str(HEAVY_LOCK) in argv:
-            raise Refused(f"run it without flock: it takes {HEAVY_LOCK} itself")
-        pid = int(fields[1])
+def ignore_signals() -> None:
+    for sig in SIGNALS:
+        signal.signal(sig, lambda *_: None)
 
 
 def interrupt(*_) -> None:
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda *_: None)
+    ignore_signals()
     raise Interrupted
 
 
@@ -591,20 +668,15 @@ def main() -> int:
     else:
         text = (HERE / "steps.toml").read_text()
     config = Config.parse(text)
-    run = Run(sha, mode, config, config.select(mode, only))
+    steps = config.select(mode, only)
+    run = Run(sha, f"partial: {', '.join(only)}" if only else mode, config, steps)
     run.steps_dir = run.src / "scripts/ci" if own.returncode == 0 else HERE
     run.env["CI_DIR"] = str(run.steps_dir)
 
-    # Orphans of the steps become children of this process (PR_SET_CHILD_SUBREAPER).
-    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
-        raise OSError(ctypes.get_errno(), "prctl")
-    os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:MAX_CPUS])
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    # Orphans of the steps become children of this process.
+    prctl(PR_SET_CHILD_SUBREAPER, 1)
+    for sig in SIGNALS:
         signal.signal(sig, interrupt)
-    if run.heavy and not run.held:
-        refuse_flock_parent()
-        if not shutil.which("heavy"):
-            raise Refused("this machine has no `heavy`; without it the run would be unprotected")
     if run.held == "run" and any(s.timing for s in run.steps):
         say("the timing steps will not run inside heavy; start scripts/ci.sh without it")
     # The checkout first: a run that waits for it must not hold the machine.
@@ -614,7 +686,9 @@ def main() -> int:
     run.waited = time.monotonic() - begin
     try:
         run.checkout(repo)
-        if run.heavy and (problem := run.enter_heavy(measure=False)):
+        if not run.heavy:
+            run.take_spare_cpus()
+        elif problem := run.enter_heavy(measure=False):
             raise Refused(problem)
         result = run.execute(".partial" if only else "" if mode == "full" else f".{mode}")
     finally:
@@ -625,7 +699,7 @@ def main() -> int:
     return {PASSED: 0, FAILED: 1, INCOMPLETE: 3, INTERRUPTED: 130}[result["result"]]
 
 
-def cli() -> int:
+def guarded() -> int:
     try:
         return main()
     except Refused as e:
@@ -634,6 +708,32 @@ def cli() -> int:
     except Interrupted:
         say("ci: interrupted")
         return 130
+
+
+def cli() -> int:
+    """The run in a child, so that SIGKILL on either process leaves nothing running: this
+    one ends what a killed run started, and a run whose parent dies is interrupted."""
+    prctl(PR_SET_CHILD_SUBREAPER, 1)
+    parent = os.getpid()
+    signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    child = os.fork()
+    if not child:
+        prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+        return guarded() if os.getppid() == parent else 130
+    for sig in SIGNALS:
+        signal.signal(sig, lambda number, _: os.kill(child, number))
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
+    # The child stays a zombie, so its pid stays its own, until the signals are ignored.
+    os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+    ignore_signals()
+    code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+    if code >= 0:
+        return code
+    say(f"ci: the run was killed by signal {-code}")
+    if left := kill_descendants():
+        say(f"ci: processes that cannot be killed: {left}")
+    return 128 - code
 
 
 if __name__ == "__main__":

@@ -11,21 +11,23 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# The runner with the machine-wide parts replaced: its own heavy lock, and a fixed
-# answer to whether the machine is loaded.
+# The runner with a fixed answer to whether the machine is loaded.
 DRIVER = """
-import sys, pathlib
+import sys
 sys.path.insert(0, sys.argv[1])
 import runner
-runner.HEAVY_LOCK = pathlib.Path(sys.argv[2])
-runner.MAX_OTHER_LOAD = float(sys.argv[3])
-sys.argv = ["ci.sh", *sys.argv[4:]]
+runner.MAX_OTHER_LOAD = float(sys.argv[2])
+sys.argv = ["ci.sh", *sys.argv[3:]]
 sys.exit(runner.cli())
 """
 
 
 # `heavy` for the tests: one shared or exclusive lock, and a line per call.
 HEAVY = """#!/bin/sh
+if [ "$1" = --status ]; then
+  exec awk -v "inode=$(stat -c %i "$HOME/heavy.lock")" '
+    $2 == "FLOCK" && $6 ~ ":" inode "$" { print "gate holds", $4, $5, "command" }' /proc/locks
+fi
 kind=-s held=run
 if [ "$1" = --measure ]; then kind=-x held=measure; shift; fi
 for name; do :; done
@@ -55,6 +57,7 @@ class RunnerTest(unittest.TestCase):
         (self.repo / ".gitignore").write_text("__pycache__/\n")
         self.heavy.write_text(HEAVY)
         self.heavy.chmod(0o755)
+        self.lock.touch()
         self.env = {
             "HOME": str(self.home),
             "PATH": f"{root}/bin:{os.environ['PATH']}",
@@ -78,19 +81,22 @@ class RunnerTest(unittest.TestCase):
         self.git("commit", "-qm", "c")
         return self.git("rev-parse", "HEAD")
 
-    def start(self, *args: str, limit: float = 99.0) -> subprocess.Popen:
+    def start(self, *args: str, limit: float = 99.0, under: tuple = ()) -> subprocess.Popen:
         ci = str(self.repo / "scripts/ci")
-        return subprocess.Popen(
-            [sys.executable, "-c", self.driver, ci, str(self.lock), str(limit), *args],
+        process = subprocess.Popen(
+            [*under, sys.executable, "-c", self.driver, ci, str(limit), *args],
             cwd=self.repo,
             env=self.env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)  # a test that failed early leaves no run behind
+        return process
 
-    def ci(self, *args: str, limit: float = 99.0) -> tuple[int, str, str]:
-        process = self.start(*args, limit=limit)
+    def ci(self, *args: str, limit: float = 99.0, under: tuple = ()) -> tuple[int, str, str]:
+        process = self.start(*args, limit=limit, under=under)
         out, err = process.communicate()
         return process.returncode, out, err
 
@@ -135,7 +141,7 @@ class RunnerTest(unittest.TestCase):
         # Like a test runner whose child left its session and ignores SIGTERM.
         hang = f"setsid bash -c 'trap \"\" TERM; echo $$ > {self.out}/pid; sleep 1000' & wait"
         sha = self.commit(
-            step("hangs", hang, timeout_minutes=0.02, cleanup=f"touch {self.out}/clean"),
+            step("hangs", hang, timeout_minutes=0.02, cleanup=f"echo x >> {self.out}/clean"),
             step("after", "true"),
         )
         code, out, _ = self.ci()
@@ -143,7 +149,7 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("no end after 0.02 min", out)
         self.assertEqual(self.results(sha), {"hangs": "failed", "after": "passed"})
         self.assertFalse(Path("/proc", (self.out / "pid").read_text().strip()).exists())
-        self.assertTrue((self.out / "clean").exists())
+        self.assertEqual((self.out / "clean").read_text(), "x\n")
         free = ["flock", "-n", "-x", str(self.lock), "true"]
         self.assertEqual(subprocess.run(free, check=False).returncode, 0)
         self.assert_nothing_left()
@@ -207,32 +213,34 @@ class RunnerTest(unittest.TestCase):
                 (self.out / "clean").unlink()
                 self.assert_nothing_left()
 
-    def test_a_killed_run_leaves_no_result_of_an_earlier_one(self):
+    def test_a_killed_run_leaves_no_process_and_no_passing_result(self):
         fifo = self.out / "started"
-        sha = self.commit(
-            step("a", f"if [ -p {fifo} ]; then echo $$ > {fifo}; exec sleep 1000; fi")
-        )
+        slow = f'setsid sleep 1000 & echo "$PPID $!" > {fifo}; wait'
+        sha = self.commit(step("a", f"if [ -p {fifo} ]; then {slow}; fi"))
         self.assertEqual(self.ci()[0], 0)
         os.mkfifo(fifo)
-        process = self.start()
-        orphan = int(fifo.read_text())
-        process.kill()
-        process.communicate()
-        os.kill(orphan, signal.SIGKILL)
-        self.assertFalse((self.home / f".local/state/musubi-ci/t/{sha}.json").exists())
+        path = self.home / f".local/state/musubi-ci/t/{sha}.json"
+        for killed in ("the run", "its parent"):
+            with self.subTest(killed):
+                process = self.start()
+                run, orphan = map(int, fifo.read_text().split())
+                os.kill(run if killed == "the run" else process.pid, signal.SIGKILL)
+                process.communicate()  # the pipes end only when no process is left
+                self.assertFalse(Path(f"/proc/{orphan}").exists())
+                self.assertFalse(path.exists() and self.result(sha)["result"] == "passed")
+        fifo.unlink()
+        self.assertEqual(self.ci()[0], 0)
+        self.assert_nothing_left()
 
     def test_a_step_this_machine_cannot_run_is_not_a_pass(self):
         sha = self.commit(
             step("a", "true"),
             step("b", "true", requires=["no-such-command", "/no/such/device"]),
-            step("c", "true", exists="tests_of_another_branch/*.py"),
         )
         code, out, _ = self.ci()
         self.assertEqual(code, 3)
         self.assertIn("this machine has no no-such-command, /no/such/device", out)
-        self.assertEqual(
-            self.results(sha), {"a": "passed", "b": "NOT RUN", "c": "not in this commit"}
-        )
+        self.assertEqual(self.results(sha), {"a": "passed", "b": "NOT RUN"})
 
     def test_a_timing_step_on_a_loaded_machine_is_neither_passed_nor_failed(self):
         sha = self.commit(
@@ -244,6 +252,49 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("it had failed: exit 1", out)
         self.assertEqual(self.ci()[0], 1)
         self.assertEqual(self.results(sha), {"fast_enough": "passed", "slow": "failed"})
+
+    def test_load_excuses_a_missed_budget_but_not_a_crash(self):
+        sha = self.commit(
+            step("missed", "exit 7", timing=True, budget_exit=7),
+            step("crashed", "exit 101", timing=True),
+            step("hangs", "sleep 1000", timing=True, timeout_minutes=0.02),
+        )
+        self.assertEqual(self.ci(limit=-1.0)[0], 1)
+        self.assertEqual(
+            self.results(sha), {"missed": "NOT VALID", "crashed": "failed", "hangs": "failed"}
+        )
+
+    @unittest.skipIf(len(os.sched_getaffinity(0)) < 2, "needs a CPU beside the run")
+    def test_only_load_on_the_cpus_of_the_run_counts(self):
+        script = """if True:
+            import os, subprocess, sys, time
+            sys.path.insert(0, sys.argv[1])
+            import runner
+            here, there = sorted(os.sched_getaffinity(0))[:2]
+            busy = subprocess.Popen(["taskset", "-c", str(here), "sh", "-c", "while :; do :; done"])
+            start = [runner.cpu_seconds([n])[0] for n in (here, there)]
+            time.sleep(1)
+            used = [runner.cpu_seconds([n])[0] - s for n, s in zip((here, there), start)]
+            both = runner.cpu_seconds([here, there])[0] - sum(start)
+            busy.kill()
+            assert used[0] > 0.8, used
+            assert abs(sum(used) - both) < 0.2, (used, both)  # nothing of the other CPUs
+        """
+        done = subprocess.run([sys.executable, "-Bc", script, str(HERE)], check=False, timeout=60)
+        self.assertEqual(done.returncode, 0)
+
+    def test_an_interrupt_during_the_cleanup_still_cleans_up(self):
+        fifo = self.out / "cleaning"
+        os.mkfifo(fifo)
+        clean = f"if [ -p {fifo} ]; then echo > {fifo}; rm {fifo}; sleep 1000; fi"
+        self.commit(step("a", "true", cleanup=f"{clean}; touch {self.out}/clean"))
+        process = self.start()
+        fifo.read_text()
+        process.send_signal(signal.SIGTERM)
+        process.communicate()
+        self.assertEqual(process.returncode, 130)
+        self.assertTrue((self.out / "clean").exists())
+        self.assert_nothing_left()
 
     def test_a_failing_cleanup_fails_the_run(self):
         self.commit(step("a", "true", cleanup="exit 4"))
@@ -257,7 +308,9 @@ class RunnerTest(unittest.TestCase):
             step("b", "true", modes=["fast", "full"], group="g"),
             step("c", "true", modes=["nightly"]),
         )
-        self.assertEqual(self.ci("--only", "g")[0], 0)
+        code, out, _ = self.ci("--only", "g")
+        self.assertEqual(code, 0)
+        self.assertIn("**t local CI (partial: g): PASSED**", out)
         self.assertEqual(self.results(sha, ".partial"), {"b": "passed"})
         self.assertEqual(self.ci("--fast")[0], 0)
         self.assertEqual(self.results(sha, ".fast"), {"b": "passed"})
@@ -287,6 +340,52 @@ class RunnerTest(unittest.TestCase):
             )
             self.assertIn(f"runs={n}", (logs / "b.log").read_text())
             self.assertNotIn("other", (logs / "a.log").read_text())
+
+    def test_a_step_never_starts_what_another_commit_built(self):
+        build = 'mkdir -p target/bin/deps; echo "echo $CI_SHA" > target/bin/x'
+        use = 'test "$(sh target/bin/x)" = "$CI_SHA"'
+        more = {"head": 'cache = ["/target"]\noutputs = ["target/*/*"]'}
+        self.commit(step("build", build), step("use", use, needs=["build"]), **more)
+        self.assertEqual(self.ci()[0], 0)
+        # Only `use` is asked for; `build` comes with it.
+        sha = self.commit(step("build", build), step("use", use, needs=["build"]), "", **more)
+        self.assertEqual(self.ci("--only", "use")[0], 0)
+        self.assertEqual(self.results(sha, ".partial"), {"build": "passed", "use": "passed"})
+        # A step that forgot to name its build finds no binary, not the old one.
+        sha = self.commit(step("build", "true"), step("use", "test ! -e target/bin/x"), **more)
+        self.assertEqual(self.ci("--only", "use")[0], 0)
+        self.assertTrue((self.home / ".cache/musubi-ci/t/heavy/src/target/bin/deps").exists())
+
+    def test_a_needed_step_that_the_mode_lacks_is_refused(self):
+        self.commit(step("build", "true", modes=["nightly"]), step("use", "true", needs=["build"]))
+        self.assertEqual(self.ci()[0], 2)
+
+    @unittest.skipIf(len(os.sched_getaffinity(0)) < 2, "needs two sets of CPUs")
+    def test_two_runs_inside_heavy_do_not_share_cpus(self):
+        self.driver = DRIVER.replace("sys.argv = [", "runner.MAX_CPUS = 1\nsys.argv = [")
+        fifos = [self.out / "one", self.out / "two"]
+        for fifo in fifos:
+            os.mkfifo(fifo)
+        used, processes = [], []
+        for repo, fifo in zip(("t", "u"), fifos, strict=True):
+            hold = f'echo "$CI_CPUS $(nproc)" > {fifo}; cat {fifo}'
+            self.commit(step("a", hold), step("timed", 'echo "$CI_CPUS"', timing=True))
+            text = (self.repo / "scripts/ci/steps.toml").read_text()
+            (self.repo / "scripts/ci/steps.toml").write_text(text.replace('"t"', f'"{repo}"', 1))
+            self.git("commit", "-qam", repo, "--allow-empty")
+            processes.append((repo, self.git("rev-parse", "HEAD"), self.start()))
+            cpus, count = fifo.read_text().split()
+            used.append(set(cpus.split(",")))
+            self.assertEqual(int(count), len(used[-1]))
+        self.assertFalse(used[0] & used[1])
+        for fifo in fifos:
+            fifo.write_text("go")
+        for repo, sha, process in processes:
+            process.communicate()
+            self.assertEqual(process.returncode, 0)
+            result = self.home / f".local/state/musubi-ci/{repo}/{sha}.json"
+            timed = json.loads(result.read_text())["steps"][1]
+            self.assertEqual(set(timed["cpus"].split(",")), used[0])
 
     def hold_heavy(self, kind: str) -> subprocess.Popen:
         holder = subprocess.Popen(
@@ -351,36 +450,51 @@ sys.argv = [""",
 
     def test_inside_heavy_it_runs_all_but_the_timing_steps(self):
         sha = self.commit(step("a", "true"), step("timed", "true", timing=True))
-        self.env["HEAVY_HELD"] = "run"
-        code, out, _ = self.ci()
+        code, out, _ = self.ci(under=("heavy",))
         self.assertEqual(code, 3)
         self.assertEqual(self.results(sha), {"a": "passed", "timed": "NOT RUN"})
         self.assertIn("start scripts/ci.sh without heavy", out)
+        self.assertEqual(self.ci(under=("heavy", "--measure"))[0], 0)
+        self.assertEqual(len(self.calls.read_text().splitlines()), 2)  # only the two above
+
+    def test_a_claim_to_hold_heavy_is_checked(self):
+        self.commit(step("a", "true"))
+        for held, under in (
+            ("run", ()),
+            ("measure", ()),
+            ("measure", ("flock", "-s", str(self.lock))),
+            ("", ("flock", str(self.lock))),
+        ):
+            with self.subTest(held=held, under=under):
+                self.env["HEAVY_HELD"] = held
+                self.assertEqual(self.ci(under=under)[0], 2)
         self.env["HEAVY_HELD"] = "measure"
-        self.assertEqual(self.ci()[0], 0)
-        self.assertFalse(self.calls.exists())
+        self.hide_heavy()
+        self.assertEqual(self.ci()[0], 0)  # a GitHub runner
 
     def test_inside_heavy_it_never_waits_for_a_run_that_may_wait_for_heavy(self):
         self.commit(step("a", "true"))
         self.assertEqual(self.ci()[0], 0)
-        self.env["HEAVY_HELD"] = "run"
         lock = self.home / ".cache/musubi-ci/t/heavy/lock"
         with subprocess.Popen(
             ["flock", str(lock), "sh", "-c", "echo; read _"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         ) as holder:  # fmt: skip
             holder.stdout.readline()
-            self.assertEqual(self.ci()[0], 2)
+            self.assertEqual(self.ci(under=("heavy",))[0], 2)
             holder.communicate("\n")
 
-    def test_without_heavy_it_refuses(self):
-        self.commit(step("a", "true"), step("b", "true", modes=["fast"]))
+    def hide_heavy(self):
         self.heavy.unlink()
         path = self.env["PATH"].split(":")
         links = self.heavy.parent
         for name in ("git", "python3", "bash", "du"):
             (links / name).symlink_to(shutil.which(name, path=":".join(path[1:])))
         self.env["PATH"] = str(links)
+
+    def test_without_heavy_it_refuses(self):
+        self.commit(step("a", "true"), step("b", "true", modes=["fast"]))
+        self.hide_heavy()
         code, _, err = self.ci()
         self.assertEqual(code, 2)
         self.assertIn("no `heavy`", err)
@@ -391,15 +505,6 @@ sys.argv = [""",
         code, out, _ = self.ci()
         self.assertEqual(code, 1, out)
         self.assertIn("heavy ended early", out)
-
-    def test_it_refuses_to_wait_for_a_lock_its_own_parent_holds(self):
-        self.commit(step("a", "true"))
-        ci = str(self.repo / "scripts/ci")
-        done = subprocess.run(
-            ["flock", str(self.lock), sys.executable, "-c", DRIVER, ci, str(self.lock), "99"],
-            check=False, cwd=self.repo, env=self.env, capture_output=True, text=True,
-        )  # fmt: skip
-        self.assertEqual(done.returncode, 2, done.stderr)
 
     def test_a_typo_in_the_steps_is_refused(self):
         self.commit(step("a", "true", timming=True))
