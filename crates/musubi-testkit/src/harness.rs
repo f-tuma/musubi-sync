@@ -8,10 +8,11 @@
 //! `/v1/stream`, the signal a test waits on for committed changes. [`Rng`]
 //! makes every random choice reproducible from a printed seed.
 
-use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufRead, BufReader, ErrorKind};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,12 +48,25 @@ pub fn config(listen: SocketAddr, data: &Path, g: &FakeGoogle) -> Value {
     })
 }
 
-/// A free loopback port. The node rebinds it on every restart: the fake's
-/// channels deliver to the address in the configuration.
+/// An address for a server the caller starts, restarts included: no other
+/// call, test process or outgoing connection gets it meanwhile.
+///
+/// The IP is this process's own (Linux answers on all of `127.0.0.0/8`), so a
+/// port the system hands out on `127.0.0.1` never collides with it. The port is
+/// below the range the system hands out, past those a server on `0.0.0.0` has.
 pub fn free_addr() -> SocketAddr {
-    // shortcut: another process may take the port before the node binds it; fine on a test runner.
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr")
+    static PORT: AtomicU16 = AtomicU16::new(10_000);
+    // A pid has at most 22 bits (`PID_MAX_LIMIT`).
+    let [_, a, b, c] = std::process::id().to_be_bytes();
+    let ip = Ipv4Addr::new(127, 128 | a, b, c);
+    loop {
+        let addr = SocketAddr::from((ip, PORT.fetch_add(1, Ordering::Relaxed)));
+        match TcpListener::bind(addr) {
+            Ok(_) => return addr,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+            Err(e) => panic!("bind {addr}: {e}"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -422,5 +436,23 @@ impl Api {
     ) -> reqwest::Result<(u16, Value)> {
         let path = format!("/v1/changes?since={since}&limit={limit}");
         self.call("GET", &path, Some(key), None).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_free_address_stays_free() {
+        let addr = free_addr();
+        let _same_port = TcpListener::bind(("127.0.0.1", addr.port()));
+        let _any: Vec<_> = (0..200)
+            .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind"))
+            .collect();
+        let _others: Vec<_> = (0..200)
+            .map(|_| TcpListener::bind(free_addr()).expect("bind"))
+            .collect();
+        TcpListener::bind(addr).expect("still free");
     }
 }
