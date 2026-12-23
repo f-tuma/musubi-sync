@@ -235,8 +235,11 @@ pub(super) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
         &mut lost,
     );
     let base = c.clone();
-    let date = c.show_without_time;
-    c.recurrence_overrides = overrides(&mut c.recurrence_overrides, date, &mut lost, |at, o| {
+    let form = Form {
+        date: c.show_without_time,
+        cancelled: super::Item::cancelled(&base),
+    };
+    c.recurrence_overrides = overrides(&mut c.recurrence_overrides, form, &mut lost, |at, o| {
         let mut plain = base.clone();
         plain.recurrence_rules.clear();
         plain.excluded_recurrence_rules.clear();
@@ -260,25 +263,38 @@ fn excluded() -> PatchObject {
     PatchObject::from_iter([("excluded".to_owned(), true.into())])
 }
 
-/// The overrides as a decode gives them: an excluded or added date as it
-/// is, a changed occurrence through `changed` (its patch in the read form,
-/// and whether that is all of it), keyed at midnight for dates.
+/// What the series says of all its overrides.
+struct Form {
+    /// It is keyed by dates.
+    date: bool,
+    /// It is cancelled, and every occurrence with it.
+    cancelled: bool,
+}
+
+/// The overrides as a decode gives them: an excluded or added date as it is,
+/// a changed occurrence through `changed` (its patch in the read form, and
+/// whether that is all of it), keyed at midnight for dates. An added date of
+/// a cancelled series is excluded: its component, if it has one, can only be
+/// a cancelled one.
 fn overrides(
     all: &mut BTreeMap<DateTime, PatchObject>,
-    date: bool,
+    form: Form,
     lost: &mut Lost,
     changed: impl Fn(DateTime, &PatchObject) -> Option<(PatchObject, bool)>,
 ) -> BTreeMap<DateTime, PatchObject> {
     let mut out = BTreeMap::new();
     for (key, o) in std::mem::take(all) {
         let field = format!("recurrenceOverrides/{key}");
-        let at = match date {
+        let at = match form.date {
             true => key.date().to_datetime(Time::midnight()),
             false => key,
         };
         let gone = o.get("excluded") == Some(&Value::Bool(true));
         let p = if o.is_empty() {
-            o
+            match form.cancelled {
+                true => excluded(),
+                false => o,
+            }
         } else if gone {
             if o.len() > 1 {
                 lost.change(field.clone());
@@ -382,8 +398,11 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
     c.related_to = c.related_to.take().filter(|r| !r.is_empty());
     rules(&mut c.recurrence_rules, "recurrenceRules", &mut lost);
     let base = c.clone();
-    let date = c.show_without_time;
-    c.recurrence_overrides = overrides(&mut c.recurrence_overrides, date, &mut lost, |at, o| {
+    let form = Form {
+        date: c.show_without_time,
+        cancelled: super::Item::cancelled(&base),
+    };
+    c.recurrence_overrides = overrides(&mut c.recurrence_overrides, form, &mut lost, |at, o| {
         let mut plain = base.clone();
         plain.recurrence_rules.clear();
         plain.recurrence_overrides.clear();

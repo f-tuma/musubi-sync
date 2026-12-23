@@ -132,17 +132,6 @@ pub(super) fn reframed<T: Writable>(
         keys.extend(moved.read(&mut cx, &master, i)?.into_iter().map(|d| d.at));
     }
     moved.to = targets(&keys, old, new, named)?;
-    // In a cancelled series a component is a cancelled occurrence: one the
-    // patch makes a plain added date goes, and a date line is written for it.
-    let new_ov = overrides(new)?;
-    let cancelled = super::cancelled::<T>(new)?;
-    let mut plain = BTreeSet::new();
-    for &to in at.iter().filter_map(|k| moved.to.get(k)?.as_ref()) {
-        let field = format!("recurrenceOverrides/{}", key(to)?);
-        if cancelled && super::added_date(new_ov.get(&to)) && named.names(&field) {
-            plain.insert(to);
-        }
-    }
     for i in dates {
         moved.rewrite(&mut cx, &mut master, i)?;
     }
@@ -152,13 +141,14 @@ pub(super) fn reframed<T: Writable>(
     }
 
     let old_ov = overrides(old)?;
+    let new_ov = overrides(new)?;
+    let there = overrides(named.patched)?;
     let mut blocks = vec![(master_comp, master)];
     let mut changes = Vec::new();
     let exceptions = parts.iter().filter(|(_, p)| p.rid.is_some());
     for ((ast, p), k) in exceptions.zip(at) {
         let c = comp(*ast)?;
-        let to = moved.to.get(&k).copied().flatten();
-        let Some(to) = to.filter(|to| !plain.contains(to)) else {
+        let Some(Some(to)) = moved.to.get(&k).copied() else {
             changes.push((doc.comps[c].begin, doc.comps[c].end + 1, Vec::new()));
             continue;
         };
@@ -166,8 +156,10 @@ pub(super) fn reframed<T: Writable>(
         if let Some(i) = b.first("RECURRENCE-ID") {
             moved.rewrite(&mut cx, &mut b, i)?;
         }
-        // A cancelled occurrence has the times of the series.
-        let n = new_ov.get(&to).filter(|_| !excluded(new_ov.get(&to)));
+        // A cancelled occurrence has the times of the series, one that is
+        // cancelled only with its series those of its own.
+        let n = [&new_ov, &there].into_iter().map(|ov| ov.get(&to));
+        let n = n.flatten().find(|o| !excluded(Some(o)));
         let now = effective(new, n, to)?;
         let was = match p.item.cancelled() {
             true => own(&p.item)?,

@@ -50,6 +50,7 @@ const TIME_IN_ALL_DAY: &str = "an occurrence with a time or length of its own ca
 const NOT_OWN: &str = "only the account's own reply is the user's to give";
 const NO_ADDRESS: &str =
     "a CalDAV account has no own address yet, so no reply is known to be its own";
+const CANCEL_DELETES: &str = "at Google a cancelled event is a deleted one";
 const NO_MASTER: &str = "the object holds single occurrences without their series";
 
 const REFUSED: &[Refusal] = &[
@@ -144,6 +145,13 @@ const REFUSED: &[Refusal] = &[
         shapes: &["two_sources.json"],
         fields: &["anniversaries"],
         why: PROFILE,
+    },
+    Refusal {
+        provider: "Google Calendar",
+        edit: "cancel the series",
+        shapes: &[ANY],
+        fields: &["status"],
+        why: CANCEL_DELETES,
     },
     Refusal {
         provider: "Google Calendar",

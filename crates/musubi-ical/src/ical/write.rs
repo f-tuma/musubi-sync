@@ -140,6 +140,13 @@ impl Named<'_> {
             != musubi_model::patch::at(self.patched, pointer)
     }
 
+    /// The patched item excludes the occurrence at `pointer` itself, not only
+    /// with its whole series.
+    fn excludes(&self, pointer: &str) -> bool {
+        let o = musubi_model::patch::at(self.patched, pointer);
+        excluded(o.and_then(Value::as_object))
+    }
+
     fn alert_keys(&self) -> (Vec<String>, Vec<String>) {
         let keys = |m: &Map| {
             let mut keys: Vec<String> = m
@@ -363,7 +370,6 @@ fn edit<T: Writable>(
         .copied()
         .collect();
     let is_master = parts[base].1.rid.is_none();
-    let cancelled = cancelled::<T>(new)?;
     for at in keys {
         let (o, n) = (old_ov.get(&at), new_ov.get(&at));
         let field = format!("recurrenceOverrides/{}", key(at)?);
@@ -377,8 +383,9 @@ fn edit<T: Writable>(
                 let range = (doc.comps[c].begin, doc.comps[c].end + 1);
                 // A component goes only when the patch says so of its own
                 // override: it may hold lines no member carries.
+                let itself = named.excludes(&field);
                 let named = named.names(&field);
-                let goes = n.is_none() || (excluded(n) && !p.item.cancelled() && named);
+                let goes = n.is_none() || (excluded(n) && !p.item.cancelled() && named && itself);
                 if goes && !named {
                     return refuse_fields(
                         vec![field],
@@ -396,17 +403,9 @@ fn edit<T: Writable>(
                         undated(Dates::Added)?;
                         changes.push((range.0, range.1, Vec::new()));
                     }
-                    // In a cancelled series a component is a cancelled
-                    // occurrence; only a date line says an added one.
-                    (Some(_), _) if cancelled && added_date(n) && named => {
-                        undated(Dates::Excluded)?;
-                        undated(Dates::Added)?;
-                        changes.push((range.0, range.1, Vec::new()));
-                        add_rdate = true;
-                    }
                     // The whole series is cancelled, and with it an
                     // exception that says nothing of its own status.
-                    (Some(_), false) if excluded(n) && !named => {
+                    (Some(_), false) if excluded(n) && !goes => {
                         let mut b = doc.block(c);
                         b.put("STATUS", Some("CANCELLED"))?;
                         changes.push((range.0, range.1, b.lines));
@@ -617,13 +616,6 @@ fn overrides(item: &Map) -> Res<BTreeMap<DateTime, Map>> {
             }
         })
         .collect()
-}
-
-/// Whether the whole series `item` is cancelled.
-fn cancelled<T: Writable>(item: &Map) -> Res<bool> {
-    let item: T = serde_json::from_value(Value::Object(item.clone()))
-        .map_err(|e| Unsupported::new(format!("patched item is invalid: {e}")))?;
-    Ok(item.cancelled())
 }
 
 /// The override of an added date without changes.

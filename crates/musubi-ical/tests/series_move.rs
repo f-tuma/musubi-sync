@@ -377,30 +377,89 @@ fn another_rule_keeps_each_exception() {
     }
 }
 
-/// In a cancelled series a component would be one more cancelled occurrence:
-/// an exception that becomes a plain added date is written as a date line.
-#[test]
-fn an_exception_becomes_an_added_date_of_a_cancelled_series() {
-    let patch = json!({
-        "status": "cancelled",
-        "recurrenceOverrides/2026-10-27T07:00:00": {},
-    });
-    let body = twice_a_week("MO,TU", "20261027");
-    let out = written(&body, patch);
-    assert!(!out.contains("RECURRENCE-ID"), "{out}");
-    assert!(out.contains("RDATE:20261027T070000Z"), "{out}");
+/// Every component of `body` is cancelled in `out` with each line it had, but
+/// one with a status of its own, which stays as it is. The overrides of `out`
+/// that do not read as excluded.
+fn cancelled(body: &str, out: &str) -> Vec<Value> {
+    let strip = |c: String| -> Vec<String> {
+        let lines = c.lines().filter(|l| !l.starts_with("STATUS"));
+        lines.map(str::to_owned).collect()
+    };
+    let (was, now) = (contents(body), contents(out));
+    assert_eq!(was.len(), now.len(), "a component is gone\n{out}");
+    for (was, now) in was.into_iter().zip(now) {
+        assert!(
+            now.contains("STATUS:CANCELLED") || was == now,
+            "{now}\n{out}"
+        );
+        assert_eq!(strip(was), strip(now), "{out}");
+    }
+    let now = decode(out).expect("reads");
+    let all = now["recurrenceOverrides"].as_object().expect("overrides");
+    let excluded = json!({ "excluded": true });
+    all.values().filter(|o| **o != excluded).cloned().collect()
+}
 
-    // Also where the series moves with it.
+/// A series with an occurrence that differs only in lines no member carries.
+fn attached() -> String {
+    let own = |c: &str| c.replace("SUMMARY:Demo", "SUMMARY:Standup");
+    let body = own(&twice_a_week("MO,TU", "20261027"));
+    let (head, rest) = body.split_once("BEGIN:VALARM").expect("an alarm");
+    let (_, tail) = rest.split_once("END:VALARM\r\n").expect("its end");
+    format!("{head}{tail}")
+}
+
+/// A whole series can always be cancelled: each exception is cancelled in its
+/// own component, which keeps every other line, and reads as excluded.
+#[test]
+fn a_cancelled_series_cancels_each_exception_in_its_component() {
+    let body = attached();
+    let d = decode(&body).expect("reads");
+    let at = "2026-10-27T07:00:00";
+    assert_eq!(d["recurrenceOverrides"][at], json!({}));
+    let out = encode(&body, json!({ "status": "cancelled" })).expect("written");
+    assert!(cancelled(&body, &out).is_empty());
+
+    // Also where the series moves in the same edit, or the occurrence changes.
     let patch = json!({
         "status": "cancelled",
         "start": "2026-10-05T08:00:00",
-        "recurrenceOverrides/2026-10-07T07:00:00": null,
-        "recurrenceOverrides/2026-10-27T07:00:00": null,
-        "recurrenceOverrides/2026-10-27T08:00:00": {},
+        "recurrenceOverrides": {
+            "2026-10-07T08:00:00": { "excluded": true },
+            "2026-10-27T08:00:00": {},
+        },
     });
-    let out = written(&body, patch);
-    assert!(!out.contains("RECURRENCE-ID"), "{out}");
-    assert!(out.contains("RDATE:20261027T080000Z"), "{out}");
+    let out = encode(&body, patch).expect("written");
+    assert!(cancelled(&body, &out).is_empty());
+    assert!(out.contains("RECURRENCE-ID:20261027T080000Z"), "{out}");
+    let title = format!("recurrenceOverrides/{at}/title");
+    let out = encode(&body, json!({ "status": "cancelled", title: "Demo" }));
+    assert!(cancelled(&body, &out.expect("written")).is_empty());
+}
+
+/// The law over every real series: cancelled, alone and with a move by a day.
+#[test]
+fn every_real_series_can_be_cancelled() {
+    for (name, body) in &series() {
+        let member = if is_task(body) { "progress" } else { "status" };
+        let d = decode(body).expect("reads");
+        let mut patches = vec![json!({ member: "cancelled" })];
+        if let Some(mut p) = moved(&d, Span::new().days(1)) {
+            p[member] = json!("cancelled");
+            patches.push(p);
+        }
+        for patch in patches {
+            let out =
+                encode(body, patch.clone()).unwrap_or_else(|e| panic!("{name} {patch}: {e:?}"));
+            let left = cancelled(body, &out);
+            // An added date is a line of the series, at most with a length.
+            let own = |o: &Value| {
+                let mut members = o.as_object().expect("an override").keys();
+                o.get(member).is_some() || members.all(|m| m == "duration")
+            };
+            assert!(left.iter().all(own), "{name}: {left:?}\n{out}");
+        }
+    }
 }
 
 /// Every series of the fixtures and of the corpus with exceptions.

@@ -113,6 +113,9 @@ pub fn event(doc: &Map, own: Option<&str>) -> Vec<Edit> {
     }
     times(&mut e);
     recurrence(&mut e);
+    if e.has("recurrenceRules") {
+        e.add("cancel the series", json!({ "status": "cancelled" }));
+    }
     for (k, p) in e.keys("participants") {
         let attends = p["roles"]
             .as_object()

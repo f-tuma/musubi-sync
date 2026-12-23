@@ -178,6 +178,26 @@ async fn a_series_moves_at(profile: Profile) {
     ] {
         assert!(ours.contains(kept), "{kept}\n{ours}");
     }
+
+    // The whole series is cancelled, each exception in its own component and
+    // with one write. In the entity its status is the one of the series.
+    let puts = d.count("PUT");
+    let body = json!({
+        "op": "update", "kind": "event", "entity": id, "base_rev": e["rev"],
+        "patch": { "status": "cancelled" },
+    });
+    let (s, v) = post(&api, &admin, "cancel", &body).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let e = get(&api, &read, &path).await;
+    assert_eq!(e["canonical"]["status"], "cancelled", "{e}");
+    assert_eq!(e["canonical"]["recurrenceOverrides"], kept, "{e}");
+    assert_eq!(d.count("PUT"), puts + 1);
+    let bodies = d.bodies(&cal);
+    let ours = bodies.values().next().expect("the object");
+    assert_eq!(ours.matches("STATUS:CANCELLED\r\n").count(), 3, "{ours}");
+    for kept in ["X-KEEP:1\r\n", "X-KEEP:2\r\n", "SUMMARY:Demo\r\n"] {
+        assert!(ours.contains(kept), "{kept}\n{ours}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
