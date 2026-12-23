@@ -1,14 +1,16 @@
 //! [`SqliteStorage`]: tenant files, the LRU of open tenants, the checkpointer
 //! and backups.
 //!
-//! Checkpoints (phase-0 condition 4, measured in `docs/research/phase0/storage.md`):
-//! a background thread runs `PASSIVE` on the WALs of open tenants that hold a
-//! commit not yet in `main.db`, every 50 ms from 8 MB and below that ten
-//! minutes after the first such commit, or after the open that found one (see
-//! [`crate::wal`]); while there is none it sleeps. Resetting the WAL (`TRUNCATE`) is the writer's job, after a commit that left the WAL at 64 MB or
-//! more: it already owns the write lock between its transactions, a separate
-//! thread would be starved by a busy writer. The reset waits for readers at most
-//! 10 ms; if they are still there it backs off for 1 s or 32 MB of WAL growth.
+//! Checkpoints (phase-0 condition 4, measured in
+//! `docs/research/phase0/storage.md`): a background thread runs `PASSIVE` on
+//! the WALs of open tenants that hold a commit not yet in `main.db`, every 50
+//! ms from 8 MB and below that ten minutes after the first such commit, or
+//! after the open that found one (see [`crate::wal`]); while there is none it
+//! sleeps. Resetting the WAL (`TRUNCATE`) is the writer's job, after a commit
+//! that left the WAL at 64 MB or more: it already owns the write lock between
+//! its transactions, a separate thread would be starved by a busy writer. The
+//! reset waits for readers at most 10 ms; if they are still there it backs off
+//! for 1 s or 32 MB of WAL growth.
 //!
 //! Waiting for readers alone does not work under steady read load: overlapping
 //! readers keep the WAL read marks share-locked at old frames, so SQLite can
