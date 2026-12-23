@@ -55,7 +55,7 @@ use musubi_store_sqlite::datadir::{self, StartRefused};
 use musubi_store_sqlite::{SqliteControl, SqliteStorage, SqliteTenant};
 
 use musubi_testkit::lazyfs::Lazy;
-use prune::{check_pruned_key, check_repeated_barrier};
+use prune::{check_folded_wal, check_pruned_key, check_repeated_barrier};
 use verify::{check_markers, verify};
 
 const TENANTS: u128 = 16;
@@ -527,6 +527,7 @@ fn powerloss() {
     let pruned = lazy.mnt().join("prune");
     check_pruned_key(&exe, &mut lazy, &pruned);
     check_repeated_barrier(&mut lazy, &pruned);
+    check_folded_wal(&mut lazy, &pruned);
     let mut acked = Acked::default();
     let mut head = 0u64;
     let mut modes: BTreeMap<&str, u64> = BTreeMap::new();

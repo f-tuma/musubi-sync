@@ -140,3 +140,30 @@ pub fn check_repeated_barrier(lazy: &mut Lazy, node: &Path) {
     let m = Outbox::read_meta(&path).unwrap();
     assert_eq!((m.applied, m.durable), (7, 7), "the barrier did not sync");
 }
+
+/// A barrier that folds a large WAL into the file keeps what it made durable,
+/// and so does the next one, whose frames start the WAL anew.
+pub fn check_folded_wal(lazy: &mut Lazy, node: &Path) {
+    let t = tenant(1);
+    let path = node.join("tenants").join(t.to_string()).join("outbox.db");
+    let wal = path.with_file_name("outbox.db-wal");
+    let mut o = Outbox::open(&path).unwrap();
+    let c = outbox(node, t);
+    c.execute_batch(
+        "CREATE TABLE fill(b); INSERT INTO fill VALUES (zeroblob(400000)); DROP TABLE fill;",
+    )
+    .unwrap();
+    drop(c);
+    assert!(std::fs::metadata(&wal).unwrap().len() > 400_000);
+    for through in [8, 9] {
+        assert_eq!(o.durability_barrier(through).unwrap(), through);
+        if through == 8 {
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0, "not folded");
+        }
+        drop(o);
+        lazy.clear_cache();
+        let m = Outbox::read_meta(&path).unwrap();
+        assert_eq!((m.applied, m.durable), (through, through));
+        o = Outbox::open(&path).unwrap();
+    }
+}

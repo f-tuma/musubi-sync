@@ -1,6 +1,7 @@
-//! The whole binary with a tenant whose `outbox.db` is gone: the tenant is
-//! refused by name and not synced, the other one is served, the backup fails,
-//! and `accept-outbox-loss` brings the tenant back to the provider's state.
+//! The whole binary with a tenant whose `outbox.db` is gone, its `-wal` left:
+//! the tenant is refused by name and not synced, the other one is served, the
+//! backup fails, and `accept-outbox-loss` brings the tenant back to the
+//! provider's state.
 
 mod common;
 
@@ -96,12 +97,9 @@ async fn a_tenant_without_its_outbox_is_refused_alone_and_recovers_by_command() 
     w.kill();
     w.fake.drop_held().await;
     let dir = w.data().join("tenants").join(&w.tenant);
-    for f in ["outbox.db", "outbox.db-wal", "outbox.db-shm"] {
-        match std::fs::remove_file(dir.join(f)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{f}: {e}"),
-            _ => {}
-        }
-    }
+    // What the killed node left beside it stays: it does not hide the loss.
+    std::fs::remove_file(dir.join("outbox.db")).expect("outbox.db");
+    let wal = std::fs::read(dir.join("outbox.db-wal")).expect("a WAL");
     w.serve(&[]);
 
     let tenant = format!("/v1/admin/tenants/{}", w.tenant);
@@ -151,6 +149,12 @@ async fn a_tenant_without_its_outbox_is_refused_alone_and_recovers_by_command() 
     let out = accept_loss(&w);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
+    let kept = std::fs::read_dir(&dir).expect("tenant").any(|e| {
+        let p = e.expect("entry").path();
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        name.starts_with("outbox.db.lost-") && std::fs::read(&p).is_ok_and(|b| b == wal)
+    });
+    assert!(kept, "the WAL left behind is kept aside");
     let out = accept_loss(&w);
     assert!(!out.status.success(), "nothing is lost any more");
     let tenant: TenantId = w.tenant.parse().expect("tenant id");

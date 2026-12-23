@@ -14,7 +14,7 @@ use musubi_model::error::StoreError;
 
 use crate::outbox::Outbox;
 use crate::schema::{open_probe, probe_version};
-use crate::{Result, corrupt};
+use crate::{Result, corrupt, left_behind};
 
 /// The `main.db` schema since which every tenant has an outbox: older files
 /// come from before phase 3 and never had one.
@@ -108,15 +108,17 @@ impl LostOutboxes {
     }
 }
 
-/// Whether the tenant in `dir` had an outbox and has none; creates the first
-/// one of a tenant from before phase 3.
+/// Whether the tenant in `dir` had an outbox and has none, which a `-wal` or
+/// `-shm` left of it says too; creates the first one of a tenant from before
+/// phase 3.
 pub(crate) fn outbox_lost(dir: &Path) -> Result<bool, StoreError> {
     let outbox = dir.join("outbox.db");
     let main = dir.join("main.db");
+    let left = left_behind(&outbox).map_err(StoreError::Io)?;
     if outbox.try_exists().map_err(StoreError::Io)? || !main.try_exists().map_err(StoreError::Io)? {
         return Ok(false);
     }
-    if probe_version(&main)? >= WITH_OUTBOX {
+    if !left.is_empty() || probe_version(&main)? >= WITH_OUTBOX {
         return Ok(true);
     }
     Outbox::create(&outbox)?;

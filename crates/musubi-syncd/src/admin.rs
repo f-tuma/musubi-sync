@@ -367,8 +367,11 @@ pub fn accept_outbox_loss(c: &Config, tenant: TenantId) -> Result<(), String> {
         Timestamp::now(),
     )
     .map_err(|e| err(&e))?;
-    if let Some(p) = &done.aside {
-        println!("the empty outbox was set aside as {}", p.display());
+    for p in &done.aside {
+        println!(
+            "what was left of the outbox was set aside as {}",
+            p.display()
+        );
     }
     println!(
         "tenant {tenant}: undelivered changes given up ({} placements were not synced, {} \

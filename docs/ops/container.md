@@ -95,8 +95,14 @@ many follows from the soft limit of open files: 64 with 1024 files, 1024 (the mo
 Start a container for more than 64 tenants with `--ulimit nofile=65536:65536`, or set `open_outboxes`
 in `config.json`. Tenants beyond the number work too; their outbox is opened for each write.
 
-A closed outbox keeps its `outbox.db-wal` of up to about 4 MB. It holds changes `outbox.db` does not
-have yet: copy or move the two together, also with the node stopped.
+With a limit below 1920 the node warns at the start (`the open-files limit has no room for the
+outboxes kept open`): it still keeps 64 open, and with many busy tenants it can run out of files.
+
+A closed outbox keeps its `outbox.db-wal`. It holds changes `outbox.db` does not have yet: copy, move
+or put back the two together, also with the node stopped. Plan disk space for it: up to about 4 MB per
+tenant, so about 2 GB with 512 tenants that all write a lot within one hour. The hourly rotation of
+the accept log (sooner after 64 MB) empties every one over 256 KB, which leaves at most about 150 MB
+with 512 tenants.
 
 ## Backup and restore
 
@@ -126,7 +132,9 @@ Restoring into a new volume, copy the old volume's `accept-log` directory into i
 retry with the `Idempotency-Key` of a change accepted after the backup is a new change, and a create
 that was already delivered is made twice (`docs/ops/pilot-a.md` section 10.1, steps 7 and 10).
 
-A tenant whose `outbox.db` is missing is refused (`500 tenant_damaged`) while the others run on. If the
+A tenant whose `outbox.db` is missing is refused (`500 tenant_damaged`) while the others run on, also
+when its `-wal` or `-shm` is still there. A node without `control.db` but with its `-wal` or `-shm` does
+not start. Do not delete those files: with the original file put back they belong to it. If the
 file cannot be put back, either restore, or give up the tenant's undelivered changes with a one-off
 container and the node stopped: `accept-outbox-loss --config /etc/musubi-syncd/config.json --tenant
 <id>` (`docs/ops/pilot-a.md` section 9.4).

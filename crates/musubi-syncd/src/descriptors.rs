@@ -21,23 +21,26 @@ pub(crate) fn open_outboxes(c: &Config) -> usize {
     let limit = std::fs::read_to_string("/proc/self/limits")
         .ok()
         .and_then(|l| soft_limit(&l));
-    let fitting = limit.map_or(OPEN_OUTBOXES, fitting);
-    let open = c.open_outboxes.map_or(fitting, |n| n.get());
-    if open > fitting {
-        tracing::warn!(
+    let (open, room) = choose(c.open_outboxes.map(|n| n.get()), limit);
+    match room {
+        Some(room) if open > room => tracing::warn!(
             open_outboxes = open,
-            fitting,
-            "open_outboxes is more than the open-files limit leaves room for: raise the limit"
-        );
-    } else {
-        tracing::info!(open_outboxes = open, "outboxes kept open");
+            room,
+            limit,
+            "the open-files limit has no room for the outboxes kept open: raise it (nofile), or \
+             a node with many tenants runs out of files"
+        ),
+        _ => tracing::info!(open_outboxes = open, "outboxes kept open"),
     }
     open
 }
 
-fn fitting(limit: usize) -> usize {
+/// The number of outboxes, and how many `limit` has room for.
+fn choose(configured: Option<usize>, limit: Option<usize>) -> (usize, Option<usize>) {
     let others = OPEN_TENANTS * PER_TENANT + 2 * CONCURRENCY;
-    (limit.saturating_sub(others) / PER_OUTBOX).clamp(OPEN_OUTBOXES, MOST)
+    let room = limit.map(|l| l.saturating_sub(others) / PER_OUTBOX);
+    let fitting = room.map_or(OPEN_OUTBOXES, |r| r.clamp(OPEN_OUTBOXES, MOST));
+    (configured.unwrap_or(fitting), room)
 }
 
 /// The soft limit in the text of `/proc/self/limits` (proc_pid_limits(5)).
@@ -57,16 +60,22 @@ mod tests {
 
     #[test]
     fn the_limit_of_open_files_sets_the_default() {
-        for (limit, want) in [
-            (256, 64),
-            (1024, 64),
-            (2048, 85),
-            (4096, 426),
-            (65_536, 1024),
-            (usize::MAX, 1024),
+        for (limit, want, short) in [
+            (256, 64, true),
+            (1024, 64, true),
+            (1919, 64, true),
+            (1920, 64, false),
+            (2048, 85, false),
+            (4096, 426, false),
+            (65_536, 1024, false),
+            (usize::MAX, 1024, false),
         ] {
-            assert_eq!(fitting(limit), want, "limit {limit}");
+            let (open, room) = choose(None, Some(limit));
+            assert_eq!(open, want, "limit {limit}");
+            assert_eq!(open > room.unwrap(), short, "limit {limit}");
         }
+        assert_eq!(choose(None, None), (64, None));
+        assert_eq!(choose(Some(500), Some(4096)), (500, Some(426)));
     }
 
     #[test]

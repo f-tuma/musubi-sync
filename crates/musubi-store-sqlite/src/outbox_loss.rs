@@ -19,9 +19,11 @@ use musubi_model::error::StoreError;
 use musubi_model::store::Pos;
 
 use crate::acceptlog::{AcceptLogError, log_keys};
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, remove_unfinished};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
-use crate::{SqliteControl, checkpoint_close, connect, lost, sync_dir, tenant};
+use crate::{
+    SqliteControl, beside, checkpoint_close, connect, left_behind, lost, sync_dir, tenant,
+};
 
 /// Why the loss was not accepted; nothing of the tenant changed unless it is
 /// an I/O or database error.
@@ -64,8 +66,9 @@ pub struct Loss {
     pub placements: usize,
     /// Collections that are read again in full.
     pub collections: usize,
-    /// Where an empty outbox left by an earlier version went.
-    pub aside: Option<PathBuf>,
+    /// Where an empty outbox left by an earlier version went, or the `-wal`
+    /// and `-shm` of the lost one.
+    pub aside: Vec<PathBuf>,
 }
 
 /// Accepts the loss of tenant `t`'s outbox under `tenants`. The node must be
@@ -108,13 +111,20 @@ pub fn accept_outbox_loss(
         });
     }
 
-    let aside = if missing {
-        None
-    } else {
-        Some(set_aside(&outbox, now)?)
-    };
+    let mut aside = Vec::new();
+    if !missing {
+        aside.push(set_aside(&outbox, now)?);
+    }
     let (placements, collections) = read_again(&main, now)?;
     control.run_now(t, now)?;
+    // Only now: `main.db` is migrated, so without them the outbox is still lost.
+    for suffix in left_behind(&outbox).map_err(StoreError::Io)? {
+        let to = beside(&lost_name(&outbox, now), suffix);
+        rename_synced(&beside(&outbox, suffix), &to)?;
+        aside.push(to);
+    }
+    // What a killed run of this command was building.
+    remove_unfinished(&dir).map_err(StoreError::Io)?;
     let r = Pos(log.head);
     Outbox::create_with(&outbox, |new| {
         Outbox::mark_restored(new, r, &log.keys, Pos(log.first), now).map(drop)
@@ -130,12 +140,20 @@ pub fn accept_outbox_loss(
 
 /// Renames the outbox, its WAL folded in, to `outbox.db.lost-<seconds>`.
 fn set_aside(outbox: &Path, now: Timestamp) -> Result<PathBuf, StoreError> {
-    let to = outbox.with_file_name(format!("outbox.db.lost-{}", now.as_second()));
+    let to = lost_name(outbox, now);
     let c = connect(outbox, "FULL", 1000)?;
     checkpoint_close(c)?;
-    std::fs::rename(outbox, &to).map_err(StoreError::Io)?;
-    sync_dir(outbox.parent().unwrap_or(Path::new("."))).map_err(StoreError::Io)?;
+    rename_synced(outbox, &to)?;
     Ok(to)
+}
+
+fn lost_name(outbox: &Path, now: Timestamp) -> PathBuf {
+    outbox.with_file_name(format!("outbox.db.lost-{}", now.as_second()))
+}
+
+fn rename_synced(from: &Path, to: &Path) -> Result<(), StoreError> {
+    std::fs::rename(from, to).map_err(StoreError::Io)?;
+    sync_dir(from.parent().unwrap_or(Path::new("."))).map_err(StoreError::Io)
 }
 
 /// Makes the next sync read every collection in `main` again in full and

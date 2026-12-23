@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use musubi_model::error::StoreError;
@@ -26,6 +27,10 @@ use crate::schema::{OUTBOX_MIGRATIONS, main_version, migrate, open_probe};
 use crate::{
     Result, checkpoint_close, connect, connect_new, corrupt, enum_text, parse_enum, sync_dir, us,
 };
+
+/// The WAL a barrier leaves beside the file, in bytes. Folding one in costs two
+/// syncs, so a tenant that writes little keeps its own.
+const WAL_KEPT: u64 = 256 << 10;
 
 /// The positions an outbox records (plan 3.5 and 4.2); a missing key is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -401,11 +406,13 @@ impl Outbox {
     /// file that another connection has open fails with `SQLITE_BUSY` at once,
     /// without the busy timeout. If another creator links first, its file is
     /// kept. The storage clears what a crash leaves aside when it starts.
+    /// `Corrupt` when the `-wal` or `-shm` of a lost file is at `path`.
     pub(crate) fn create_with(
         path: &Path,
         finish: impl FnOnce(&Path) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
+        crate::refuse_left_behind(path)?;
         let mut name = path.file_name().unwrap_or_default().to_owned();
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         name.push(format!(".{}.{n}.new", std::process::id()));
@@ -841,7 +848,16 @@ impl Outbox {
     ///
     /// SQLite writes, and so syncs, nothing for the values that are there: a
     /// process killed before its sync left them, then the WAL is synced as it is.
+    ///
+    /// A WAL over [`WAL_KEPT`] then goes into the file: closing leaves it
+    /// there, and every tenant's would stay at its largest.
     pub fn durability_barrier(&mut self, through: u64) -> Result<u64, StoreError> {
+        let durable = self.raise_durable(through)?;
+        self.fold_wal()?;
+        Ok(durable)
+    }
+
+    fn raise_durable(&mut self, through: u64) -> Result<u64, StoreError> {
         let m = self.meta()?;
         if m.applied >= through && m.durable == m.applied {
             self.sync_wal()?;
@@ -858,10 +874,28 @@ impl Outbox {
         Ok(r?)
     }
 
+    /// Checkpoints and truncates a WAL over [`WAL_KEPT`]. One that a reader
+    /// holds stays for the next barrier: the applier does not wait for it.
+    fn fold_wal(&self) -> Result<(), StoreError> {
+        let wal = crate::beside(Path::new(self.c.path().unwrap_or_default()), "-wal");
+        if std::fs::metadata(wal).map_err(StoreError::Io)?.len() <= WAL_KEPT {
+            return Ok(());
+        }
+        let folded = (|| -> Result<()> {
+            self.c.busy_timeout(Duration::ZERO)?;
+            // The row says whether a reader blocked it.
+            let r = self
+                .c
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.c.busy_timeout(crate::BUSY_TIMEOUT)?;
+            Ok(r?)
+        })();
+        Ok(folded?)
+    }
+
     fn sync_wal(&self) -> Result<(), StoreError> {
         let path = Path::new(self.c.path().unwrap_or_default());
-        let mut wal = path.as_os_str().to_owned();
-        wal.push("-wal");
+        let wal = crate::beside(path, "-wal");
         let f = std::fs::File::open(&wal).map_err(StoreError::Io)?;
         // Without frames everything is in the database file, synced by the checkpoint.
         if f.metadata().map_err(StoreError::Io)?.len() == 0 {
