@@ -289,7 +289,8 @@ UPDATE deliveries SET ended_at = unixepoch() * 1000000
 
 /// `mutations.edits`: what of the patch is a change, as a JSON array of
 /// pointers ([`Mutation::edits`](musubi_model::store::Mutation::edits));
-/// NULL for all of it, as for every mutation accepted before this version.
+/// NULL when it is not known, as for every mutation accepted before this
+/// version.
 const OUTBOX_V4: &str = r#"
 ALTER TABLE mutations ADD COLUMN edits TEXT;
 "#;

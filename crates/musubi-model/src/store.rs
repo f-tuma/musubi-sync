@@ -477,8 +477,9 @@ pub struct Mutation {
     /// The parts of the patch that changed the entity as the accept path saw
     /// it, as JSON pointers into the entity after it (without the leading
     /// `/`; one that ends in `/-` names a list that lost an item): what else
-    /// the patch holds only repeats a value. `None` when all of the patch is
-    /// a change, or when nobody recorded it (accepted by an older version).
+    /// the patch holds only repeats a value. `None` when nobody can say it:
+    /// accepted by an older version, or repeating a value of such a mutation
+    /// that was still on its way. A create changes all it has.
     pub edits: Option<Vec<String>>,
     /// When the accept path took it ([`AcceptBody::at`]).
     pub accepted_at: Timestamp,

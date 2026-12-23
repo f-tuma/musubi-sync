@@ -361,7 +361,8 @@ paths:
         (`participants/bob/expectReply`); nothing of it is kept. That
         includes values the provider sets itself (Google: `created`,
         `sequence`, the organizer), and removing a value the provider keeps.
-        Only what the patch changes is judged, not what the entity holds. A
+        Only what the patch changes is judged, not what the entity holds nor
+        what only the provider has (the organizer it added to an event). A
         value the patch repeats as it was is never refused, also inside a
         member replaced whole: the items of a list are compared by what
         they are (the address of an e-mail), not by their place, so one can
