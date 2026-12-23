@@ -24,6 +24,7 @@
 //!   ([`AccountCx`], [`Credential`], [`Endpoint`]).
 //! - [`write`]: the adapter contract, write side: [`ProviderWrite`],
 //!   [`CodecWrite`], [`KindWrite`] and their requests and outcomes.
+//! - [`series`]: where the occurrences of a moved series end up.
 //! - [`mutation`]: errors of the mutation API ([`MutationError`]).
 //! - [`capability`]: [`ProviderDescriptor`] with the capabilities of proposal 6.2.
 //! - [`placement`]: how an entity is bound to an item (roles, delivery state).
@@ -47,6 +48,7 @@ pub mod patch;
 pub mod placement;
 pub mod provider;
 pub mod remote;
+pub mod series;
 pub mod store;
 pub mod task;
 pub mod time;

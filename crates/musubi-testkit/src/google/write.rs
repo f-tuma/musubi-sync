@@ -581,6 +581,15 @@ pub(super) async fn person_write(
     }
 }
 
+/// The fields `people.updateContact` takes at most one entry of.
+const SINGLETONS: [&str; 4] = ["biographies", "birthdays", "genders", "names"];
+
+/// The entry is of the contact source, as one without a source is taken.
+fn of_contact(entry: &Value) -> bool {
+    let source = &entry["metadata"]["source"]["type"];
+    source.as_str().is_none_or(|t| t == "CONTACT")
+}
+
 async fn update_contact(
     AxState(g): St,
     id: &str,
@@ -629,13 +638,22 @@ async fn update_contact(
     }
     let mut person = old.clone();
     for f in update.split(',') {
-        match patch.get(f) {
-            Some(v) if v.as_array().is_none_or(|a| !a.is_empty()) => person[f] = v.clone(),
-            _ => {
-                if let Some(o) = person.as_object_mut() {
-                    o.remove(f);
-                }
-            }
+        let sent = patch[f].as_array().cloned().unwrap_or_default();
+        if SINGLETONS.contains(&f) && sent.len() > 1 {
+            let msg = format!("person.{f} is a singleton for contact sources.");
+            return rpc(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", &msg);
+        }
+        // Data of other sources in the request is ignored, in the person kept.
+        let kept = old[f].as_array().cloned().unwrap_or_default();
+        let all: Vec<Value> = sent
+            .into_iter()
+            .filter(of_contact)
+            .chain(kept.into_iter().filter(|e| !of_contact(e)))
+            .collect();
+        if !all.is_empty() {
+            person[f] = all.into();
+        } else if let Some(o) = person.as_object_mut() {
+            o.remove(f);
         }
     }
     people::put_contact(&mut s, g.config.epoch, person);

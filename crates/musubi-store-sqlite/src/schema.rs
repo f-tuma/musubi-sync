@@ -242,7 +242,7 @@ ALTER TABLE tenants ADD COLUMN deleted_at INTEGER;
 "#;
 
 /// `OUTBOX_MIGRATIONS[i]` takes a tenant's `outbox.db` from version `i` to `i + 1`.
-pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1, OUTBOX_V2, OUTBOX_V3];
+pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1, OUTBOX_V2, OUTBOX_V3, OUTBOX_V4];
 
 /// `outbox.db` (docs/plan/phase3.md 4.2). `meta` keys: `schema`, `applied`,
 /// `durable`, `restored_from`, `restored_at_pos`, `restored_keys_from`. A key in `mutations_idem`
@@ -285,6 +285,14 @@ const OUTBOX_V3: &str = r#"
 ALTER TABLE deliveries ADD COLUMN ended_at INTEGER;
 UPDATE deliveries SET ended_at = unixepoch() * 1000000
   WHERE state IN ('synced', 'conflict', 'failed', 'cancelled');
+"#;
+
+/// `mutations.edits`: what of the patch is a change, as a JSON array of
+/// pointers ([`Mutation::edits`](musubi_model::store::Mutation::edits));
+/// NULL when it is not known, as for every mutation accepted before this
+/// version.
+const OUTBOX_V4: &str = r#"
+ALTER TABLE mutations ADD COLUMN edits TEXT;
 "#;
 
 /// Brings a `control.db` to the last of [`CONTROL_MIGRATIONS`]. A phase-1 file
@@ -623,7 +631,7 @@ mod tests {
         )
         .unwrap();
         let before = crate::us(jiff::Timestamp::now()) - 1_000_000;
-        migrate(&mut c, OUTBOX_MIGRATIONS).unwrap();
+        migrate(&mut c, &OUTBOX_MIGRATIONS[..3]).unwrap();
         assert_eq!(main_version(&c).unwrap(), 3);
         let ended: Vec<Option<i64>> = c
             .prepare("SELECT ended_at FROM deliveries ORDER BY id")
@@ -667,5 +675,73 @@ mod tests {
                 supported: 1
             }
         ));
+    }
+
+    /// `OUTBOX_V4` keeps every row of a filled `OUTBOX_V2` or `V3` file;
+    /// what of an existing mutation is a change is not known. A binary that
+    /// knows only `OUTBOX_V3` refuses the result.
+    #[test]
+    fn outbox_v4_adds_edits_and_keeps_rows() {
+        for from in [2, 3] {
+            let mut c = Connection::open_in_memory().unwrap();
+            migrate(&mut c, &OUTBOX_MIGRATIONS[..from]).unwrap();
+            c.execute_batch(
+                "INSERT INTO meta VALUES ('applied', 6), ('durable', 6);
+                 INSERT INTO mutations(pos, entity, kind, op, collection, base_rev, patch,
+                   idem_key, request_hash, accepted_at) VALUES
+                   (5, x'e1', 'event', 'create', x'c0', NULL, x'7b7d', 'k5', x'00', 100),
+                   (6, x'e1', 'event', 'update', NULL, 3, x'7b7d', 'k6', x'01', 200);
+                 INSERT INTO deliveries(mutation, placement, remote_key, state, attempts, sent_at,
+                   outcome, sent) VALUES
+                   (5, x'a1', 'r', 'synced', 1, 150, x'7b7d', x'01'),
+                   (6, x'a1', NULL, 'pending', 0, NULL, NULL, NULL);",
+            )
+            .unwrap();
+            if from == 3 {
+                c.execute(
+                    "UPDATE deliveries SET ended_at = 160 WHERE mutation = 5",
+                    [],
+                )
+                .unwrap();
+            }
+            // Every value of every row, as SQL literals.
+            let rows = |c: &Connection, table: &str, cols: &str| -> Vec<String> {
+                let quoted: Vec<_> = cols.split(' ').map(|c| format!("quote({c})")).collect();
+                let q = format!(
+                    "SELECT {} FROM {table} ORDER BY 1",
+                    quoted.join(" || ',' || ")
+                );
+                let mut st = c.prepare(&q).unwrap();
+                let rows = st.query_map([], |r| r.get(0)).unwrap();
+                rows.collect::<rusqlite::Result<_>>().unwrap()
+            };
+            let mutations =
+                "pos entity kind op collection base_rev patch idem_key request_hash accepted_at";
+            let ended = if from == 3 { " ended_at" } else { "" };
+            let deliveries = format!(
+                "id mutation placement remote_key state attempts sent_at outcome sent{ended}"
+            );
+            let all = |c: &Connection| {
+                let (m, d) = (
+                    rows(c, "mutations", mutations),
+                    rows(c, "deliveries", &deliveries),
+                );
+                (m, d, rows(c, "meta", "k"))
+            };
+            let before = all(&c);
+            assert_eq!((before.0.len(), before.1.len()), (2, 2));
+            migrate(&mut c, OUTBOX_MIGRATIONS).unwrap();
+            assert_eq!(main_version(&c).unwrap(), 4);
+            assert_eq!(all(&c), before, "from version {from}");
+            assert_eq!(rows(&c, "mutations", "edits"), ["NULL", "NULL"]);
+            let err = migrate(&mut c, &OUTBOX_MIGRATIONS[..3]).unwrap_err();
+            assert!(matches!(
+                err.0,
+                StoreError::SchemaTooNew {
+                    found: 4,
+                    supported: 3
+                }
+            ));
+        }
     }
 }

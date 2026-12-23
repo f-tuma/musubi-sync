@@ -127,6 +127,7 @@ fn body(key: &str) -> Vec<u8> {
         op: MutationOp::Update,
         base_rev: Some(1),
         patch: serde_json::value::to_raw_value(&serde_json::json!({ "title": key })).unwrap(),
+        edits: None,
         placements: vec![PlacementId::from_u128(1)],
         at: "2026-11-29T12:00:00Z".parse().unwrap(),
     }
