@@ -24,12 +24,12 @@ use musubi_model::control::{
 use musubi_model::event::PatchObject;
 use musubi_model::provider::{Clock, Limiter};
 use musubi_model::remote::{CollectionRef, Cursor, RemoteKey};
-use musubi_model::store::{CollectionState, Include, PlacementView};
+use musubi_model::store::{CollectionState, Include};
 use musubi_model::write::{CodecWrite, KindWrite, Unsupported, WriteRequest};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, EntityKind,
-    Event, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId,
-    TenantStore, TokenVault,
+    Event, ItemId, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task,
+    TenantId, TenantStore, TokenVault,
 };
 use tokio::sync::{Notify, Semaphore};
 
@@ -37,6 +37,7 @@ mod accept;
 mod asof;
 mod attendee;
 mod deliver;
+mod edits;
 mod ingest;
 mod jobs;
 mod merge;
@@ -45,11 +46,11 @@ mod project;
 mod reapply;
 mod redecode;
 mod series;
+mod storable;
 mod task_index;
 mod writer;
 
-pub use accept::{Acceptance, Apart, Body, Proposal, Submitted, edited};
-pub use attendee::Attendance;
+pub use accept::{Acceptance, Body, Proposal, Submitted};
 pub use deliver::RecordLog;
 pub use deliver::resolve::{Resolve, Resolved, candidates, deleted_candidates};
 pub use deliver::status::MutationStatus;
@@ -174,7 +175,14 @@ pub struct Codecs {
     /// collection: its own attendee there may change its reply (plan 5.5,
     /// K8). `None`, or a collection it gives none for: no reply is written.
     pub own_address: Option<OwnAddressFn>,
+    /// The content of a series without its exceptions, so that a mutation
+    /// that concerns none is checked without reading them. `None`, or an
+    /// object it gives none for: the whole content is read.
+    pub master: Option<MasterFn>,
 }
+
+/// [`Codecs::master`].
+pub type MasterFn = fn(&Raw) -> Option<Raw>;
 
 /// [`Codecs::exceptions`].
 pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String)>;
@@ -268,12 +276,12 @@ impl<S: Storage> Inner<S> {
     fn exceptions_apart<T: TenantStore>(
         &self,
         store: &T,
-        placements: &[PlacementView],
+        targets: &[(CollectionId, Option<ItemId>)],
     ) -> Result<accept::Apart, StoreError> {
         let cols = store.collections()?;
         let mut apart = accept::Apart::No;
-        for p in placements {
-            let Some(c) = cols.iter().find(|c| c.id == p.collection) else {
+        for (col, item) in targets {
+            let Some(c) = cols.iter().find(|c| c.id == *col) else {
                 continue;
             };
             let rec = self.control.account(c.account)?;
@@ -281,8 +289,8 @@ impl<S: Storage> Inner<S> {
             if codecs.is_none_or(|c| c.exceptions.is_none()) {
                 continue;
             }
-            let item = store.item(p.item, Include::default())?;
-            let held = match item {
+            let item = item.map(|id| store.item(id, Include::default()));
+            let held = match item.transpose()?.flatten() {
                 Some(i) => !store.exceptions_of(c.id, &[i.key])?.is_empty(),
                 None => false,
             };

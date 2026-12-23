@@ -433,6 +433,9 @@ impl Writable for CalendarTask {
         "locations",
         "start",
         "due",
+        "timeZone",
+        "timeZones",
+        "showWithoutTime",
         "estimatedDuration",
         "progress",
         "progressUpdated",
@@ -463,7 +466,10 @@ impl Writable for CalendarTask {
 
     fn edit(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) -> Res<()> {
         edit_common(b, f, old, new)?;
-        if changed(old, new, "timeZone") || changed(old, new, "showWithoutTime") {
+        // The first time brings its form, the last one takes it along.
+        let timed = |m: &Map| m.contains_key("start") || m.contains_key("due");
+        let form = ["timeZone", "showWithoutTime"];
+        if timed(old) && timed(new) && form.iter().any(|k| changed(old, new, k)) {
             return time_fields(&[("timeZone", true), ("showWithoutTime", true)]);
         }
         let date = flag(new, "showWithoutTime");

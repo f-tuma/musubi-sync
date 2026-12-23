@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::ends::{occurrences, zone};
 use crate::shapes::{self, Shape};
+use crate::world::World;
 
 /// The edits of when a series is.
 const EDITS: &[&str] = &[
@@ -78,10 +79,45 @@ fn excepted(s: &Shape) -> Option<Shape> {
         .ok()
 }
 
+/// What is wrong with the exceptions of `s` when the series is edited, and
+/// the edits it took.
+fn edited(s: &Shape) -> (Vec<String>, Vec<String>) {
+    let (mut wrong, mut seen) = (Vec::new(), Vec::new());
+    let mut w = World::new(s);
+    let (was, on) = (exceptions(&s.doc), days(&s.doc));
+    for (name, edit) in s.edits() {
+        if !EDITS.contains(&&*name) {
+            continue;
+        }
+        let told = format!("{} | {name} | {}", s.provider, s.name);
+        let moved = match w.edit(s, &edit) {
+            Ok(Ok(written)) => written.shape,
+            // The first law lists what is refused.
+            Ok(Err(_)) => continue,
+            Err(e) => {
+                wrong.push(format!("{told}: {e}"));
+                continue;
+            }
+        };
+        let (now, still) = (exceptions(&moved.doc), days(&moved.doc));
+        for (day, o) in was.iter().filter(|(d, _)| on.contains(d)) {
+            if still.contains(day) && now.get(day) != Some(o) {
+                wrong.push(format!("{told}: {day} {o} is now {:?}", now.get(day)));
+            }
+        }
+        // No occurrence gets a change nobody made.
+        for (day, o) in now.iter().filter(|(d, _)| still.contains(d)) {
+            if !was.values().any(|w| w == o) {
+                wrong.push(format!("{told}: {day} has {o}"));
+            }
+        }
+        seen.push(name);
+    }
+    (wrong, seen)
+}
+
 #[test]
 fn an_exception_stays_on_a_day_the_series_still_has() {
-    let mut wrong = Vec::new();
-    let mut seen: BTreeMap<(&str, String), usize> = BTreeMap::new();
     let series = shapes::all().into_iter().filter(|s| {
         // At Google each exception is an object of its own.
         matches!(s.kind, EntityKind::Event | EntityKind::Task)
@@ -90,36 +126,15 @@ fn an_exception_stays_on_a_day_the_series_still_has() {
             && zone(&s.doc).is_some()
             && anchor(&s.doc).is_some()
     });
-    for s in series.filter_map(|s| excepted(&s)) {
-        let (was, on) = (exceptions(&s.doc), days(&s.doc));
-        for (name, edit) in s.edits() {
-            if !EDITS.contains(&&*name) {
-                continue;
-            }
-            let told = format!("{} | {name} | {}", s.provider, s.name);
-            // The first law lists what is refused.
-            let Ok(Ok(patch)) = crate::accepted(&s, &edit) else {
-                continue;
-            };
-            let Ok(moved) = s.after(patch) else { continue };
-            let (now, still) = (exceptions(&moved.doc), days(&moved.doc));
-            for (day, o) in was.iter().filter(|(d, _)| on.contains(d)) {
-                if still.contains(day) && now.get(day) != Some(o) {
-                    wrong.push(format!("{told}: {day} {o} is now {:?}", now.get(day)));
-                }
-            }
-            // No occurrence gets a change nobody made.
-            for (day, o) in now.iter().filter(|(d, _)| still.contains(d)) {
-                if !was.values().any(|w| w == o) {
-                    wrong.push(format!("{told}: {day} has {o}"));
-                }
-            }
-            *seen.entry((s.provider, name)).or_default() += 1;
-        }
+    let series: Vec<Shape> = series.filter_map(|s| excepted(&s)).collect();
+    let (mut wrong, mut seen) = (Vec::new(), Vec::new());
+    for (_, (bad, edits)) in crate::each(&series, edited) {
+        wrong.extend(bad);
+        seen.extend(edits);
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     for name in EDITS {
-        let n = seen.iter().filter(|(k, _)| k.1 == *name).count();
-        assert!(n > 0, "no series got the edit \"{name}\"");
+        let edited = seen.iter().any(|n| n == name);
+        assert!(edited, "no series got the edit \"{name}\"");
     }
 }

@@ -5,11 +5,14 @@
 const SECOND: bool = true;
 
 include!("cases/harness.rs");
+include!("cases/warnings.rs");
+include!("cases/log.rs");
 include!("cases/read_path.rs");
 include!("cases/k5.rs");
 include!("cases/k12.rs");
 include!("cases/k3.rs");
 include!("cases/k7.rs");
+include!("cases/storable.rs");
 include!("cases/f1_stale_page.rs");
 include!("cases/f1_versions.rs");
 include!("cases/k9.rs");

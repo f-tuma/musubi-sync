@@ -398,7 +398,7 @@ pub(crate) fn rebase_page<T: TenantStore>(
         // our create, so ours stands whole over it.
         let base = match item {
             Some(i) if i.validator.0.is_empty() => theirs.cloned(),
-            Some(i) => ingest::provider_state(&i, codecs, index),
+            Some(i) => ingest::provider_state(&i, codecs),
             None => None,
         };
         let on = f.placements.iter().filter(|p| p.item == st.item);
@@ -1174,6 +1174,7 @@ mod tests {
                     op,
                     base_rev,
                     patch: serde_json::value::to_raw_value(&patch).unwrap(),
+                    edits: None,
                     placements,
                     at,
                 }

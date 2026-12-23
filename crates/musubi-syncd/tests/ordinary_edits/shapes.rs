@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use musubi_engine::{Apart, Attendance};
 use musubi_google::{GoogleCodec, PeopleCodec, TasksCodec};
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::patch::Map;
@@ -53,7 +52,8 @@ impl Shape {
         }
     }
 
-    /// The shape once `edit` is written.
+    /// The shape with `edit` written by the codec alone: another shape to
+    /// edit.
     pub fn after(&self, edit: Map) -> Result<Shape, Unsupported> {
         let raw = (self.encode)(&self.raw, edit)?;
         let doc = (self.read)(&raw).expect("the written body reads");
@@ -65,26 +65,9 @@ impl Shape {
         })
     }
 
-    fn own(&self) -> Option<String> {
+    /// The address the account answers invitations under.
+    pub fn own(&self) -> Option<String> {
         own_address(self.provider, &self.raw)
-    }
-
-    /// What the account may write of participants. Only Google delivers the
-    /// invitations of the calendars it has.
-    pub fn attendance(&self) -> Attendance {
-        Attendance {
-            own: self.own().into_iter().collect(),
-            channel: self.provider == "Google Calendar",
-        }
-    }
-
-    /// Where the provider keeps the exceptions of the series. A body is a
-    /// series without any at Google, where each is an object of its own.
-    pub fn apart(&self) -> Apart {
-        match self.provider {
-            "Google Calendar" => Apart::Objects { held: false },
-            _ => Apart::No,
-        }
     }
 }
 

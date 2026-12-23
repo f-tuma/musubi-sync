@@ -1175,6 +1175,7 @@ dependencies = [
  "musubi-recurrence",
  "musubi-store-sqlite",
  "musubi-testkit",
+ "proptest",
  "reqwest",
  "ring",
  "rusqlite",

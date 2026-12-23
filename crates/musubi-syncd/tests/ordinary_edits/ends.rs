@@ -14,6 +14,7 @@ use musubi_recurrence::{Series, expand, resolve_tzid};
 use serde_json::{Value, json};
 
 use crate::shapes::{self, Shape};
+use crate::world::World;
 
 /// The edits that say when a series is, but not how it repeats.
 const MOVES: &[&str] = &[
@@ -132,36 +133,50 @@ fn wrong_end(old: &Map, new: &Map, end: &str) -> Option<String> {
     (was != now).then(|| format!("{was} became {now}"))
 }
 
+/// What is wrong with the ends of the series `s` when it moves, and the ends
+/// it was moved with.
+fn moved(s: &Shape) -> (Vec<String>, Vec<&'static str>) {
+    let (mut wrong, mut seen) = (Vec::new(), Vec::new());
+    let mut w = World::new(s);
+    for (end, s) in ended(s, 40) {
+        for (name, edit) in s.edits() {
+            if !MOVES.contains(&&*name) || anchor(&s.doc).is_none() {
+                continue;
+            }
+            let told = format!("{} | {name} | {} ended by {end}", s.provider, s.name);
+            // The first law lists what is refused; an end is no reason.
+            let moved = match w.edit(&s, &edit) {
+                Ok(Ok(written)) => written.shape,
+                Ok(Err(f)) if f.iter().all(|f| !f.contains("Rules")) => continue,
+                Ok(Err(f)) => {
+                    wrong.push(format!("{told}: refused for {f:?}"));
+                    continue;
+                }
+                Err(e) => {
+                    wrong.push(format!("{told}: {e}"));
+                    continue;
+                }
+            };
+            if let Some(what) = wrong_end(&s.doc, &moved.doc, end) {
+                let rules = (&s.doc["recurrenceRules"], &moved.doc["recurrenceRules"]);
+                wrong.push(format!("{told}: {what}, {rules:?}"));
+            }
+            seen.push(end);
+        }
+    }
+    (wrong, seen)
+}
+
 #[test]
 fn the_end_of_a_series_follows_its_dates() {
     let mut wrong = Vec::new();
     let mut seen: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-    let series = shapes::all()
-        .into_iter()
-        .filter(|s| matches!(s.kind, EntityKind::Event | EntityKind::Task));
-    for s in series {
-        for (end, s) in ended(&s, 40) {
-            for (name, edit) in s.edits() {
-                if !MOVES.contains(&&*name) || anchor(&s.doc).is_none() {
-                    continue;
-                }
-                let told = format!("{} | {name} | {} ended by {end}", s.provider, s.name);
-                // The first law lists what is refused; an end is no reason.
-                let patch = match crate::accepted(&s, &edit) {
-                    Ok(Ok(patch)) => patch,
-                    Ok(Err(f)) if f.iter().all(|f| !f.contains("Rules")) => continue,
-                    other => {
-                        wrong.push(format!("{told}: {other:?}"));
-                        continue;
-                    }
-                };
-                let Ok(moved) = s.after(patch) else { continue };
-                if let Some(what) = wrong_end(&s.doc, &moved.doc, end) {
-                    let rules = (&s.doc["recurrenceRules"], &moved.doc["recurrenceRules"]);
-                    wrong.push(format!("{told}: {what}, {rules:?}"));
-                }
-                *seen.entry((s.provider, end)).or_default() += 1;
-            }
+    let mut series = shapes::all();
+    series.retain(|s| matches!(s.kind, EntityKind::Event | EntityKind::Task));
+    for (s, (bad, ends)) in crate::each(&series, moved) {
+        wrong.extend(bad);
+        for end in ends {
+            *seen.entry((s.provider, end)).or_default() += 1;
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

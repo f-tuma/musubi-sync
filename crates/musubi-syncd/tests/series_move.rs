@@ -244,11 +244,8 @@ async fn a_series_moves_with_its_exceptions_at_the_fake_icloud() {
     a_series_moves_at(Profile::Icloud).await;
 }
 
-/// What Google does with the exceptions of a series that moves or repeats
-/// by another rule is not measured: the edit is refused before anything is sent, with the members
-/// that say why, and other edits of the series go on.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_google_series_with_a_changed_occurrence_does_not_move() {
+/// A node with a Google account, and the collection of its calendar.
+async fn google_calendar() -> (World, String) {
     let w = World::start(google::Config::default(), &[]).await;
     let col = until("the collection", async || {
         let v = get(&w.api, &w.read, "/v1/collections").await;
@@ -257,6 +254,15 @@ async fn a_google_series_with_a_changed_occurrence_does_not_move() {
         Some(c["id"].as_str().expect("id").to_owned())
     })
     .await;
+    (w, col)
+}
+
+/// What Google does with the exceptions of a series that moves or repeats
+/// by another rule is not measured: the edit is refused before anything is sent, with the members
+/// that say why, and other edits of the series go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_google_series_with_a_changed_occurrence_does_not_move() {
+    let (w, col) = google_calendar().await;
     let create = json!({
         "op": "create", "kind": "event", "collection": col,
         "patch": {
@@ -293,4 +299,38 @@ async fn a_google_series_with_a_changed_occurrence_does_not_move() {
     assert_eq!(w.fake.snapshot(&cal), held, "nothing was sent");
     let (s, v) = update("rename", json!({ "title": "Daily" })).await;
     assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+}
+
+/// An extra date of a Google series is an occurrence as any other: changed,
+/// it becomes an event of its own, though the `RDATE` stays in the series.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extra_date_of_a_google_series_is_renamed() {
+    let (w, col) = google_calendar().await;
+    let create = json!({
+        "op": "create", "kind": "event", "collection": col,
+        "patch": {
+            "uid": "standup@musubi.test", "title": "Standup", "start": "2026-11-02T09:00:00",
+            "timeZone": "Etc/UTC", "duration": "PT30M",
+            "recurrenceRules": ["FREQ=WEEKLY;COUNT=5"],
+            "recurrenceOverrides": { "2026-11-11T09:00:00": {} },
+        },
+    });
+    let (s, v) = post(&w.api, &w.admin, "create", &create).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let id = v["entity"].as_str().expect("entity").to_owned();
+    let e = get(&w.api, &w.read, &format!("/v1/entities/{id}")).await;
+    let body = json!({ "op": "update", "kind": "event", "entity": id, "base_rev": e["rev"],
+        "patch": { "recurrenceOverrides/2026-11-11T09:00:00/title": "Demo" } });
+    let (s, v) = post(&w.api, &w.admin, "rename", &body).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let v = get(&w.api, &w.read, NOVEMBER).await;
+    let all = v["occurrences"].as_array().expect("occurrences").iter();
+    let day: Vec<&Value> = all
+        .filter(|o| o["start"] == "2026-11-11T09:00:00Z")
+        .collect();
+    assert_eq!(day.len(), 1, "{v}");
+    assert!(day[0].to_string().contains("Demo"), "{}", day[0]);
+    let held = w.fake.snapshot(&w.fake.primary());
+    let renamed = held.values().filter(|e| e["summary"] == "Demo").count();
+    assert_eq!((held.len(), renamed), (2, 1), "{held:#?}");
 }

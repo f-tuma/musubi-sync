@@ -186,15 +186,19 @@ pub(crate) fn redecode_write(view: ItemView, codecs: &Codecs, index: Index) -> O
 /// The provider's last state of an item: its raw layer decoded (`None`
 /// without one, when it does not decode, or for a provisional item, whose
 /// raw layer is ours).
-pub(crate) fn provider_state(
-    view: &ItemView,
-    codecs: &Codecs,
-    index: Index,
-) -> Option<CanonicalJson> {
+pub(crate) fn provider_state(view: &ItemView, codecs: &Codecs) -> Option<CanonicalJson> {
     if view.validator.0.is_empty() {
         return None;
     }
-    redecode_write(view.clone(), codecs, index)?.canonical
+    let raw = view.raw.clone()?;
+    let obj = RemoteObject::new(view.key.clone(), view.kind, view.validator.clone(), raw);
+    match obj.kind {
+        EntityKind::Event => to_json(&obj.key, &decode(codecs.event, &obj)?),
+        EntityKind::Task => to_json(&obj.key, &decode(codecs.task, &obj)?),
+        EntityKind::Contact => to_json(&obj.key, &decode(codecs.contact, &obj)?),
+        EntityKind::ContactGroup => to_json(&obj.key, &decode(codecs.contact_group, &obj)?),
+        _ => None,
+    }
 }
 
 fn item_write(

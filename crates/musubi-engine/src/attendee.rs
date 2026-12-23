@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::{EngineError, merge};
 
 /// What the account may write of participants in an entity's collections.
-pub struct Attendance {
+pub(crate) struct Attendance {
     /// Addresses the account answers invitations under.
     pub own: Vec<String>,
     /// Every collection has a provider that delivers invitations.

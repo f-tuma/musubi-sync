@@ -10,8 +10,9 @@
 //! (`unsupported`), while a projection diffed against another has nothing
 //! to refuse.
 //!
-//! Not listed, and so accepted without a refusal, because no client can
-//! set them or because the form alone changes:
+//! Not listed, so `encode` leaves them out without a refusal, because no
+//! client can set them or because the form alone changes. The engine's check
+//! at accept, not this list, refuses the edit that sets one Google loses:
 //!
 //! - the members the server sets: stamps, `sequence`, ids, a task's
 //!   `hidden`, the organizer (an organizer-only participant and the `owner`

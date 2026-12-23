@@ -122,6 +122,7 @@ fn participants_are_one_line_each_under_their_address() {
         ]
     );
     assert_eq!(got["ann@example.com"]["name"], "Ann 'A' / Lee");
+    // `CHAIR` says `attendee` too, so nothing of these roles is refused.
     assert_eq!(got["ann@example.com"]["roles"], json!({"chair": true}));
     assert_eq!(got["bob@example.com"]["participationStatus"], "accepted");
     // One ORGANIZER: the second owner is an attendee only.
@@ -130,7 +131,6 @@ fn participants_are_one_line_each_under_their_address() {
         refused(doc),
         [
             "participants/a/name",
-            "participants/a/roles",
             "participants/c/roles",
             "participants/d"
         ]

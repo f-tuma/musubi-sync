@@ -195,7 +195,9 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
         ]
         .into_iter()
         .find(|r| p.roles.contains_key(r));
-        let mut exact = p.roles.len() <= 1;
+        // Each of the others says `attendee` too.
+        let said = |r: &&ParticipantRole| **r != ParticipantRole::Attendee;
+        let mut exact = p.roles.keys().filter(said).count() <= 1;
         p.roles = role.into_iter().map(|r| (r, true)).collect();
         if owns && !owner {
             owner = true;

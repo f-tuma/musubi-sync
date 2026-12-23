@@ -5,11 +5,11 @@
 //! field and the reason; anything not listed fails, and so does an entry
 //! nothing needs any more.
 //!
-//! The path is the one an edit takes from accept to the body: accept checks
-//! it and makes what follows from it ([`musubi_engine::edited`]), then the
-//! codec encodes. A Google series with changed occurrences is no body of
-//! its own, so the refusal to move one, or to repeat it by another rule, is
-//! tested through the API (`tests/series_move.rs`).
+//! The path is the one an edit takes in the node, from accept over the log
+//! and the delivery to the provider's server, which is a fake ([`world`]). A
+//! Google series with changed occurrences is no body of its own, so the
+//! refusal to move one, or to repeat it by another rule, is tested through
+//! the API (`tests/series_move.rs`).
 //!
 //! A second law: the end of a series follows its dates when it moves, however
 //! it is written ([`ends`]). A third: no edit of a series brings
@@ -20,14 +20,18 @@ mod edits;
 mod ends;
 mod exceptions;
 mod shapes;
+mod world;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::SeqCst;
 
-use musubi_engine::EngineError;
-use musubi_model::MutationError;
-use musubi_model::patch::{Map, apply, at, diff};
+use edits::Edit;
+use musubi_model::patch::{Map, at, diff};
 use serde_json::Value;
 use shapes::Shape;
+use world::World;
 
 /// Any shape of the provider.
 const ANY: &str = "*";
@@ -86,7 +90,7 @@ const REFUSED: &[Refusal] = &[
         provider: "Google Tasks",
         edit: "at a time",
         shapes: &[ANY],
-        fields: &["timeZone"],
+        fields: &["showWithoutTime", "timeZone"],
         why: NO_FIELD,
     },
     Refusal {
@@ -100,21 +104,21 @@ const REFUSED: &[Refusal] = &[
         provider: "Google People",
         edit: "add to notes",
         shapes: &["full.json", "person.json", "two_sources.json"],
-        fields: &["notes"],
+        fields: &["notes/1"],
         why: ONE_NOTE,
     },
     Refusal {
         provider: "Google People",
         edit: "change address in emails",
         shapes: &["two_sources.json"],
-        fields: &["emails"],
+        fields: &["emails/0/address"],
         why: PROFILE,
     },
     Refusal {
         provider: "Google People",
         edit: "change type in phones",
         shapes: &["person.json"],
-        fields: &["phones/2"],
+        fields: &["phones/2/contexts/0"],
         why: "a mobile at work made private: Google has `workMobile` and no type for a mobile \
               at home",
     },
@@ -122,7 +126,7 @@ const REFUSED: &[Refusal] = &[
         provider: "Google People",
         edit: "change type in emails",
         shapes: &["two_sources.json"],
-        fields: &["emails"],
+        fields: &["emails/0/contexts"],
         why: PROFILE,
     },
     Refusal {
@@ -195,21 +199,21 @@ const REFUSED: &[Refusal] = &[
         provider: "iCalendar event",
         edit: "a day later",
         shapes: &["exceptions_only.ics"],
-        fields: &["recurrenceOverrides", "start"],
+        fields: &["recurrenceOverrides/*", "recurrenceOverrides/*", "start"],
         why: NO_MASTER,
     },
     Refusal {
         provider: "iCalendar event",
         edit: "an hour later",
         shapes: &["exceptions_only.ics"],
-        fields: &["recurrenceOverrides", "start"],
+        fields: &["recurrenceOverrides/*", "recurrenceOverrides/*", "start"],
         why: NO_MASTER,
     },
     Refusal {
         provider: "iCalendar event",
         edit: "in another zone",
         shapes: &["exceptions_only.ics"],
-        fields: &["recurrenceOverrides", "timeZone"],
+        fields: &["recurrenceOverrides/*/start", "timeZone"],
         why: NO_MASTER,
     },
     Refusal {
@@ -228,6 +232,15 @@ const REFUSED: &[Refusal] = &[
 const STORED_AS: &[(&str, &str, &str, &str)] =
     &[("Google Calendar", "floating", "timeZone", "\"Etc/UTC\"")];
 
+/// Edits the fake of [`world`] cannot answer: it has no instances of a Google
+/// series, and shows an extra date that was changed as the unchanged `RDATE`.
+/// `tests/series_move.rs` makes the edit through the API.
+const THROUGH_THE_API: &[(&str, &str, &str)] = &[(
+    "Google Calendar",
+    "rename a changed one",
+    "series_master.json",
+)];
+
 /// How an edit of a shape ends.
 enum Outcome {
     /// Written, with the values stored as something else.
@@ -235,38 +248,25 @@ enum Outcome {
     Refused(Vec<String>),
 }
 
-/// The patch `edit` is accepted as, or the fields it is refused for.
-fn accepted(s: &Shape, edit: &Map) -> Result<Result<Map, Vec<String>>, String> {
-    let doc = serde_json::value::to_raw_value(&s.doc).map_err(|e| e.to_string())?;
-    let (own, apart) = (|| Ok(s.attendance()), || Ok(s.apart()));
-    Ok(
-        match musubi_engine::edited(s.kind, &doc, edit, own, apart) {
-            Ok((patch, _)) => Ok(patch),
-            Err(EngineError::Mutation(
-                MutationError::UnsupportedField { fields }
-                | MutationError::NotOwnAttendee { fields },
-            )) => Err(fields),
-            Err(e) => return Err(format!("not accepted: {e:?}")),
-        },
-    )
-}
-
-fn outcome(s: &Shape, edit: &Map) -> Result<Outcome, String> {
-    let patch = match accepted(s, edit)? {
-        Ok(patch) => patch,
+fn outcome(w: &mut World, s: &Shape, edit: &Map) -> Result<Outcome, String> {
+    let written = match w.edit(s, edit)? {
+        Ok(written) => written,
         Err(fields) => return Ok(Outcome::Refused(fields)),
     };
-    let mut want = Value::Object(s.doc.clone());
-    apply(&mut want, &patch).map_err(|e| e.to_string())?;
-    let out = match (s.encode)(&s.raw, patch) {
-        Ok(out) => out,
-        Err(e) => return Ok(Outcome::Refused(e.fields)),
-    };
-    let want = (s.stored)(want);
-    let got = (s.read)(&out).ok_or("the written body is not read")?;
-    let wrong = diff(&want, &(s.stored)(got.into()));
+    let want = (s.stored)(written.want);
+    let got = written.shape;
+    // A member removed is gone from what the provider has, not only from
+    // what a write can say of it.
+    let gone = |v: Option<&Value>| v.is_none_or(Value::is_null);
+    let removed = edit.iter().filter(|(k, v)| v.is_null() && !k.contains('/'));
+    for (k, _) in removed.filter(|(k, _)| gone(want.get(*k))) {
+        if !gone(got.doc.get(k)) {
+            return Err(format!("`{k}` is removed and still there: {}", got.doc[k]));
+        }
+    }
+    let wrong = diff(&want, &(s.stored)(got.doc.into()));
     if !wrong.is_empty() {
-        let body = String::from_utf8_lossy(&out.body);
+        let body = String::from_utf8_lossy(&got.raw.body);
         return Err(format!("reads back with {wrong:?}\n{body}"));
     }
     // What the user typed is what is stored.
@@ -284,6 +284,25 @@ fn outcome(s: &Shape, edit: &Map) -> Result<Outcome, String> {
         (kept != plain(Some(v))).then(|| (k.clone(), kept.to_string()))
     });
     Ok(Outcome::Written(other.collect()))
+}
+
+/// `f` of every shape, in the order of `shapes`, several at a time.
+fn each<T: Send>(shapes: &[Shape], f: impl Fn(&Shape) -> T + Sync) -> Vec<(&Shape, T)> {
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::new());
+    std::thread::scope(|all| {
+        for _ in 0..4 {
+            all.spawn(|| {
+                while let Some((i, s)) = shapes.iter().enumerate().nth(next.fetch_add(1, SeqCst)) {
+                    let of = f(s);
+                    done.lock().expect("no panic").push((i, s, of));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().expect("no panic");
+    done.sort_by_key(|(i, ..)| *i);
+    done.into_iter().map(|(_, s, of)| (s, of)).collect()
 }
 
 /// `field` with `*` for the time of an occurrence or the id of a participant.
@@ -312,17 +331,30 @@ fn every_edit_of_the_forms_is_written_or_its_refusal_is_listed() {
     // The entries something needs: (index, file) and an index.
     let mut refused: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut stored: BTreeSet<usize> = BTreeSet::new();
-    for s in shapes::all() {
+    let shapes = shapes::all();
+    let ends = each(&shapes, |s| {
+        let mut w = World::new(s);
+        let end = |(name, edit): Edit| (name, outcome(&mut w, s, &edit));
+        let here = |(name, _): &Edit| {
+            !THROUGH_THE_API.contains(&(s.provider, name.as_str(), s.name.as_str()))
+        };
+        s.edits()
+            .into_iter()
+            .filter(here)
+            .map(end)
+            .collect::<Vec<_>>()
+    });
+    for (s, ends) in &ends {
         *seen.entry(s.provider).or_default() += 1;
-        for (name, edit) in s.edits() {
+        for (name, end) in ends {
             let told = format!("{} | {name} | {}", s.provider, s.name);
-            match outcome(&s, &edit) {
+            match end {
                 Err(e) => wrong.push(format!("{told}: {e}")),
                 Ok(Outcome::Refused(fields)) => {
                     let fields: Vec<String> = fields.iter().map(|f| general(f)).collect();
                     let listed = REFUSED.iter().position(|r| {
                         let here = |f: &&str| *f == ANY || *f == s.name;
-                        (r.provider, r.edit) == (s.provider, &*name)
+                        (r.provider, r.edit) == (s.provider, name.as_str())
                             && r.shapes.iter().any(here)
                             && r.fields == fields
                     });
@@ -338,7 +370,7 @@ fn every_edit_of_the_forms_is_written_or_its_refusal_is_listed() {
                 }
                 Ok(Outcome::Written(other)) => {
                     for (field, kept) in other {
-                        let it = (s.provider, &*name, &*field, &*kept);
+                        let it = (s.provider, name.as_str(), field.as_str(), kept.as_str());
                         match STORED_AS.iter().position(|a| *a == it) {
                             Some(i) => {
                                 stored.insert(i);

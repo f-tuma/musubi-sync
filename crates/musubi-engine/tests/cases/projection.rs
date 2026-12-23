@@ -41,13 +41,14 @@ fn describe(entity: EntityId, base: u64, text: &str) -> Proposal {
 
 /// The projection of the edit equals the provider's state, so nothing
 /// would be written; the delivery still fails, since the entity would keep
-/// a value its only placement does not hold.
+/// a value its only placement does not hold. Accept took it from a codec that
+/// stored descriptions.
 #[tokio::test]
 async fn an_edit_the_projection_drops_fails_unsupported_without_a_write() {
     let (mut h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, describe(e, rev, "only ours")).await;
     h.engine = h.engine_codecs(h.vault.clone(), without_description());
     h.engine.record_log(records(&log, &h));
-    let m = projected(&h, &log, describe(e, rev, "only ours")).await;
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
     assert_eq!(reason(&log, m).as_deref(), Some("unsupported"));
@@ -55,21 +56,26 @@ async fn an_edit_the_projection_drops_fails_unsupported_without_a_write() {
 }
 
 /// The codec gets the edit as the entity has it, next to one the provider
-/// stores: the whole delivery fails, the provider keeps its title.
+/// stores: the mutation that brought it fails as a whole, the other one of
+/// the same write goes out.
 #[tokio::test]
 async fn a_lossy_edit_fails_the_write_it_shares_with_a_stored_one() {
     let (mut h, e, rev, log) = delivering().await;
-    h.engine = h.engine_codecs(h.vault.clone(), without_description());
-    h.engine.record_log(records(&log, &h));
-    let before = remote(&h, "a")["title"].clone();
     let mut p = describe(e, rev, "only ours");
     p.patch.insert("title".into(), json!("renamed"));
-    let m = projected(&h, &log, p).await;
+    let lossy = projected(&h, &log, p).await;
+    let free = Proposal { patch: patch(json!({ "freeBusyStatus": "free" })), ..retitle(e, rev + 1, "") };
+    let kept = projected(&h, &log, free).await;
+    let before = remote(&h, "a")["title"].clone();
+    h.engine = h.engine_codecs(h.vault.clone(), without_description());
+    h.engine.record_log(records(&log, &h));
     h.engine.deliver(TENANT).await.unwrap();
-    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
-    assert_eq!(reason(&log, m).as_deref(), Some("unsupported"));
-    assert_eq!(h.fake.calls().apply, 0, "nothing sent");
-    assert_eq!(remote(&h, "a")["title"], before);
+    assert_eq!(states(&h, lossy), vec![DeliveryState::Failed]);
+    assert_eq!(reason(&log, lossy).as_deref(), Some("unsupported"));
+    assert_eq!(states(&h, kept), vec![DeliveryState::Synced]);
+    assert_eq!(h.fake.calls().apply, 1);
+    let after = remote(&h, "a");
+    assert_eq!((&after["title"], &after["freeBusyStatus"]), (&before, &json!("free")));
 }
 
 /// An edit of a stored member goes out under the narrower projection as
