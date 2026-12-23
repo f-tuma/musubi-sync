@@ -9,6 +9,10 @@
     unused_imports,
     reason = "the harness serves the engine's suites too"
 )]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the manual clock stands still in `run_until_idle`, so no job comes due again"
+)]
 
 use std::collections::{BTreeMap, BTreeSet};
 

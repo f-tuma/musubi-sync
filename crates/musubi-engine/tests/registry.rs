@@ -2,6 +2,11 @@
 //! different `ProviderId` and descriptor (plan K5, registry): the engine
 //! looks providers up by id and never branches on it.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the manual clock stands still in `run_until_idle`, so no job comes due again"
+)]
+
 const SECOND: bool = true;
 
 include!("cases/harness.rs");

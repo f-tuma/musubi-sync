@@ -569,7 +569,7 @@ mod tests {
         }
     }
 
-    /// Documents the `uid` shortcut: a cancelled shell without `iCalUID` gets
+    /// Documents how `uid` falls short: a cancelled shell without `iCalUID` gets
     /// `<recurringEventId>@google.com`, which only matches masters created
     /// through Google. An imported master keeps its foreign UID, so the two no
     /// longer share a `uid` (K5: join on the master's remote key instead).
