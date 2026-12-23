@@ -37,7 +37,9 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use crate::lost::{LostOutboxes, never_had_outbox, projected};
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
-use crate::wal::{Bell, CHECKPOINT_AFTER, Wal, gains_from_ahead, wal_end, wal_hard, write_ahead};
+use crate::wal::{
+    Bell, CHECKPOINT_AFTER, Wal, cut_to_frames, gains_from_ahead, wal_end, wal_hard, write_ahead,
+};
 use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, connect_new, sync_dir};
 
 const CKPT_WAIT: Duration = Duration::from_millis(10);
@@ -798,6 +800,15 @@ impl Drop for Shared {
         }
         // The last connection to close decides, so each is told.
         let writer = self.writer.get_mut().unwrap_or_else(|p| p.into_inner());
+        // Whoever holds the lock has the tenant open, and cuts the file at its own close.
+        let cut = writer
+            .conn
+            .busy_timeout(Duration::ZERO)
+            .map_err(Error::from)
+            .and_then(|()| cut_to_frames(&writer.conn, &self.wal_path));
+        if let Err(e) = cut {
+            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL not cut at close");
+        }
         let readers = self.readers.get_mut().unwrap_or_else(|p| p.into_inner());
         for c in std::iter::once(&writer.conn).chain(readers.iter()) {
             if let Err(e) = c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true) {

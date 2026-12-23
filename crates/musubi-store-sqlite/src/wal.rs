@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use rustix::fs::{FsWord, statfs};
 
 use crate::outbox::WAL_KEPT;
@@ -98,6 +98,24 @@ pub(crate) fn write_ahead(path: &Path, len: u64, used: u64) -> io::Result<()> {
         .append(true)
         .open(path)?
         .write_all(&vec![0; zeros])
+}
+
+/// Cuts the WAL file at `path` to its frames, so a closed tenant takes no
+/// more room than they do. `c`, about to close, holds the write lock over it:
+/// another connection may have the tenant open again, and no frame of its
+/// commits is lost, as a commit since the end was read leaves the file alone.
+pub(crate) fn cut_to_frames(c: &Connection, path: &Path) -> Result<()> {
+    let version = || c.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0));
+    let seen = version()?;
+    let end = wal_end(c)?;
+    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    if version()? == seen {
+        let f = File::options().write(true).open(path)?;
+        if f.metadata()?.len() > end {
+            f.set_len(end)?;
+        }
+    }
+    Ok(tx.rollback()?)
 }
 
 /// The size at which the writer resets the WAL.
@@ -280,6 +298,48 @@ mod tests {
         assert_eq!(rows(&c), 40);
         c.execute("INSERT INTO t VALUES (1)", []).unwrap();
         assert_eq!(rows(&c), 41);
+    }
+
+    /// The cut takes the zeros and no frame, neither its own nor one another
+    /// connection commits before or after it.
+    #[test]
+    fn a_wal_is_cut_to_its_frames() {
+        let d = tempfile::tempdir().unwrap();
+        let (db, wal) = (d.path().join("t.db"), d.path().join("t.db-wal"));
+        let c = crate::connect_new(&db, "FULL", 0).unwrap();
+        c.execute_batch("CREATE TABLE t (b); INSERT INTO t VALUES (1)")
+            .unwrap();
+        let len = || std::fs::metadata(&wal).unwrap().len();
+        let frames = len();
+        write_ahead(&wal, frames, frames).unwrap();
+        assert!(len() > frames);
+        cut_to_frames(&c, &wal).unwrap();
+        assert_eq!(len(), frames);
+
+        let other = crate::connect(&db, "FULL", 0).unwrap();
+        other.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        let frames = len();
+        write_ahead(&wal, frames, frames).unwrap();
+        cut_to_frames(&c, &wal).unwrap();
+        assert_eq!(len(), frames);
+        other.execute("INSERT INTO t VALUES (3)", []).unwrap();
+
+        // While the other writes, the file is not touched.
+        write_ahead(&wal, len(), wal_end(&c).unwrap()).unwrap();
+        let was = len();
+        other
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (4)")
+            .unwrap();
+        c.busy_timeout(Duration::ZERO).unwrap();
+        assert!(cut_to_frames(&c, &wal).is_err());
+        assert_eq!(len(), was);
+        other.execute_batch("COMMIT").unwrap();
+
+        let check = crate::connect(&db, "FULL", 0).unwrap();
+        let rows: u32 = check
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 4);
     }
 
     #[derive(Debug, Clone, Copy)]

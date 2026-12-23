@@ -179,8 +179,16 @@ fn a_small_wal_stays_at_the_close_and_the_next_open_goes_on_with_it() {
     write(&mut tn, 0);
     let _ = tn.stats().unwrap(); // a reader to close too
     let first = header(d.path());
+    // Room for a next commit, whatever the file system here (`write_ahead`).
+    let f = std::fs::File::options()
+        .write(true)
+        .open(wal(d.path()))
+        .unwrap();
+    f.set_len(f.metadata().unwrap().len() + (1 << 20)).unwrap();
     drop((tn, s));
     assert_eq!(header(d.path()), first, "the close removed the WAL");
+    let kept = std::fs::metadata(wal(d.path())).unwrap().len();
+    assert!(kept < 256 << 10, "{kept} bytes: the close kept the room");
 
     let s = SqliteStorage::new(d.path(), 1).unwrap();
     let mut tn = s.open(TENANT).unwrap();
