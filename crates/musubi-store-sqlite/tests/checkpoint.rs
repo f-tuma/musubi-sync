@@ -215,3 +215,31 @@ fn a_wal_with_everything_moved_is_removed_by_the_close() {
     drop((tn, s));
     assert!(!wal(d.path()).exists());
 }
+
+#[test]
+fn a_tenant_that_closes_and_opens_again_has_its_wal_moved_in_time() {
+    let d = TempDir::new();
+    // One tenant stays cached, so that opening the other closes it.
+    let s = SqliteStorage::with_checkpoint_after(d.path(), 1, AFTER).unwrap();
+    let other = TenantId::from_u128(99);
+    s.create_tenant(TENANT).unwrap();
+    s.create_tenant(other).unwrap();
+    let mut tn = s.open(TENANT).unwrap();
+    collection(&mut tn, "a");
+    write(&mut tn, 0);
+    drop(tn);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut opens = 0;
+    // Each open is much shorter than AFTER. A close removes a WAL with
+    // everything moved.
+    loop {
+        s.open(other).unwrap();
+        if !wal(d.path()).exists() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not moved in {opens} opens");
+        assert_eq!(s.open(TENANT).unwrap().stats().unwrap().items, 1);
+        opens += 1;
+    }
+    assert!(opens > 0, "moved by the first close");
+}

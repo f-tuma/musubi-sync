@@ -81,6 +81,9 @@ struct Inner {
 struct Open {
     lru: HashMap<TenantId, (Arc<Shared>, Instant)>,
     live: HashMap<TenantId, Weak<Shared>>,
+    /// The WAL of every tenant opened so far: one kept at the close holds its
+    /// first commit not moved for as long as if the tenant had stayed open.
+    wals: HashMap<TenantId, Arc<Mutex<Wal>>>,
 }
 
 impl SqliteStorage {
@@ -201,11 +204,14 @@ impl Inner {
         let shared = match o.live.get(&t).and_then(Weak::upgrade) {
             Some(s) => s,
             None => {
+                let known = o.wals.get(&t).cloned();
                 // Opening may migrate: not under the lock every tenant's open takes.
                 drop(o);
+                let since = known.and_then(|w| lock_wal(&w).waiting_since());
                 let opened = Arc::new(Shared::open(
                     &self.dir(t),
                     self.bell.clone(),
+                    since.unwrap_or_else(Instant::now),
                     self.checkpoint_after,
                 )?);
                 o = self.open_mut();
@@ -214,6 +220,7 @@ impl Inner {
                     Some(s) => s,
                     None => {
                         o.live.insert(t, Arc::downgrade(&opened));
+                        o.wals.insert(t, opened.wal.clone());
                         // Its WAL may hold frames of an earlier run or of the migration.
                         self.bell.ring();
                         opened
@@ -340,6 +347,7 @@ impl Storage for SqliteStorage {
             let mut o = self.inner.open_mut();
             o.lru.remove(&t);
             o.live.remove(&t);
+            o.wals.remove(&t);
         }
         // Renamed aside first, so the tenant goes at once: a half-deleted
         // directory would look like a tenant that lost its outbox. `new`
@@ -491,7 +499,7 @@ pub(crate) struct Shared {
     dir: PathBuf,
     main: PathBuf,
     wal_path: PathBuf,
-    wal: Mutex<Wal>,
+    wal: Arc<Mutex<Wal>>,
     bell: Arc<Bell>,
     writer: Mutex<Writer>,
     readers: Mutex<Vec<Connection>>,
@@ -606,10 +614,20 @@ pub(crate) struct Stats {
     passive_failing: AtomicBool,
 }
 
+fn lock_wal(wal: &Mutex<Wal>) -> MutexGuard<'_, Wal> {
+    wal.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 impl Shared {
     /// Opens and, if older, migrates a tenant file. A newer file is
-    /// `SchemaTooNew` before any pragma or write touches it.
-    fn open(dir: &Path, bell: Arc<Bell>, checkpoint_after: Duration) -> Result<Self> {
+    /// `SchemaTooNew` before any pragma or write touches it. What its WAL holds
+    /// waits for a checkpoint since `since`.
+    fn open(
+        dir: &Path,
+        bell: Arc<Bell>,
+        since: Instant,
+        checkpoint_after: Duration,
+    ) -> Result<Self> {
         let main = dir.join("main.db");
         if !main.exists() {
             return Err(StoreError::NotFound.into());
@@ -633,7 +651,7 @@ impl Shared {
             dir: dir.to_owned(),
             main,
             wal_path,
-            wal: Mutex::new(Wal::found(Instant::now(), size, checkpoint_after)),
+            wal: Arc::new(Mutex::new(Wal::found(since, size, checkpoint_after))),
             bell,
             writer: Mutex::new(Writer {
                 conn,
@@ -667,7 +685,7 @@ impl Shared {
     }
 
     fn wal(&self) -> MutexGuard<'_, Wal> {
-        self.wal.lock().unwrap_or_else(|p| p.into_inner())
+        lock_wal(&self.wal)
     }
 
     pub(crate) fn main_size(&self) -> u64 {
@@ -833,5 +851,40 @@ impl Drop for Shared {
                 tracing::warn!(error = %e, dir = %self.dir.display(), "closing checkpoints the WAL");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No clock runs here: the checkpoint stays due at the same instant.
+    #[test]
+    fn a_close_and_a_new_open_do_not_put_a_checkpoint_off() {
+        let d = tempfile::tempdir().unwrap();
+        let s = SqliteStorage::new(d.path(), 1).unwrap();
+        let [t, other] = [1, 2].map(TenantId::from_u128);
+        s.create_tenant(t).unwrap();
+        s.create_tenant(other).unwrap();
+        let commit = |shared: &Shared| {
+            let r = shared.write(|tx| Ok(tx.execute_batch("PRAGMA user_version = user_version")?));
+            r.map_err(|e| e.0).unwrap();
+        };
+        let open = |t| s.inner.open(t).map_err(|e| e.0).unwrap();
+
+        let first = open(t);
+        commit(&first);
+        let due = first.wal().due();
+        assert!(due.is_some());
+        let closed = Arc::downgrade(&first);
+        drop(first);
+        // The cache holds one tenant.
+        open(other);
+        assert_eq!(closed.strong_count(), 0);
+
+        let again = open(t);
+        assert_eq!(again.wal().due(), due);
+        commit(&again);
+        assert_eq!(again.wal().due(), due);
     }
 }

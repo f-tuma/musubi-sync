@@ -7,7 +7,8 @@
 //! The first commit after a checkpoint that moved everything starts the WAL
 //! over: SQLite writes a new header and syncs it before the commit's own sync,
 //! whether the file was kept or truncated. So a small WAL is left to collect
-//! commits, for [`CHECKPOINT_AFTER`] at most.
+//! commits, for [`CHECKPOINT_AFTER`] at most. The time a tenant is closed
+//! counts too: a WAL that is due by the next open is moved right after it.
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -49,16 +50,22 @@ pub(crate) struct Wal {
 }
 
 impl Wal {
-    /// A WAL found `size` bytes long: whether its frames were moved is not known.
-    pub(crate) fn found(now: Instant, size: u64, after: Duration) -> Self {
+    /// A WAL found `size` bytes long: whether its frames were moved is not
+    /// known. `since` is [`Self::waiting_since`] of the last open, or now.
+    pub(crate) fn found(since: Instant, size: u64, after: Duration) -> Self {
         Self {
             size,
             commits: u64::from(size > 0),
             moved: 0,
-            since: now,
+            since,
             tried: None,
             after,
         }
+    }
+
+    /// Since when a commit waits to be moved; `None` if all is moved.
+    pub(crate) fn waiting_since(&self) -> Option<Instant> {
+        (self.commits != self.moved).then_some(self.since)
     }
 
     /// When the next background checkpoint should run; `None` if all is moved.
