@@ -13,7 +13,7 @@ use musubi_model::placement::Delivery;
 use musubi_model::store::{
     AcceptBody, Cmd, CmdKind, ConflictRow, DeliveryState, DeliveryWrite, EntityProjection, Include,
     MutationOp, Occurrences, OutcomeBody, PlacementWrite, Pos, ProjectionWrite, ProvisionalItem,
-    SentBody, StoredObject,
+    SentBody, Settled, StoredObject,
 };
 use musubi_model::{EntityId, EntityKind, ItemId, PlacementId, ReadId, RemoteKey, TenantStore};
 use musubi_store_sqlite::outbox::{Outbox, OutboxStep};
@@ -569,6 +569,7 @@ fn a_full_read_keeps_a_create_delivered_during_it() {
         versions: None,
         delivered_hash: None,
         delivery: Some(Delivery::Synced),
+        settled: Vec::new(),
     };
     tenant
         .project(&ProjectionWrite {
@@ -755,10 +756,12 @@ fn main_v4_file(dir: &TempDir) -> (PathBuf, EntityId) {
         .join("tenants")
         .join(TENANT.to_string())
         .join("main.db");
-    // The `MAIN_V4` file: no `conflict_mutations`, no item versions, schema 4.
+    // The `MAIN_V4` file: no `conflict_mutations`, no item versions, no
+    // confirmed deliveries, schema 4.
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch(
-        "DROP INDEX items_check;
+        "DROP TABLE settled_deliveries;
+         DROP INDEX items_check;
          ALTER TABLE items DROP COLUMN check_at;
          ALTER TABLE items DROP COLUMN versions;
          DROP TABLE conflict_mutations;
@@ -773,11 +776,11 @@ fn main_v4_file(dir: &TempDir) -> (PathBuf, EntityId) {
 }
 
 /// docs/plan/phase3.md R10: a `MAIN_V4` file with an entity, its placement,
-/// occurrences, journal and an open conflict migrates to `MAIN_V6` on open
+/// occurrences, journal and an open conflict migrates to `MAIN_V7` on open
 /// and keeps every row; the old conflict names no mutation, and a new
 /// conflict stores and reports the mutations it settles.
 #[test]
-fn main_v4_file_with_a_conflict_migrates_to_v6() {
+fn main_v4_file_with_a_conflict_migrates_to_v7() {
     let dir = TempDir::new();
     let (_path, entity) = main_v4_file(&dir);
     let mut v4 = main_rows(&dir);
@@ -787,20 +790,18 @@ fn main_v4_file_with_a_conflict_migrates_to_v6() {
 
     let (_s, mut tenant, _o) = attach(SqliteStorage::new(dir.path(), 8).unwrap(), &dir);
     let old = tenant.conflicts(entity).unwrap();
-    let mut v6 = main_rows(&dir);
-    let (t, rows) = v6.remove(
-        v6.iter()
-            .position(|(t, _)| t == "conflict_mutations")
-            .unwrap(),
-    );
-    assert!(rows.is_empty(), "{t}: the migration names no mutation");
+    let mut v7 = main_rows(&dir);
+    for new in ["conflict_mutations", "settled_deliveries"] {
+        let (t, rows) = v7.remove(v7.iter().position(|(t, _)| t == new).unwrap());
+        assert!(rows.is_empty(), "{t}: the migration names no mutation");
+    }
     for (t, rows) in &mut v4 {
         if t == "meta" {
             for r in rows
                 .iter_mut()
                 .filter(|r| r[0] == "schema".to_owned().into())
             {
-                r[1] = 6.into();
+                r[1] = 7.into();
             }
         }
         if t == "items" {
@@ -810,7 +811,7 @@ fn main_v4_file_with_a_conflict_migrates_to_v6() {
             }
         }
     }
-    assert_eq!(v6, v4, "migration keeps every row");
+    assert_eq!(v7, v4, "migration keeps every row");
 
     assert_eq!(old.len(), 1);
     assert_eq!(old[0].1.field, "title");
@@ -924,13 +925,13 @@ fn failed(mutation: Pos, placement: PlacementId, reason: &str) -> Cmd {
 #[test]
 fn a_later_failure_gives_the_reason() {
     let dir = TempDir::new();
-    let (_s, _tenant, o) = open(&dir);
+    let (_s, tenant, o) = open(&dir);
     o.apply(&[
         (Pos(1), &accept("a", vec![P1])),
         (Pos(2), &failed(Pos(1), P1, "reauth_required")),
     ])
     .unwrap();
-    let revivable = || o.0.lock().unwrap().revivable().unwrap().len();
+    let revivable = || tenant.revivable().unwrap().len();
     assert_eq!(revivable(), 1);
     o.apply(&[(Pos(3), &failed(Pos(1), P1, "placement_gone"))])
         .unwrap();
@@ -1237,4 +1238,95 @@ fn a_mutation_keeps_its_edits() {
         matches!(&r, Err(musubi_model::StoreError::Corrupt(m)) if m.contains("edits")),
         "{r:?}"
     );
+}
+
+/// Commits the provider's answer to the `Sent` of `m` to `p` made at `at`.
+fn confirm(tenant: &mut SqliteTenant, m: Pos, p: PlacementId, at: i64) {
+    let w = PlacementWrite {
+        placement: p,
+        stored: None,
+        gone: false,
+        versions: None,
+        delivered_hash: None,
+        delivery: None,
+        settled: vec![Settled {
+            mutation: m,
+            sent_at: t(at),
+        }],
+    };
+    tenant
+        .project(&ProjectionWrite {
+            through: None,
+            entities: Vec::new(),
+            conflicts: Vec::new(),
+            placements: vec![w],
+        })
+        .unwrap();
+}
+
+/// The mutations of `settled_deliveries`.
+fn markers(dir: &TempDir) -> Vec<i64> {
+    let path = (dir.path().join("tenants"))
+        .join(TENANT.to_string())
+        .join("main.db");
+    let c = rusqlite::Connection::open(path).unwrap();
+    let mut st = c
+        .prepare("SELECT mutation FROM settled_deliveries ORDER BY mutation")
+        .unwrap();
+    let rows = st.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+/// What `main.db` holds of a delivery whose outcome the outbox does not have
+/// ends it for every read, and only for the send the provider answered: not
+/// for another send of it, nor while the outbox has none. It stays until the
+/// outbox needs it no more.
+#[test]
+fn main_db_ends_only_the_send_it_names() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, applier) = open(&dir);
+    project_create(&mut tenant);
+    let p = PlacementId::from_u128(0xc1);
+    for m in 1..=4 {
+        let a = accept(&format!("k{m}"), vec![p]);
+        applier.apply(&[(Pos(m), &a)]).unwrap();
+    }
+    watermark(&mut tenant, Pos(4));
+    // 1: this send. 2: an earlier one. 3: its `Sent` is not in the outbox.
+    applier
+        .apply(&[(Pos(5), &sent(Pos(1), p)), (Pos(6), &sent(Pos(2), p))])
+        .unwrap();
+    confirm(&mut tenant, Pos(1), p, 1);
+    confirm(&mut tenant, Pos(2), p, 0);
+    confirm(&mut tenant, Pos(3), p, 1);
+
+    let due = |s: &SqliteTenant| -> Vec<(u64, DeliveryState)> {
+        let rows = s.due_deliveries(100).unwrap();
+        rows.iter().map(|d| (d.mutation.0, d.state)).collect()
+    };
+    use DeliveryState::{Pending, Sent, Synced};
+    assert_eq!(due(&tenant), [(2, Sent), (3, Pending), (4, Pending)]);
+    assert_eq!(tenant.unrecorded().unwrap(), [(Pos(1), p)]);
+    assert_eq!(tenant.deliveries_of(Pos(1)).unwrap()[0].state, Synced);
+    assert_eq!(applier.state(Pos(1), p), Sent);
+    let of_kind = tenant.sent_deliveries(EntityKind::Event).unwrap();
+    assert_eq!(of_kind.len(), 1, "{of_kind:?}");
+    assert_eq!(of_kind[0].mutation, Pos(2));
+    let outstanding = tenant.outstanding(EntityId::from_u128(1)).unwrap();
+    let outstanding: Vec<u64> = outstanding.iter().map(|m| m.pos.0).collect();
+    assert_eq!(outstanding, [2, 3, 4]);
+
+    // The replay brings the `Sent` of 3 and the outcome of 1.
+    let done = outcome(Pos(1), p, Synced);
+    applier
+        .apply(&[(Pos(7), &sent(Pos(3), p)), (Pos(8), &done)])
+        .unwrap();
+    assert_eq!(due(&tenant), [(2, Sent), (4, Pending)]);
+    assert_eq!(tenant.unrecorded().unwrap(), [(Pos(3), p)]);
+    assert_eq!(markers(&dir), [1, 2, 3]);
+    // The next one written removes what the outbox has.
+    applier.apply(&[(Pos(9), &sent(Pos(4), p))]).unwrap();
+    confirm(&mut tenant, Pos(4), p, 1);
+    assert_eq!(markers(&dir), [2, 3, 4]);
+    assert_eq!(due(&tenant), [(2, Sent)]);
 }

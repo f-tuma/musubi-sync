@@ -89,7 +89,7 @@ fn older_file_migrates_and_newer_is_refused_untouched() {
         s.open(new),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 6
+            supported: 7
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -386,7 +386,7 @@ fn phase1_tenant_file_migrates_to_last_version() {
         tables(&main_db(d.path(), TENANT))
             .into_iter()
             .map(|(t, mut cols, mut rows)| {
-                // The columns v2 to v6 add, with their value after the migration.
+                // The columns v2 to v7 add, with their value after the migration.
                 let added: Vec<(&str, rusqlite::types::Value)> = match t.as_str() {
                     "collections" => vec![("push_resource", rusqlite::types::Value::Null)],
                     "occurrences" => vec![("done", 0.into()), ("kind", "event".to_owned().into())],
@@ -414,7 +414,7 @@ fn phase1_tenant_file_migrates_to_last_version() {
         .unwrap()
         .query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(schema, 6);
+    assert_eq!(schema, 7);
     assert_eq!(tn.stats().unwrap().items, 2);
     assert_eq!(tn.range(&all(10)).unwrap().occurrences.len(), 1);
     let tasks = tn
@@ -429,9 +429,10 @@ fn phase1_tenant_file_migrates_to_last_version() {
     );
 }
 
-/// Takes a `MAIN_V6` file back to `MAIN_V3`. Keep in step with
+/// Takes a `MAIN_V7` file back to `MAIN_V3`. Keep in step with
 /// `musubi_testkit::store::downgrade_to_main_v3`, which this crate cannot use.
-const TO_V3: &str = "DROP INDEX items_check;
+const TO_V3: &str = "DROP TABLE settled_deliveries;
+     DROP INDEX items_check;
      ALTER TABLE items DROP COLUMN check_at;
      ALTER TABLE items DROP COLUMN versions;
      DROP TABLE conflict_mutations;
@@ -442,10 +443,10 @@ const TO_V3: &str = "DROP INDEX items_check;
      UPDATE meta SET v = 3 WHERE k = 'schema';";
 
 /// docs/plan/phase3.md K1: a `MAIN_V3` tenant file with data migrates to
-/// `MAIN_V6` on open and keeps every row; a version-7 file is refused and
+/// `MAIN_V7` on open and keeps every row; a version-8 file is refused and
 /// stays byte-identical.
 #[test]
-fn main_v3_file_migrates_to_v6_and_v7_is_refused_untouched() {
+fn main_v3_file_migrates_to_v7_and_v8_is_refused_untouched() {
     let d = TempDir::new();
     let path = main_db(d.path(), TENANT);
     {
@@ -473,14 +474,15 @@ fn main_v3_file_migrates_to_v6_and_v7_is_refused_untouched() {
         assert_eq!(tn.stats().unwrap().items, 2);
     }
     assert_eq!(tables(&path), v4, "migration keeps every row");
-    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 6.into());
+    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 7.into());
     assert_eq!(one("SELECT v FROM meta WHERE k = 'projected'"), 0.into());
     assert_eq!(one("SELECT count(*) FROM conflicts"), 0.into());
     assert_eq!(one("SELECT count(*) FROM conflict_mutations"), 0.into());
+    assert_eq!(one("SELECT count(*) FROM settled_deliveries"), 0.into());
 
     {
         let c = Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 7 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 8 WHERE k = 'schema'", [])
             .unwrap();
         c.pragma_update(None, "journal_mode", "DELETE").unwrap();
     }
@@ -489,8 +491,8 @@ fn main_v3_file_migrates_to_v6_and_v7_is_refused_untouched() {
     assert!(matches!(
         s.open(TENANT),
         Err(StoreError::SchemaTooNew {
-            found: 7,
-            supported: 6
+            found: 8,
+            supported: 7
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");

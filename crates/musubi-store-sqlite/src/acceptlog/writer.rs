@@ -1,10 +1,10 @@
-//! The writer thread of the accept log: group commit, idle flush and
-//! rotation (docs/plan/phase3.md 3.1).
+//! The writer thread of the accept log: group commit, held commands, idle
+//! flush and rotation (docs/plan/phase3.md 3.1).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::format::{self, F_BATCH_END, F_WRITE_END, MAX_BATCH, MAX_BATCH_BYTES};
 use super::recover::{self, Segment};
@@ -18,6 +18,17 @@ struct Batch {
     first: u64,
     last: u64,
     crc: u32,
+}
+
+/// Why [`Writer::wait`] returned.
+enum Wake {
+    Command(Req),
+    /// `commit_idle` passed after a batch.
+    Idle,
+    /// A held command must be written now.
+    Due,
+    /// The log is closed and the queue empty.
+    Closed,
 }
 
 pub(super) struct Writer {
@@ -61,27 +72,28 @@ impl Writer {
 
     pub(super) fn run(mut self, rx: Receiver<Req>) -> Result<(), AcceptLogError> {
         let mut carry: Option<Req> = None;
+        // Holds the commands submitted for later until something else, or
+        // their time, writes them.
+        let mut batch: Vec<Req> = Vec::new();
         loop {
-            let first = match carry.take() {
-                Some(r) => r,
-                None if self.pending_c => match rx.recv_timeout(self.commit_idle) {
-                    Ok(r) => r,
-                    Err(RecvTimeoutError::Timeout) => {
+            let mut now = false;
+            let mut closed = false;
+            match carry.take() {
+                Some(r) => batch.push(r),
+                None => match self.wait(&rx, batch.first()) {
+                    Wake::Command(r) => batch.push(r),
+                    Wake::Idle => {
                         self.shared.probe.point("acceptlog-idle-flush");
                         if let Err(e) = self.write_commit(SyncKind::Idle) {
-                            return Err(self.fail(e, &mut []));
+                            return Err(self.fail(e, &mut batch));
                         }
                         continue;
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
+                    Wake::Due => now = true,
+                    Wake::Closed => closed = true,
                 },
-                None => match rx.recv() {
-                    Ok(r) => r,
-                    Err(_) => break,
-                },
-            };
-            let mut bytes = first.size;
-            let mut batch = vec![first];
+            }
+            let mut bytes: usize = batch.iter().map(|r| r.size).sum();
             while batch.len() < MAX_BATCH {
                 match rx.try_recv() {
                     Ok(r) if bytes + r.size <= MAX_BATCH_BYTES => {
@@ -95,41 +107,80 @@ impl Writer {
                     Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 }
             }
-            if let Err(e) = self.write_batch(&batch) {
-                return Err(self.fail(e, &mut batch));
+            let full = carry.is_some() || batch.len() == MAX_BATCH;
+            if now || closed || full || batch.iter().any(|r| r.write_by.is_none()) {
+                self.commit(std::mem::take(&mut batch))?;
             }
-            let n = batch.len();
-            let mut replies = Vec::with_capacity(n);
-            let mut records = Vec::with_capacity(n);
-            for r in batch {
-                replies.push(r.reply);
-                records.push(Record {
-                    pos: Pos(r.pos),
-                    cmd: r.cmd,
-                });
-            }
-            if let Err(e) = self.feed(Fed::Batch(records)) {
-                for r in &replies {
-                    // As below: the caller may have dropped its ticket.
-                    let _ = r.send(Err(e.to_string()));
-                }
-                return Err(self.fail(e, &mut []));
-            }
-            {
-                let mut f = self.shared.front();
-                f.acked = self.next - 1;
-                self.shared.acked_cv.notify_all();
-            }
-            self.shared.probe.event(Event::Acked(n));
-            for r in replies {
-                // A dropped ticket is a caller that stopped waiting, not an error of the log.
-                let _ = r.send(Ok(()));
+            if closed {
+                break;
             }
         }
         if self.pending_c
             && let Err(e) = self.write_commit(SyncKind::Seal)
         {
             return Err(self.fail(e, &mut []));
+        }
+        Ok(())
+    }
+
+    /// Waits for the next thing to do while `held`, the oldest command
+    /// submitted for later, is not in the file.
+    fn wait(&self, rx: &Receiver<Req>, held: Option<&Req>) -> Wake {
+        let idle = self.pending_c.then_some(self.commit_idle);
+        let due = held
+            .and_then(|r| r.write_by)
+            .map(|t| t.saturating_duration_since(Instant::now()));
+        if due.is_some_and(|d| d.is_zero()) {
+            return Wake::Due;
+        }
+        let r = match idle.into_iter().chain(due).min() {
+            Some(t) => rx.recv_timeout(t),
+            None => rx.recv().map_err(RecvTimeoutError::from),
+        };
+        match r {
+            Ok(r) => Wake::Command(r),
+            Err(RecvTimeoutError::Disconnected) => Wake::Closed,
+            Err(RecvTimeoutError::Timeout) if idle.is_some_and(|i| due.is_none_or(|d| i <= d)) => {
+                Wake::Idle
+            }
+            Err(RecvTimeoutError::Timeout) => Wake::Due,
+        }
+    }
+
+    /// Makes `batch` durable, feeds it to the applier and answers its callers.
+    fn commit(&mut self, mut batch: Vec<Req>) -> Result<(), AcceptLogError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.write_batch(&batch) {
+            return Err(self.fail(e, &mut batch));
+        }
+        let n = batch.len();
+        let mut replies = Vec::with_capacity(n);
+        let mut records = Vec::with_capacity(n);
+        for r in batch {
+            replies.push(r.reply);
+            records.push(Record {
+                pos: Pos(r.pos),
+                cmd: r.cmd,
+            });
+        }
+        if let Err(e) = self.feed(Fed::Batch(records)) {
+            for r in &replies {
+                // As below: the caller may have dropped its ticket.
+                let _ = r.send(Err(e.to_string()));
+            }
+            return Err(self.fail(e, &mut []));
+        }
+        {
+            let mut f = self.shared.front();
+            f.acked = self.next - 1;
+            self.shared.acked_cv.notify_all();
+        }
+        self.shared.probe.event(Event::Acked(n));
+        for r in replies {
+            // A dropped ticket is a caller that stopped waiting, not an error of the log.
+            let _ = r.send(Ok(()));
         }
         Ok(())
     }

@@ -54,9 +54,9 @@ mod task_index;
 mod writer;
 
 pub use accept::{Acceptance, Body, Proposal, Submitted};
-pub use deliver::RecordLog;
 pub use deliver::resolve::{Resolve, Resolved, candidates, deleted_candidates};
 pub use deliver::status::MutationStatus;
+pub use deliver::{Durable, RecordLog};
 pub use overlay::OVERLAY_CAP;
 
 use writer::Writer;

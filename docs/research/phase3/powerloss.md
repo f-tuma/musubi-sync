@@ -101,6 +101,7 @@ K10, položky 4 a 5 Hotovo: test výše končí u outboxu a promítnutí, nevid�
 | --- | --- | --- |
 | `held` | falešný Google provede vložení a odpověď zadrží (`hold_answers`); `kill -9` + `clear-cache` | žádné nové vložení události (počítadlo `POST …/events` falešného serveru), událost u Googlu právě jednou, stav `synced`: `Sent` bez `Outcome` se nikdy neposílá znovu, řeší se přes `locate` |
 | `lost` | Google požadavek zadrží, po výpadku ho zahodí bez provedení (`drop_held`, 503) | `locate` nic nenajde, právě jedno nové vložení, událost u Googlu právě jednou, stav `synced` |
+| `done` | klient dostal `synced` a `Outcome` ještě čeká na další synchronizaci logu; `kill -9` + `clear-cache` ho ztratí | stav `synced` podle značky v `main.db` (plán 4.1); Google nedostane ani nové vložení, ani dotaz na událost |
 | `acks` | vytváření do bodu pádu (`MUSUBI_CRASH_AT`, 7 bodů logu, aplikátoru a promítnutí) nebo do n potvrzení; pak výpadek | každé dosud potvrzené vytvoření (ze všech kol) skončí `synced` s právě jednou událostí u Googlu |
 
 Po každém startu `meta.projected` (`main.db`) ≤ `meta.applied` (`outbox.db`, `Outbox::read_meta`). Stav jiný než `synced` u potvrzené mutace test shodí: Google tu nic neodmítá a id události je rezervovaný klíč, takže `locate` vždy rozhodne (`uncertain` je chyba).

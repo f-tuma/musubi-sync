@@ -10,7 +10,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::until;
-use common::whole::World;
+use common::whole::{World, open};
 use jiff::Timestamp;
 use musubi_testkit::dav::{Config as DavConfig, FakeDav, Kind};
 use musubi_testkit::google;
@@ -168,7 +168,8 @@ impl Counted {
         n
     }
 
-    /// Until no job is due or running and `main.db` holds every commit.
+    /// Until no job is due or running, the outbox has every outcome and `main.db`
+    /// holds every commit.
     async fn rest(&self) {
         until("rest", async || {
             let soon = Timestamp::now().as_microsecond() + 60_000_000;
@@ -179,12 +180,19 @@ impl Counted {
                     |r| r.get(0),
                 )
                 .expect("jobs");
+            let unsettled: i64 = open(&self.trace.tenant.join("outbox.db"))
+                .query_row(
+                    "SELECT count(*) FROM deliveries WHERE state IN ('pending', 'sent')",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("deliveries");
             let (frames, moved): (i64, i64) = (self.w.main_db())
                 .query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| {
                     Ok((r.get(1)?, r.get(2)?))
                 })
                 .expect("wal");
-            (jobs == 0 && frames == moved).then_some(())
+            (jobs == 0 && unsettled == 0 && frames == moved).then_some(())
         })
         .await;
     }
@@ -249,11 +257,14 @@ impl Counted {
     }
 }
 
-/// A delivered write is three batches of the log (the accept, `Sent` and the
-/// outcome) and two commits of `main.db` (the projection and the provider's
-/// answer).
+/// A delivered write is two batches of the log (the accept and `Sent`) and two
+/// commits of `main.db` (the projection and the provider's answer). Its outcome
+/// goes with the next batch, or alone after a second without one: always so
+/// for the last write.
 fn check_writes(s: &Syncs, writes: usize, took: Duration) {
-    assert_eq!(s.log, 3 * writes, "{writes} writes: {s:?}");
+    let alone = 1 + (took.as_secs() as usize).min(writes - 1);
+    let log = 2 * writes + 1..=2 * writes + alone;
+    assert!(log.contains(&s.log), "not {log:?}: {s:?} in {took:?}");
     check_main(s, 2 * writes, took);
 }
 

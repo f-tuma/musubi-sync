@@ -283,7 +283,8 @@ fn powerloss_step() {
 }
 
 /// The workload; a no-op unless `MUSUBI_PL_DIR` is set (`powerloss` runs it).
-/// Prints a line for every acknowledged command. With `MUSUBI_PL_ACCEPTS_ONLY`
+/// Prints a line for every acknowledged command, and for an `Outcome` of
+/// `record_later` once a later command is acknowledged. With `MUSUBI_PL_ACCEPTS_ONLY`
 /// it records no `Sent` or `Outcome`, so every batch the log writes holds an
 /// accept, and a kill after any write leaves one unanswered.
 #[test]
@@ -307,6 +308,7 @@ fn powerloss_child() {
                     .map(|j| tenant(th + j * THREADS))
                     .collect();
                 let mut tns: Vec<SqliteTenant> = ts.iter().map(|&t| s.open(t).unwrap()).collect();
+                let mut held = vec![];
                 for seq in 0..PER_THREAD {
                     let i = seq as usize % ts.len();
                     let t = ts[i];
@@ -315,6 +317,10 @@ fn powerloss_child() {
                     let (pos, new) = put(a, t, &key).unwrap();
                     assert!(new);
                     println!("acked {t} {key} {}", pos.0);
+                    // The accept is behind them in the log: they are durable too.
+                    for (t, p) in held.drain(..) {
+                        println!("synced {t} {p}");
+                    }
                     let projected = project_all(&mut tns[i]);
                     if accepts_only {
                         continue;
@@ -335,7 +341,14 @@ fn powerloss_child() {
                                 state: DeliveryState::Synced,
                                 outcome: None,
                             };
-                            submit(a, t, CmdKind::Outcome, o.encode().unwrap());
+                            let (kind, body) = (CmdKind::Outcome, o.encode().unwrap());
+                            if p.0 % 4 == 0 {
+                                let tenant = t;
+                                a.record_later(Cmd { tenant, kind, body }).unwrap();
+                                held.push((t, p.0));
+                                continue;
+                            }
+                            submit(a, t, kind, body);
                             println!("synced {t} {}", p.0);
                         }
                     }

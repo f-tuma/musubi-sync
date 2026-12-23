@@ -327,6 +327,14 @@ impl Acceptor {
             .with(tenant, |_| self.live_log(tenant)?.submit(cmd))
     }
 
+    /// As [`record`](Self::record) for a record nothing waits for
+    /// ([`AcceptLog::submit_later`]).
+    pub fn record_later(&self, cmd: Cmd) -> Result<Pos, AcceptLogError> {
+        let tenant = cmd.tenant;
+        self.slots
+            .with(tenant, |_| self.live_log(tenant)?.submit_later(cmd))
+    }
+
     /// The log, for a submit under the lock of `tenant`, which must be live.
     /// Under that lock because the applier passes it once it sees a tombstone:
     /// from then on nobody submits for the tenant.

@@ -25,7 +25,7 @@ use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde_json::value::RawValue;
 
-use crate::outbox::{OutboxStep, pos_sql};
+use crate::outbox::{Confirmed, OutboxStep, pos_sql};
 use crate::prune;
 use crate::schema::LONG_SPAN;
 use crate::storage::SqliteTenant;
@@ -1691,7 +1691,8 @@ impl TenantStore for SqliteTenant {
     }
 
     fn outstanding(&self, entity: EntityId) -> Result<Vec<Mutation>, StoreError> {
-        self.shared.outbox(|o| o.outstanding(entity))
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.outstanding(&confirmed, entity))
     }
 
     fn insert_deliveries(
@@ -1719,7 +1720,13 @@ impl TenantStore for SqliteTenant {
     }
 
     fn project(&mut self, w: &ProjectionWrite) -> Result<Seq, StoreError> {
-        let seq = self.shared.write(|c| project(c, w))?;
+        let recorded = if w.placements.iter().any(|p| !p.settled.is_empty()) {
+            let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+            self.shared.outbox(|o| o.recorded(&confirmed))?
+        } else {
+            Vec::new()
+        };
+        let seq = self.shared.write(|c| project(c, w, &recorded))?;
         // `main.db` has the projection; the caller has not seen it yet.
         #[cfg(feature = "crash-points")]
         crate::crash::point("project-committed", true);
@@ -1727,12 +1734,21 @@ impl TenantStore for SqliteTenant {
     }
 
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError> {
-        let projected = Pos(self.shared.read(|c| meta(c, "projected"))? as u64);
-        self.shared.outbox(|o| o.due_deliveries(projected, limit))
+        let (projected, confirmed) = self
+            .shared
+            .read(|c| Ok((Pos(meta(c, "projected")? as u64), Confirmed::read(c)?)))?;
+        self.shared
+            .outbox(|o| o.due_deliveries(&confirmed, projected, limit))
+    }
+
+    fn unrecorded(&self) -> Result<Vec<(Pos, PlacementId)>, StoreError> {
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.unrecorded(&confirmed))
     }
 
     fn sent_deliveries(&self, kind: EntityKind) -> Result<Vec<DueDelivery>, StoreError> {
-        self.shared.outbox(|o| o.sent_deliveries(kind))
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.sent_deliveries(&confirmed, kind))
     }
 
     fn mutation(&self, pos: Pos) -> Result<Option<Mutation>, StoreError> {
@@ -1740,7 +1756,9 @@ impl TenantStore for SqliteTenant {
     }
 
     fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError> {
-        self.shared.outbox(|o| o.deliveries_of(mutation))
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared
+            .outbox(|o| o.deliveries_of(&confirmed, mutation))
     }
 
     fn lost_in_restore(&self, pos: Pos) -> Result<bool, StoreError> {
@@ -1748,7 +1766,8 @@ impl TenantStore for SqliteTenant {
     }
 
     fn revivable(&self) -> Result<Vec<DueDelivery>, StoreError> {
-        self.shared.outbox(|o| o.revivable())
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.revivable(&confirmed))
     }
 
     fn conflicts(&self, entity: EntityId) -> Result<Vec<(u64, ConflictRow)>, StoreError> {
@@ -1835,8 +1854,11 @@ pub(crate) fn read_again(c: &mut Connection, now: Timestamp) -> Result<(usize, u
     Ok((placements.len(), collections))
 }
 
-/// [`TenantStore::project`] in the writer's transaction.
-fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
+/// [`TenantStore::project`] in the writer's transaction. `recorded` are the
+/// rows of `settled_deliveries` the outbox no longer needs ([`Outbox::recorded`]).
+///
+/// [`Outbox::recorded`]: crate::outbox::Outbox::recorded
+fn project(c: &Connection, w: &ProjectionWrite, recorded: &[(i64, String)]) -> Result<Seq> {
     if let Some(t) = w.through
         && t.0 <= meta(c, "projected")? as u64
     {
@@ -1849,6 +1871,13 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     }
     for p in &w.placements {
         placement_write(c, &mut j, p, now)?;
+        settled(c, p)?;
+    }
+    for (mutation, placement) in recorded {
+        c.prepare_cached(
+            "DELETE FROM settled_deliveries WHERE mutation = ?1 AND hex(placement) = ?2",
+        )?
+        .execute(params![mutation, placement])?;
     }
     conflict_rows(c, &mut j, &w.conflicts)?;
     if let Some(t) = w.through {
@@ -1861,6 +1890,23 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     #[cfg(feature = "crash-points")]
     crate::crash::point("project", true);
     Ok(seq)
+}
+
+/// Writes [`PlacementWrite::settled`], also when the placement itself is gone:
+/// the provider has confirmed the delivery either way.
+fn settled(c: &Connection, p: &PlacementWrite) -> Result<()> {
+    let mut st = c.prepare_cached(
+        "INSERT OR REPLACE INTO settled_deliveries(mutation, placement, sent_at)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    for s in &p.settled {
+        st.execute(params![
+            pos_sql(s.mutation.0)?,
+            p.placement.to_bytes(),
+            us(s.sent_at)
+        ])?;
+    }
+    Ok(())
 }
 
 /// Inserts `rows` into `conflicts`, with the mutations each settles into
