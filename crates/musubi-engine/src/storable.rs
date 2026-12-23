@@ -523,6 +523,9 @@ fn touch(edits: &[String], fields: &[String]) -> bool {
     edits.iter().any(|p| fields.iter().any(|f| overlap(p, f)))
 }
 
+/// The edits a write cannot carry, and why.
+type Uncarried = (Vec<String>, String);
+
 /// What the mutations being delivered are written with.
 struct Delivery<'a> {
     wf: &'a WriteFn,
@@ -534,7 +537,7 @@ struct Delivery<'a> {
 
 impl Delivery<'_> {
     /// The write with `edits`, or those of them it cannot carry and why.
-    fn attempt(&self, edits: &[String]) -> Result<Option<(Raw, Map)>, (Vec<String>, String)> {
+    fn attempt(&self, edits: &[String]) -> Result<Option<(Raw, Map)>, Uncarried> {
         let (wf, doc, now) = (self.wf, self.doc, self.now);
         let state = self.theirs.map(|t| &t.state);
         // What the entity was before is not known any more.
