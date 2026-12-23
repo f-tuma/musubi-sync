@@ -493,7 +493,7 @@ Since 2026-12-22 the checks run locally, not on GitHub (owner decision); the job
 | fmt, clippy, deny | none |
 | test | the tests named in chapter 5; `crash_links` (200 kills); migrations `MAIN_Vn` and `OUTBOX_Vn`; `contract_freeze`, `contract_additive` |
 | conformance | `link_*`, `collection_*` against fake Google, fake DAV (both profiles) and Radicale |
-| bench-smoke | F1 and F2 at small scale (times with the ×10 guard, counts without relief) |
+| bench-smoke | F1 and F2 at small scale (times with a factor of their own in `smoke_factor`, counts without relief) |
 | nightly | `crash_links` 1,000 kills; full F1 and F2; property tests with 10× the cases |
 | powerloss | second account in the node run |
 

@@ -9,9 +9,9 @@
 //! `bench [--smoke] [--syncd PATH] [--only B1,D2,Z1,...]`
 //!
 //! `--smoke` runs small (and of the Z benchmarks only Z1, Z2, Z4 and Z7,
-//! plan 12.1) and fails only on an order-of-magnitude miss (10× a
-//! time budget; Z2's request counts keep their limits); without it the scale and budgets are plan 6.5's. Prints a
-//! Markdown table; exits 1 when a budget (or smoke guard) is missed.
+//! plan 12.1) against the budgets times [`smoke_factor`]; without it the
+//! scale and budgets are plan 6.5's. Prints a Markdown table; exits 1 when a
+//! budget is missed.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -178,17 +178,40 @@ fn event(summary: &str, start: jiff::Timestamp, recurrence: Option<&str>) -> Val
     e
 }
 
-/// A time row: `limit` is the budget, ×10 in smoke mode.
+/// What a budget of plan 6.5 is multiplied by in smoke mode; the measurements
+/// behind each factor are in docs/plan/phase1.md 6.5.
+fn smoke_factor(id: &str) -> u32 {
+    match id {
+        // Little data costs less than the budget's full scale, and one stall
+        // of the disk still fits.
+        "B2" | "B3" | "B3t" | "B4" | "Z2" => 1,
+        // B1: one sample, and most of it is the fake's 150 ms answers.
+        // B5: p99 of 5 is the worst sample, so one stalled `fdatasync` decides it.
+        "B1" | "B5" => 2,
+        // At least three `fdatasync`s per write put the full scale's own p99 at the budget.
+        "Z7" => 3,
+        // 20 accounts share the node's fixed growth, which 10 000 hide.
+        "B7" | "B7n" => 5,
+        _ => panic!("{id} has no smoke factor"),
+    }
+}
+
+/// A time row: the limit is `budget`, times [`smoke_factor`] in smoke mode.
 fn timed(o: &Opts, id: &'static str, what: String, value: Duration, budget: Duration) -> Row {
-    let limit = if o.smoke { budget * 10 } else { budget };
+    let factor = if o.smoke { smoke_factor(id) } else { 1 };
+    let limit = budget * factor;
     Row {
         id,
         what,
         value: ms(value),
         budget: format!(
             "< {}{}",
-            ms(budget),
-            if o.smoke { " (smoke guard ×10)" } else { "" }
+            ms(limit),
+            if o.smoke {
+                format!(" (smoke: budget ×{factor})")
+            } else {
+                String::new()
+            }
         ),
         ok: value < limit,
     }

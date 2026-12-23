@@ -34,12 +34,12 @@ fn main() {
         "B8 codec: decode {per:.2} µs per event ({} fixtures × {rounds})",
         raws.len()
     );
-    // shortcut: a fixed guard at ~10× the first measurement (K7), until a
-    // dedicated runner keeps a baseline.
     assert!(
         per < GUARD_US,
         "B8 regression: {per:.2} µs per event, guard {GUARD_US} µs"
     );
 }
 
-const GUARD_US: f64 = 15.0;
+/// 3.5 to 4 times the measurements on the development machine (1.26 and
+/// 1.42 µs, docs/plan/phase1.md 6.5).
+const GUARD_US: f64 = 5.0;

@@ -177,8 +177,12 @@ pub(super) async fn b7(o: &Opts, normal: bool) -> Vec<Row> {
     sampler.abort();
     let peak = peak.load(Ordering::Relaxed).max(threads);
     let per = rss.saturating_sub(base_rss) as f64 / accounts as f64;
-    // Smoke: 20 accounts make the per-account figure noise; 10× as elsewhere.
-    let budget = RSS_BUDGET_KIB * if o.smoke { 10 } else { 1 };
+    let budget = RSS_BUDGET_KIB
+        * if o.smoke {
+            u64::from(smoke_factor(id))
+        } else {
+            1
+        };
     let mut names = std::collections::BTreeMap::<String, usize>::new();
     let tasks = std::fs::read_dir(format!("/proc/{}/task", n.daemon.pid())).expect("/proc");
     for t in tasks.flatten() {

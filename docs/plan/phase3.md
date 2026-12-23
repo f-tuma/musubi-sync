@@ -747,7 +747,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | fmt, clippy, deny | beze změny |
 | test | `acceptlog_*` (včetně `acceptlog_flush_after_recovery`, `acceptlog_outbox_ahead`, `acceptlog_segments`, `acceptlog_tombstone`, `acceptlog_idem_handoff`), `accept_crash` (200 kol), `read_your_writes`, migrace `MAIN_V4`/`OUTBOX_V1`/`CONTROL_V3`, `acceptlog_restore`, `acceptlog_one_sync_per_batch`, `contract_freeze` s `write.rs`, `contract_additive` |
 | conformance | zápisové scénáře z kapitoly 8 proti falešnému Googlu, falešnému DAV a Radicale |
-| bench-smoke | Z1, Z2, Z4, Z7 v malém měřítku (časy se strážcem ×10, počty požadavků Z2 bez úlevy; Z7 i v malém z 200 vzorků, aby p99 nebylo maximum a jedno zaseknutí sdíleného disku runneru o výsledku nerozhodlo); B3, B3t a D2 dál |
+| bench-smoke | Z1, Z2, Z4, Z7 v malém měřítku (časy s faktory z kapitoly 6.5 plánu fáze 1, počty požadavků Z2 bez úlevy; Z7 i v malém z 200 vzorků, aby p99 nebylo maximum a jedno zaseknutí sdíleného disku runneru o výsledku nerozhodlo); B3, B3t a D2 dál |
 | nightly | `accept_crash` 1 000 kol, `crash_write` 1 000 kol, `crash_replay`, plné Z1–Z8 |
 | powerloss (nový) | nightly a `workflow_dispatch`; LazyFS, 200 kol (kapitola 9); podmíněný výsledkem K2 |
 
