@@ -50,9 +50,11 @@ const TMP_SUFFIX: &str = ".new";
 /// How long a backup retries a busy or locked source.
 const BACKUP_BUSY: Duration = Duration::from_secs(30);
 /// How long a tenant nobody opens stays cached. Its connections hold about 1 MB
-/// (page caches, prepared statements); opening it again takes less than one
-/// millisecond.
-const TENANT_IDLE: Duration = Duration::from_secs(60);
+/// (page caches, prepared statements), but a poll that has to open it again
+/// syncs once more and rewrites both WAL indexes. So this is longer than the
+/// longest poll interval of an account in use (15 minutes, 10 % of jitter) and
+/// shorter than that of a sleeping one or of one with push (an hour).
+const TENANT_IDLE: Duration = Duration::from_secs(20 * 60);
 /// Idle read connections kept per tenant.
 const IDLE_READERS: usize = 4;
 
@@ -88,7 +90,7 @@ struct Open {
 
 impl SqliteStorage {
     /// Opens the data directory `dir` (created if missing), keeping at most
-    /// `capacity` tenants open (at least 1), each for a minute after its last
+    /// `capacity` tenants open (at least 1), each for 20 minutes after its last
     /// open, and starts the background checkpointer.
     pub fn new(dir: &Path, capacity: usize) -> Result<Self, StoreError> {
         Self::with(dir, capacity, CHECKPOINT_AFTER, TENANT_IDLE)
