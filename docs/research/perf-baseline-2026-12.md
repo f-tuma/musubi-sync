@@ -39,6 +39,7 @@ The groups run only when named, so the existing smoke and nightly runs take as l
 - **File writes against "written"** (measured, `strace` of C2 and C3): files are 95 to 100 % of it in every row but two. In the single updates they are 43 % (DAV, about 394 KiB per update) and 22 % (Google, about 166 KiB); the rest went through calls the trace did not record, most likely answers on sockets (inferred).
 - **Stages** come from `perf record` (user space, 999 Hz, frame pointers) on a release build with symbols, cut by the phase times `bench` prints. **Syncs** are `fsync` and `fdatasync` calls counted by `strace`. **Heap** is `heaptrack`. Each ran separately. The tables take time, CPU, bytes and requests from the plain runs, the Syncs column and every sync count from the `strace` run, the stages from the `perf` run.
 - **Sync counts depend on timing**, because the accept log groups commits and pushes are coalesced for 150 ms. Under `strace` the Google burst of creates took 8.66 s instead of 8.60 s, but the API creates took 23 % longer over DAV and 12 % less through Google. Read the burst counts as good and the API counts as approximate.
+- **When the `strace` runs were made:** on 22 December, C2 between about 20 and 22 h and C1 and C3 at about 22:10, all with the bench code on `de07b3d`. This covers the sync breakdown of C2, the file writes against "written" and the two idle seconds of C1. Their load was not recorded, so take counts and bytes from them, not times.
 - **Down KiB** counts provider answers, not the notifications Google sends to the node.
 
 **Limits.** The machine is a Core Ultra 7 265K with NVMe and btrfs, shared with other work. C2, C4 and C5 ran at a load average of 1 to 5, C1 at 11 to 17. C3 ran alone in the measurement queue, but other processes kept the load at 41 falling to 21, so its times and CPU are upper values: an earlier run at a load of 2 to 4 gave 0.050 ms for the DAV import and 0.064 ms for the Google import, with the same counts. CPU numbers of a small server will be higher (the pilot's idle CPU is 1.1 to 1.5 times ours). btrfs copies on write, so "to disk" is above what ext4 would show; use "written" to compare. The fakes speak plain HTTP/1.1 without TLS or gzip, so TLS cost is missing.
@@ -287,7 +288,7 @@ Five smoke runs in a row on the loaded machine (measured; the runs shared it wit
 
 ## 7. Open points
 
-- To run again on a quiet machine: C1 and C2 at smoke size against the gate table, the sync counts of the Google burst and the API creates with a trace of those two calls only, the unexplained writes of the single updates, and C1 to C5 on `b77e7ae`.
+- To run again on a quiet machine: C1 and C2 at smoke size against the gate table, the sync counts of the Google burst and the API creates with a trace of those two calls only, the unexplained writes of the single updates, and C1 to C5 on `b77e7ae`. Two inferred gains need a run as well: "under 2 ms/s" idle for proposal 1, and "about half the idle CPU" for proposal 11.
 - Nothing here was measured on a small server. Repeat C1 to C3 on one before promising a number of accounts.
 - TLS cost and real compression ratios are unknown.
 - The remaining memory above the live heap is put down to the allocator by exclusion, not by a heap dump of glibc's free lists.
