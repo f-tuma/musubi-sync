@@ -4,7 +4,7 @@
 //! release `musubi-syncd` binary as a child process over the fake Google or
 //! DAV server, measured from the client side (HTTP over loopback included).
 //! B8/B9 and D3 are crate benches (`musubi-google`, `musubi-recurrence`,
-//! `musubi-ical`).
+//! `musubi-ical`). The resource costs C1–C5 (`cost.rs`) run only when named.
 //!
 //! `bench [--smoke] [--syncd PATH] [--only B1,D2,Z1,...]`
 //!
@@ -25,8 +25,10 @@ use musubi_testkit::harness::{ADMIN_KEY, Api, Daemon, Rng, Sse, config, free_add
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+mod cost;
 mod dav_sync;
 mod resources;
+mod wire;
 mod writes;
 mod z2;
 
@@ -680,7 +682,7 @@ async fn main() {
     let o = opts();
     let want = |id: &str| match &o.only {
         Some(v) => v.iter().any(|x| x == id),
-        None => !(o.smoke && ["Z3", "Z8"].contains(&id)),
+        None => !id.starts_with('C') && !(o.smoke && ["Z3", "Z8"].contains(&id)),
     };
     let mut rows = Vec::new();
     if want("B1") {
@@ -733,6 +735,21 @@ async fn main() {
     }
     if want("Z8") {
         rows.extend(writes::z8(&o).await);
+    }
+    if want("C1") {
+        rows.extend(cost::c1(&o).await);
+    }
+    if want("C2") {
+        rows.extend(cost::c2(&o).await);
+    }
+    if want("C3") {
+        rows.extend(cost::c3(&o).await);
+    }
+    if want("C4") {
+        rows.extend(cost::c4(&o).await);
+    }
+    if want("C5") {
+        rows.extend(cost::c5(&o).await);
     }
     println!("| # | measured | value | budget | |\n| --- | --- | --- | --- | --- |");
     for r in &rows {

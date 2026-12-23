@@ -38,7 +38,7 @@ pub enum StartRefused {
     /// fresh `control.db` would start a node without those tenants, or stop
     /// on the log only after creating itself.
     #[error(
-        "{} holds tenants or an accept log but no control.db; restore a backup into it",
+        "{} holds tenants, an accept log or the -wal or -shm of a control.db but no control.db; keep them and restore a backup into an empty data directory (its accept log may stay there)",
         .0.display()
     )]
     NoControlDb(PathBuf),
@@ -61,7 +61,8 @@ pub enum StartRefused {
 }
 
 /// Refuses a data directory with an unfinished restore, or with tenant
-/// directories or a segment in the accept log `log_dir` but no `control.db`.
+/// directories, a segment in the accept log `log_dir` or a `-wal` or `-shm` of
+/// `control.db` but no `control.db`.
 /// Run before `control.db` is opened (which would create it).
 pub fn check_start(data: &Path, log_dir: &Path) -> Result<(), StartRefused> {
     let marker = data.join(RESTORE_IN_PROGRESS);
@@ -74,9 +75,14 @@ pub fn check_start(data: &Path, log_dir: &Path) -> Result<(), StartRefused> {
     if exists(&marker)? {
         return Err(StartRefused::RestoreInterrupted(marker));
     }
-    if exists(&data.join("control.db"))? {
+    let control = data.join("control.db");
+    if exists(&control)? {
         return Ok(());
     }
+    let left = crate::left_behind(&control).map_err(|source| StartRefused::Io {
+        path: control,
+        source,
+    })?;
     let tenants = data.join("tenants");
     let has_tenants = exists(&tenants)?
         && !tenant_dirs(&tenants)
@@ -91,7 +97,7 @@ pub fn check_start(data: &Path, log_dir: &Path) -> Result<(), StartRefused> {
             source,
         })?
         .is_empty();
-    if has_tenants || has_log {
+    if has_tenants || has_log || !left.is_empty() {
         return Err(StartRefused::NoControlDb(data.to_owned()));
     }
     Ok(())
@@ -419,6 +425,11 @@ fn fill(
     SqliteControl::open(&tmp)
         .and_then(|c| c.set_restore_marker(marker.r.0, marker.log_id))
         .map_err(store(&tmp))?;
+    // The close folds the WAL in but does not say when it could not.
+    let wal = crate::beside(&tmp, "-wal");
+    if fs::exists(&wal).map_err(io_at(&wal))? {
+        return Err(store(&tmp)(StoreError::Busy));
+    }
     fs::File::open(&tmp)
         .and_then(|f| f.sync_all())
         .map_err(io_at(&tmp))?;
@@ -564,6 +575,61 @@ mod tests {
         fs::create_dir_all(fresh.join("tenants")).unwrap();
         fs::create_dir_all(fresh.join("accept-log")).unwrap();
         check_start(&fresh, &fresh.join("accept-log")).unwrap();
+    }
+
+    /// Every combination of the three files of `control.db`: with the file the
+    /// node starts, with only a rest of it nothing starts, creates or restores
+    /// over it, and the rest stays.
+    #[test]
+    fn a_rest_of_control_db_is_a_lost_one() {
+        let d = tempfile::TempDir::new().unwrap();
+        let from = backup(d.path(), 5);
+        for files in 0..8 {
+            let data = d.path().join(format!("data{files}"));
+            fs::create_dir(&data).unwrap();
+            let control = data.join("control.db");
+            let left: Vec<PathBuf> = ["-wal", "-shm"]
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| files & (2 << i) != 0)
+                .map(|(_, s)| crate::beside(&control, s))
+                .collect();
+            if files & 1 != 0 {
+                drop(SqliteControl::open(&control).unwrap());
+            }
+            for p in &left {
+                fs::write(p, "").unwrap();
+            }
+            let started = check_start(&data, &data.join("accept-log"));
+            if files & 1 != 0 || left.is_empty() {
+                started.unwrap();
+                drop(SqliteControl::open(&control).unwrap());
+                continue;
+            }
+            assert!(
+                matches!(started, Err(StartRefused::NoControlDb(_))),
+                "{files}"
+            );
+            assert!(matches!(
+                SqliteControl::open(&control),
+                Err(StoreError::Corrupt(_))
+            ));
+            assert!(matches!(run(&data, &from), Err(RestoreError::NotEmpty(_))));
+            assert!(!control.exists() && left.iter().all(|p| p.exists()));
+        }
+    }
+
+    /// A backup without `outbox.db` is refused also when its WAL is there.
+    #[test]
+    fn a_backup_with_only_the_wal_of_an_outbox_is_refused() {
+        let d = tempfile::TempDir::new().unwrap();
+        let from = backup(d.path(), 5);
+        let outbox = from.join("tenants").join(T.to_string()).join("outbox.db");
+        fs::rename(&outbox, crate::beside(&outbox, "-wal")).unwrap();
+        let data = d.path().join("data");
+        fs::create_dir(&data).unwrap();
+        assert!(matches!(run(&data, &from), Err(RestoreError::Backup(_))));
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
     }
 
     /// A log the restore refuses leaves nothing but the log.

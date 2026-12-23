@@ -119,6 +119,7 @@ impl H {
                 requests_per_minute: Some(600),
             },
             Arc::new(clock.clone()),
+            |a| Ok(a.to_string()),
         )
         .expect("provider");
         let mut config = Config {

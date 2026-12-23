@@ -577,11 +577,53 @@ fn with_param(line: &str, name: &str, value: Option<&str>) -> Res<String> {
 /// A parameter value, RFC 6868 caret-encoded and quoted when it has to be.
 pub(crate) fn param_value(v: &str) -> String {
     let v = v.replace('^', "^^").replace('\n', "^n").replace('"', "^'");
-    if v.contains([':', ';', ',']) {
+    // Unquoted, calcard reads a run of blanks as one.
+    if v.contains([':', ';', ',']) || v.contains("  ") || v.contains('\t') {
         format!("\"{v}\"")
     } else {
         v
     }
+}
+
+/// A text as a parameter value holds it for every reader: a quote, a
+/// backslash and a caret are read differently by RFC 6868 readers and by
+/// calcard, so they are replaced or left out, and so are control
+/// characters; a line break stays where `lines` (an address label, written
+/// `\n` as RFC 6350 shows it).
+pub(crate) fn parameter_text(text: &str, lines: bool) -> String {
+    let text: String = text
+        .chars()
+        .filter(|c| *c != '^' && *c != '\r')
+        .map(|c| match c {
+            '"' => '\'',
+            '\\' => '/',
+            '\n' if lines => '\n',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    text.trim().to_owned()
+}
+
+/// One text of a comma-separated value (`NICKNAME`, `CATEGORIES`) as
+/// calcard reads its escaped form back: after the first escaped character
+/// (a backslash, `;`, `,` or a line break) it reads a run of the same blank
+/// inside the text as one; a run at its end stays.
+pub(crate) fn stored_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut escaped = false;
+    // The blanks of a run beyond its first, kept only at the end.
+    let mut run = String::new();
+    for c in text.chars().filter(|c| *c != '\r') {
+        if escaped && matches!(c, ' ' | '\t') && (out.ends_with(c) || run.ends_with(c)) {
+            run.push(c);
+            continue;
+        }
+        run.clear();
+        out.push(c);
+        escaped |= matches!(c, '\\' | ';' | ',' | '\n');
+    }
+    out + &run
 }
 
 /// A TEXT value escaped (RFC 5545 3.3.11, RFC 6350 3.4).

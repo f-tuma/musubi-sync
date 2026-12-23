@@ -131,8 +131,9 @@ async fn unpaced_node(o: &Opts) -> Node {
 /// p50, p99 and p99.9 of `v`.
 fn spread(v: &[Duration]) -> String {
     format!(
-        "p50 {}, p99 {}, p99.9 {}",
+        "p50 {}, p95 {}, p99 {}, p99.9 {}",
         ms(pct(v, 0.5)),
+        ms(pct(v, 0.95)),
         ms(pct(v, 0.99)),
         ms(pct(v, 0.999))
     )

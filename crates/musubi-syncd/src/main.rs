@@ -94,6 +94,7 @@ fn run() -> Result<(), String> {
 
 async fn serve(c: Config) -> Result<(), String> {
     let app = App::open(&c)?;
+    app.lock_until_exit();
     app.engine().catch_up().await.map_err(|e| e.to_string())?;
     let queued = app.engine().queue_maintain(app.tenants()?).await;
     queued.map_err(|e| e.to_string())?;

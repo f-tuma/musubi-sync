@@ -6,7 +6,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Node, run_jobs, tasks, until};
+use common::{Node, PATIENCE, run_jobs, tasks, until, within};
 use musubi_model::capability::ProviderId;
 use musubi_model::control::{AccountRecord, AccountState, AccountTokens};
 use musubi_model::{AccountId, ControlStore, Credentials, TenantId, TokenVault};
@@ -579,18 +579,15 @@ async fn a_tenant_being_deleted_gets_no_google_reconnect() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_post_interest_raises_the_interest_level() {
+    // No engine runs: a job runs only in `run_jobs`, which returns once none
+    // is due.
     let n = private_node().await;
-    let _engine = n.app.engine().start();
     let d = dav(DavConfig::default()).await;
     let t = tenant(&n).await;
-    connected(&n, &t, &d).await;
-    // Wait out discovery and the first reads.
-    until("a quiet server", async || {
-        d.clear_requests();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        d.requests().is_empty().then_some(())
-    })
-    .await;
+    let (s, v) = connect(&n, &t, generic(&d, "secret")).await;
+    assert_eq!(s, 200, "{v}");
+    run_jobs(n.app.engine()).await;
+    d.clear_requests();
 
     let mut stream = n
         .http
@@ -618,16 +615,15 @@ async fn only_post_interest_raises_the_interest_level() {
         .to_owned();
     let (s, v) = n.get(&format!("/v1/items/{item}"), &t.read).await;
     assert_eq!(s, 200, "{v}");
-    let _ = tokio::time::timeout(Duration::from_millis(1500), stream.chunk()).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let head = within(PATIENCE, "the journal head", stream.chunk()).await;
+    assert!(head.expect("stream").is_some(), "the stream runs");
+    run_jobs(n.app.engine()).await;
     assert!(d.requests().is_empty(), "{:?}", d.requests());
 
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
-    until("a poll after interest", async || {
-        (!d.requests().is_empty()).then_some(())
-    })
-    .await;
+    run_jobs(n.app.engine()).await;
+    assert!(!d.requests().is_empty(), "a poll after interest");
 }
 
 /// Google account through the callback; returns its id.

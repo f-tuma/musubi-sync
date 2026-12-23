@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use musubi_model::{EntityKind, Storage, StoreError, TenantId, TenantStore};
 
-use crate::{Engine, EngineError, Running, blocking, ingest};
+use crate::{Engine, EngineError, Running, blocking, ingest, reapply};
 
 /// Items per [`TenantStore::stale_items`] page.
 const PAGE: u32 = 200;
@@ -22,7 +22,8 @@ impl<S: Storage + 'static> Engine<S> {
     /// It may run alongside syncing: each write carries the raw hash it was
     /// decoded from, and the store skips an item that a sync changed since
     /// (its newer canonical form stays). A canonical form that comes out the
-    /// same is not journaled.
+    /// same is not journaled. An edit still on its way to the provider is
+    /// applied again over the new form ([`reapply::redecode`]).
     ///
     /// The series master of an exception comes from its stored correlation;
     /// the recurrence id is computed afresh. Known limit: an exception that
@@ -89,7 +90,11 @@ impl<S: Storage + 'static> Engine<S> {
                     .await?;
                     for (col, items) in writes {
                         let n = items.len();
-                        match self.write(tenant, move |s| s.redecode(col, &items)).await {
+                        let ov = self.inner.overlays.of(tenant);
+                        let write = self.write(tenant, move |s| {
+                            reapply::redecode(s, col, items, &ov, index)
+                        });
+                        match write.await {
                             Ok(_) => written += n,
                             // Purged meanwhile.
                             Err(EngineError::Store(StoreError::NotFound)) => {}

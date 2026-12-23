@@ -11,8 +11,8 @@ use musubi_testkit::google;
 use musubi_testkit::harness::{ADMIN_KEY, Api, CRASH_MARK};
 use serde_json::{Value, json};
 
-/// Long enough for a request that does not wait for the backup to finish.
-const NOT_WAITING: Duration = Duration::from_secs(3);
+/// The limit of what has to happen while the backup runs.
+const LIMIT: Duration = Duration::from_secs(20);
 
 async fn admin(api: &Api, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
     api.call(method, path, Some(ADMIN_KEY), body)
@@ -64,23 +64,26 @@ async fn a_running_backup_keeps_its_tenants_and_its_directory() {
         .expect("the backup is parked");
 
     // Refused at once, with nothing created then or later.
-    let (s, v) = tokio::time::timeout(
-        NOT_WAITING,
-        admin(&w.api, "POST", "/v1/admin/tenants", None),
-    )
-    .await
-    .expect("an answer while the backup runs");
+    let (s, v) = tokio::time::timeout(LIMIT, admin(&w.api, "POST", "/v1/admin/tenants", None))
+        .await
+        .expect("an answer while the backup runs");
     assert_eq!((s, &v["error"]), (409, &json!("backup_running")), "{v}");
 
-    // A deletion and a second backup to the same directory wait. "Not done
-    // within `NOT_WAITING`" can miss a broken wait on a slow machine; it never
-    // fails a correct one.
+    // A deletion and a second backup to the same directory wait: the node says
+    // so once each found the lock held.
+    let waits = async {
+        for lock in ["tenant-set-read", "tenant-set-write"] {
+            let mark = format!("{CRASH_MARK}{lock}");
+            let seen = w.node().wait_any_async(&[&mark], LIMIT).await;
+            seen.unwrap_or_else(|| panic!("no request waits: {lock}"));
+        }
+    };
     let delete = admin(&w.api, "DELETE", &spare, None);
     let again = admin(&w.api, "POST", "/v1/admin/backup", Some(body.clone()));
     tokio::select! {
         r = delete => panic!("deleted during the backup: {r:?}"),
         r = again => panic!("a second backup during the first: {r:?}"),
-        () = tokio::time::sleep(NOT_WAITING) => {}
+        () = waits => {}
     }
     assert_eq!(
         names(&partial),

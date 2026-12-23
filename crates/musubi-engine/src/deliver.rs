@@ -4,9 +4,11 @@
 //! A projection that inserted deliveries wakes it (plus a pass every 15 s
 //! that recovers what a wake missed and retries what failed in passing, each
 //! placement after its own growing delay, `retry`).
-//! Placements run concurrently, each serially; contacts of one account one
-//! at a time (Google People O8); at most `max_concurrency_per_account`
-//! deliveries of an account at once.
+//! Placements run concurrently, each serially; at most
+//! `max_concurrency_per_account` deliveries of an account at once. A provider
+//! that needs less at once grants turns (`Providers::with_turns`; Google
+//! People O8): a delivery waits for its own before it takes a request slot and
+//! before `Sent`, whose time `locate` counts from.
 //!
 //! A delivery is stateful: the placement's due mutations leave as one write,
 //! the patch from the item's last observed state to the projection of the
@@ -39,8 +41,8 @@ use musubi_model::store::{
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
 use musubi_model::{
-    AccountId, CollectionRef, EntityKind, MutationError, PlacementId, Raw, RemoteKey, RemoteObject,
-    Storage, StoreError, SyncError, TenantId, TenantStore, Validator,
+    AccountId, CollectionRef, MutationError, PlacementId, Raw, RemoteKey, RemoteObject, Storage,
+    StoreError, SyncError, TenantId, TenantStore, Validator,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -56,9 +58,11 @@ pub mod status;
 mod unlisted;
 
 use crate::asof::{self, AsOf, page};
+use crate::edits::Change;
 use crate::jobs::Cx;
+use crate::storable::{Refused, Sending, Theirs, unstamped};
 use crate::{
-    Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, merge, project,
+    Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, project, storable,
 };
 use candidates::Since;
 
@@ -98,8 +102,6 @@ pub(crate) struct Worker {
     retries: Mutex<retry::Retries>,
     /// Placements whose create waits for its collection's first listing.
     unlisted: Mutex<HashMap<(TenantId, PlacementId), unlisted::Unlisted>>,
-    /// Contact deliveries of an account, one at a time.
-    people: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Creates of an account that are found by content: shared by those being
     /// sent, exclusive for one being located (`candidates`).
     naming: Mutex<HashMap<AccountId, Arc<tokio::sync::RwLock<()>>>>,
@@ -621,9 +623,6 @@ impl<S: Storage + 'static> Engine<S> {
         if rec.state != AccountState::Active || (failed && missing_scope) {
             return Ok(Step::Wait);
         }
-        if self.rt(&rec).blocked_until.is_some_and(|u| u > self.now()) {
-            return Ok(Step::Wait);
-        }
         if self.backing_off(tenant, p) {
             return Ok(Step::Wait);
         }
@@ -635,21 +634,33 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Step::Wait);
         };
 
-        // Account-wide limits, held across the provider calls.
-        let _slot = match self.rt(&rec).running {
+        let running = self.rt(&rec).running;
+        let turn = self.inner.providers.turn(&rec.provider, rec.id, kind);
+        let _turn = match turn.await {
+            Ok(turn) => turn,
+            Err(e) => {
+                let step = Step::Down(e.into());
+                self.note_attempt(tenant, p, rec.id, &step);
+                return Ok(step);
+            }
+        };
+        // The account-wide limit, held across the provider calls.
+        let _slot = match running {
             Some(s) => Some(s.acquire_owned().await.map_err(|_| EngineError::Stopped)?),
             None => None,
         };
-        let people = (kind == EntityKind::Contact).then(|| {
-            lock(&self.inner.delivery.people)
-                .entry(rec.id)
-                .or_default()
-                .clone()
-        });
-        let _people = match &people {
-            Some(m) => Some(m.lock().await),
-            None => None,
+        // The account as it is after the waits. No longer active, nothing goes
+        // out: the placement is looked at again from the start.
+        let Some(rec) = self.account(rec.id).await? else {
+            return Ok(Step::Done);
         };
+        if rec.state != AccountState::Active {
+            return Ok(Step::Done);
+        }
+        // The delivery before may have been told to wait.
+        if self.rt(&rec).blocked_until.is_some_and(|u| u > self.now()) {
+            return Ok(Step::Wait);
+        }
 
         let r = Ready {
             tenant,
@@ -663,7 +674,12 @@ impl<S: Storage + 'static> Engine<S> {
             codecs,
             wf,
         };
-        let step = self.exchange(&r).await?;
+        // Our store failing anywhere in it is a failure in passing too, also
+        // while an error of the provider is recorded.
+        let step = match self.exchange(&r).await {
+            Err(e @ EngineError::Store(_)) => Step::Down(e),
+            step => step?,
+        };
         self.note_attempt(tenant, p, r.rec.id, &step);
         Ok(step)
     }
@@ -799,9 +815,18 @@ impl<S: Storage + 'static> Engine<S> {
     /// entity and records what came of it.
     async fn send(&self, r: &Ready<'_>, mut cx: Cx) -> Result<Step, EngineError> {
         let (tenant, p, t) = (r.tenant, r.p, r.t);
-        let req = match self.request(&r.wf, &r.codecs, p, t, r.item, r.col) {
+        let sending = self.sending(tenant, t).await?;
+        let req = match self.request(&r.wf, &r.codecs, p, t, &sending, r.item, r.col) {
             Ok(req) => req,
-            Err(why) => return self.fail(tenant, p, t, "unsupported", Some(why)).await,
+            Err(Refused { rows, why }) => {
+                let refused = |r: &DueDelivery| rows.contains(&r.mutation);
+                let (refused, rest): (Vec<_>, Vec<_>) = t.rows.iter().cloned().partition(refused);
+                let step = self
+                    .reject(tenant, p, &t.with(refused), "unsupported", Some(why))
+                    .await?;
+                // The others go out over the entity without them.
+                return Ok(if rest.is_empty() { step } else { Step::Done });
+            }
         };
         let Some((req, target)) = req else {
             // Nothing the provider does not have: settled without a write.
@@ -824,7 +849,7 @@ impl<S: Storage + 'static> Engine<S> {
             since,
         });
         if let Err(why) = self.sent(tenant, p, &t.rows, Some(sent.clone())).await? {
-            return self.fail(tenant, p, t, "unsupported", Some(why)).await;
+            return self.reject(tenant, p, t, "unsupported", Some(why)).await;
         }
         let mut refreshed = false;
         let outcome = loop {
@@ -1393,18 +1418,37 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(step)
     }
 
+    /// The mutations being delivered.
+    async fn sending(&self, tenant: TenantId, t: &Target) -> Result<Vec<Sending>, EngineError> {
+        let rows: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
+        self.read(tenant, move |s| {
+            let sending = |pos: Pos| {
+                let corrupt = |e| StoreError::Corrupt(format!("mutation {}: {e}", pos.0));
+                let m = s
+                    .mutation(pos)?
+                    .ok_or_else(|| corrupt("delivered but not stored".to_owned()))?;
+                let change = Change::of(&m)?;
+                Ok(Sending { pos, change })
+            };
+            rows.into_iter().map(sending).collect()
+        })
+        .await
+    }
+
     /// The write that brings the provider to the projection of the entity,
     /// with that projection (`None` for a delete); `None` if it has it.
-    #[allow(clippy::type_complexity)]
+    /// Refused as [`storable::write`] refuses it.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn request(
         &self,
         wf: &WriteFn,
         codecs: &crate::Codecs,
         placement: PlacementId,
         t: &Target,
+        sending: &[Sending],
         item: &ItemView,
         col: &CollectionState,
-    ) -> Result<Option<(WriteRequest, Option<patch::Map>)>, String> {
+    ) -> Result<Option<(WriteRequest, Option<patch::Map>)>, Refused> {
         let now = self.now();
         let kind = t.entity.kind;
         let target = || remote(col, item);
@@ -1418,34 +1462,15 @@ impl<S: Storage + 'static> Engine<S> {
             let op = WriteOp::delete(target(), item.validator.clone());
             return Ok(Some((WriteRequest::new(kind, op, now), None)));
         };
-        // `updated` is the engine's to set: the provider's (or the one our
-        // create carried) is no change of ours.
-        let ours = unstamped(projected(wf, doc).ok_or("the entity does not project")?);
-        // The provider's last state is the raw layer (`observed` is the entity's).
-        let base = match provisional {
-            false => {
-                let o = ingest::provider_state(item, codecs, self.index())
-                    .ok_or("the item does not decode")?;
-                unstamped(projected(wf, &o).ok_or("the item does not project")?)
-            }
-            true => patch::Map::new(),
-        };
-        let mut p = patch::diff(&base, &ours);
-        if p.is_empty() && !provisional {
+        let theirs = Theirs::of(item, codecs).map_err(|e| Refused {
+            rows: sending.iter().map(|s| s.pos).collect(),
+            why: e.to_string(),
+        })?;
+        let body = storable::write(wf, kind, doc, theirs.as_ref(), sending, now)?;
+        let Some((body, sent)) = body else {
             return Ok(None);
-        }
-        let mut sent = ours;
-        // The codec has no clock and iCalendar needs a DTSTAMP (K4), which
-        // holds whole seconds.
-        if provisional {
-            let at = jiff::Timestamp::from_second(now.as_second()).map_err(|e| e.to_string())?;
-            let at = serde_json::to_value(at).map_err(|e| e.to_string())?;
-            p.insert(merge::STAMP.into(), at.clone());
-            sent.insert(merge::STAMP.into(), at);
-        }
-        let raw = (!provisional).then(|| item.raw.clone()).flatten();
-        let body = (wf.encode)(raw.as_ref(), &p).map_err(|e| e.to_string())?;
-        let op = match raw {
+        };
+        let op = match theirs.map(Theirs::into_raw) {
             // The item may be stored under the provider's key of the object
             // already (`Codecs::created_key`); the create carries the reserved one.
             None => WriteOp::create(col.remote.remote.clone(), reserved_key(placement), body),
@@ -1504,7 +1529,13 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(target), Some(doc)) = (target, decode(cx, o, self.index())) else {
             return false;
         };
-        projected(wf, &doc).map(unstamped) == Some(unstamped(target.clone()))
+        // The target may be of a `Sent` recorded by an older version, whose
+        // codec projected otherwise: both sides under today's projection.
+        let target = match (wf.project)(&Value::Object(target.clone())) {
+            Some(Value::Object(m)) => m,
+            _ => target.clone(),
+        };
+        storable::projection(wf, &doc).map(unstamped) == Some(unstamped(target))
     }
 
     /// The provider's state `o`, an answer as `asof` says, as an incoming
@@ -1851,21 +1882,6 @@ fn remote(col: &CollectionState, item: &ItemView) -> RemoteRef {
     }
 }
 
-/// The codec's projection of `doc`, as a JSON object.
-fn projected(wf: &WriteFn, doc: &CanonicalJson) -> Option<patch::Map> {
-    let v: Value = serde_json::from_str(doc.get()).ok()?;
-    match (wf.project)(&v)? {
-        Value::Object(m) => Some(m),
-        _ => None,
-    }
-}
-
-/// A projection without the time of the last change, which every write moves.
-fn unstamped(mut m: patch::Map) -> patch::Map {
-    m.remove(merge::STAMP);
-    m
-}
-
 fn decode(cx: &Cx, o: &RemoteObject, index: ingest::Index) -> Option<CanonicalJson> {
     let (mut w, _) = ingest::prepare(vec![o.clone()], Vec::new(), &cx.codecs, index);
     w.pop()?.canonical
@@ -1874,7 +1890,7 @@ fn decode(cx: &Cx, o: &RemoteObject, index: ingest::Index) -> Option<CanonicalJs
 #[cfg(test)]
 mod tests {
     use super::*;
-    use musubi_model::EntityId;
+    use musubi_model::{EntityId, EntityKind};
 
     fn row(m: u64, p: PlacementId, state: DeliveryState) -> DueDelivery {
         DueDelivery {

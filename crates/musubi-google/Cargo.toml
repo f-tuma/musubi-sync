@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 musubi-model.workspace = true
 async-trait.workspace = true
-futures-util = { workspace = true, features = ["std"] }
+futures-util.workspace = true
 http.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
@@ -20,6 +20,7 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
