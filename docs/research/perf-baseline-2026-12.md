@@ -325,9 +325,9 @@ Measured on 2026-12-23. "Before" is `a92817e`, whose node is that of `28a9952`; 
   | All three, full C1 to C5 | 2.50 | 79 |
   | All three, under `strace` | 2.59, 2.59 | 83, 84 |
 
-  **Cause** (inferred from the code and these counts): the account has four calendars and runs two jobs at once. A job without a free slot went away for exactly one second, even if a slot came free at once, and then competed with the polls of the finished calendars. The extra REPORTs are those polls. The wait is older than the three changes; #161 removes it. The Google import moves as much without the changes (2.86 and 5.23 s before).
+  **Cause** (inferred from the code and these counts): the account has four calendars and runs two jobs at once. A job without a free slot went away for exactly one second, even if a slot came free at once, and then competed with the polls of the finished calendars. The extra REPORTs are those polls. The wait is older than the three changes; #161 removes it. Small imports (C3 at smoke size) then take 1.0 instead of 1.9 s, faster in 12 of 12 pairs. At full size on a machine at a load of 18 to 25 it showed no gain (7.6 against 7.2 s, medians of 8), so that it explains these two slow runs is not proven. The Google import moves as much without the changes (2.86 and 5.23 s before).
 - The remaining rows of C3 show no clear change. Their times and p50s move between runs of the same binary: the API creates over DAV had a p50 of 75.9 and 12.7 ms before, 58.0 and 73.7 ms after.
-- **The writes of the single updates are explained:** 58 % (DAV) and 76 % (Google) of "written" are answers on sockets, 531 and 584 KiB per update. Files are 425 and 165 KiB. The DAV parts make 956 KiB, 4 % more than the 919 KiB written; that trace was not kept, so take the DAV shares as approximate.
+- **The writes of the single updates are explained** by a second trace that is kept (956 KiB written per update over DAV, 774 through Google). More than half are answers on sockets: 504 to 524 KiB (DAV) and 578 to 596 KiB (Google). Files are 424 to 463 and 172 to 174 KiB. The ranges come from the second by which the clocks of the trace and of the phases may differ; the sums are within 4 % of what was counted.
 
 **Push to event** (B5, 200 pushes, budget 20 ms for the p99), every full run:
 
