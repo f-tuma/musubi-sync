@@ -153,7 +153,6 @@ CREATE TABLE settled_deliveries(
 /// the range query must match it.
 pub(crate) const LONG_SPAN: i64 = 7 * 24 * 3600 * 1_000_000;
 
-/// Schema version stored in a tenant or control file; 0 if it has none yet.
 /// Schema version of the file at `path` without changing it or its `-wal`: a
 /// missing file is 0. The probe is read-only, so it never checkpoints WAL frames
 /// a newer binary left behind; a `-wal` without its `-shm` gets a new `-shm`,
