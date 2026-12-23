@@ -12,6 +12,7 @@ use common::{ADMIN_KEY, config_json, event};
 use musubi_model::{AccountId, Storage, TenantId, TenantStore};
 use musubi_store_sqlite::SqliteStorage;
 use musubi_testkit::google::{Endpoint, FakeGoogle, Fault};
+use musubi_testkit::harness::free_addr;
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_musubi-syncd");
@@ -73,10 +74,7 @@ async fn backup_of_a_running_node_restores_into_a_stopped_one() {
         .await
         .expect("fake google");
     let dir = tempfile::tempdir().expect("tempdir");
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("free port")
-        .to_string();
+    let addr = free_addr().to_string();
     let data = dir.path().join("data");
     // A looser existing data directory is tightened at startup.
     #[cfg(unix)]
@@ -243,10 +241,7 @@ async fn stop_signal_ends_serve_with_a_stream_open() {
     let http = reqwest::Client::new();
     for sig in ["-INT", "-TERM"] {
         let dir = tempfile::tempdir().expect("tempdir");
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("free port")
-            .to_string();
+        let addr = free_addr().to_string();
         let config = dir.path().join("config.json");
         let c = config_json(&addr, &dir.path().join("data"), &google);
         std::fs::write(&config, c.to_string()).expect("config");

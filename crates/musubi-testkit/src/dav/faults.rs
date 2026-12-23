@@ -1,6 +1,7 @@
 //! Write-side controls of the fake DAV server (plan, chapter 8): holding
 //! writes, jitter, and reading what the server stores without DAV.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -12,6 +13,10 @@ use super::{FakeDav, split_object};
 pub(super) struct Gate {
     held: watch::Sender<bool>,
     in_flight: watch::Sender<usize>,
+    dropping: AtomicBool,
+    /// Answers of handled writes wait ([`FakeDav::hold_answers`]).
+    answers: watch::Sender<bool>,
+    answering: watch::Sender<usize>,
 }
 
 impl Default for Gate {
@@ -19,18 +24,47 @@ impl Default for Gate {
         Self {
             held: watch::Sender::new(false),
             in_flight: watch::Sender::new(0),
+            dropping: AtomicBool::new(false),
+            answers: watch::Sender::new(false),
+            answering: watch::Sender::new(0),
         }
     }
 }
 
+/// Counts a write as waiting for its lifetime: also when its connection
+/// closes meanwhile and its handler is dropped.
+struct Waiting<'a>(&'a watch::Sender<usize>);
+
+impl<'a> Waiting<'a> {
+    fn enter(count: &'a watch::Sender<usize>) -> Self {
+        count.send_modify(|n| *n += 1);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
 impl Gate {
-    /// Waits while writes are held, counted in flight.
-    pub(super) async fn pass(&self) {
-        self.in_flight.send_modify(|n| *n += 1);
+    /// Waits while writes are held, counted in flight; whether the write is
+    /// to be done ([`FakeDav::drop_held`] ends it undone).
+    pub(super) async fn pass(&self) -> bool {
+        let _waiting = Waiting::enter(&self.in_flight);
         let mut held = self.held.subscribe();
         // The sender lives in `self`.
         held.wait_for(|h| !h).await.expect("gate alive");
-        self.in_flight.send_modify(|n| *n -= 1);
+        !self.dropping.load(Ordering::SeqCst)
+    }
+
+    /// Waits while answers are held, counted as answering.
+    pub(super) async fn answer(&self) {
+        let mut held = self.answers.subscribe();
+        let _waiting = Waiting::enter(&self.answering);
+        // The sender lives in `self`.
+        held.wait_for(|h| !h).await.expect("gate alive");
     }
 }
 
@@ -46,11 +80,45 @@ impl FakeDav {
         self.inner.gate.held.send_replace(false);
     }
 
+    /// Ends the held writes without doing them, as if they never arrived
+    /// (they answer `503`), and stops holding. Returns once none waits.
+    pub async fn drop_held(&self) {
+        self.inner.gate.dropping.store(true, Ordering::SeqCst);
+        self.release();
+        let mut rx = self.inner.gate.in_flight.subscribe();
+        // The sender lives in `inner`, which `self` keeps alive.
+        rx.wait_for(|c| *c == 0).await.expect("gate alive");
+        self.inner.gate.dropping.store(false, Ordering::SeqCst);
+    }
+
     /// Waits until `n` writes are held.
     pub async fn reached(&self, n: usize) {
         let mut rx = self.inner.gate.in_flight.subscribe();
         // The sender lives in `inner`, which `self` keeps alive.
         rx.wait_for(|c| *c >= n).await.expect("gate alive");
+    }
+
+    /// Makes the answer of every `PUT` and `DELETE` wait after the write was
+    /// done, until [`FakeDav::release_answers`].
+    pub fn hold_answers(&self) {
+        self.inner.gate.answers.send_replace(true);
+    }
+
+    /// Sends the held answers.
+    pub fn release_answers(&self) {
+        self.inner.gate.answers.send_replace(false);
+    }
+
+    /// Waits until `n` writes are done and their answers held.
+    pub async fn answering(&self, n: usize) {
+        let mut rx = self.inner.gate.answering.subscribe();
+        // The sender lives in `inner`, which `self` keeps alive.
+        rx.wait_for(|c| *c >= n).await.expect("gate alive");
+    }
+
+    /// Drops every fault set by [`FakeDav::fail`].
+    pub fn clear_faults(&self) {
+        self.inner.lock().faults.clear();
     }
 
     /// Changes the spread of the delay: each response waits

@@ -2,14 +2,29 @@
 
 ## Checks
 
-CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs these on every pull request. Run them locally before you push:
+GitHub Actions is switched off for now; the checks run on the development machine:
 
 ```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo deny check            # needs cargo-deny 0.20 or newer
+scripts/ci.sh --fast        # fmt, cargo-deny, script tests: seconds, no queue
+scripts/ci.sh               # everything a pull request needs; paste the summary into it
+scripts/ci.sh --nightly     # long crash tests, full benchmarks, fuzzing
+scripts/ci.sh --only test   # one step or group and what it needs; a .partial.json result
 ```
+
+- It tests a commit (default `HEAD`; `scripts/ci.sh <commit>` for another) in its own clean
+  checkout and refuses a dirty tree. The checks are listed once, in
+  [scripts/ci/steps.toml](scripts/ci/steps.toml); `.github/workflows/ci.yml` calls the script.
+- It takes the machine itself through `heavy`: builds and tests share the machine with one other
+  heavy run, then the benchmarks wait to have it alone. So start it without `heavy`: inside it
+  the benchmarks are `NOT RUN`. Without `heavy` installed it refuses. Each run has 8 CPUs that
+  no other `scripts/ci.sh` uses, the benchmarks always the first 8; `--fast` takes the CPUs left.
+- A step that does not end within its `timeout_minutes` is killed with everything it started and
+  has failed; the rest still runs.
+- Exit status: 0 passed, 1 failed, 2 refused, 3 incomplete, 130 interrupted. Incomplete means
+  that nothing failed, but a step was `NOT RUN` (the machine lacks something) or a benchmark is
+  `NOT VALID`: other processes used more than 10 % of its CPUs while it ran.
+- Results are in `~/.local/state/musubi-ci/musubi-sync/<sha>.json`, logs next to them, the
+  checkout, build cache and pinned tools in `~/.cache/musubi-ci/musubi-sync` (safe to delete).
 
 The toolchain is pinned in `rust-toolchain.toml`. `.cargo/config.toml` sets
 `LIBSQLITE3_FLAGS`, so the bundled SQLite gets the same build flags locally and in CI.
@@ -49,7 +64,7 @@ Rules:
 `crates/musubi-testkit/tests/dependency_direction.rs` reads `cargo metadata` and
 compares every workspace crate's internal dependencies with its `ALLOWED` and
 `DEV_FORBIDDEN` tables. It runs in `cargo test --workspace`, so a violation fails
-the CI `test` job, for example:
+the CI `test` step, for example:
 
 ```
 dependency direction violated (see CONTRIBUTING.md):

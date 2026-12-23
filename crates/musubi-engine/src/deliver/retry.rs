@@ -3,6 +3,14 @@
 //! a row, and an account's outage shows in the log once when it starts and
 //! once when it ends.
 //!
+//! A request of the account that works shows the provider is back: it brings
+//! [`EASE`] of the account's waiting placements due, and each delivery of
+//! theirs that works the next ones, so a recovered provider gets them as fast
+//! as it answers and never all at once. A placement brought forward is so
+//! again only when its own delay ran out and a read of the account failed
+//! after that, so a write the provider refuses keeps its growing delay however
+//! often reads fail and work. A `Retry-After` still running holds them all.
+//!
 //! In memory, like every runtime backoff of the engine: a restart tries each
 //! placement once more at once. A provider's own `Retry-After` replaces the
 //! placement's delay.
@@ -22,6 +30,9 @@ use crate::jobs::backoff;
 /// edit leaves after a long outage ended (plus one recovery pass).
 const RETRY_CAP: Duration = Duration::from_secs(15 * 60);
 
+/// Waiting placements one working request of their account brings due.
+const EASE: usize = 2;
+
 /// The placements whose last attempt failed in passing.
 pub(super) type Retries = HashMap<(TenantId, PlacementId), Retry>;
 
@@ -31,6 +42,9 @@ pub(super) struct Retry {
     failures: u32,
     /// `None`: the next pass may try, unless the account is blocked.
     until: Option<Timestamp>,
+    /// Already brought forward; a failed read ends that once the placement's
+    /// own delay ran out.
+    eased: bool,
 }
 
 /// The delay after the `n`th failure in a row; the first retry is the next pass's.
@@ -62,6 +76,40 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
+    /// A request of the account worked: the next of its waiting placements
+    /// are due now, the one due soonest first.
+    pub(crate) fn account_answers(&self, tenant: TenantId, account: AccountId) {
+        let mut m = lock(&self.inner.delivery.retries);
+        let mut waiting: Vec<_> = m
+            .iter_mut()
+            .filter(|((t, _), r)| *t == tenant && r.account == account && !r.eased)
+            .map(|((_, p), r)| (r.until, *p, r))
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        waiting.sort_unstable_by_key(|(until, p, _)| (*until, *p));
+        for (_, _, r) in waiting.into_iter().take(EASE) {
+            r.until = None;
+            r.eased = true;
+        }
+        drop(m);
+        self.wake_delivery(tenant);
+    }
+
+    /// A read of the account failed in passing: the next request that works is
+    /// news again to the placements whose delay after their last attempt ran
+    /// out. For the others it is not: a write refused time after time would
+    /// follow the failures of the reads instead of its own delay.
+    pub(crate) fn account_fails(&self, account: AccountId) {
+        let now = self.now();
+        for r in lock(&self.inner.delivery.retries).values_mut() {
+            if r.account == account && r.until.is_some_and(|u| u <= now) {
+                r.eased = false;
+            }
+        }
+    }
+
     /// Takes in how an attempt that got to the provider calls ended.
     pub(super) fn note_attempt(
         &self,
@@ -80,6 +128,7 @@ impl<S: Storage + 'static> Engine<S> {
                     account,
                     failures: 0,
                     until: None,
+                    eased: false,
                 });
                 r.failures = r.failures.saturating_add(1);
                 r.until = delay(r.failures).map(|d| crate::after(self.now(), d));
@@ -96,6 +145,10 @@ impl<S: Storage + 'static> Engine<S> {
                     ended(account);
                 }
             }
+        }
+        drop(m);
+        if matches!(step, Step::Done | Step::Answered) {
+            self.account_answers(tenant, account);
         }
     }
 
