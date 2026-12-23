@@ -39,6 +39,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::whole::check_store;
+use common::within;
 use common::writes::{Made, Request, Side, Target, WAIT, Writes};
 use musubi_model::EntityId;
 use musubi_testkit::harness::Sse;
@@ -421,8 +422,11 @@ async fn creates_done_before_a_kill_are_found_not_repeated() {
         let (s, v) = ws.post(c, "").await.expect("post");
         assert_eq!(s, 202, "{v}");
     }
-    ws.w.fake.answering(1).await;
-    ws.dav.answering(1).await;
+    within(WAIT, "both held answers", async {
+        ws.w.fake.answering(1).await;
+        ws.dav.answering(1).await;
+    })
+    .await;
     ws.w.kill();
     ws.w.fake.release_answers();
     ws.dav.release_answers();

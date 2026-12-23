@@ -6,7 +6,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Node, tasks};
+use common::{Node, run_jobs, tasks, until};
 use musubi_model::capability::ProviderId;
 use musubi_model::control::{AccountRecord, AccountState, AccountTokens};
 use musubi_model::{AccountId, ControlStore, Credentials, TenantId, TokenVault};
@@ -17,17 +17,6 @@ use serde_json::{Value, json};
 
 const TODO: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//musubi//test//EN\r\nBEGIN:VTODO\r\nUID:todo-1\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:buy milk\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
 const CARD: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:card-1\r\nFN:Bob Builder\r\nEND:VCARD\r\n";
-
-async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(v) = f().await {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
 
 /// A node that may reach loopback DAV servers.
 async fn private_node() -> Node {
@@ -381,7 +370,7 @@ async fn reconnect_during_discovery(n: &Node, t: &Tenant, d: &FakeDav, id: &str,
     let account: AccountId = id.parse().expect("id");
     n.app.engine().connect(account).await.expect("connect");
     let app = n.app.clone();
-    let run = tokio::spawn(async move { app.engine().run_until_idle().await });
+    let run = tokio::spawn(async move { run_jobs(app.engine()).await });
     until("the held discovery", async || {
         (d.count("PROPFIND") > before).then_some(())
     })
@@ -394,7 +383,7 @@ async fn reconnect_during_discovery(n: &Node, t: &Tenant, d: &FakeDav, id: &str,
         held.elapsed() < HOLD / 2,
         "the reconnect ended after the hold"
     );
-    run.await.expect("join").expect("jobs");
+    run.await.expect("join");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -405,7 +394,7 @@ async fn a_discovery_held_over_a_reconnect_stores_no_endpoint_over_it() {
     let (s, v) = connect(&n, &t, generic(&d, "secret")).await;
     assert_eq!(s, 200, "{v}");
     let id = v["id"].as_str().expect("id").to_owned();
-    n.app.engine().run_until_idle().await.expect("jobs");
+    run_jobs(n.app.engine()).await;
 
     // The reconnect allows one more origin; the held discovery has the old list.
     let mut body = generic(&d, "secret");
@@ -435,7 +424,7 @@ async fn a_discovery_held_over_a_reconnect_stores_no_reauth_over_it() {
     let (s, v) = connect(&n, &t, generic(&d, "secret")).await;
     assert_eq!(s, 200, "{v}");
     let id = v["id"].as_str().expect("id").to_owned();
-    n.app.engine().run_until_idle().await.expect("jobs");
+    run_jobs(n.app.engine()).await;
 
     // The password changed: the held discovery, with the old one, gets `401`
     // after the user reconnected with the new one.
@@ -475,7 +464,7 @@ const SLOW: Duration = Duration::from_secs(2);
 /// that. The client gives up at once; the deletion goes on.
 async fn start_deletion(n: &Node, t: &Tenant) -> Instant {
     until("both channels", async || {
-        n.app.engine().run_until_idle().await.expect("jobs");
+        run_jobs(n.app.engine()).await;
         (n.google.channels().len() == 2).then_some(())
     })
     .await;
@@ -815,7 +804,7 @@ async fn a_phase_one_google_account_keeps_its_calendars_and_reports_missing() {
 /// as its refresh token; every job of the connect has run.
 async fn expired_google_account(n: &Node, t: &Tenant, refresh: &str) -> AccountId {
     let id: AccountId = google_account(n, t).await.parse().expect("id");
-    n.app.engine().run_until_idle().await.expect("jobs");
+    run_jobs(n.app.engine()).await;
     let expired = AccountTokens {
         refresh: SecretString::from(refresh),
         access: SecretString::from("expired"),
@@ -844,7 +833,7 @@ async fn reconnect_during_refresh(n: &Node, t: &Tenant, id: AccountId) -> Accoun
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
     let app = n.app.clone();
-    let run = tokio::spawn(async move { app.engine().run_until_idle().await });
+    let run = tokio::spawn(async move { run_jobs(app.engine()).await });
     until("the held refresh", async || {
         (refreshes() > before).then_some(())
     })
@@ -875,7 +864,7 @@ async fn reconnect_during_refresh(n: &Node, t: &Tenant, id: AccountId) -> Accoun
         held.elapsed() < HOLD / 2,
         "the reconnect ended after the hold"
     );
-    run.await.expect("join").expect("jobs");
+    run.await.expect("join");
     stored
 }
 
@@ -1413,7 +1402,7 @@ async fn a_reconnect_under_the_other_profile_is_not_found_and_changes_nothing() 
     let (dav_id, icloud_id) = (&ids[0], &ids[1]);
     // Every job runs to the end: the collection reads after discovery are
     // requests too, and none may run past the snapshot.
-    n.app.engine().run_until_idle().await.expect("jobs");
+    run_jobs(n.app.engine()).await;
     let mut before = Vec::new();
     for id in &ids {
         let v = account(&n, &t, id).await;

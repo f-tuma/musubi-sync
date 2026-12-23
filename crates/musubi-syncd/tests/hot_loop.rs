@@ -4,9 +4,12 @@
 //! real Google adapter over ten minutes of simulated time, counting the
 //! calendar's requests.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::run_jobs;
 use jiff::{SignedDuration, Timestamp};
 use musubi_engine::{Codecs, Config, DecodeFn, Engine, PollBounds, Providers};
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider};
@@ -163,7 +166,7 @@ impl H {
     async fn advance(&self, span: Duration, step: Duration) {
         let mut left = span;
         loop {
-            self.engine.run_until_idle().await.expect("run");
+            run_jobs(&self.engine).await;
             if left.is_zero() {
                 break;
             }
