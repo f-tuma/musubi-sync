@@ -9,6 +9,7 @@
 //! is seen exactly, not as a timeout, and a loaded machine changes nothing.
 //! The lanes run without [`MAX_SLEEP`], except in the tests of that bound.
 //! [`SETTLE`] is under [`RETRY`], so the retry after a failure cannot hide one.
+//! A lane that spins would stop that time, so it fails after [`MAX_LOOKS`].
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -31,6 +32,8 @@ use super::*;
 const SETTLE: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_secs(60);
 const TENANT: TenantId = TenantId::from_u128(0x7e);
+/// More looks at the clock than the lanes need between two checks.
+const MAX_LOOKS: usize = 10_000;
 const LANES: [Lane; 2] = [Lane::Sync, Lane::Background];
 
 /// How a running job ends.
@@ -79,7 +82,8 @@ enum Step {
 fn step() -> impl Strategy<Value = Step> {
     let handle = 0..2_usize;
     prop_oneof![
-        5 => (handle.clone(), 0..2_usize, proptest::option::of(0..4_u8), -5..90_i64)
+        // Two keys for both lanes: a job is often found from the other lane.
+        8 => (handle.clone(), 0..2_usize, proptest::option::weighted(0.7, 0..2_u8), -5..90_i64)
             .prop_map(|(handle, lane, key, due)| Step::Enqueue { handle, lane, key, due }),
         5 => (
             handle.clone(),
@@ -251,7 +255,8 @@ struct TestClock(Arc<World>);
 
 impl Clock for TestClock {
     fn now(&self) -> Timestamp {
-        self.0.looks.fetch_add(1, Ordering::Relaxed);
+        let looks = self.0.looks.fetch_add(1, Ordering::Relaxed);
+        assert!(looks < MAX_LOOKS, "a lane spins");
         self.0.clock.now()
     }
 }
@@ -318,13 +323,12 @@ fn paused() -> tokio::runtime::Runtime {
 }
 
 async fn play(w: &Arc<World>, steps: &[Step]) {
-    let _lanes = start(w, None);
+    let mut lanes = start(w, None);
     let mut inside = false;
     for step in steps {
         match step {
             Step::Check => {
-                tokio::time::sleep(SETTLE).await;
-                w.check();
+                settled(w, &mut lanes).await;
             }
             Step::Yield(n) => {
                 for _ in 0..*n {
@@ -339,8 +343,17 @@ async fn play(w: &Arc<World>, steps: &[Step]) {
             _ => w.step(step),
         }
     }
+    settled(w, &mut lanes).await;
+}
+
+/// Checks the queue once the lanes have done all they will do.
+async fn settled(w: &World, lanes: &mut JoinSet<()>) {
     tokio::time::sleep(SETTLE).await;
+    if let Some(ended) = lanes.try_join_next() {
+        panic!("a lane ended: {ended:?}");
+    }
     w.check();
+    w.looks.store(0, Ordering::Relaxed);
 }
 
 proptest! {
@@ -410,6 +423,56 @@ fn a_lease_made_shorter_wakes_the_lane_at_its_new_end() {
     ];
     paused().block_on(play(&w, &steps));
     assert_eq!(w.state().running.len(), 1, "started again");
+}
+
+/// A key found on a job of the other lane moves that job, so its lane wakes and
+/// not the one asked for.
+#[test]
+fn a_key_found_in_the_other_lane_wakes_the_lane_of_its_job() {
+    for (first, second) in [(0, 1), (1, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let w = world(dir.path(), 1);
+        let enqueue = |lane, due| Step::Enqueue {
+            handle: 0,
+            lane,
+            key: Some(1),
+            due,
+        };
+        let steps = [
+            enqueue(first, 60),
+            Step::Check,
+            enqueue(second, 0),
+            Step::Check,
+        ];
+        paused().block_on(play(&w, &steps));
+        assert_eq!(w.state().running.len(), 1);
+    }
+}
+
+/// `next_due` sees a job that `lease_due` never gives: the lane neither spins
+/// nor stops, and the fault is counted.
+#[test]
+fn a_due_job_that_cannot_be_leased_does_not_spin() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = world(dir.path(), 2);
+    w.step(&enqueue_in(0));
+    // A lease without an end, which the store never writes.
+    let broken = "UPDATE jobs SET lease = 1, lease_until = NULL";
+    w.table.lock().unwrap().execute(broken, []).unwrap();
+    paused().block_on(async {
+        let _lanes = start(&w, Some(MAX_SLEEP));
+        tokio::time::sleep(SETTLE).await;
+        let looks = w.looks.load(Ordering::Relaxed);
+        assert!(looks <= 4, "{looks} looks");
+        w.step(&enqueue_in(0));
+        tokio::time::sleep(SETTLE).await;
+        assert_eq!(w.state().running.len(), 1, "a job that can be leased runs");
+        w.step(&Step::Clock(30));
+        tokio::time::sleep(MAX_SLEEP * 10).await;
+        let looks = w.looks.load(Ordering::Relaxed);
+        assert!(looks <= 60, "{looks} looks in ten sleeps");
+    });
+    assert!(w.late_wakes.load(Ordering::Relaxed) >= 9);
 }
 
 fn enqueue_in(due: i64) -> Step {

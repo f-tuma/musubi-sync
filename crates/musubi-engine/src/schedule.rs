@@ -10,6 +10,10 @@
 //! A sleep also ends after [`MAX_SLEEP`], which bounds the delay of a job whose
 //! wake was missed. That is a fault, so it is logged and counted
 //! ([`LaneLoop::late_wakes`]), and the tests of the wakes run without the bound.
+//!
+//! A job that is due by `next_due` but that `lease_due` does not give twice in a
+//! row is a fault of the store. The lane logs it and sleeps as if it had no job,
+//! so it asks again when woken or after [`MAX_SLEEP`] and never spins.
 
 use std::future::Future;
 use std::pin::pin;
@@ -70,6 +74,10 @@ where
     l.control.on_earlier_job(Arc::downgrade(&waker));
     // When the last sleep ended by `max_sleep`, if it did.
     let mut overslept = None;
+    // The due time that the last lease gave no job for. Once is no fault: the
+    // job can end or be extended between the read and the lease. A job that
+    // becomes leasable with the same time later comes with a wake.
+    let mut refused = None;
     loop {
         // Only this loop takes slots, so what is free now stays free.
         let Ok(free) = slots.acquire().await else {
@@ -80,9 +88,18 @@ where
         if let (Some(woke), Ok(Some(due))) = (overslept.take(), &next) {
             l.note_late(*due, woke);
         }
+        let now = l.clock.now();
         let next = match next {
-            Ok(Some(at)) if at <= l.clock.now() => match l.lease(slots.available_permits()).await {
+            Ok(Some(at)) if at <= now => match l.lease(now, slots.available_permits()).await {
+                Ok(jobs) if jobs.is_empty() => {
+                    if refused.replace(at) != Some(at) {
+                        continue;
+                    }
+                    tracing::warn!(lane = ?l.lane, due = %at, "a due job cannot be leased");
+                    Ok(None)
+                }
                 Ok(jobs) => {
+                    refused = None;
                     for job in jobs {
                         let Ok(slot) = slots.clone().acquire_owned().await else {
                             return;
@@ -97,7 +114,10 @@ where
                 }
                 Err(e) => Err(e),
             },
-            next => next,
+            next => {
+                refused = None;
+                next
+            }
         };
         let (earlier, reached) = (pin!(earlier.notified()), pin!(l.sleep(next)));
         let woken = select(earlier, reached);
@@ -114,9 +134,9 @@ impl<E> LaneLoop<E> {
         blocking(move || Ok(control.next_due(lane)?)).await
     }
 
-    async fn lease(&self, free: usize) -> Result<Vec<Job>, EngineError> {
+    /// `now` is the time the job was found due at.
+    async fn lease(&self, now: Timestamp, free: usize) -> Result<Vec<Job>, EngineError> {
         let (control, lane, lease_for) = (self.control.clone(), self.lane, self.lease_for);
-        let now = self.clock.now();
         let limit = u32::try_from(free).unwrap_or(u32::MAX);
         blocking(move || Ok(control.lease_due(lane, now, limit, lease_for)?)).await
     }
