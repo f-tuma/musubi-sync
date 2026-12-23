@@ -111,7 +111,7 @@ impl GoogleProvider {
     /// and takes the process default.
     ///
     /// `user_of` names the Google user (`sub`) of an account: the contact
-    /// writes of all accounts of one user go out one at a time.
+    /// writes of all accounts of one user go out one at a time. It may block.
     pub fn new(
         config: GoogleConfig,
         clock: Arc<dyn Clock>,
@@ -132,7 +132,7 @@ impl GoogleProvider {
             http,
             config,
             clock,
-            people_locks: PeopleLocks::new(Box::new(user_of)),
+            people_locks: PeopleLocks::new(Arc::new(user_of)),
         })
     }
 
