@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::TenantId;
@@ -22,6 +22,10 @@ use crate::SqliteControl;
 use crate::lost::LostOutboxes;
 use crate::outbox::{Outbox, OutboxMeta};
 
+/// Closed outboxes that wait for the applier to be idle to fold their WAL; one
+/// more and the oldest is folded after the record that is being applied.
+const UNFOLDED: usize = 8;
+
 /// A segment and the tenants with records in it above the restore marker.
 pub(super) struct Seg {
     pub first: u64,
@@ -37,6 +41,8 @@ pub(super) struct Applier {
     pub lost: LostOutboxes,
     pub log_dir: PathBuf,
     pub outboxes: Lru,
+    /// Out of `outboxes` with a WAL to fold first, the oldest in front.
+    pub unfolded: VecDeque<(TenantId, Outbox)>,
     pub slots: Arc<Slots>,
     pub segs: VecDeque<Seg>,
     /// Last position fed (and applied).
@@ -57,7 +63,21 @@ pub(super) struct Applier {
 
 impl Applier {
     pub(super) fn run(mut self, rx: Receiver<Fed>) -> Result<(), AcceptLogError> {
-        for f in rx {
+        loop {
+            // Folding syncs, so it waits until no record does.
+            let next = if self.unfolded.is_empty() {
+                rx.recv().map_err(|_| TryRecvError::Disconnected)
+            } else {
+                rx.try_recv()
+            };
+            let f = match next {
+                Ok(f) => f,
+                Err(TryRecvError::Empty) => {
+                    self.fold_down_to(self.unfolded.len() - 1);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => break,
+            };
             let r = match f {
                 Fed::Batch(records) => self.apply(records),
                 Fed::Rotated(first) => {
@@ -75,6 +95,7 @@ impl Applier {
                 }
                 Fed::Release { tenant, reply } => {
                     drop(self.outboxes.take(tenant));
+                    drop(self.take_unfolded(tenant));
                     // The requester may have given up waiting.
                     let _ = reply.send(());
                     Ok(())
@@ -114,7 +135,26 @@ impl Applier {
                 return Err(e);
             }
         }
+        self.fold_down_to(0);
         Ok(())
+    }
+
+    /// Folds and closes the oldest of `unfolded` until `n` are left.
+    fn fold_down_to(&mut self, n: usize) {
+        while self.unfolded.len() > n {
+            // Its commits are in the WAL and the log; the barrier tries again.
+            if let Some((t, o)) = self.unfolded.pop_front()
+                && let Err(e) = o.fold_wal()
+            {
+                tracing::warn!("folding the WAL of tenant {t}'s closed outbox: {e}");
+            }
+        }
+    }
+
+    /// Takes the outbox of `t` out of those waiting for a fold.
+    fn take_unfolded(&mut self, t: TenantId) -> Option<Outbox> {
+        let i = self.unfolded.iter().position(|(u, _)| *u == t)?;
+        self.unfolded.remove(i).map(|(_, o)| o)
     }
 
     /// Whether `t` lost its outbox; its open handle is of the lost file and goes.
@@ -122,6 +162,7 @@ impl Applier {
         let lost = self.lost.is_lost(t, &self.tenants.join(t.to_string()))?;
         if lost {
             drop(self.outboxes.take(t));
+            drop(self.take_unfolded(t));
         }
         Ok(lost)
     }
@@ -146,12 +187,16 @@ impl Applier {
         }
         if !open {
             self.hold(HoldAt::BeforeOpen, at);
-            let o = Outbox::open(&outbox_path(&self.tenants, t))?;
+            let o = match self.take_unfolded(t) {
+                Some(o) => o,
+                None => Outbox::open(&outbox_path(&self.tenants, t))?,
+            };
             if let Some((old, o)) = self.outboxes.put(t, o)
-                // Its commits are in the WAL and the log; the barrier tries again.
-                && let Err(e) = o.fold_wal()
+                && o.wal_to_fold().unwrap_or(true)
             {
-                tracing::warn!("folding the WAL of tenant {old}'s closed outbox: {e}");
+                // `apply` leaves room; pruning and replay come here without it.
+                self.fold_down_to(UNFOLDED);
+                self.unfolded.push_back((old, o));
             }
         }
         Ok(self.outboxes.get(t))
@@ -222,6 +267,7 @@ impl Applier {
             if applied && let Some(f) = &self.on_applied {
                 f(t, recs[recs.len() - 1].pos);
             }
+            self.fold_down_to(UNFOLDED);
         }
         self.fed = last;
         Ok(())

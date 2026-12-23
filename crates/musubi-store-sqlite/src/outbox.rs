@@ -888,14 +888,19 @@ impl Outbox {
         Ok(r?)
     }
 
+    /// Whether the WAL is over [`WAL_KEPT`]; `Corrupt` when the file is lost.
+    pub(crate) fn wal_to_fold(&self) -> Result<bool, StoreError> {
+        let path = Path::new(self.c.path().unwrap_or_default());
+        crate::refuse_left_behind(path)?;
+        let wal = std::fs::metadata(crate::beside(path, "-wal")).map_err(StoreError::Io)?;
+        Ok(wal.len() > WAL_KEPT)
+    }
+
     /// Checkpoints and truncates a WAL over [`WAL_KEPT`]. One that a reader
     /// holds stays for the next call: the applier does not wait for it. That of
     /// a lost file stays as it is, `Corrupt`.
     pub(crate) fn fold_wal(&self) -> Result<(), StoreError> {
-        let path = Path::new(self.c.path().unwrap_or_default());
-        crate::refuse_left_behind(path)?;
-        let wal = crate::beside(path, "-wal");
-        if std::fs::metadata(wal).map_err(StoreError::Io)?.len() <= WAL_KEPT {
+        if !self.wal_to_fold()? {
             return Ok(());
         }
         let folded = (|| -> Result<()> {

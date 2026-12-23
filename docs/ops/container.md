@@ -101,9 +101,10 @@ outboxes kept open`): it still keeps 64 open, and with many busy tenants it can 
 A closed outbox keeps its `outbox.db-wal`. It holds changes `outbox.db` does not have yet: copy, move
 or put back the two together, also with the node stopped. Plan disk space for these files:
 
-- A closed outbox keeps at most 256 KB, plus an `outbox.db-shm` of 32 KB. A reader that holds the file
-  at that moment delays this to the next time the outbox is closed or the accept log rotates (hourly,
-  sooner after 64 MB).
+- A closed outbox keeps at most 256 KB, plus an `outbox.db-shm` of 32 KB. While the node is busy, up to
+  nine more than `open_outboxes` stay open until it has time to shorten their files. A reader that
+  holds the file at that moment delays this to the next time the outbox is closed or the accept log
+  rotates (hourly, sooner after 64 MB).
 - An open outbox that is written a lot keeps about 4 MB until the rotation.
 
 Measured with 512 tenants and 64 open outboxes: at most 148 MB when all write in turn, and 357 MB when
