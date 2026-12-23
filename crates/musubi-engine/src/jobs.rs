@@ -385,6 +385,9 @@ impl<S: Storage + 'static> Engine<S> {
         // A reconnect since the job started wins (it queued a
         // discovery); a running removal stays `Removing`.
         let id = rec.id;
+        // Read first: a marked account runs no job that could make up for
+        // reasons not recorded.
+        let cols = self.collections(rec.tenant).await?;
         let marked = self.write_account(id, rev, move |c, _| {
             let state = c.account(id)?.map(|r| r.state);
             if matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
@@ -407,7 +410,6 @@ impl<S: Storage + 'static> Engine<S> {
         .unwrap_or_else(|| "rejected".into());
         // A `missing_scope` marker stays: it keeps the collection's
         // retry guard over the reconnect.
-        let cols = self.collections(rec.tenant).await.unwrap_or_default();
         for c in cols.iter().filter(|c| {
             c.account == rec.id
                 && !c.gone

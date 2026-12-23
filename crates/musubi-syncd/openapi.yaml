@@ -18,8 +18,8 @@ info:
       most 15 minutes.
     - Instance admin key from the node configuration: `/v1/admin/*` only.
 
-    `401` means a missing, unknown, revoked, expired or forged credential; `403`
-    a valid one outside its scope. Ids of another tenant's objects answer `404`.
+    `401` means a missing or unknown credential, a revoked key, or an expired
+    or forged token; `403` a valid one outside its scope. Ids of another tenant's objects answer `404`.
     Errors, including malformed requests and unknown routes, are
     `{"error": <code>, "message": <text>}`. Request bodies are limited to
     64 KiB. Requests other than `/v1/stream` and `/v1/admin/backup` share a

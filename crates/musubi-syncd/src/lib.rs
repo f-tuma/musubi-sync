@@ -24,8 +24,10 @@
 //! - a short-lived token (`mt1.…`, [`crypto`]): like the key it was issued
 //!   from, verified without a database lookup.
 //!
-//! Missing, unknown, revoked, expired or forged credentials get `401`; a
-//! valid credential outside its scope gets `403`. A tenant credential only
+//! Missing or unknown credentials, a revoked key and an expired or forged
+//! token get `401`; a valid credential outside its scope gets `403`. Revoking
+//! a key does not end the tokens issued from it: each stays valid until it
+//! expires, at most 15 minutes after its issue. A tenant credential only
 //! ever opens its own tenant's store, and ids of another tenant's objects
 //! answer `404`.
 //!
