@@ -697,16 +697,37 @@ async fn people_lost_create_and_visibility_delay() {
     assert!(matches!(e.locate(&req).await, Located::Found { .. }));
 }
 
+/// Every request of a write or a `locate`, whatever the operation.
 #[tokio::test]
 async fn people_writes_run_one_at_a_time_per_account() {
     let e = env().await;
+    let contact = |k| create(EntityKind::Contact, contacts(), k, new_contact(k));
+    let changed = applied(e.apply(&contact("c")).await);
+    let deleted = applied(e.apply(&contact("d")).await);
+    let mut patch = Map::new();
+    patch.insert("nicknames".into(), json!(["Ada"]));
+    let next = PeopleCodec::encode(Some(&changed.raw), &ContactPatch(patch)).unwrap();
+    let (a, b) = (contact("a"), contact("b"));
+    let update = update(EntityKind::Contact, &changed, contacts(), next);
+    let delete = delete(EntityKind::Contact, &deleted, contacts());
     // The latency gives a second request room to overlap the first.
     e.g.set_latency(Duration::from_millis(100));
-    let a = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
-    let b = create(EntityKind::Contact, contacts(), "b", new_contact("Bea"));
-    let (x, y) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b));
-    applied(x.unwrap());
-    applied(y.unwrap());
+    let (w, x, y, z, lc, lu, ld) = tokio::join!(
+        e.p.apply(&e.cx, &a),
+        e.p.apply(&e.cx, &b),
+        e.p.apply(&e.cx, &update),
+        e.p.apply(&e.cx, &delete),
+        e.p.locate(&e.cx, &a),
+        e.p.locate(&e.cx, &update),
+        e.p.locate(&e.cx, &delete),
+    );
+    for out in [w, x, y] {
+        applied(out.unwrap());
+    }
+    assert!(is_deleted(&z.unwrap()));
+    for located in [lc, lu, ld] {
+        located.unwrap();
+    }
     assert_eq!(e.g.max_in_flight(), 1);
     // Calendar writes are not serialised: both wait in the fake at once.
     e.g.set_latency(Duration::ZERO);
