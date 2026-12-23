@@ -334,7 +334,7 @@ fn rows(o: &Opts, t: &Target<'_>, samples: &[(Op, Sample)]) -> Vec<Row> {
             ),
             value: worst.len().to_string(),
             budget: format!("≤ {limit}"),
-            ok: worst.len() <= limit,
+            verdict: Verdict::of(worst.len() <= limit),
         });
     }
     rows

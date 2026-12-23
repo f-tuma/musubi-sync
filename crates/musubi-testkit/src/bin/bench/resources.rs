@@ -78,7 +78,7 @@ pub(super) async fn b6(o: &Opts) -> Vec<Row> {
             what: format!("largest WAL, import of {events} events with 2 readers"),
             value: format!("{wal_mb:.1} MB"),
             budget: "< 256 MB".into(),
-            ok: wal_mb < 256.0,
+            verdict: Verdict::of(wal_mb < 256.0),
         },
         Row {
             id: "B6",
@@ -90,7 +90,7 @@ pub(super) async fn b6(o: &Opts) -> Vec<Row> {
             ),
             value: format!("{:.1} s", import.as_secs_f64()),
             budget: "report".into(),
-            ok: true,
+            verdict: Verdict::Ok,
         },
     ]
 }
@@ -206,7 +206,7 @@ pub(super) async fn b7(o: &Opts, normal: bool) -> Vec<Row> {
         budget: format!(
             "under {budget} KiB; threads at most {THREAD_CEILING} at any moment, now {names:?}"
         ),
-        ok: per < budget as f64 && peak <= THREAD_CEILING,
+        verdict: Verdict::of(per < budget as f64 && peak <= THREAD_CEILING),
     }]
 }
 

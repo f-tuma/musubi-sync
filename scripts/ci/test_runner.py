@@ -264,6 +264,15 @@ class RunnerTest(unittest.TestCase):
             self.results(sha), {"missed": "NOT VALID", "crashed": "failed", "hangs": "failed"}
         )
 
+    def test_a_step_that_could_not_judge_is_neither_passed_nor_failed(self):
+        unjudged = step("unjudged", "exit 3", timing=True, invalid_exit=3)
+        sha = self.commit(unjudged, step("fine", "true"))
+        self.assertEqual(self.ci()[0], 3)
+        self.assertEqual(self.results(sha), {"unjudged": "NOT VALID", "fine": "passed"})
+        sha = self.commit(unjudged, step("no_such_code", "exit 3", timing=True))
+        self.assertEqual(self.ci()[0], 1)
+        self.assertEqual(self.results(sha), {"unjudged": "NOT VALID", "no_such_code": "failed"})
+
     @unittest.skipIf(len(os.sched_getaffinity(0)) < 2, "needs a CPU beside the run")
     def test_only_load_on_the_cpus_of_the_run_counts(self):
         script = """if True:

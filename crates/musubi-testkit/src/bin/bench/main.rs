@@ -11,7 +11,7 @@
 //! `--smoke` runs small (and of the Z benchmarks only Z1, Z2, Z4 and Z7,
 //! plan 12.1) against the budgets times [`smoke_factor`]; without it the
 //! scale and budgets are plan 6.5's. Prints a Markdown table; exits 1 when a
-//! budget is missed.
+//! budget is missed and 3 when none is, but the disk was too slow to judge one.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,12 +41,26 @@ struct Opts {
     only: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Verdict {
+    Ok,
+    Missed,
+    /// The machine was too slow to judge the node: neither a pass nor a fail.
+    NotValid,
+}
+
+impl Verdict {
+    fn of(ok: bool) -> Self {
+        if ok { Self::Ok } else { Self::Missed }
+    }
+}
+
 struct Row {
     id: &'static str,
     what: String,
     value: String,
     budget: String,
-    ok: bool,
+    verdict: Verdict,
 }
 
 struct Node {
@@ -190,7 +204,9 @@ fn smoke_factor(id: &str) -> u32 {
         // B1: one sample, and most of it is the fake's 150 ms answers.
         // B5: a slow `fdatasync` in more than 1 % of the samples decides its p99.
         "B1" | "B5" => 2,
-        // At least three `fdatasync`s per write put the full scale's own p99 at the budget.
+        // The same writes as at full scale, only fewer: the median is as steady.
+        "Z7 p50" => 1,
+        // Five `fdatasync`s in a row per write put the full scale's own p99 at the budget.
         "Z7" => 3,
         // 20 accounts share the node's fixed growth, which 10 000 hide.
         "B7" | "B7n" => 5,
@@ -215,7 +231,7 @@ fn timed(o: &Opts, id: &'static str, what: String, value: Duration, budget: Dura
                 String::new()
             }
         ),
-        ok: value < limit,
+        verdict: Verdict::of(value < limit),
     }
 }
 
@@ -547,7 +563,7 @@ async fn b3t(o: &Opts) -> Vec<Row> {
                     what,
                     value: ms(p99),
                     budget: "report".into(),
-                    ok: true,
+                    verdict: Verdict::Ok,
                 }
             });
         }
@@ -562,7 +578,7 @@ async fn b3t(o: &Opts) -> Vec<Row> {
         what: format!("main.db size, {data} (WAL {:.1} MB)", wal as f64 / 1e6),
         value: format!("{:.1} MB", main as f64 / 1e6),
         budget: "report".into(),
-        ok: true,
+        verdict: Verdict::Ok,
     });
     rows
 }
@@ -753,13 +769,21 @@ async fn main() {
     }
     println!("| # | measured | value | budget | |\n| --- | --- | --- | --- | --- |");
     for r in &rows {
-        let mark = if r.ok { "ok" } else { "MISSED" };
+        let mark = match r.verdict {
+            Verdict::Ok => "ok",
+            Verdict::Missed => "MISSED",
+            Verdict::NotValid => "NOT VALID",
+        };
         println!(
             "| {} | {} | {} | {} | {mark} |",
             r.id, r.what, r.value, r.budget
         );
     }
-    if rows.iter().any(|r| !r.ok) {
+    let any = |v| rows.iter().any(|r| r.verdict == v);
+    if any(Verdict::Missed) {
         std::process::exit(1);
+    }
+    if any(Verdict::NotValid) {
+        std::process::exit(3);
     }
 }

@@ -72,6 +72,7 @@ class Step:
     always: bool = False  # also part of every --only selection
     timing: bool = False  # runs last and alone; not valid on a loaded machine
     budget_exit: int = 1  # its exit code for a missed budget, the only failure load excuses
+    invalid_exit: int = 0  # its exit code for a measurement it found not valid; 0: it has none
     timeout_minutes: float = 15  # then the step fails and its processes are killed
     requires: list[str] = dataclasses.field(default_factory=list)  # commands or /paths
     needs: list[str] = dataclasses.field(default_factory=list)  # steps to pass first, in this run
@@ -450,16 +451,17 @@ class Run:
         path = self.logs / f"{step.name}.log"
         env = self.env | self.config.env | step.env
         started, load, before = time.monotonic(), os.getloadavg()[0], cpu_seconds(self.cpus)
-        self.cleanup, missed = step.cleanup, False
+        self.cleanup, missed, invalid = step.cleanup, False, False
         with open(path, "w") as log:
             try:
                 code = self.bash(step.run, env, log, step.timeout_minutes * 60)
                 reason = f"exit {code}" if code else ""
                 missed = code == step.budget_exit
+                invalid = code != 0 and code == step.invalid_exit
             except subprocess.TimeoutExpired:
                 reason = f"no end after {step.timeout_minutes} min"
             if left := self.kill_steps():
-                reason, missed = f"{reason}; {left}".lstrip("; "), False
+                reason, missed, invalid = f"{reason}; {left}".lstrip("; "), False, False
             seconds = time.monotonic() - started
             busy, own = (b - a for a, b in zip(before, cpu_seconds(self.cpus), strict=True))
             if reason:
@@ -468,7 +470,7 @@ class Run:
                 except OSError as e:
                     reason += f"; files not kept: {e}"
             if problem := self.clean_up(env, log):
-                reason, missed = f"{reason}; {problem}".lstrip("; "), False
+                reason, missed, invalid = f"{reason}; {problem}".lstrip("; "), False, False
         other = max(0.0, busy - own) / seconds
         out |= {
             "result": FAILED if reason else PASSED,
@@ -480,10 +482,13 @@ class Run:
             "other_cpus": round(other, 2),
         }
         limit = MAX_OTHER_LOAD * len(self.cpus)
-        if step.timing and other > limit and (missed or not reason):
+        if step.timing and other > limit and (missed or invalid or not reason):
             was = f"it had failed: {reason}" if reason else "it had passed"
             out["result"] = NOT_VALID
             out["reason"] = f"others used {other:.2f} of its CPUs, limit {limit:.2f} ({was})"
+        elif invalid:
+            out["result"] = NOT_VALID
+            out["reason"] = f"{reason}: the step could not judge its measurement, see its log"
         return out
 
     def clean_up(self, env: dict[str, str], log) -> str:

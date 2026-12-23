@@ -315,6 +315,7 @@ modes = ["full"]
 timing = true
 timeout_minutes = 20
 needs = ["bench-build"]
+invalid_exit = 3 # the disk was too slow to judge a budget
 run = "target/release/bench --smoke"
 
 # B8, B9 and D3 are crate benches: musubi-testkit may not depend on google, recurrence or ical.
@@ -346,6 +347,7 @@ modes = ["nightly"]
 timing = true
 timeout_minutes = 180
 needs = ["bench-build"]
+invalid_exit = 3 # the disk was too slow to judge a budget
 run = "target/release/bench"
 
 [[step]]
