@@ -30,6 +30,7 @@ fn accept(key: &str, placements: Vec<PlacementId>) -> Cmd {
         op: MutationOp::Update,
         base_rev: Some(1),
         patch: serde_json::value::to_raw_value(&serde_json::json!({ "title": key })).unwrap(),
+        edits: None,
         placements,
         at: t(0),
     };
@@ -1195,4 +1196,45 @@ fn prune_hold_of_100k_items() {
             println!("  {stage:?}: {steps} steps, longest {longest:.1?}");
         }
     }
+}
+
+/// What a mutation changed of its patch is stored with it. A record without
+/// it (an older version, or a patch that is all change) has none, and one
+/// that cannot be read is an error, never "all of it".
+#[test]
+fn a_mutation_keeps_its_edits() {
+    let dir = TempDir::new();
+    let (_s, tenant, o) = open(&dir);
+    let with = |edits: Option<Vec<String>>| {
+        let mut cmd = accept("k", vec![P1]);
+        let mut body = AcceptBody::decode(&cmd.body).unwrap();
+        body.edits = edits;
+        cmd.body = body.encode().unwrap();
+        cmd
+    };
+    let some = Some(vec!["emails/1/pref".to_owned(), "emails/-".to_owned()]);
+    let (mut a, mut b, mut c) = (with(some.clone()), with(None), with(Some(Vec::new())));
+    for (i, x) in [&mut a, &mut b, &mut c].into_iter().enumerate() {
+        x.kind = CmdKind::Accept {
+            idem_key: format!("k{i}"),
+            request_hash: [0; 32],
+        };
+    }
+    assert!(!String::from_utf8_lossy(&b.body).contains("edits"));
+    o.apply(&[(Pos(1), &a), (Pos(2), &b), (Pos(3), &c)])
+        .unwrap();
+    let edits = |p| tenant.mutation(Pos(p)).unwrap().unwrap().edits;
+    assert_eq!(edits(1), some);
+    assert_eq!(edits(2), None);
+    assert_eq!(edits(3), Some(Vec::new()));
+
+    rusqlite::Connection::open(&o.1)
+        .unwrap()
+        .execute("UPDATE mutations SET edits = '{' WHERE pos = 1", [])
+        .unwrap();
+    let r = tenant.mutation(Pos(1));
+    assert!(
+        matches!(&r, Err(musubi_model::StoreError::Corrupt(m)) if m.contains("edits")),
+        "{r:?}"
+    );
 }

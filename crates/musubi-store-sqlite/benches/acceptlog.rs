@@ -162,6 +162,7 @@ fn body(patch: usize) -> Vec<u8> {
         base_rev: Some(1),
         patch: serde_json::value::to_raw_value(&serde_json::json!({ "title": "x".repeat(patch) }))
             .expect("patch"),
+        edits: None,
         placements: Vec::new(),
         at: jiff::Timestamp::now(),
     }

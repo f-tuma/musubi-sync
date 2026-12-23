@@ -8,11 +8,14 @@
 const SECOND: bool = false;
 
 include!("cases/harness.rs");
+include!("cases/warnings.rs");
+include!("cases/log.rs");
 include!("cases/read_path.rs");
 include!("cases/k5.rs");
 include!("cases/k12.rs");
 include!("cases/k3.rs");
 include!("cases/k7.rs");
+include!("cases/storable.rs");
 include!("cases/contacts.rs");
 include!("cases/f1_stale_page.rs");
 include!("cases/f1_versions.rs");
@@ -21,6 +24,8 @@ include!("cases/k9.rs");
 include!("cases/maintain.rs");
 include!("cases/s3.rs");
 include!("cases/unknown.rs");
+include!("cases/projection.rs");
 include!("cases/r10.rs");
 include!("cases/hand_over.rs");
 include!("cases/moves.rs");
+include!("cases/redecode_waiting.rs");
