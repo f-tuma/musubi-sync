@@ -44,6 +44,7 @@
 )]
 
 mod faults;
+mod range;
 
 pub use faults::set_property;
 
@@ -59,14 +60,13 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use jiff::civil::{Date, DateTime};
-use jiff::tz::TimeZone;
-use jiff::{Span, Zoned};
 use quick_xml::NsReader;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
 use tokio::task::JoinHandle;
+
+use self::range::{bound, component, overlaps};
 
 /// `DAV:` namespace.
 pub const NS_DAV: &str = "DAV:";
@@ -340,6 +340,7 @@ impl Drop for FakeDav {
         for t in &self.tasks {
             t.abort();
         }
+        self.inner.served.check_on_drop();
     }
 }
 
@@ -455,10 +456,11 @@ impl FakeDav {
                     crate::served::record,
                 ))
                 .with_state((inner.clone(), host));
-            tasks.push(tokio::spawn(async move {
-                // shortcut: serve errors end the task silently; tests then see connection errors.
-                let _ = axum::serve(listener, app).await;
-            }));
+            tasks.push(tokio::spawn(crate::served::serve(
+                listener,
+                app,
+                inner.served.clone(),
+            )));
         }
         Ok(Self { inner, tasks })
     }
@@ -743,7 +745,9 @@ impl State {
 }
 
 impl Inner {
+    /// Panics once the fake is broken ([`crate::served::Log::check`]).
     fn lock(&self) -> MutexGuard<'_, State> {
+        self.served.check();
         // Every mutation completes under the lock; a panicking test leaves it consistent.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1022,9 +1026,7 @@ async fn answer(inner: Arc<Inner>, host: Host, req: AxRequest) -> Response {
             }
             drop(s);
             if lost {
-                // Ends the connection task without an answer; the panic hook
-                // (and its message) is skipped.
-                std::panic::resume_unwind(Box::new("answer lost after commit"));
+                crate::served::lose_answer();
             }
             r
         }
@@ -1781,12 +1783,22 @@ fn calendar_query(
         .and_then(|f| f.kid(NS_CALDAV, "comp-filter"))
         .and_then(|f| f.kid(NS_CALDAV, "comp-filter"));
     let comp = inner_filter.and_then(|f| f.attr("name"));
-    let range = inner_filter
-        .and_then(|f| f.kid(NS_CALDAV, "time-range"))
-        .map(|r| {
-            let at = |a| r.attr(a).and_then(|v| parse_time(v, None)).map(|(t, _)| t);
-            (at("start"), at("end"))
-        });
+    let range = match inner_filter.and_then(|f| f.kid(NS_CALDAV, "time-range")) {
+        None => None,
+        Some(r) => {
+            let at = |a| match r.attr(a) {
+                None => Ok(None),
+                Some(v) => bound(v).map(Some).ok_or(v),
+            };
+            match (at("start"), at("end")) {
+                (Ok(start), Ok(end)) => Some((start, end)),
+                (Err(v), _) | (_, Err(v)) => {
+                    let why = format!("time-range bound {v:?} is not a UTC date-time");
+                    return (StatusCode::BAD_REQUEST, why).into_response();
+                }
+            }
+        }
+    };
     let mut out = multistatus_open();
     for (name, o) in &s.collections[col].objects {
         let Some(body) = &o.body else { continue };
@@ -1914,77 +1926,6 @@ fn pct_encode(path: &str) -> String {
         }
     }
     out
-}
-
-// ---------------------------------------------------------------------------
-// calendar-query time ranges (a deliberately small subset, FIDELITY.md)
-
-/// The unfolded property lines of the first `comp` component of an iCalendar body.
-fn component(body: &str, comp: &str) -> Option<Vec<String>> {
-    let unfolded = body
-        .replace("\r\n ", "")
-        .replace("\r\n\t", "")
-        .replace("\n ", "");
-    let begin = format!("BEGIN:{comp}");
-    let end = format!("END:{comp}");
-    let mut lines = unfolded.lines().map(str::trim_end);
-    lines.find(|l| *l == begin)?;
-    Some(lines.take_while(|l| *l != end).map(str::to_owned).collect())
-}
-
-/// `(instant, is_date)`; TZID and floating times are read as UTC (callers widen).
-fn parse_time(value: &str, params: Option<&str>) -> Option<(Zoned, bool)> {
-    let utc = TimeZone::UTC;
-    if params.is_some_and(|p| p.contains("VALUE=DATE")) || value.len() == 8 {
-        let d = Date::strptime("%Y%m%d", value).ok()?;
-        return Some((d.to_zoned(utc).ok()?, true));
-    }
-    let v = value.trim_end_matches('Z');
-    let dt = DateTime::strptime("%Y%m%dT%H%M%S", v).ok()?;
-    Some((dt.to_zoned(utc).ok()?, false))
-}
-
-fn prop_line<'a>(lines: &'a [String], name: &str) -> Option<(&'a str, &'a str)> {
-    lines.iter().find_map(|l| {
-        let (head, value) = l.split_once(':')?;
-        let (n, params) = head.split_once(';').unwrap_or((head, ""));
-        (n == name).then_some((params, value))
-    })
-}
-
-/// RFC 4791 9.9, simplified: unparseable or open-ended means "overlaps".
-fn overlaps(lines: &[String], start: Option<&Zoned>, end: Option<&Zoned>) -> bool {
-    let Some((params, value)) = prop_line(lines, "DTSTART").or_else(|| prop_line(lines, "DUE"))
-    else {
-        return true; // a VTODO without DTSTART and DUE matches every range
-    };
-    let Some((mut s, is_date)) = parse_time(value, Some(params)) else {
-        return true;
-    };
-    let floating = !value.ends_with('Z') && !is_date;
-    let mut e = if prop_line(lines, "RRULE").is_some() {
-        None
-    } else if let Some((p, v)) = prop_line(lines, "DTEND").or_else(|| prop_line(lines, "DUE")) {
-        parse_time(v, Some(p)).map(|(t, _)| t)
-    } else if let Some((_, v)) = prop_line(lines, "DURATION") {
-        v.parse::<Span>().ok().and_then(|d| s.checked_add(d).ok())
-    } else if is_date {
-        s.checked_add(Span::new().days(1)).ok()
-    } else {
-        Some(s.clone())
-    };
-    if floating {
-        // shortcut: TZID and floating times are widened by 14 h instead of resolved; over-includes near the edges.
-        let w = Span::new().hours(14);
-        s = s.checked_sub(w).unwrap_or(s);
-        e = e.and_then(|e| e.checked_add(w).ok());
-    }
-    let before_end = end.is_none_or(|end| s < *end);
-    let after_start = match (start, e) {
-        (None, _) | (_, None) => true,
-        (Some(start), Some(e)) => e > *start || (e == s && s >= *start),
-    };
-    before_end && after_start
 }
 
 // ---------------------------------------------------------------------------
@@ -2124,23 +2065,5 @@ mod tests {
             pct_decode(&pct_encode("/c/žluť 100%.vcf")),
             "/c/žluť 100%.vcf"
         );
-    }
-
-    #[test]
-    fn time_range_overlap() {
-        let z = |s: &str| parse_time(s, None).expect("time").0;
-        let lines = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let (a, b) = (z("20261110T000000Z"), z("20261112T000000Z"));
-        let in_range = lines(&["DTSTART:20261111T100000Z", "DTEND:20261111T110000Z"]);
-        let before = lines(&["DTSTART:20261101T100000Z", "DURATION:PT1H"]);
-        let all_day = lines(&["DTSTART;VALUE=DATE:20261109"]);
-        let series = lines(&["DTSTART:20250101T100000Z", "RRULE:FREQ=WEEKLY"]);
-        let floating = lines(&["DTSTART;TZID=Europe/Prague:20261112T080000"]);
-        assert!(overlaps(&in_range, Some(&a), Some(&b)));
-        assert!(!overlaps(&before, Some(&a), Some(&b)));
-        assert!(!overlaps(&all_day, Some(&a), Some(&b)));
-        assert!(overlaps(&series, Some(&a), Some(&b)));
-        assert!(overlaps(&floating, Some(&a), Some(&b)), "widened by 14 h");
-        assert!(overlaps(&lines(&["SUMMARY:no dates"]), Some(&a), Some(&b)));
     }
 }
