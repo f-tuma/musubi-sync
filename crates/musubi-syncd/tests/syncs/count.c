@@ -5,9 +5,13 @@
  *
  * It counts at the system call, so SQLite, the standard library and a raw
  * syscall all pass here: a seccomp filter (no root needed) turns each into a
- * SIGSYS, and the handler does the call itself. A way to sync that has no line
- * of its own (sync, syncfs, msync, sync_file_range, O_SYNC and O_DSYNC, io_uring)
- * ends the node, so nothing is left uncounted.
+ * SIGSYS, and the handler does the call itself. Every other call that syncs has
+ * no line of its own and ends the node: sync, syncfs, msync, sync_file_range,
+ * open and openat with O_SYNC or O_DSYNC, pwritev2 with RWF_SYNC or RWF_DSYNC.
+ * So does a call whose arguments the filter cannot read, whether it syncs or not:
+ * openat2, open_by_handle_at, io_setup (Linux AIO), io_uring_setup and all of the
+ * x32 ABI. Not seen is only ioctl, by which some file systems sync
+ * (BTRFS_IOC_SYNC) or make a file synchronous (FS_IOC_SETFLAGS).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -23,6 +27,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -38,8 +43,8 @@
 #error "count.c: add the registers of this architecture"
 #endif
 
-/* The handler's own call has this in the sixth argument, which the kernel
- * ignores and the filter lets through. */
+/* The handler's own fsync or fdatasync has this in the sixth argument, which the
+ * kernel ignores and the filter lets through. */
 #define OURS 0x6d757375
 
 static int out = -1;
@@ -80,10 +85,21 @@ static void on_sync(int sig, siginfo_t *info, void *context)
 }
 
 #define LOAD(field) BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
+#define RETURN(action) BPF_STMT(BPF_RET | BPF_K, (action))
+/* Goes on when the loaded value is `value` (`EQUAL`) or has one of `bits` (`ANY`),
+ * else skips the next `n` instructions. */
+#define EQUAL(value, n) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (value), 0, (n))
+#define ANY(bits, n) BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, (bits), 0, (n))
 /* Traps the system call `nr`. */
-#define TRAP(nr) \
-	BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (nr), 0, 1), \
-	BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP)
+#define TRAP(nr) EQUAL((nr), 1), RETURN(SECCOMP_RET_TRAP)
+/* Traps the system call `nr` when its argument `arg` has one of `bits`. */
+#define TRAP_WITH(nr, arg, bits) \
+	EQUAL((nr), 4), LOAD(args[arg]), ANY((bits), 1), \
+	RETURN(SECCOMP_RET_TRAP), RETURN(SECCOMP_RET_ALLOW)
+/* Traps the system call `nr` unless it is the handler's own. */
+#define COUNT(nr) \
+	EQUAL((nr), 4), LOAD(args[5]), EQUAL(OURS, 1), \
+	RETURN(SECCOMP_RET_ALLOW), RETURN(SECCOMP_RET_TRAP)
 
 __attribute__((constructor)) static void start(void)
 {
@@ -91,23 +107,27 @@ __attribute__((constructor)) static void start(void)
 	struct sock_filter filter[] = {
 		LOAD(arch),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 1, 0),
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
-		LOAD(args[5]),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, OURS, 0, 1),
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		RETURN(SECCOMP_RET_KILL_PROCESS),
 		LOAD(nr),
-		TRAP(SYS_fsync),
-		TRAP(SYS_fdatasync),
+		COUNT(SYS_fsync),
+		COUNT(SYS_fdatasync),
 		TRAP(SYS_sync),
 		TRAP(SYS_syncfs),
 		TRAP(SYS_msync),
 		TRAP(SYS_sync_file_range),
+		TRAP(SYS_openat2),
+		TRAP(SYS_open_by_handle_at),
+		TRAP(SYS_io_setup),
 		TRAP(SYS_io_uring_setup),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, 3),
-		LOAD(args[2]),
-		BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_DSYNC, 0, 1),
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		/* O_SYNC holds the bit of O_DSYNC and one more, and either one syncs. */
+		TRAP_WITH(SYS_openat, 2, O_SYNC),
+		TRAP_WITH(SYS_pwritev2, 5, RWF_SYNC | RWF_DSYNC),
+#if defined(__x86_64__)
+		TRAP_WITH(SYS_open, 1, O_SYNC),
+		ANY(0x40000000 /* __X32_SYSCALL_BIT */, 1),
+		RETURN(SECCOMP_RET_TRAP),
+#endif
+		RETURN(SECCOMP_RET_ALLOW),
 	};
 	struct sock_fprog prog = { sizeof filter / sizeof *filter, filter };
 	struct sigaction action = { .sa_sigaction = on_sync, .sa_flags = SA_SIGINFO };

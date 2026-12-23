@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 
 /// Bytes of the lone commit record of an idle flush (phase3.md 3.1). It comes
 /// 1 ms after a batch unless another batch does, so how many there are is up to
-/// the timing; no write waits for one.
+/// the timing; no write waits for one. One more record of just this size per
+/// write would pass for an idle flush.
 const IDLE_FLUSH: u64 = 34;
 
 /// Syncs by the file they stored.
