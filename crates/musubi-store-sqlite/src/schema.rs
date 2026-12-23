@@ -154,10 +154,11 @@ CREATE TABLE settled_deliveries(
 pub(crate) const LONG_SPAN: i64 = 7 * 24 * 3600 * 1_000_000;
 
 /// Schema version stored in a tenant or control file; 0 if it has none yet.
-/// Schema version of the file at `path` without changing it: a missing file
-/// is 0. The probe is read-only, so it never checkpoints WAL frames a newer
-/// binary left behind. Without a `-wal` the main file is complete and is read
-/// `immutable`, because even a read-only open would create `-wal` and `-shm`.
+/// Schema version of the file at `path` without changing it or its `-wal`: a
+/// missing file is 0. The probe is read-only, so it never checkpoints WAL frames
+/// a newer binary left behind; a `-wal` without its `-shm` gets a new `-shm`,
+/// which is only an index of it. Without a `-wal` the main file is complete and is
+/// read `immutable`, because even a read-only open would create `-wal` and `-shm`.
 pub(crate) fn probe_version(path: &std::path::Path) -> Result<u32> {
     match open_probe(path)? {
         Some(c) => main_version(&c),
@@ -165,8 +166,9 @@ pub(crate) fn probe_version(path: &std::path::Path) -> Result<u32> {
     }
 }
 
-/// A read-only connection to the file at `path` that never changes it (see
-/// [`probe_version`]); `None` if the file is missing.
+/// A read-only connection to the file at `path` that never changes it or its
+/// `-wal`, but may create a `-shm` (see [`probe_version`]); `None` if the file is
+/// missing.
 pub(crate) fn open_probe(path: &std::path::Path) -> Result<Option<Connection>> {
     use rusqlite::OpenFlags;
     if !path.exists() {

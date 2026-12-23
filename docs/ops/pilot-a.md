@@ -355,7 +355,7 @@ file:
 | --- | --- |
 | `control.db` | does not start: the task stops with `schema version … is newer than supported …` |
 | `outbox.db` of any tenant | does not start, the same way |
-| `main.db` of a tenant | **starts and looks healthy**: `listening on` and the `401` of step 5 are there, the other tenants run. This tenant is neither read, written nor synced: its requests answer `500 tenant_too_new`, and the log and Sentry have one error `tenant not opened` for it at each start. Builds without `tenant_too_new` answer `500 internal` and log `replaying accepted mutations` instead |
+| `main.db` of a tenant | **starts and looks healthy**: `listening on` and the `401` of step 5 are there, the other tenants run. This tenant is neither read, written nor synced: its requests answer `500 tenant_too_new`, and the log and Sentry have one error `tenant not opened` for it at each start. Its jobs keep retrying, each time with a warning `job failed; retrying` in the log. Builds without `tenant_too_new` answer `500 internal` and log `replaying accepted mutations` instead |
 
 In each case restore
 the backup of step 2 by section 10.1, steps 5 to 10: `pre-deploy-$C`, or in Pilot A `$B/data`. Its step 8
