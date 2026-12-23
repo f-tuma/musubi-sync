@@ -2,8 +2,8 @@
 
 The `Dockerfile` at the repository root builds `musubi-syncd` in release mode
 with the Rust of `rust-toolchain.toml` and copies it into a Debian slim image.
-CI (`image` job in `.github/workflows/ci.yml`) builds it on every pull request
-and on `main`; it does not push it anywhere.
+CI (step `image` of `scripts/ci.sh`) builds it for every commit it checks; it
+does not push it anywhere.
 
 ## Build
 

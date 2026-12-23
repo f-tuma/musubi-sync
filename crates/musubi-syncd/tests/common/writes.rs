@@ -1,15 +1,18 @@
-//! The whole binary with a Google account and a DAV account side by side,
-//! for the write crash tests (docs/plan/phase3.md K10): mutations through
-//! the API, edits at the fakes, and the provider check "every acknowledged
-//! mutation has exactly one object at its provider, no object without a
-//! placement".
+//! The whole binary with a Google account and a DAV account side by side in
+//! one tenant: mutations through the API, edits at the fakes, and the
+//! provider check "every acknowledged mutation has exactly one object at its
+//! provider, no object without a placement". Used by the write crash tests
+//! (docs/plan/phase3.md K10) and by the scenarios of `two_providers.rs`,
+//! whose module docs say how to write one.
 
-use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use musubi_model::EntityId;
-use musubi_testkit::dav::{Config as DavConfig, FakeDav, Kind};
+use musubi_model::journal::ChangeTarget;
+use musubi_model::{Change, EntityId};
+use musubi_testkit::dav::{self, Config as DavConfig, FakeDav, Kind};
 use musubi_testkit::google;
+use musubi_testkit::harness::Sse;
 use serde_json::{Value, json};
 
 use super::whole::{World, open};
@@ -20,6 +23,40 @@ pub enum Target {
     Google,
     Dav,
 }
+
+impl Target {
+    pub const BOTH: [Self; 2] = [Self::Google, Self::Dav];
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Google => Self::Dav,
+            Self::Dav => Self::Google,
+        }
+    }
+}
+
+/// An event the test created in `target` through the API.
+#[derive(Debug, Clone)]
+pub struct Made {
+    pub target: Target,
+    pub id: EntityId,
+    /// Its remote key: Google event id, DAV object name.
+    pub key: String,
+    pub uid: String,
+}
+
+/// Everything a provider holds and every write it was sent, fences left out:
+/// equal before and after means the provider was not touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Side {
+    /// Every event and contact with its validator, as served.
+    pub objects: BTreeMap<String, String>,
+    /// Requests that are not reads, in order.
+    pub writes: Vec<String>,
+}
+
+/// Name prefix of the events [`Writes::fence`] puts at the providers.
+const FENCE: &str = "fence";
 
 /// An object at a provider: its UID and title.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,11 +90,16 @@ pub struct Writes {
     pub dav: FakeDav,
     /// The DAV calendar's path.
     pub cal: String,
+    /// The DAV address book's path.
+    pub book: String,
     /// API ids of the event collections.
     pub google_col: String,
     pub dav_col: String,
-    /// Objects per provider before any create of the test.
+    /// API ids of the contact collections.
+    books: BTreeMap<Target, String>,
+    /// Objects per provider the test did not create through the API.
     base: BTreeMap<Target, usize>,
+    fences: usize,
 }
 
 impl Writes {
@@ -69,6 +111,7 @@ impl Writes {
             .await
             .expect("fake dav");
         let cal = dav.add_collection(Kind::Calendar(&["VEVENT"]), "home", "Home");
+        let book = dav.add_collection(Kind::AddressBook, "people", "People");
         let mut w = World::start(google::Config::default(), env).await;
         let mut c: Value =
             serde_json::from_slice(&std::fs::read(&w.config).expect("config")).expect("json");
@@ -88,14 +131,18 @@ impl Writes {
             .await
             .expect("connect dav");
         assert_eq!(s, 200, "{v}");
-        let (google_col, dav_col) = collections(&w, &cal).await;
+        let [google_col, dav_col] = collections(&w, "event", &cal).await;
+        let [google_book, dav_book] = collections(&w, "contact", &book).await;
         let mut ws = Self {
             w,
             dav,
             cal,
+            book,
             google_col,
             dav_col,
+            books: BTreeMap::from([(Target::Google, google_book), (Target::Dav, dav_book)]),
             base: BTreeMap::new(),
+            fences: 0,
         };
         ws.base = ws.per_target();
         ws
@@ -119,6 +166,20 @@ impl Writes {
                     "uid": uid, "title": name,
                     "start": "2026-12-01T10:00:00", "timeZone": "Etc/UTC", "duration": "PT1H",
                 },
+            }),
+            target: t,
+            uid: Some(uid),
+        }
+    }
+
+    /// A create of a contact named and identified by `name` in `t`.
+    pub fn create_contact(&self, t: Target, key: &str, name: &str) -> Request {
+        let uid = format!("{name}@musubi.test");
+        Request {
+            key: key.to_owned(),
+            body: json!({
+                "op": "create", "kind": "contact", "collection": self.books[&t],
+                "patch": { "uid": uid, "name": { "full": name } },
             }),
             target: t,
             uid: Some(uid),
@@ -173,6 +234,77 @@ impl Writes {
             target: t,
             uid: None,
         }
+    }
+
+    /// The delete of an entity of `kind` in `t`.
+    pub fn delete(&self, t: Target, kind: &str, key: &str, entity: &str, rev: u64) -> Request {
+        Request {
+            key: key.to_owned(),
+            body: json!({ "op": "delete", "kind": kind, "entity": entity, "base_rev": rev }),
+            target: t,
+            uid: None,
+        }
+    }
+
+    /// The same event in both providers, one entity each: same UID, same
+    /// content, created through the API and delivered. In [`Target::BOTH`] order.
+    pub async fn twins(&self, name: &str) -> [Made; 2] {
+        let make = async |t: Target| {
+            let c = self.create(t, &format!("{name}-{t:?}"), name);
+            let v = self.settle(&c).await;
+            assert_eq!(v["state"], "synced", "{v}");
+            self.made(t, &v, c.uid.expect("uid"))
+        };
+        let (g, d) = tokio::join!(make(Target::Google), make(Target::Dav));
+        assert_ne!(g.id, d.id, "one entity per provider");
+        [g, d]
+    }
+
+    /// The event a create of `uid` in `target` that answered `v` made.
+    pub fn made(&self, target: Target, v: &Value, uid: String) -> Made {
+        let id: EntityId = v["entity"].as_str().expect("entity").parse().expect("id");
+        let placed = self.placements();
+        let ((_, key), _) = placed
+            .iter()
+            .find(|(_, p)| p.entity == id)
+            .unwrap_or_else(|| panic!("{id} has no placement"));
+        Made {
+            target,
+            id,
+            key: key.clone(),
+            uid,
+        }
+    }
+
+    /// `GET path` with the read key, which must answer `200`.
+    pub async fn get(&self, path: &str) -> Value {
+        let (s, v) = (self.w.api.call("GET", path, Some(&self.w.read), None))
+            .await
+            .expect("get");
+        assert_eq!(s, 200, "{path}: {v}");
+        v
+    }
+
+    /// The entity as `GET /v1/entities/{id}` shows it.
+    pub async fn entity(&self, id: EntityId) -> Value {
+        self.get(&format!("/v1/entities/{id}")).await
+    }
+
+    /// The open conflicts of the entity.
+    pub async fn conflicts(&self, id: EntityId) -> Vec<Value> {
+        let v = self.get(&format!("/v1/conflicts?entity={id}")).await;
+        v["conflicts"].as_array().expect("conflicts").clone()
+    }
+
+    /// Accepts the title edit of `m` and returns without waiting for its
+    /// delivery.
+    pub async fn retitle(&self, m: &Made, key: &str, title: &str) -> Request {
+        let id = m.id.to_string();
+        let rev = self.rev(&id).await.expect("rev").expect("entity");
+        let u = self.update(m.target, key, &id, rev, title);
+        let (s, v) = self.post(&u, "").await.expect("post");
+        assert!(s == 200 || s == 202, "{s} {v}");
+        u
     }
 
     /// The entity's revision as its writer sees it.
@@ -401,6 +533,199 @@ impl Writes {
         }
     }
 
+    /// Someone else deletes the event at `key` in `t` at the provider.
+    pub fn delete_remote(&self, t: Target, key: &str) {
+        match t {
+            Target::Google => self.w.fake.delete_event(&self.w.fake.primary(), key),
+            Target::Dav => self.dav.delete(&format!("{}{key}", self.cal)),
+        }
+    }
+
+    /// Stops the writes to `t` before it handles them, until
+    /// [`Writes::release`]; reads go on.
+    pub fn hold(&self, t: Target) {
+        match t {
+            Target::Google => self.w.fake.hold(),
+            Target::Dav => self.dav.hold(),
+        }
+    }
+
+    /// Waits until a write to `t` is held.
+    pub async fn held(&self, t: Target) {
+        match t {
+            Target::Google => self.w.fake.holding(1).await,
+            Target::Dav => self.dav.reached(1).await,
+        }
+    }
+
+    pub fn release(&self, t: Target) {
+        match t {
+            Target::Google => self.w.fake.release(),
+            Target::Dav => self.dav.release(),
+        }
+    }
+
+    /// `t` answers `503` to everything until [`Writes::up`].
+    pub fn down(&self, t: Target) {
+        match t {
+            Target::Google => {
+                let fault = google::Fault::backend_error();
+                self.w.fake.fail(google::Endpoint::Any, fault, u32::MAX)
+            }
+            Target::Dav => {
+                let fault = dav::Fault::Status {
+                    status: 503,
+                    retry_after: None,
+                };
+                self.dav.fail(dav::Req::Any, fault, u32::MAX)
+            }
+        }
+    }
+
+    pub fn up(&self, t: Target) {
+        match t {
+            Target::Google => self.w.fake.clear_faults(),
+            Target::Dav => self.dav.clear_faults(),
+        }
+    }
+
+    /// What `t` holds and what it was asked to write so far.
+    pub fn side(&self, t: Target) -> Side {
+        let mut objects = BTreeMap::new();
+        let writes = match t {
+            Target::Google => {
+                for cal in self.w.fake.calendars() {
+                    for (id, e) in self.w.fake.snapshot(&cal) {
+                        objects.insert(format!("{cal} {id}"), e.to_string());
+                    }
+                }
+                for c in self.w.fake.contacts() {
+                    let name = c["resourceName"].as_str().expect("resourceName");
+                    objects.insert(name.to_owned(), c.to_string());
+                }
+                // Everything but reads, sign-in and push channels.
+                let not_data = ["/token", "/watch", "/channels/stop"];
+                (self.w.fake.requests().into_iter())
+                    .filter(|r| {
+                        let path = r.split('?').next().expect("path");
+                        !r.starts_with("GET ") && !not_data.iter().any(|p| path.ends_with(p))
+                    })
+                    .collect()
+            }
+            Target::Dav => {
+                for path in [&self.cal, &self.book]
+                    .map(|c| self.dav.objects(c))
+                    .concat()
+                {
+                    let state = (self.dav.etag(&path), self.dav.body(&path));
+                    objects.insert(path, format!("{state:?}"));
+                }
+                (self.dav.requests().into_iter())
+                    .filter(|r| {
+                        !["GET", "PROPFIND", "REPORT", "OPTIONS"].contains(&r.method.as_str())
+                    })
+                    .map(|r| format!("{} {}", r.method, r.path))
+                    .collect()
+            }
+        };
+        objects.retain(|k, _| !k.contains(FENCE));
+        Side { objects, writes }
+    }
+
+    /// Returns once the node took in everything that changed at `targets`
+    /// before the call, its own writes included: a new event put at each
+    /// provider now comes in with, or after, whatever changed before it.
+    /// This is the wait before asserting that something did *not* happen.
+    pub async fn fence(&mut self, targets: &[Target]) {
+        let mut sse = Sse::open(&self.w.api, &self.w.read).await;
+        self.fences += 1;
+        let id = format!("{FENCE}{}", self.fences);
+        let mut want = Vec::new();
+        for t in targets {
+            let key = match t {
+                Target::Google => {
+                    let e = json!({
+                        "id": id, "summary": id, "iCalUID": format!("{id}@musubi.test"),
+                        "start": { "dateTime": "2026-12-02T10:00:00Z" },
+                        "end": { "dateTime": "2026-12-02T11:00:00Z" },
+                    });
+                    self.w.fake.put_event(&self.w.fake.primary(), e)
+                }
+                Target::Dav => {
+                    let name = format!("{id}.ics");
+                    let body = format!(
+                        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//musubi//test//EN\r\n\
+                         BEGIN:VEVENT\r\nUID:{id}@musubi.test\r\nDTSTAMP:20261201T000000Z\r\n\
+                         DTSTART:20261202T100000Z\r\nDTEND:20261202T110000Z\r\nSUMMARY:{id}\r\n\
+                         END:VEVENT\r\nEND:VCALENDAR\r\n"
+                    );
+                    self.dav.put(&self.cal, &name, &body);
+                    name
+                }
+            };
+            *self.base.get_mut(t).expect("target") += 1;
+            want.push((*t, key));
+        }
+        sse.until("fence in the store", WAIT, async || {
+            let placed = self.placements();
+            want.iter().all(|at| placed.contains_key(at)).then_some(())
+        })
+        .await;
+    }
+
+    /// The head of the journal.
+    pub fn head(&self) -> u64 {
+        super::whole::head(&self.w.journal())
+    }
+
+    /// Journal entries after `head` of entities and placements, fences left out.
+    pub fn changes_since(&self, head: u64) -> Vec<Change> {
+        let db = self.w.main_db();
+        let mut q = db
+            .prepare(
+                "SELECT p.entity, p.id FROM placements p JOIN items i ON i.id = p.item
+                 WHERE instr(i.key, ?1) > 0",
+            )
+            .expect("prepare");
+        let fences: BTreeSet<[u8; 16]> = q
+            .query_map([FENCE], |r| Ok([r.get(0)?, r.get(1)?]))
+            .expect("fences")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("fences")
+            .concat()
+            .into_iter()
+            .collect();
+        (self.w.journal().into_iter())
+            .filter(|c| c.seq.0 > head)
+            .filter(|c| match c.target {
+                ChangeTarget::Entity(id) => !fences.contains(&id.to_bytes()),
+                ChangeTarget::Placement(id) => !fences.contains(&id.to_bytes()),
+                _ => false,
+            })
+            .collect()
+    }
+
+    /// The accepted mutations by `Idempotency-Key`, with the states of their
+    /// deliveries: a write nobody asked for would be one more.
+    pub fn accepted(&self) -> BTreeMap<String, Vec<String>> {
+        let db = self.outbox_db();
+        let mut q = db
+            .prepare(
+                "SELECT m.idem_key, d.state FROM mutations m
+                 LEFT JOIN deliveries d ON d.mutation = m.pos ORDER BY d.id",
+            )
+            .expect("prepare");
+        let mut out = BTreeMap::<_, Vec<String>>::new();
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))
+            .expect("accepted");
+        for row in rows {
+            let (key, state): (_, Option<String>) = row.expect("accepted");
+            out.entry(key).or_default().extend(state);
+        }
+        out
+    }
+
     /// `meta.projected` of `main.db`.
     pub fn projected(&self) -> u64 {
         meta(&self.w.main_db(), "projected")
@@ -426,11 +751,14 @@ pub fn meta(db: &rusqlite::Connection, k: &str) -> u64 {
     .unwrap_or_else(|e| panic!("meta {k}: {e}")) as u64
 }
 
-/// The API ids of the Google primary calendar and the DAV calendar, once
-/// discovered.
-async fn collections(w: &World, cal: &str) -> (String, String) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
+/// Longest wait for a commit that must come.
+pub const WAIT: Duration = Duration::from_secs(60);
+
+/// The API ids of the Google and the DAV collection of `kind`, once
+/// discovered; the DAV one is at `path`.
+async fn collections(w: &World, kind: &str, path: &str) -> [String; 2] {
+    let mut sse = Sse::open(&w.api, &w.read).await;
+    sse.until("collections of both accounts", WAIT, async || {
         let (_, v) = w
             .api
             .call("GET", "/v1/collections", Some(&w.read), None)
@@ -438,15 +766,12 @@ async fn collections(w: &World, cal: &str) -> (String, String) {
             .expect("collections");
         let find = |dav: bool| {
             v["collections"].as_array()?.iter().find_map(|c| {
-                let is_dav = c["remote"]["remote"].to_string().contains(cal);
-                (c["remote"]["kind"] == "event" && is_dav == dav)
+                let is_dav = c["remote"]["remote"].to_string().contains(path);
+                (c["remote"]["kind"] == kind && is_dav == dav)
                     .then(|| c["id"].as_str().expect("id").to_owned())
             })
         };
-        if let (Some(g), Some(d)) = (find(false), find(true)) {
-            return (g, d);
-        }
-        assert!(Instant::now() < deadline, "collections not discovered: {v}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        Some([find(false)?, find(true)?])
+    })
+    .await
 }

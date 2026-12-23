@@ -8,6 +8,8 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use common::whole::{BIN, World, check_store};
+use jiff::Timestamp;
+use musubi_model::TenantId;
 use musubi_testkit::google;
 use musubi_testkit::harness::ADMIN_KEY;
 use serde_json::{Value, json};
@@ -82,11 +84,17 @@ async fn a_tenant_without_its_outbox_is_refused_alone_and_recovers_by_command() 
     let (s, lost) = create(&w, &col, "lost", "").await;
     assert_eq!(s, 202, "{lost}");
     let lost_path = format!("/v1/entities/{}", lost["entity"].as_str().expect("entity"));
+    // In `main.db` too, not only in the accept log: the answer waits for the
+    // projection. An event killed before it has no tombstone later.
+    let at = lost["position"].as_str().expect("position");
+    let projected = format!("/v1/changes?since=0&position={at}");
+    let (s, v) = call(&w, "GET", &projected, &w.read, None).await;
+    assert_eq!(s, 200, "{v}");
     let (s, v) = call(&w, "GET", &lost_path, &w.read, None).await;
     assert_eq!(s, 200, "{v}");
 
     w.kill();
-    w.fake.release();
+    w.fake.drop_held().await;
     let dir = w.data().join("tenants").join(&w.tenant);
     for f in ["outbox.db", "outbox.db-wal", "outbox.db-shm"] {
         match std::fs::remove_file(dir.join(f)) {
@@ -145,6 +153,17 @@ async fn a_tenant_without_its_outbox_is_refused_alone_and_recovers_by_command() 
     assert!(out.status.success(), "{err}");
     let out = accept_loss(&w);
     assert!(!out.status.success(), "nothing is lost any more");
+    let tenant: TenantId = w.tenant.parse().expect("tenant id");
+    let (jobs, waiting): (i64, i64) = w
+        .control_db()
+        .query_row(
+            "SELECT count(*), count(*) FILTER (WHERE due > ?2 OR attempts > 0)
+             FROM jobs WHERE tenant = ?1",
+            (tenant.to_bytes(), Timestamp::now().as_microsecond()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("jobs");
+    assert!(jobs > 0 && waiting == 0, "{:?}", w.jobs());
 
     w.serve(&[]);
     w.converge(LONG, |_| true).await;
