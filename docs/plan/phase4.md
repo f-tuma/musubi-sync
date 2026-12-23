@@ -45,7 +45,7 @@ Phase 4 must not make single-placement behaviour worse: the conformance matrix o
 Phase 4 starts when all of these hold:
 
 1. The A9 report is in and the owner gives the go-ahead (D5).
-2. The backlog packages that fix today's single-placement limits are merged, because fan-out multiplies each of them: S3 (per-placement back-off, PR #123), S3b (pending exception hand-over), S17 (projection properties; `project` never keeps what `encode` refuses), S18 (truthful capability descriptors), S19 (Google and DAV in one tenant in the test world), S5 and S5b (iCalendar writer shapes that would otherwise become permanently failed placements).
+2. The backlog packages that fix today's single-placement limits are merged, because fan-out multiplies each of them: S3 (per-placement back-off, PR #123), S3b (pending exception hand-over, [s3b.md](s3b.md)), S17 (projection properties; `project` never keeps what `encode` refuses), S18 (truthful capability descriptors), S19 (Google and DAV in one tenant in the test world), S5 and S5b (iCalendar writer shapes that would otherwise become permanently failed placements).
 3. S16 has split the files phase 4 extends: `musubi-engine/src/{deliver,jobs,ingest,project}.rs`, `musubi-store-sqlite/src/tenant.rs`, `musubi-testkit/src/{google,dav}.rs` are all over 800 lines today.
 4. S1 (`Maintain` prunes) is merged and its retention (backlog D3, 30 days) is not shorter than the restore window of a tombstone (chapter 4.5).
 5. T2 has run and its report is merged (chapter 8). L6 is not accepted before it.
