@@ -205,7 +205,7 @@ impl<S: Storage + 'static> Engine<S> {
         let (pos, due) = self
             .write(tenant, move |s| {
                 let keys = |c: &_, k, key: &_| inner.created_key(c, k, key);
-                project::project(s, tenant, &ov, index, &keys)
+                project::project(s, tenant, &ov, index, &keys, &|c| inner.codecs(c))
             })
             .await?;
         if !due.is_empty() {

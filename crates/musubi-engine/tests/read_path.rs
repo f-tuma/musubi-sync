@@ -23,3 +23,4 @@ include!("cases/unknown.rs");
 include!("cases/r10.rs");
 include!("cases/hand_over.rs");
 include!("cases/moves.rs");
+include!("cases/redecode_waiting.rs");
