@@ -40,8 +40,9 @@ requests (#152 and up) do not go into this pilot. What the node does differently
 `config.json` needs no new key; only `sentry.release` changes (3.7).
 
 `C` does not follow `main`; only Filip changes it. A newer `C` needs all of this again: this section with the file
-versions (`crates/musubi-store-sqlite/src/schema.rs`, they also stand in 4.2), E1, E2 with a new dm-log-writes run if
-the accept log or the outbox changed, the restore drill, and sections 3, 4 and 7 on the made-up node.
+versions (`crates/musubi-store-sqlite/src/schema.rs`, they also stand in 3.6 and 4.2), the reasons of 3.3, E1, E2 with a
+new dm-log-writes run if the accept log or the outbox changed, the restore drill, and sections 3, 4 and 7 on the
+made-up node.
 
 **What is known about `C`** (plan section 5), all from 2026-12-23. Its tree is
 `bd548fdcd91c3cc216972a13daf675eb240f5c50`, that of the train's last commit `e89d15f`:
@@ -100,22 +101,62 @@ KEEP=/var/lib/musubi-pilot/before-redeploy
 L=/var/lib/musubi-pilot/state/canary-ledger.jsonl
 running() { docker ps -q --filter "label=com.docker.swarm.service.name=$APP"; }
 stats() { curl -sS -H @/etc/musubi-pilot-a/admin.h "$API/v1/admin/tenants/$T/stats"; echo; }
+accounts() {
+  for a in $(python3 -c 'import json; print(*json.load(open("/etc/musubi-pilot-a/monitor.json"))["accounts"])'); do
+    curl -sS -H @/etc/musubi-pilot-a/tenant.h "$API/v1/accounts/$a" | python3 -c 'import json, sys; print(json.load(sys.stdin)["state"])'
+  done
+}
 # True when no node has the data open: a node holds this lock as long as it lives.
 stopped() { [ ! -e "$vol/musubi.lock" ] || flock -n "$vol/musubi.lock" true; }
 code() { curl -s -o /dev/null -w '%{http_code}\n' "$API/v1/collections"; }
-versions() { python3 - "$1" <<'EOF'
+# versions <dir> <control> <main> <outbox>: prints every file's version and state; fails unless all are as named and ok.
+versions() { python3 - "$@" <<'EOF'
 import pathlib, sqlite3, sys
+want = dict(zip(("control.db", "main.db", "outbox.db"), sys.argv[2:], strict=True))
+seen, wrong = set(), []
 for f in sorted(pathlib.Path(sys.argv[1]).rglob("*.db")):
     c = sqlite3.connect(f)
-    print(f.name, c.execute("SELECT v FROM meta WHERE k = 'schema'").fetchone()[0], c.execute("PRAGMA integrity_check").fetchone()[0])
+    v, ok = str(c.execute("SELECT v FROM meta WHERE k = 'schema'").fetchone()[0]), c.execute("PRAGMA integrity_check").fetchone()[0]
+    print(f.name, v, ok)
+    seen.add(f.name)
+    if ok != "ok" or want.get(f.name) != v:
+        wrong.append(f.name)
+if wrong or seen != set(want):
+    sys.exit(f"wrong or missing: {', '.join(wrong + sorted(set(want) - seen))}")
 EOF
 }
-# How many writes in a copy of the data have not reached their end.
-unfinished() { python3 - "$1" <<'EOF'
+# The reasons a failed write goes out again for, after a new login or consent: REVIVABLE in
+# crates/musubi-model/src/store.rs. 3.3 compares them with R and C.
+REVIVABLE='["reauth_required", "missing_scope"]'
+# The writes in a copy of the data that a node would still deliver, one a line: mutation, state, reason.
+unfinished() { python3 - "$1" "$REVIVABLE" <<'EOF'
 import pathlib, sqlite3, sys
 files = list(pathlib.Path(sys.argv[1]).glob("tenants/*/outbox.db"))
 assert files, "no outbox.db"
-print(sum(sqlite3.connect(f).execute("SELECT count(*) FROM deliveries WHERE state IN ('pending', 'sent', 'uncertain')").fetchone()[0] for f in files))
+for f in files:
+    for row in sqlite3.connect(f).execute("""
+        SELECT mutation, state, coalesce(json_extract(CAST(outcome AS TEXT), '$.reason'), '-') AS reason FROM deliveries
+        WHERE state IN ('pending', 'sent', 'uncertain')
+           OR (state = 'failed' AND reason IN (SELECT value FROM json_each(?))) ORDER BY mutation""", (sys.argv[2],)):
+        print(*row)
+EOF
+}
+# Asks the running node every ten seconds, for at most fifteen minutes, until the writes listed in a file are finished.
+finished() { python3 - "$1" "$REVIVABLE" "$API" <<'EOF'
+import json, subprocess, sys, time
+revivable = json.loads(sys.argv[2])
+ids = sorted({line.split()[0] for line in open(sys.argv[1])}, key=int)
+for _ in range(90):
+    left = []
+    for i in ids:
+        r = subprocess.run(["curl", "-sS", "--fail", "-H", "@/etc/musubi-pilot-a/tenant.h", f"{sys.argv[3]}/v1/mutations/{i}"],
+                           check=True, stdout=subprocess.PIPE)
+        left += [(i, d["state"], d["reason"]) for d in json.loads(r.stdout)["deliveries"]
+                 if d["state"] in ("pending", "sent", "uncertain") or d["state"] == "failed" and d["reason"] in revivable]
+    if not left:
+        sys.exit(print("all finished"))
+    time.sleep(10)
+sys.exit(f"still unfinished: {left}")
 EOF
 }
 # Starts a canary run and returns at its next write, or with an error when the run ends without one.
@@ -158,6 +199,16 @@ cat /opt/musubi-pilot.new/REVISION
 grep -c 'no backup setting' /root/pilot-a/monitor.py
 ```
 
+Check on the computer: `reasons: same`. Otherwise `REVIVABLE` in 3.1 is not that of the running version or of `C`,
+and 3.6 would count wrongly: stop.
+
+```sh
+R=ca516fe339a0b22fe6fe514a3352d9eadc037c81
+want=$(sed -n "s/^REVIVABLE='\(.*\)'$/pub const REVIVABLE: \&[\&str] = \&\1;/p" "$SYNC/docs/ops/pilot-a-redeploy.md")
+[ -n "$want" ] && git -C "$SYNC" show "$R:crates/musubi-model/src/store.rs" | grep -qxF "$want" &&
+  git -C "$SYNC" show "$C:crates/musubi-model/src/store.rs" | grep -qxF "$want" && echo 'reasons: same'
+```
+
 ### 3.4 Stop the canary, change its tool, clean up once
 
 ```sh
@@ -198,9 +249,11 @@ docker save -o "$KEEP/image.tar" "$APP:latest"
 cp -p /etc/musubi-pilot-a/config.json "$KEEP/config.json"
 cp -p /etc/systemd/system/musubi-pilot-* /usr/local/sbin/musubi-pilot-monitor "$KEEP/"
 stats >"$KEEP/stats-before.json"; cat "$KEEP/stats-before.json"
+accounts
 ```
 
-Check: the id is `$OLD`; otherwise the node runs something else than this sheet assumes.
+Check: the id is `$OLD`; otherwise the node runs something else than this sheet assumes. Both accounts are `active`;
+otherwise Filip signs in again first, because their writes would hold up 3.6.
 
 ### 3.6 Copy the data (first outage)
 
@@ -223,18 +276,36 @@ wants a key). Without `copy: same` look into the node's log. The copy holds pers
 it stays in a directory only root can open.
 
 ```sh
-[ -e "$KEEP/same" ] && cp -a "$KEEP/data" "$KEEP/check" && versions "$KEEP/check" &&
-  n=$(unfinished "$KEEP/check") && echo "unfinished writes: $n" && [ "$n" = 0 ] && touch "$KEEP/copied"
-rm -r "$KEEP/check"; ls "$KEEP/copied"
+[ -e "$KEEP/same" ] && cp -a "$KEEP/data" "$KEEP/check" && versions "$KEEP/check" 3 5 2 &&
+  unfinished "$KEEP/check" >"$KEEP/unfinished" && cat "$KEEP/unfinished" && echo "unfinished writes: $(wc -l <"$KEEP/unfinished")" &&
+  [ ! -s "$KEEP/unfinished" ] && touch "$KEEP/copied"
+rm -rf "${KEEP:?}/check"; ls "$KEEP/copied"
 ```
 
-Check: `control.db 3 ok`, `main.db 5 ok`, `outbox.db 2 ok`, `unfinished writes: 0`, then the path of `copied`. It
-opens a second copy, because opening a database may write to it.
+Check: `control.db 3 ok`, `main.db 5 ok`, `outbox.db 2 ok`, `unfinished writes: 0`, then the path of `copied`. Any
+other version, a damaged or a missing file ends the block without `copied`. It opens a second copy, because opening
+a database may write to it.
 
 **A copy with an unfinished write is no way back.** The new node would deliver that write, and the old one,
-put back to this copy, would deliver it again: in the rehearsal a waiting Google contact then existed twice.
-So without `copied`, 3.7 stops. After any failed check wait until the writes are finished (a Google contact takes up to
-twelve minutes), then `rm -rf "$KEEP/data" "$KEEP/same"` and repeat 3.6.
+put back to this copy, would deliver it again: in the rehearsal a waiting Google contact then existed twice. A write
+that `failed` with `reauth_required` or `missing_scope` counts too: both versions send it after the next login or
+consent. Without `copied`, 3.7 stops.
+
+If writes are listed, the node is up again and finishes them. Wait for it, a Google contact takes up to twelve minutes:
+
+```sh
+finished "$KEEP/unfinished"
+```
+
+Check: `all finished`. If `accounts` shows one that is not `active`, or a write `failed`, waiting does not help: Filip
+signs in to that account again (or gives the missing consent), then run it again. Then remove the copy and repeat 3.6 from its start; **every repeat is
+another outage** of a few seconds:
+
+```sh
+rm -rf "${KEEP:?}/data" "$KEEP/same" "$KEEP/unfinished"
+```
+
+After a wrong version or a damaged file do not repeat: stop and look.
 
 ### 3.7 Deploy (second outage)
 
@@ -265,9 +336,7 @@ docker image inspect "$APP:latest" --format '{{index .Config.Labels "org.opencon
 docker logs "$(running)" 2>&1 | grep -E 'listening on|WARN|ERROR'
 code
 cat "$KEEP/stats-before.json"; stats
-for a in $(python3 -c 'import json; print(*json.load(open("/etc/musubi-pilot-a/monitor.json"))["accounts"])'); do
-  curl -sS -H @/etc/musubi-pilot-a/tenant.h "$API/v1/accounts/$a" | python3 -c 'import json, sys; print(json.load(sys.stdin)["state"])'
-done
+accounts
 ```
 
 Check:
@@ -358,8 +427,7 @@ install -d -o 10001 -g 10001 -m 0700 "$KEEP/data-old"
 docker run --rm -v "$KEEP/data-old:/data" -v "$KEEP/restore-from:/backup" \
   -v "$KEEP/config.json:/etc/musubi-syncd/config.json:ro" \
   "$APP:latest" restore --config /etc/musubi-syncd/config.json --from /backup &&
-  touch "$KEEP/restored"
-versions "$KEEP/data-old"
+  versions "$KEEP/data-old" 3 5 2 && touch "$KEEP/restored"
 ```
 
 Check: the id is `$OLD`; `restored control.db and 1 tenants … (restore marker M)`; versions 3, 5, 2. The files
@@ -617,7 +685,8 @@ followed to their end on a fifth one. Earlier rehearsals the same day went to `a
 | --- | --- |
 | After a plain copy back, the old node gave out positions the new one had used; a Google create failed with `remote_id_collision` | 4.2 uses the old version's `restore` |
 | `restore` failed on the read-only copy (`unable to open database file`), and by then the node was down and its volume empty | 4.2 restores from a second, writable copy into a new directory while the node still runs; the stop only swaps the files |
-| A write that waited in the copy of 3.6 was delivered by the new node and, after the way back, once more by the old one: two Google contacts | 3.6 counts the unfinished writes in the copy and gives no `copied` while there is one; with that, everything exists once after the way back |
+| A write that waited in the copy of 3.6 was delivered by the new node and, after the way back, once more by the old one: two Google contacts | 3.6 lists the unfinished writes in the copy and gives no `copied` while there is one; with that, everything exists once after the way back |
+| A write that failed for a missing login is sent after the next one, so it doubles the same way (found in review) | 3.6 counts it, with the reasons 3.3 compares with the code; 3.5 looks at the accounts before the stop |
 | Right after `docker wait`, `docker ps` still listed the stopped node once, so 3.6 made no copy | `stopped` asks for the node's own lock instead |
 | Without that copy, 4.2 restored nothing and still put an empty node in place | 4.2 needs a finished `restore`, 3.7 a finished copy |
 | `docker wait` succeeds whatever the exit code, so a copy after an unclean stop counted as good (found in review) | 3.6 copies only after `exit 0` |
