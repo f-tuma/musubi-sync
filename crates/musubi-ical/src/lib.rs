@@ -86,16 +86,80 @@ fn card_kind(body: &[u8]) -> Option<EntityKind> {
 /// Unfolded content lines (RFC 5545, section 3.1; RFC 6350, section 3.2).
 fn lines(body: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
-    let mut raw = body
-        .split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-        .peekable();
+    folded(body).map(unfold)
+}
+
+/// The content lines as they stand in `body`, folds and line ends included.
+fn folded(mut body: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
-        let mut line = raw.next()?.to_vec();
-        while let Some(next) = raw.next_if(|l| l.starts_with(b" ") || l.starts_with(b"\t")) {
-            line.extend_from_slice(&next[1..]);
+        let next = |i: &usize| body[*i] == b'\n' && !matches!(body.get(i + 1), Some(b' ' | b'\t'));
+        let end = (0..body.len()).find(next).map_or(body.len(), |i| i + 1);
+        let (line, rest) = body.split_at(end);
+        body = rest;
+        (!line.is_empty()).then_some(line)
+    })
+}
+
+fn unfold(line: &[u8]) -> Vec<u8> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let mut parts = line
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let mut out = parts.next().unwrap_or_default().to_vec();
+    parts.for_each(|l| out.extend_from_slice(&l[1..]));
+    out
+}
+
+/// The content of a calendar resource with its series alone: without the
+/// components of changed occurrences and without the added and excluded ones.
+/// `None` if nothing else is in it, or a component changes more than its own
+/// occurrence.
+pub fn master(raw: &Raw) -> Option<Raw> {
+    if raw.media_type != MediaType::Calendar {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(raw.body.len());
+    // Where the item that is open starts in `out`, the depth inside it, and
+    // whether it is an exception.
+    let mut item: Option<(usize, u32, bool)> = None;
+    let mut found = false;
+    for l in folded(&raw.body) {
+        let line = unfold(l);
+        let (name, value) = split(&line);
+        let is = |n: &str| name.eq_ignore_ascii_case(n.as_bytes());
+        let of = |v: &[u8]| {
+            [&b"VEVENT"[..], b"VTODO"]
+                .iter()
+                .any(|k| v.eq_ignore_ascii_case(k))
+        };
+        match &mut item {
+            None if is("BEGIN") && of(value) => item = Some((out.len(), 0, false)),
+            Some((_, depth, _)) if is("BEGIN") => *depth += 1,
+            Some((_, depth, _)) if is("END") && *depth > 0 => *depth -= 1,
+            Some((start, _, exception)) if is("END") => {
+                let (start, exception) = (*start, *exception);
+                item = None;
+                if exception {
+                    out.truncate(start);
+                    continue;
+                }
+                found = true;
+            }
+            Some((_, 0, exception)) if is("RECURRENCE-ID") => {
+                let head = line[..line.len() - value.len()].to_ascii_uppercase();
+                if head.windows(6).any(|w| w == b"RANGE=") {
+                    return None;
+                }
+                *exception = true;
+            }
+            Some((_, 0, _)) if is("EXDATE") || is("RDATE") => continue,
+            _ => {}
         }
-        Some(line)
+        out.extend_from_slice(l);
+    }
+    found.then_some(Raw {
+        media_type: raw.media_type,
+        body: out,
     })
 }
 
@@ -118,6 +182,32 @@ fn split(line: &[u8]) -> (&[u8], &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn master_is_the_series_without_its_exceptions() {
+        let raw = |body: String| Raw {
+            media_type: MediaType::Calendar,
+            body: body.into_bytes(),
+        };
+        let cal = |inner: &str| {
+            let v = format!("BEGIN:VCALENDAR\nVERSION:2.0\n{inner}END:VCALENDAR\n");
+            raw(v.replace('\n', "\r\n"))
+        };
+        let alarm = "BEGIN:VALARM\nACTION:DISPLAY\nEND:VALARM\n";
+        let series = |dates: &str| {
+            format!(
+                "BEGIN:VEVENT\nUID:a\nSUMMARY:lo\n ng\n{dates}RRULE:FREQ=DAILY\n{alarm}END:VEVENT\n"
+            )
+        };
+        let changed = |id: &str| format!("BEGIN:VEVENT\nUID:a\n{alarm}{id}\nEND:VEVENT\n");
+        let one = changed("RECURRENCE-ID;TZID=Europe/Prague:20260102T100000");
+        let dates = "EXDATE;TZID=Europe/Prague:20260103T100000,\n 20260104T100000\nRDATE:20260105T100000Z\n";
+        let whole = cal(&format!("{one}{}{one}", series(dates)));
+        assert_eq!(master(&whole), Some(cal(&series(""))));
+        assert_eq!(master(&cal(&one)), None);
+        let following = changed("RECURRENCE-ID;RANGE=THISANDFUTURE:20260102T100000Z");
+        assert_eq!(master(&cal(&format!("{}{following}", series("")))), None);
+    }
 
     fn kind(media_type: MediaType, body: &str) -> Option<EntityKind> {
         kind_of(&Raw {

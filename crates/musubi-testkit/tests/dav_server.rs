@@ -638,6 +638,36 @@ async fn sync_collection_reads_deltas_with_tombstones_and_pages_by_limit() {
     assert_eq!(r.status, 207, "a full read still works");
 }
 
+/// A request the fake cannot answer as a server would fails the test, not
+/// only the client's connection.
+#[tokio::test]
+#[should_panic(expected = "the fake is broken: REPORT ")]
+async fn a_time_range_over_an_unknown_zone_breaks_the_fake() {
+    let (dav, cal) = generic().await;
+    let body = ics("a", "VEVENT", "20261201T100000Z").replace(
+        "DTSTART:20261201T100000Z",
+        "DTSTART;TZID=Custom/Zone:20261201T100000",
+    );
+    dav.put(&cal, "a.ics", &body);
+    let query = format!(
+        r#"<?xml version="1.0"?><C:calendar-query {NS}><D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range start="20261101T000000Z"/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"#
+    );
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let answer = reqwest::Client::new()
+        .request(
+            "REPORT".parse().expect("method"),
+            format!("{}{cal}", dav.url(Host::Caldav)),
+        )
+        .basic_auth("alice", Some(ALICE.expect("credentials").1))
+        .body(query)
+        .send()
+        .await;
+    if answer.is_ok() {
+        return; // no panic: the test fails
+    }
+    dav.requests();
+}
+
 #[tokio::test]
 async fn calendar_query_filters_by_component_and_time_range() {
     let (dav, cal) = generic().await;

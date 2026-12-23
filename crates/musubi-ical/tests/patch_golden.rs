@@ -5,9 +5,10 @@
 
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::event::PatchObject;
+use musubi_model::patch::diff;
 use musubi_model::remote::MediaType;
 use musubi_model::write::{CodecWrite, ContactPatch, EventPatch, TaskPatch, Unsupported};
-use musubi_model::{Contact, Event, Raw, Task};
+use musubi_model::{Codec, Contact, Decoded, Event, Raw, Task};
 use serde_json::{Value, json};
 
 fn raw(path: &str) -> Raw {
@@ -186,22 +187,83 @@ fn refused(path: &str, patch: Value) -> Unsupported {
 
 #[test]
 fn unwritable_fields_are_refused_with_their_names() {
-    let e = refused("events/timed.ics", json!({"alerts": null}));
-    assert_eq!(e.fields, ["alerts"]);
-    let e = refused("events/timed.ics", json!({"timeZone": "Europe/Berlin"}));
-    assert!(e.fields.contains(&"timeZone".to_owned()), "{e:?}");
-    let e = refused(
-        "events/timed.ics",
-        json!({"participants/blake@example.com/name": "B."}),
-    );
-    assert_eq!(e.fields, ["participants/blake@example.com"]);
+    // A new e-mail alarm would need a recipient the alert does not carry.
+    let mail = json!({"trigger": {"@type": "OffsetTrigger", "offset": "-PT5M"}, "action": "email"});
+    let e = refused("events/timed.ics", json!({"alerts/4": mail}));
+    assert_eq!(e.fields, ["alerts/4/action"]);
+    // A participant without an address has no line to stand on.
+    let nobody = json!({"name": "N. N.", "roles": {"attendee": true}});
+    let e = refused("events/timed.ics", json!({"participants/x": nobody}));
+    assert_eq!(e.fields, ["participants/x"]);
+    // The bytes of an embedded photo are not in the document: no edit of
+    // it would reach the card.
     let e = refused("contacts/vcard3_apple.vcf", json!({"photos": null}));
-    assert_eq!(e.fields, ["photos"]);
+    assert_eq!(e.fields, ["photos/0"]);
     let e = refused(
         "contacts/vcard3_apple.vcf",
         json!({"emails/0/contexts": ["home"]}),
     );
     assert_eq!(e.fields, ["emails/0"]);
+}
+
+/// Shapes `project` keeps that an edit in place did not reach
+/// (`project_proptest.rs` found each refused): alarms removed or changed,
+/// a participant renamed, added or removed, another zone.
+#[test]
+fn alarms_participants_and_the_zone_are_rewritten_in_place() {
+    let written = |patch: Value| text_of(encode("events/timed.ics", patch).expect("written"));
+    let base = text_of(raw("events/timed.ics"));
+    let lines = |t: &str, start: &str| t.lines().filter(|l| l.starts_with(start)).count();
+
+    let out = written(json!({"alerts": null}));
+    assert_eq!(
+        (lines(&base, "BEGIN:VALARM"), lines(&out, "BEGIN:VALARM")),
+        (3, 0)
+    );
+    // One trigger changes; the alarms keep their other lines.
+    let quarter =
+        json!({"trigger": {"@type": "OffsetTrigger", "offset": "-PT15M"}, "action": "display"});
+    let out = written(json!({"alerts/1/trigger/offset": "-PT45M"}));
+    assert_eq!(lines(&out, "BEGIN:VALARM"), 3);
+    assert!(
+        out.contains("TRIGGER:-PT45M") && out.contains("ACTION:EMAIL"),
+        "{out}"
+    );
+    let out = written(json!({"alerts/4": quarter}));
+    assert_eq!(lines(&out, "BEGIN:VALARM"), 4);
+
+    let out = written(json!({"participants/blake@example.com/name": "B."}));
+    assert!(
+        out.contains("ATTENDEE;CN=B.;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:Blake@Example.com"),
+        "{out}"
+    );
+    let dana = json!({"email": "dana@example.com", "name": "Dana", "roles": {"optional": true},
+        "participationStatus": "needs-action", "expectReply": true});
+    let out = written(
+        json!({"participants/dana@example.com": dana, "participants/casey@example.org": null}),
+    );
+    assert!(
+        out.contains("ATTENDEE;CN=Dana;ROLE=OPT-PARTICIPANT;RSVP=TRUE:mailto:dana@example.com"),
+        "{out}"
+    );
+    assert_eq!(
+        (lines(&out, "ATTENDEE;"), out.contains("casey")),
+        (3, false)
+    );
+
+    let out = written(json!({"timeZone": "Europe/Berlin"}));
+    assert!(
+        out.contains("DTSTART;TZID=Europe/Berlin:20261110T170000"),
+        "{out}"
+    );
+    assert!(
+        out.contains("TZID:Europe/Berlin") && !out.contains("Europe/Prague"),
+        "{out}"
+    );
+    assert!(
+        out.contains("SUMMARY:") && lines(&out, "BEGIN:VALARM") == 3,
+        "{out}"
+    );
 }
 
 #[test]
@@ -359,31 +421,31 @@ fn an_end_in_the_repeated_hour_is_written_as_a_duration() {
     assert_eq!(after.duration, base.duration);
 }
 
-/// A series with overrides or EXDATEs keeps its start, zone and rules: the
-/// overrides are keyed by the old occurrence times (H1).
+/// The overrides of a series that starts at another time are keyed by its
+/// new occurrences: a patch that leaves them keyed by the old ones is refused
+/// (`series_move.rs` has the moves that are written).
 #[test]
-fn moving_a_series_with_overrides_is_refused() {
-    for (patch, fields) in [
-        (
-            json!({"start": "2026-11-02T10:00:00"}),
-            vec!["start", "recurrenceOverrides"],
-        ),
-        (
-            json!({"recurrenceRules": ["FREQ=WEEKLY;COUNT=10;BYDAY=TU"]}),
-            vec!["recurrenceRules", "recurrenceOverrides"],
-        ),
-        (
-            json!({"timeZone": "Europe/London"}),
-            vec!["timeZone", "recurrenceOverrides"],
-        ),
-    ] {
-        let e = refused("events/series.ics", patch.clone());
-        assert_eq!(e.fields, fields, "{patch}");
-    }
-    let e = refused("tasks/recurring.ics", json!({"due": "2026-11-03T08:00:00"}));
-    assert!(
-        e.fields.contains(&"recurrenceOverrides".to_owned()),
-        "{e:?}"
+fn a_moved_series_with_overrides_at_the_old_times_is_refused() {
+    let e = refused("events/series.ics", json!({"start": "2026-11-02T10:00:00"}));
+    assert_eq!(e.fields, ["start", "recurrenceOverrides"]);
+    let e = refused(
+        "tasks/recurring.ics",
+        json!({"start": "2026-11-09T09:00:00"}),
+    );
+    assert_eq!(e.fields, ["start", "recurrenceOverrides"]);
+}
+
+/// The occurrences of another rule are at the same times: the overrides stay.
+#[test]
+fn another_rule_leaves_the_exceptions_alone() {
+    let path = "events/series.ics";
+    let out = encode(
+        path,
+        json!({"recurrenceRules": ["FREQ=WEEKLY;COUNT=12;BYDAY=MO"]}),
+    );
+    assert_eq!(
+        region(&raw(path).body, &out.expect("written").body),
+        "@25\n-RRULE:FREQ=WEEKLY;COUNT=10;BYDAY=MO\n+RRULE:FREQ=WEEKLY;COUNT=12;BYDAY=MO\n"
     );
 }
 
@@ -611,16 +673,36 @@ fn a_moved_item_gets_its_vtimezone_regenerated() {
 }
 
 /// An item that becomes a series needs its zone over the series: Cairo
-/// follows no yearly rule for 30 years, so an open series is refused, a
-/// bounded one gets a VTIMEZONE over its occurrences.
+/// follows no yearly rule, so an open series gets every transition tzdb
+/// has up to the horizon (30 years past the item's stamp) and none after,
+/// a bounded one a VTIMEZONE over its occurrences. An edit of the series
+/// writes the VTIMEZONE anew, counted from that edit.
 #[test]
-fn a_new_series_rebuilds_or_refuses_its_vtimezone() {
+fn a_new_series_rebuilds_its_vtimezone() {
     let zone = "Africa/Cairo";
     let created = create(zoned(zone, "2026-12-01T10:00:00")).expect("creates");
     let rules = |r: &str| EventPatch(object(json!({"recurrenceRules": [r]})));
-    let e = <IcalCodec as CodecWrite<Event>>::encode(Some(&created), &rules("FREQ=WEEKLY"))
-        .expect_err("open series");
-    assert_eq!(e.fields, ["recurrenceRules", "timeZone"]);
+    let open = <IcalCodec as CodecWrite<Event>>::encode(Some(&created), &rules("FREQ=WEEKLY"))
+        .expect("open series");
+    let text = text_of(open.clone());
+    assert_offsets(&text, zone, "2026-12-01T00:00:00Z", "2056-11-01T00:00:00Z");
+    assert!(
+        !text.contains("RRULE:FREQ=YEARLY"),
+        "no rule is guessed: {text}"
+    );
+    let last = |t: &str| {
+        let onsets = t.lines().filter_map(|l| l.strip_prefix("DTSTART:"));
+        onsets.map(str::to_owned).max().expect("an observance")
+    };
+    assert!(last(&text).starts_with("2056"), "{}", last(&text));
+    // Edited ten years on, the same series is covered ten years further.
+    let later = EventPatch(object(json!({
+        "title": "Still on", "duration": "PT2H", "updated": "2036-12-01T10:00:00Z",
+    })));
+    let edited = <IcalCodec as CodecWrite<Event>>::encode(Some(&open), &later).expect("edited");
+    let text = text_of(edited);
+    assert!(last(&text).starts_with("2066"), "{}", last(&text));
+    assert_offsets(&text, zone, "2026-12-01T00:00:00Z", "2066-11-01T00:00:00Z");
     let out =
         <IcalCodec as CodecWrite<Event>>::encode(Some(&created), &rules("FREQ=WEEKLY;COUNT=40"))
             .expect("bounded series");
@@ -737,12 +819,13 @@ fn an_old_open_series_gets_explicit_then_yearly_observances() {
             assert_offsets(&text, zone, &format!("{start}Z"), "2056-11-19T00:00:00Z");
         }
     }
-    let mut cairo = zoned("Africa/Cairo", "2026-12-01T10:00:00");
-    cairo["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
-    assert_eq!(
-        create(cairo).expect_err("no yearly rule").fields,
-        ["timeZone", "recurrenceRules"]
-    );
+    // No yearly rule: every transition up to the horizon.
+    for zone in ["Africa/Cairo", "America/Santiago", "America/Nuuk"] {
+        let mut patch = zoned(zone, "2026-12-01T10:00:00");
+        patch["recurrenceRules"] = json!(["FREQ=WEEKLY"]);
+        let text = text_of(create(patch).unwrap_or_else(|e| panic!("{zone}: {e:?}")));
+        assert_offsets(&text, zone, "2026-12-01T10:00:00Z", "2056-11-01T00:00:00Z");
+    }
 }
 
 /// A body with a VTIMEZONE that carries only current rules from 1970, as
@@ -913,6 +996,41 @@ fn a_replacing_time_keeps_the_body_s_tzid() {
         text.contains("DUE;TZID=\"W. Europe Standard Time\":20261114T170000"),
         "{text}"
     );
+}
+
+/// The form and zone of a task's times go with its last time and come with
+/// its first: without a time they say nothing, so nothing keeps them.
+#[test]
+fn the_form_of_a_task_s_times_goes_and_comes_with_them() {
+    let encode = <IcalCodec as CodecWrite<Task>>::encode;
+    let task = |raw: &Raw| match <IcalCodec as Codec<Task>>::decode(raw) {
+        Decoded::Canonical(t) => t,
+        d => panic!("no task: {d:?}"),
+    };
+    let body = |due: &str| {
+        body_raw(&format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nBEGIN:VTODO\r\nUID:u\r\n\
+             DTSTAMP:20260101T000000Z\r\nSUMMARY:t\r\n{due}END:VTODO\r\nEND:VCALENDAR\r\n"
+        ))
+    };
+    for (due, back) in [
+        ("DUE;VALUE=DATE:20261201\r\n", "2026-12-01T00:00:00"),
+        ("DUE:20261201T100000Z\r\n", "2026-12-01T10:00:00"),
+    ] {
+        let base = body(due);
+        let mut entity = task(&base);
+        entity.due = None;
+        let projected = <IcalCodec as CodecWrite<Task>>::project(&entity);
+        let of = |t: &musubi_model::CalendarTask| serde_json::to_value(t).expect("json");
+        let patch = diff(&object(of(&task(&base))), &object(of(&projected)));
+        let bare = encode(Some(&base), &TaskPatch(patch.clone())).expect("no due date");
+        assert!(!text_of(bare.clone()).contains("DUE"), "{patch:?}");
+        assert_eq!(task(&bare), projected);
+        entity.due = Some(back.parse().expect("a time"));
+        let again = diff(&object(of(&projected)), &object(of(&entity)));
+        let again = encode(Some(&bare), &TaskPatch(again)).expect("a due date");
+        assert!(text_of(again.clone()).contains(due), "{}", text_of(again));
+    }
 }
 
 /// Members the create path does not write, with the reason (M5): the rest
