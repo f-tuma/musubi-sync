@@ -137,7 +137,7 @@ Omezení: jen Google (DAV a iCloud test nepokrývá), jen vytváření událost�
 
 `scripts/powerloss/dm-log-writes.sh <ext4|xfs|btrfs> <testovací binárka> <replay-log>` spouští koordinátor ručně podle kapitoly 9: při přijetí změn `acceptlog` a před K11. Potřebuje root, loop zařízení a device-mapper, takže běží jen ve VM.
 
-Skript založí uzel na zařízení `log-writes`, `sync` a značku `setup`. Potomek pak přijímá až do `acceptlog-after-sync:$KILL_AT` a dostane `kill -9`. Druhý potomek nastartuje nad konec logu, který po `kill -9` zůstal v page cache, přijímá do `acceptlog-after-sync:$END_AT` a dostane `kill -9`. Pak skript přehraje log od značky `setup` ke každému FUA zápisu (každý `fdatasync` logu i WAL v nějakém skončí), připojí kopii a pustí `powerloss_step`. Start nesmí selhat, žádný klíč ani pozice nesmí být dvakrát, mutace nalezená v jednom bodě musí být ve všech pozdějších a v posledním stavu (konec logu) musí být každé potvrzené přijetí. Skript vypíše počet bodů a stavy konce logu (`TailState`).
+Skript založí uzel na zařízení `log-writes`, `sync` a značku `setup`. Potomek pak přijímá až do `acceptlog-after-sync:$KILL_AT` a dostane `kill -9`. Druhý potomek nastartuje nad konec logu, který po `kill -9` zůstal v page cache, přijímá do `acceptlog-after-sync:$END_AT` a dostane `kill -9`. Pak skript přehraje log od značky `setup` ke každému FUA zápisu a ke každé značce `a<pozice>`, připojí kopii a pustí `powerloss_step`. Start nesmí selhat, žádný klíč ani pozice nesmí být dvakrát, mutace nalezená v jednom bodě musí být ve všech pozdějších a v posledním stavu (konec logu) musí být každé potvrzené přijetí. Značku `a<pozice>` zapíše potomek po každé odpovědi klientovi; v tom bodě musí být každé přijetí potvrzené do té pozice. Je potřeba kvůli rezervě z nul (plán 3.1): zápis do ní nemění délku souboru, jeho `fdatasync` proto končí flushem bez FUA a sám by bod nevytvořil. Skript vypíše počet bodů a stavy konce logu (`TailState`).
 
 ### Výsledek
 
@@ -240,7 +240,7 @@ Skript před během z 12. 12. 2026 nikdy neběžel a měl tři chyby; čtvrtou u
 ## 7. Co test neověřuje
 
 - Chování konkrétního FS při výpadku testem LazyFS: ten simuluje jen ztrátu nesynchronizovaných dat a utržené zápisy nad svou cache. Ext4, XFS a btrfs s `nodatacow` pokryl `dm-log-writes` (kapitola 6), ale jen nad accept logem a outboxy:
-  - body jsou jen FUA zápisy, ne samotné flush bez FUA a ne stavy mezi nimi (stejně jako xfstests generic/482); přeuspořádání zápisů mezi dvěma FUA body nepřehrává;
+  - body jsou jen FUA zápisy a odpovědi klientům, ne ostatní flush bez FUA a ne stavy mezi nimi; přeuspořádání zápisů mezi dvěma body nepřehrává;
   - `powerloss_step` kontroluje přijetí (mutace v outboxech), ne `Sent`, `Outcome`, `main.db` ani `meta.projected`; ty kryje jen LazyFS;
   - jedna zátěž (2 potomci, `KILL_AT=60`, `END_AT=200`), na každém FS jen pár běhů;
   - varianta H1 jen s jedním bodem zabití (`acceptlog-after-write:60`), jedním až třemi opakovanými klíči a výpadkem jen v posledním FUA bodu před značkou `h1`; po výpadku H1 už žádný potomek nepřijímá.

@@ -46,7 +46,7 @@ struct Trace {
     tenant: PathBuf,
     /// Lines read.
     read: usize,
-    /// The log's segment and its size at its last sync.
+    /// The log's segment and the end of its records at its last sync.
     log: (PathBuf, u64),
 }
 
@@ -57,11 +57,13 @@ impl Trace {
         let mut s = Syncs::default();
         for line in text.lines().skip(self.read) {
             self.read += 1;
-            let (size, path) = line.split_once(' ').expect("trace line");
-            let (size, path): (u64, _) = (size.parse().expect("size"), PathBuf::from(path));
+            let mut parts = line.splitn(3, ' ');
+            let mut number = || parts.next()?.parse::<u64>().ok();
+            let (size, end) = (number().expect("size"), number().expect("end"));
+            let path = PathBuf::from(parts.next().expect("path"));
             if path.parent() == Some(&self.data.join("accept-log")) {
-                let (segment, before) = std::mem::replace(&mut self.log, (path.clone(), size));
-                s.log += usize::from(segment != path || size != before + IDLE_FLUSH);
+                let (segment, before) = std::mem::replace(&mut self.log, (path.clone(), end));
+                s.log += usize::from(segment != path || end != before + IDLE_FLUSH);
                 continue;
             }
             let outbox_wal = self.tenant.join("outbox.db-wal");

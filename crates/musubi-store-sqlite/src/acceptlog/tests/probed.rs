@@ -31,7 +31,15 @@ fn acceptlog_tail_state_names_the_row() {
     use TailState::*;
     assert_eq!(state(&|_| {}), NoCommit);
     assert_eq!(state(&|s| s.b.extend([0x5A; 333])), TornAfterBatch);
-    assert_eq!(state(&|s| s.b.extend([0; 4096])), TornAfterBatch);
+    // Zeros are room, not a torn write.
+    assert_eq!(state(&|s| s.b.extend([0; 4096])), NoCommit);
+    assert_eq!(
+        state(&|s| {
+            s.commit();
+            s.b.extend([0; 4096]);
+        }),
+        Sealed
+    );
     let torn_c = |s: &mut Seg| {
         let w = s.next_write(2);
         s.b.extend(&w[..20]);
@@ -118,6 +126,7 @@ fn acceptlog_one_sync_per_batch() {
         count(&ev, Event::Sync(SyncKind::Idle))
             + count(&ev, Event::Sync(SyncKind::Seal))
             + count(&ev, Event::Sync(SyncKind::Header))
+            + count(&ev, Event::Sync(SyncKind::Room))
     );
     for (i, e) in ev.iter().enumerate() {
         if matches!(e, Event::Acked(_)) {

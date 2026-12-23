@@ -31,6 +31,8 @@
 mod h1;
 #[path = "powerloss/prune.rs"]
 mod prune;
+#[path = "powerloss/restore.rs"]
+mod restore;
 #[path = "powerloss/verify.rs"]
 mod verify;
 
@@ -49,15 +51,13 @@ use musubi_model::store::{
 use musubi_model::{
     ControlStore, EntityId, EntityKind, PlacementId, Storage, TenantId, TenantStore,
 };
-use musubi_store_sqlite::acceptlog::{
-    AcceptLogError, Accepted, Acceptor, AcceptorOptions, Event, log_head,
-};
-use musubi_store_sqlite::backup;
+use musubi_store_sqlite::acceptlog::{AcceptLogError, Accepted, Acceptor, AcceptorOptions, Event};
 use musubi_store_sqlite::datadir::{self, StartRefused};
 use musubi_store_sqlite::{SqliteControl, SqliteStorage, SqliteTenant};
 
 use musubi_testkit::lazyfs::Lazy;
 use prune::{check_folded_wal, check_pruned_key, check_repeated_barrier};
+use restore::rerun_restore;
 use verify::{check_markers, verify};
 
 const TENANTS: u128 = 16;
@@ -72,6 +72,11 @@ const MAX_HUNG_PERCENT: u64 = 10;
 const SEGMENT: u64 = 32 << 10;
 const NOW: &str = "2026-11-29T12:00:00Z";
 
+/// Reached only by a child that goes quiet: `MUSUBI_PL_QUIET` stops each thread
+/// after [`QUIET_AFTER`] accepts, in one segment, with the room used up.
+const ROOM_WRITTEN: &str = "acceptlog-room-written";
+const QUIET_AFTER: u64 = 40;
+
 /// The crash points of the clear and kill rounds, with the largest pass.
 const POINTS: &[(&str, u64)] = &[
     ("acceptlog-before-write", 80),
@@ -81,7 +86,9 @@ const POINTS: &[(&str, u64)] = &[
     ("acceptlog-apply-committed", 40),
     ("acceptlog-before-unlink", 2),
     ("acceptlog-after-unlink", 2),
+    ("acceptlog-segment-replace", 1),
     ("acceptlog-segment-created", 1),
+    (ROOM_WRITTEN, 1),
     ("outbox-apply", 40),
     ("insert-deliveries", 40),
     ("project", 40),
@@ -92,9 +99,19 @@ fn tenant(i: u128) -> TenantId {
     TenantId::from_u128(0x100 + i)
 }
 
+fn quiet() -> bool {
+    std::env::var_os("MUSUBI_PL_QUIET").is_some()
+}
+
 fn options(dir: &Path) -> AcceptorOptions {
     let mut o = AcceptorOptions::new(dir.join("accept-log"), dir.join("tenants"));
     o.log.segment_bytes = SEGMENT;
+    if quiet() {
+        o.log.segment_bytes = 64 << 20;
+    }
+    // On every filesystem, and less than a segment: batches go over the
+    // zeros first, then past them.
+    o.log.room = Some(8 << 10);
     // Idle flushes happen between bursts: standalone `C` records on disk.
     o.log.commit_idle = Duration::from_millis(1);
     o.clock = Arc::new(|| NOW.parse().unwrap());
@@ -129,17 +146,30 @@ fn body(key: &str) -> Vec<u8> {
     .unwrap()
 }
 
-/// A new mutation (`true`) or the original answer to a repeated one.
+/// A new mutation (`true`) or the original answer to a repeated one. With
+/// `MUSUBI_PL_MARK=<dm-log-writes device>` the answer leaves the mark
+/// `a<position>` in the device's log.
 fn put(a: &Acceptor, t: TenantId, key: &str) -> Result<(Pos, bool), AcceptLogError> {
-    match a.accept(t, key.into(), [7; 32], || {
+    let (pos, new) = match a.accept(t, key.into(), [7; 32], || {
         Ok::<_, AcceptLogError>(body(key))
     })? {
-        Accepted::New(ticket) => Ok((ticket.wait()?, true)),
+        Accepted::New(ticket) => (ticket.wait()?, true),
         Accepted::Duplicate(pos) => {
             a.log()?.wait_acked(pos)?;
-            Ok((pos, false))
+            (pos, false)
         }
+    };
+    if let Some(dev) = std::env::var_os("MUSUBI_PL_MARK") {
+        let mark = format!("a{}", pos.0);
+        let s = Command::new("dmsetup")
+            .arg("message")
+            .arg(dev)
+            .args(["0", "mark", &mark])
+            .status()
+            .unwrap();
+        assert!(s.success(), "dmsetup: {s}");
     }
+    Ok((pos, new))
 }
 
 /// Submits a `Sent` or `Outcome` and waits until it is durable.
@@ -226,7 +256,8 @@ fn outbox(node: &Path, t: TenantId) -> rusqlite::Connection {
 /// against `MUSUBI_PL_FOUND=<file>`, the mutations an earlier flush point
 /// had: a mutation found once is found at every later point (the file is
 /// then rewritten with this point's). With `MUSUBI_PL_ACKED=<file>` (the
-/// child's output, at the last point) every acknowledged accept must be in.
+/// child's output) every acknowledged accept must be in, up to the position
+/// `MUSUBI_PL_ACKED_TO` if it is set.
 #[test]
 #[ignore = "a step of scripts/powerloss/dm-log-writes.sh"]
 fn powerloss_step() {
@@ -266,6 +297,7 @@ fn powerloss_step() {
     }
     std::fs::write(&file, now).unwrap();
     if let Ok(acked) = std::env::var("MUSUBI_PL_ACKED") {
+        let to = std::env::var("MUSUBI_PL_ACKED_TO").map_or(u64::MAX, |p| p.parse().unwrap());
         for l in std::fs::read_to_string(acked).unwrap().lines() {
             let v: Vec<&str> = l.rsplit(" ... ").next().unwrap().split(' ').collect();
             let ["acked", t, k, p] = v[..] else {
@@ -273,9 +305,8 @@ fn powerloss_step() {
             };
             let t: TenantId = t.parse().unwrap();
             let p: u64 = p.parse().unwrap();
-            assert_eq!(
-                found.get(&t).and_then(|m| m.get(k)),
-                Some(&p),
+            assert!(
+                p > to || found.get(&t).and_then(|m| m.get(k)) == Some(&p),
                 "acknowledged {l}"
             );
         }
@@ -309,7 +340,7 @@ fn powerloss_child() {
                     .collect();
                 let mut tns: Vec<SqliteTenant> = ts.iter().map(|&t| s.open(t).unwrap()).collect();
                 let mut held = vec![];
-                for seq in 0..PER_THREAD {
+                for seq in 0..if quiet() { QUIET_AFTER } else { PER_THREAD } {
                     let i = seq as usize % ts.len();
                     let t = ts[i];
                     let key = format!("{round}-{th}-{seq}");
@@ -356,85 +387,9 @@ fn powerloss_child() {
             });
         }
     });
-}
-
-/// `musubi-syncd backup` and `restore` (plan 3.5), a no-op unless
-/// `MUSUBI_PL_RESTORE` is set. The first run backs the node up to `backup`
-/// and moves it aside to `old`, keeping its log in the node. Then
-/// [`datadir::restore`], the restore of `musubi-syncd`, fills the node from
-/// the backup; a run after an interrupted one is the operator's rerun. The
-/// power loss in between leaves of the backup only what it synced.
-/// Prints `restored R` once it returns.
-#[test]
-#[ignore = "the child of powerloss"]
-fn powerloss_restore_child() {
-    let Ok(node) = std::env::var("MUSUBI_PL_RESTORE") else {
-        return;
-    };
-    let node = Path::new(&node);
-    let backup = node.with_file_name("backup");
-    let log = node.join("accept-log");
-    let sync = |d: &Path| std::fs::File::open(d).unwrap().sync_all().unwrap();
-    let old = node.with_file_name("old");
-    if !backup.exists() {
-        let partial = node.with_file_name("backup.partial");
-        if partial.exists() {
-            std::fs::remove_dir_all(&partial).unwrap();
-        }
-        let storage = SqliteStorage::new(node, TENANTS as usize).unwrap();
-        let copied = backup::copy(node, &storage, &backup).unwrap();
-        let (_, head) = log_head(&log).unwrap().expect("the node's log");
-        assert_eq!(copied.finish(head.0).unwrap(), TENANTS as usize);
+    while quiet() {
+        std::thread::park();
     }
-    if !old.exists() {
-        std::fs::rename(node, &old).unwrap();
-        sync(node.parent().unwrap());
-    }
-    if !node.exists() {
-        std::fs::create_dir(node).unwrap();
-        sync(node.parent().unwrap());
-    }
-    if old.join("accept-log").exists() {
-        std::fs::rename(old.join("accept-log"), &log).unwrap();
-        sync(&old);
-        sync(node);
-    }
-    let done = datadir::restore(
-        node,
-        &node.join("musubi.lock"),
-        &backup,
-        &log,
-        false,
-        NOW.parse().unwrap(),
-    )
-    .unwrap();
-    // Every round ends with everything applied: the restore loses no key.
-    assert!(done.marker.lost.is_empty());
-    println!("restored {}", done.marker.r.0);
-}
-
-/// Runs [`powerloss_restore_child`] to its end; returns `R`.
-fn rerun_restore(exe: &Path, node: &Path) -> u64 {
-    let out = Command::new(exe)
-        .args([
-            "powerloss_restore_child",
-            "--ignored",
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("MUSUBI_PL_RESTORE", node)
-        .env_remove("MUSUBI_CRASH_AT")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "the restore failed: {out:?}");
-    stdout
-        .lines()
-        .find_map(|l| l.rsplit(" ... ").next()?.strip_prefix("restored "))
-        .unwrap_or_else(|| panic!("no `restored` in {stdout}"))
-        .parse()
-        .unwrap()
 }
 
 /// A line of the child: an acknowledged command, its crash point, or the end.
@@ -563,7 +518,7 @@ fn powerloss() {
         let mut c = Command::new(&exe);
         if let Mode::Restore(_) = mode {
             c.args([
-                "powerloss_restore_child",
+                "restore::powerloss_restore_child",
                 "--ignored",
                 "--exact",
                 "--nocapture",
@@ -587,6 +542,9 @@ fn powerloss() {
         let point = match mode {
             Mode::Clear(n, k) | Mode::Kill(n, k) | Mode::Restore(Some((n, k))) => {
                 c.env("MUSUBI_CRASH_AT", format!("{n}:{k}"));
+                if n == ROOM_WRITTEN {
+                    c.env("MUSUBI_PL_QUIET", "1");
+                }
                 Some(n)
             }
             _ => None,
