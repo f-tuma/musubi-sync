@@ -317,8 +317,8 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
    docker exec "$cid" musubi-syncd backup --config /etc/musubi-syncd/config.json --to "/backup/pre-deploy-$C"
    ```
    (skip on the very first deploy). Pilot A has no `/backup`: there use the block of
-   `pilot-a-redeploy.md` section 9.1 instead. Go on only when it printed `{"tenants": N}` with the expected
-   `N`. Note whether the schema changes between the running commit
+   `pilot-a-redeploy.md` section 9.1 instead; its last line is the copy's directory, `$B` below. Go on
+   only when `backup` printed `{"tenants": N}` with the expected `N`. Note whether the schema changes between the running commit
    `R` and `C`: `git diff --stat "$R" "$C" -- crates/musubi-store-sqlite/src/schema.rs`.
    If `C` brings `MAIN_V6` and `R` does not, first pause the writes (section 11 step 1), and start
    the backup only an hour after the last one ended: the older binary did not store which versions
@@ -344,8 +344,9 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
 **Rolling back a deploy** to the previous commit `R`: repeat steps 3 to 5 with `R`. If the schema
 changed between `R` and `C`, the older binary refuses the newer files (`SchemaTooNew`,
 `crates/musubi-store-sqlite/src/schema.rs`) and the task stops; then restore
-`/backup/pre-deploy-$C` (section 10.1; in Pilot A the copy of step 2) and deploy `R` on the restored volume. What clients see of the
-mutations accepted after that backup is in section 10.1 step 10.
+the backup of step 2 by section 10.1, steps 5 to 10: `pre-deploy-$C`, or in Pilot A `$B/data`. Its step 8
+deploys `R` on the restored volume, and step 10 says what clients see of the mutations accepted after that
+backup.
 
 ## 8. Tenant and accounts
 
@@ -666,7 +667,8 @@ check it with the new key and a version of an object put there for the test:
 
 **Not used by Pilot A** since the owner's decision of 2026-12-23 (plan 2.3); kept for the first user other than
 him, before whom backups are a gate. The one exception is a copy made before a
-deploy (section 7 step 2).
+deploy (section 7 step 2): it is restored by section 10.1, steps 5 to 10 without step 6. Step 11 is not for
+Pilot A.
 
 `restore` refuses, before it writes anything, a backup that is not complete: one without
 `backup-complete.json`, with a file missing or not the one written (size and SHA-256), with a tenant
@@ -717,10 +719,13 @@ where its steps run. Set `HOST` there, and `APP` on `$HOST` as soon as step 4 ga
      v=$(docker volume inspect musubi-pilot-backup --format "{{.Mountpoint}}") &&
      tar -x --no-same-owner -C "$v" && chown -R 10001:10001 "$v"'
    ```
-7. *On `$HOST`*: restore into a new volume. `name` is the backup's directory, `<day>` or
-   `pre-deploy-<commit>`; if `musubi-pilot-data-r1` exists from an earlier restore, count on.
+7. *On `$HOST`*: restore into a new volume. `backup` is the path of the backup's directory on the host. Pilot A
+   has it at `/var/lib/musubi-pilot/before-fix-<time>/data`; otherwise it is `<day>` or `pre-deploy-<commit>` in
+   the volume that `docker volume inspect musubi-pilot-backup --format '{{.Mountpoint}}'` shows. If
+   `musubi-pilot-data-r1` exists from an earlier restore, count on.
    ```sh
-   name=<name>
+   backup=<path>
+   ls "$backup/backup-complete.json"
    docker volume create musubi-pilot-data-r1
    ```
    **If the old data volume can still be read, copy its accept log first.** From it `restore` learns the
@@ -733,9 +738,9 @@ where its steps run. Set `HOST` there, and `APP` on `$HOST` as soon as step 4 ga
    ```
    Then, with or without the log:
    ```sh
-   docker run --rm -v musubi-pilot-data-r1:/data -v musubi-pilot-backup:/backup:ro \
+   docker run --rm -v musubi-pilot-data-r1:/data -v "$backup:/backup:ro" \
      -v /etc/musubi-pilot-a/config.json:/etc/musubi-syncd/config.json:ro \
-     "$APP" restore --config /etc/musubi-syncd/config.json --from "/backup/$name"
+     "$APP" restore --config /etc/musubi-syncd/config.json --from /backup
    ```
    It must print `restored control.db and N tenants … (restore marker M)`, and then which lost changes
    it knows by key: note that line for step 10. If it refuses the copied log as behind the backup or
@@ -745,10 +750,9 @@ where its steps run. Set `HOST` there, and `APP` on `$HOST` as soon as step 4 ga
 9. Verify the content. *On the owner's computer*, from a checkout of the repository, what the backup
    holds:
    ```sh
-   ssh "$HOST" 'python3 - "$(docker volume inspect musubi-pilot-backup --format "{{.Mountpoint}}")/'"$name"'"' \
-     < scripts/pilot-a/backup_content.py
+   ssh "$HOST" "python3 - '<path>'" < scripts/pilot-a/backup_content.py
    ```
-   (`name` as in step 7). *On `$HOST`*, what the node has, for every tenant of that list:
+   (`<path>` as in step 7). *On `$HOST`*, what the node has, for every tenant of that list:
    ```sh
    curl -sS -H @/etc/musubi-pilot-a/admin.h "$API/v1/admin/tenants/<tenant>/stats"
    ```

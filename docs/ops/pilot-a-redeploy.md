@@ -192,16 +192,16 @@ hour after the last write (`tail -n1 "$L"`): the old version did not record whic
 replaced, so a listing that lags behind them could still move an item back.
 
 ```sh
-cid=$(running)
-docker service scale --detach "$APP=0" && docker wait "$cid"
-stopped && [ ! -e "$KEEP/data" ] && cp -a "$vol" "$KEEP/data" && diff -r "$vol" "$KEEP/data" &&
+cid=$(running); exit=
+docker service scale --detach "$APP=0" && exit=$(docker wait "$cid"); echo "exit $exit"
+[ "$exit" = 0 ] && stopped && [ ! -e "$KEEP/data" ] && cp -a "$vol" "$KEEP/data" && diff -r "$vol" "$KEEP/data" &&
   touch "$KEEP/copied" && echo 'copy: same'
 docker service scale "$APP=1"
 code
 ```
 
-Check: `docker wait` prints `0` (a clean stop), then `copy: same`, then `401` (up; the API wants a key).
-On anything but `0`, or without `copy: same`, look into the node's log, delete `$KEEP/data` and `$KEEP/copied`, and
+Check: `exit 0` (a clean stop; after any other nothing is copied), then `copy: same`, then `401` (up; the API
+wants a key). Without `copy: same` look into the node's log, delete `$KEEP/data` and `$KEEP/copied`, and
 repeat; without the copy there is no way back, and 3.7 stops. The copy holds personal data and sealed tokens;
 it stays in a directory only root can open.
 
@@ -219,9 +219,11 @@ database may write to it.
 ```sh
 [ -e "$KEEP/copied" ] && sed -i "s/musubi-syncd@$R/musubi-syncd@${C:?}/" /etc/musubi-pilot-a/config.json
 ls -l /etc/musubi-pilot-a/config.json
+release=$(python3 -c 'import json; print(json.load(open("/etc/musubi-pilot-a/config.json"))["sentry"]["release"])')
+[ "$release" = "musubi-syncd@${C:?}" ] && echo 'release: C'
 ```
 
-Check: owner `10001`, mode `-rw-------`, and `grep -c "$C" /etc/musubi-pilot-a/config.json` prints `1`. Then:
+Check: owner `10001`, mode `-rw-------`, then `release: C`. Then:
 
 1. From a clone (this push needs the owner's yes; autodeploy is off, so it starts nothing):
    `git push --force-with-lease origin "${C:?}:refs/heads/deploy/pilot-a"`. With an empty `C` git would delete
@@ -554,18 +556,24 @@ Features wait. Work on `main` goes on; it is just not deployed.
 ### 9.1 The copy before a fix
 
 The new version writes complete backups, so the node keeps running. It can only write into its volume; the
-copy is moved out at once.
+copy is moved out at once. The block needs no names from 3.1; the runbook (section 7 step 2) uses it too.
 
 ```sh
+umask 077
+APP=musubi-pilot-a-bsvqr9
+cid=$(docker ps -q --filter "label=com.docker.swarm.service.name=$APP")
+data=$(docker inspect "$cid" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}')
 B=/var/lib/musubi-pilot/before-fix-$(date -u +%Y%m%dT%H%M)
 mkdir "$B" &&
-  docker exec "$(running)" musubi-syncd backup --config /etc/musubi-syncd/config.json --to /data/before-fix &&
-  mv "$vol/before-fix" "$B/data" && docker save -o "$B/image.tar" "$APP:latest" && ls "$B" "$B/data"
+  docker exec "$cid" musubi-syncd backup --config /etc/musubi-syncd/config.json --to /data/before-fix &&
+  mv "${data:?}/before-fix" "$B/data" && docker save -o "$B/image.tar" "$APP:latest" && ls "$B" "$B/data"
+echo "$B"
 ```
 
-Check: `{"tenants":1}`, then `data`, `image.tar`, and in `data` a `backup-complete.json`. If the fix is no good, the
-previous image goes back on the same files; this is possible because a fix that changes their format starts the
-14 days again. The copy is for files the fix damaged.
+Check: `{"tenants":1}`, then `data`, `image.tar`, and in `data` a `backup-complete.json`. Note the last line, the
+copy's directory, in the pilot log. If the fix is no good, the previous image goes back on the same files; this
+is possible because a fix that changes their format starts the 14 days again. The copy is for files the fix
+damaged or migrated: the runbook restores it (section 7, "Rolling back a deploy").
 
 ## 10. What the rehearsal changed
 
@@ -579,6 +587,7 @@ After the backup was taken out, sections 3, 4 and 9.1 were run again the same wa
 | `restore` failed on the read-only copy (`unable to open database file`), and by then the node was down and its volume empty | 4.2 restores from a second, writable copy into a new directory while the node still runs; the stop only swaps the files |
 | Right after `docker wait`, `docker ps` still listed the stopped node once, so 3.6 made no copy | `stopped` asks for the node's own lock instead |
 | Without that copy, 4.2 restored nothing and still put an empty node in place | 4.2 needs a finished `restore`, 3.7 a finished copy |
+| `docker wait` succeeds whatever the exit code, so a copy after an unclean stop counted as good (found in review) | 3.6 copies only after `exit 0` |
 | `docker service scale` itself waits 5 seconds longer than the stop | `--detach` and `docker wait`, which also shows that the stop was clean |
 | The old image and config were loaded while the node was down | moved before the stop |
 | The version of a file is in its table `meta`, not in `user_version` | `versions` in 3.1 |
