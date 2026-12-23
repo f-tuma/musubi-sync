@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use musubi_testkit::conformance::{Action, Expect, Kind, Object, Step, Write};
 use serde_json::{Map, Value, json};
 
-use super::{Run, Stop, day};
+use super::render::day;
+use super::{Run, Stop};
 
 impl Run<'_> {
     /// Posts one [`Write`] (or `repeat` of them) and records what it binds.
