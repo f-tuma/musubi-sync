@@ -464,6 +464,9 @@ Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešném
 | B7n | vlákna v normálních mezích | 10 000 účtů, dotaz každých 120 s (spodní normální mez, každý dotaz zapisuje stav kolekce) | pod 512 KiB na účet a nejvýš 128 vláken v každém okamžiku |
 | B8 | cena kodeku | `decode` na událost, mikrobenchmark | nahlásit a hlídat regresi |
 | B9 | rekurence | 10 000 sérií v okně 2026–2031 (fáze 0: 2,2–3,1 s) | hlídat regresi |
+| W1 | uzel v klidu | 0 a 2 spící účty, 10 s: v kolika sekundách se některé vlákno probudilo (`voluntary_ctxt_switches`), zapsané bajty a CPU | nejvýš 5 sekund z 10, 0,1 KiB/s a 5 ms CPU/s |
+| W2 | cena dotazu | dotaz na nezměněnou kolekci 20 událostí, nejlevnější (`sync-token`) a nejdražší (bez ETagu) odpověď serveru | 64 a 95 KiB zapsaných na dotaz, 1 a 2,5 požadavku |
+| W3 | cena změny | 2 účty nad falešným Googlem: dávka 50 vytvoření, úprav a smazání, 20 úprav po jedné | nejvýš jedno čtení na účet a okno `COALESCE`, v dávce 4,5 KiB zapsaných na změnu a 1 KiB za každé čtení, 160 KiB na jednotlivou změnu |
 
 Provedení (K7):
 
@@ -514,6 +517,23 @@ Co která kontrola zachytí:
 | B9 | 0,10 s | 0,14 s | 0,31 s |
 
 B6 (velikost WAL) a počty požadavků a vláken na rychlosti stroje nezávisí. B3, B3t a B4 berou i v malém 200 vzorků, protože p99 z méně než 100 je nejhorší vzorek.
+
+**W1 až W3 jsou počty, ne časy** (`counts.rs`): v malém i plném běhu mají stejnou velikost i meze. Naměřeno 23. 12. 2026: osm běhů najednou při zátěži kolem 24, uzel s #155 (ladicí sestavení), a jeden běh s uzlem před #138 a #139 (`a92817e`), který mezemi neprojde.
+
+| | Osm běhů | Před #138 a #139 | Mez |
+| --- | --- | --- | --- |
+| W1, 0 a 2 účty, sekund s probuzením z 10 | 2 a 2–3 | 10 a 10 | 5 |
+| W1, zapsané KiB/s | 0,00 | 0,27 a 0,22 | 0,1 |
+| W1, CPU ms/s | 0–1 | 9 a 9 | 5 |
+| W2, zapsané KiB na dotaz, `sync-token` a bez ETagu | 58,0–60,7 a 83,8–86,3 | 58,9 a 87,0 | 64 a 95 |
+| W2, požadavků na dotaz | 1,00 a 1,97–2,00 | 1,00 a 2,00 | 1 a 2,5 |
+| W3, čtení kalendářů v dávce: vytvoření, úpravy, smazání | 2, 2, 6–17 | 18, 29, 22 | podle délky dávky |
+| W3, zapsané KiB na změnu v dávce: vytvoření, úpravy, smazání | 4,2–4,5, 4,1–4,5, 8,1–17,3 | 26,2, 32,1, 26,3 | 4,5 + počet čtení |
+| W3, zapsané KiB na jednotlivou úpravu | 142–145 | 137 | 160 |
+
+Časovač, který uzel budí každou sekundu, dá ve W1 10 sekund z 10 a mezí neprojde (vyzkoušeno na checkpointeru). Sekundy se počítají místo probuzení proto, že jednorázová událost na zatíženém stroji probudí všechna vlákna naráz a počet probuzení pak přeroste i mez, která by časovač chytila. Dávka se na pomalejším stroji rozdělí do více čtení a každé stojí asi 1 KiB na změnu, proto mez dávky počítá s čteními, která opravdu proběhla, a ta mají vlastní strop.
+
+Zapsané bajty (`wchar`) zahrnují i odpovědi na sockety. Synchronizace disku v nich vidět nejsou; počet commitů hlídá `cost.rs` v `musubi-engine`.
 
 **Plný běh soudí v Z7 a B5 uzel, ne disk.** Zápis v Z7 čeká na pět synchronizací za sebou (přijetí, promítnutí, `Sent`, stav poskytovatele, výsledek; po checkpointu `main.db` ještě na šestou, viz `phase3.md` 4.1), inkrement v B5 na jednu (commit, který změnu přinese; druhý commit synchronizace přijde až po události), takže oba časy určuje hlavně disk. Těsně před každým vzorkem se proto změří samotný disk se stejným sledem synchronizací ve stejném souborovém systému: za zápis do logu přídavek 4 KiB a `fdatasync`, za commit v `main.db` přepis tří rámců WAL a `fsync` (přibalené SQLite je přeložené bez `HAVE_FDATASYNC`).
 
