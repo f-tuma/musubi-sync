@@ -15,8 +15,9 @@ use musubi_model::{
 
 use serde_json::Value;
 
+use crate::attendee::{self, Attendance};
 use crate::overlay::Entry;
-use crate::{Engine, EngineError, attendee, blocking, merge, project, series};
+use crate::{Engine, EngineError, blocking, merge, project, series};
 
 /// A mutation a client asks for.
 #[derive(Debug, Clone)]
@@ -77,7 +78,7 @@ impl<S: Storage + 'static> Engine<S> {
     /// waiting for the log, and the mutation shows in reads once durable.
     ///
     /// Refusals: `StaleRevision`, `UnsupportedField` (also a move of a
-    /// series whose provider keeps its exceptions apart, `movable`),
+    /// series, or another rule of one, whose provider keeps its exceptions apart, `movable`),
     /// `NotOwnAttendee`
     /// (a reply other than the account's own, [`crate::Codecs::own_address`]),
     /// `NoSchedulingChannel` (a new attendee where nobody delivers invitations),
@@ -290,7 +291,7 @@ fn prepare<T: TenantStore>(
     st: &crate::overlay::State,
     tenant: TenantId,
     p: &Proposal,
-    own: &dyn Fn(&[CollectionId]) -> Result<attendee::Attendance, StoreError>,
+    own: &dyn Fn(&[CollectionId]) -> Result<Attendance, StoreError>,
     apart: &dyn Fn(&[PlacementView]) -> Result<Apart, StoreError>,
 ) -> Result<(Entry, AcceptBody), EngineError> {
     let main = store.entity(p.entity, PLACEMENTS)?;
@@ -346,26 +347,27 @@ fn prepare<T: TenantStore>(
             }
         }
     };
-    let patch = match (p.op, &doc) {
+    let own = || own(&cols);
+    let (patch, canonical) = match (p.op, &doc) {
         (MutationOp::Update, Some(doc)) => {
             let at = main.as_ref().map_or(&[][..], |m| &m.placements);
-            movable(doc, &p.patch, || apart(at))?;
-            series::follow(p.kind, doc, &p.patch)?
+            let (patch, new) = edited(p.kind, doc, &p.patch, own, || apart(at))?;
+            (patch, Some(new))
         }
-        _ => p.patch.clone(),
-    };
-    let canonical = match p.op {
-        MutationOp::Delete if !p.patch.is_empty() => {
+        (MutationOp::Delete, _) if !p.patch.is_empty() => {
             return Err(MutationError::UnsupportedField {
                 fields: p.patch.keys().cloned().collect(),
             }
             .into());
         }
-        _ => merge::apply_op(p.kind, p.op, doc.as_ref(), &patch)?,
+        _ => {
+            let new = merge::apply_op(p.kind, p.op, doc.as_ref(), &p.patch)?;
+            if attendee::touches(&p.patch) {
+                attendee::check(doc.as_ref(), new.as_ref(), &own()?)?;
+            }
+            (p.patch.clone(), new)
+        }
     };
-    if attendee::touches(&patch) {
-        attendee::check(doc.as_ref(), canonical.as_ref(), &own(&cols)?)?;
-    }
     let raw =
         serde_json::value::to_raw_value(&patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
     Ok((
@@ -390,9 +392,31 @@ fn prepare<T: TenantStore>(
     ))
 }
 
+/// The patch an update of `doc` by `patch` is accepted as, and the document
+/// after it: every refusal an edit of a known revision can meet at accept.
+/// `own` and `apart` are asked only where the edit needs them.
+pub fn edited(
+    kind: EntityKind,
+    doc: &CanonicalJson,
+    patch: &PatchObject,
+    own: impl FnOnce() -> Result<Attendance, StoreError>,
+    apart: impl FnOnce() -> Result<Apart, StoreError>,
+) -> Result<(PatchObject, CanonicalJson), EngineError> {
+    movable(doc, patch, apart)?;
+    let followed = series::follow(kind, doc, patch)?;
+    let new = merge::apply_patch(kind, Some(doc), &followed)?;
+    if attendee::touches(patch) {
+        // The replies the client gives: an exception that only follows its
+        // series takes the replies it has to another key and gives none.
+        let asked = merge::apply_patch(kind, Some(doc), patch)?;
+        attendee::check(Some(doc), Some(&asked), &own()?)?;
+    }
+    Ok((followed, new))
+}
+
 /// Where the provider of a series keeps its exceptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Apart {
+pub enum Apart {
     /// In the series itself.
     No,
     /// As objects of their own; `held`: this series has some.
@@ -402,26 +426,28 @@ pub(crate) enum Apart {
     },
 }
 
-/// Refuses an edit that moves a series (its `start`, `timeZone` or
-/// `showWithoutTime`) whose provider keeps changed and cancelled occurrences
-/// as objects of their own, where it has any: what the provider makes of
-/// them when their series moves is not known, so that the user's own
-/// changes of them stay cannot be promised. Names the moved members and
-/// `recurrenceOverrides`.
+/// Refuses an edit of when a series is (its `start`, `timeZone`,
+/// `showWithoutTime` or rules) whose provider keeps changed and cancelled
+/// occurrences as objects of their own, where it has any: what the provider
+/// makes of them when their series moves or repeats by another rule is not
+/// known, so that the user's own changes of them stay cannot be promised.
+/// Names the changed members and `recurrenceOverrides`.
 fn movable(
     doc: &CanonicalJson,
     patch: &PatchObject,
     apart: impl FnOnce() -> Result<Apart, StoreError>,
 ) -> Result<(), EngineError> {
     let was = series::object(doc)?;
-    let mut fields: Vec<String> = ["start", "timeZone", "showWithoutTime"]
-        .into_iter()
+    let times = ["start", "timeZone", "showWithoutTime"].into_iter();
+    let mut fields: Vec<String> = times
+        .chain(series::RULES)
         .filter(|k| {
-            // An all-day flag that is off is not stored.
-            let set = |v: Option<&Value>| {
-                v.filter(|v| !matches!(v, Value::Null | Value::Bool(false)))
-                    .cloned()
+            // An all-day flag that is off and an empty list are not stored.
+            let unset = |v: &Value| match v {
+                Value::Array(a) => a.is_empty(),
+                v => matches!(v, Value::Null | Value::Bool(false)),
             };
+            let set = |v: Option<&Value>| v.filter(|v| !unset(v)).cloned();
             patch.contains_key(*k) && set(patch.get(*k)) != set(was.get(*k))
         })
         .map(str::to_owned)

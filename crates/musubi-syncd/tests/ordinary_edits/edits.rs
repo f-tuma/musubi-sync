@@ -74,11 +74,26 @@ fn later(t: DateTime, by: Span) -> Value {
     json!(t.checked_add(by).expect("in range"))
 }
 
+/// The rules of the series, ended on the day of its first occurrence.
+fn ended(e: &Edits<'_>) -> Value {
+    let day = e.time("start").expect("an event starts").strftime("%Y%m%d");
+    let rules = e.list("recurrenceRules").into_iter().map(|r| {
+        let r = r.as_str().expect("a rule").to_owned();
+        let open = r
+            .split(';')
+            .filter(|p| !p.starts_with("COUNT=") && !p.starts_with("UNTIL="));
+        let open: String = open.map(|p| format!("{p};")).collect();
+        format!("{open}UNTIL={day}")
+    });
+    rules.collect()
+}
+
 fn midnight(t: DateTime) -> DateTime {
     t.date().to_datetime(jiff::civil::Time::midnight())
 }
 
-pub fn event(doc: &Map) -> Vec<Edit> {
+/// `own`: the address the account answers invitations under.
+pub fn event(doc: &Map, own: Option<&str>) -> Vec<Edit> {
     let mut e = Edits {
         doc,
         out: Vec::new(),
@@ -108,7 +123,12 @@ pub fn event(doc: &Map) -> Vec<Edit> {
                 false => "accepted",
             };
             let status = format!("participants/{k}/participationStatus");
-            e.add("reply", json!({ status: to }));
+            let is_own = own.is_some_and(|o| p["email"] == o);
+            let name = match is_own {
+                true => "reply",
+                false => "reply for another",
+            };
+            e.add(name, json!({ status: to }));
         }
     }
     let alert = |offset: &str| {
@@ -134,6 +154,19 @@ fn times(e: &mut Edits<'_>) {
     let start = e.time("start").expect("an event starts");
     let all_day = e.doc.get("showWithoutTime") == Some(&json!(true));
     e.add("a day later", json!({ "start": later(start, 1.day()) }));
+    if e.has("recurrenceRules") {
+        // The form moves the weekday of the rule along with the start.
+        let on = |t: DateTime| {
+            let day = t.strftime("%a").to_string().to_uppercase();
+            let day = &day[..2];
+            json!([format!("FREQ=WEEKLY;COUNT=30;BYDAY={day}")])
+        };
+        let next = start.checked_add(1.day()).expect("in range");
+        e.add(
+            "a day later by its weekday",
+            json!({ "start": next, "recurrenceRules": on(next) }),
+        );
+    }
     if all_day {
         e.add("two days long", json!({ "duration": "P2D" }));
         e.add(
@@ -185,6 +218,8 @@ fn recurrence(e: &mut Edits<'_>) {
         "another rule",
         json!({ "recurrenceRules": ["FREQ=DAILY;COUNT=400"] }),
     );
+    // The changed occurrences after it go with it.
+    e.add("end the series", json!({ "recurrenceRules": ended(e) }));
     e.add(
         "stop repeating",
         json!({ "recurrenceRules": null, "recurrenceOverrides": null }),
@@ -339,6 +374,16 @@ pub fn contact(doc: &Map) -> Vec<Edit> {
                     }
                 });
                 e.add(format!("change {k} in {member}"), change);
+            }
+            if ["emails", "phones", "addresses"].contains(&member) {
+                let work = old[i]["contexts"] == json!(["work"]);
+                let to = if work { "private" } else { "work" };
+                // A label of its own is a type too: the new one replaces it.
+                let typed = with(&|l| {
+                    l[i]["contexts"] = json!([to]);
+                    l[i].as_object_mut().expect("an entry").remove("label");
+                });
+                e.add(format!("change type in {member}"), typed);
             }
         }
     }

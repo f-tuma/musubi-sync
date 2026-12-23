@@ -14,10 +14,10 @@ use serde_json::{Value, json};
 
 /// Mondays at 9:00 from 2 November: 9 November at 14:00, 16 November
 /// cancelled by an `EXDATE`, 23 November renamed, an extra date on
-/// Wednesday 11 November.
+/// Wednesday 11 November, the last one on 30 November.
 const STANDUP: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Apple Inc.//iOS 18.0//EN\r\n\
 BEGIN:VEVENT\r\nUID:standup\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261102T090000Z\r\n\
-DTEND:20261102T093000Z\r\nRRULE:FREQ=WEEKLY;COUNT=5\r\nEXDATE:20261116T090000Z\r\n\
+DTEND:20261102T093000Z\r\nRRULE:FREQ=WEEKLY;UNTIL=20261130T090000Z\r\nEXDATE:20261116T090000Z\r\n\
 RDATE:20261111T090000Z\r\nSUMMARY:Standup\r\nX-APPLE-TRAVEL-ADVISORY-BEHAVIOR:AUTOMATIC\r\n\
 END:VEVENT\r\n\
 BEGIN:VEVENT\r\nUID:standup\r\nDTSTAMP:20261101T000000Z\r\nRECURRENCE-ID:20261109T090000Z\r\n\
@@ -74,7 +74,8 @@ fn november(times: [&str; 5]) -> Vec<String> {
     times.map(|t| format!("2026-11-{t}:00:00Z")).into()
 }
 
-/// The standup moves from 9:00 to 10:00: each exception keeps what it is,
+/// The standup moves from 9:00 to 10:00: it keeps its last occurrence, and
+/// each exception keeps what it is,
 /// in the range a client reads, in the entity and in the server's object.
 async fn a_series_moves_at(profile: Profile) {
     let d = FakeDav::start(DavConfig {
@@ -152,6 +153,7 @@ async fn a_series_moves_at(profile: Profile) {
     for (was, now) in [
         ("DTSTART:20261102T090000Z", "DTSTART:20261102T100000Z"),
         ("DTEND:20261102T093000Z", "DTEND:20261102T103000Z"),
+        ("UNTIL=20261130T090000Z", "UNTIL=20261130T100000Z"),
         ("EXDATE:20261116T090000Z", "EXDATE:20261116T100000Z"),
         ("RDATE:20261111T090000Z", "RDATE:20261111T100000Z"),
         (
@@ -188,8 +190,8 @@ async fn a_series_moves_with_its_exceptions_at_the_fake_icloud() {
     a_series_moves_at(Profile::Icloud).await;
 }
 
-/// What Google does with the exceptions of a series that moves is not
-/// measured: the move is refused before anything is sent, with the members
+/// What Google does with the exceptions of a series that moves or repeats
+/// by another rule is not measured: the edit is refused before anything is sent, with the members
 /// that say why, and other edits of the series go on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_google_series_with_a_changed_occurrence_does_not_move() {
@@ -227,6 +229,13 @@ async fn a_google_series_with_a_changed_occurrence_does_not_move() {
     let (s, v) = update("move", json!({ "start": "2026-11-02T10:00:00" })).await;
     assert_eq!((s, &v["error"]), (422, &json!("unsupported_field")), "{v}");
     assert_eq!(v["fields"], json!(["start", "recurrenceOverrides"]), "{v}");
+    // Under each of these rules the 4th occurrence is still there.
+    for (key, rule) in [("fewer", "FREQ=WEEKLY;COUNT=4"), ("endless", "FREQ=WEEKLY")] {
+        let (s, v) = update(key, json!({ "recurrenceRules": [rule] })).await;
+        assert_eq!((s, &v["error"]), (422, &json!("unsupported_field")), "{v}");
+        let fields = json!(["recurrenceRules", "recurrenceOverrides"]);
+        assert_eq!(v["fields"], fields, "{v}");
+    }
     assert_eq!(w.fake.snapshot(&cal), held, "nothing was sent");
     let (s, v) = update("rename", json!({ "title": "Daily" })).await;
     assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");

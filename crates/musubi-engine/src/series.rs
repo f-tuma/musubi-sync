@@ -4,22 +4,28 @@
 //! occurrence it belongs to (its key in `recurrenceOverrides`) moves with
 //! the series. Of a Monday standup at 9:00 with one occurrence moved to
 //! 14:00, one cancelled and one renamed, a move to 10:00 leaves the first at
-//! 14:00, the second cancelled and the renamed one at 10:00.
+//! 14:00, the second cancelled and the renamed one at 10:00. The end of its
+//! rule follows too ([`until`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
-use jiff::{Span, Timestamp};
 use musubi_model::event::PatchObject;
 use musubi_model::patch::{self, Map};
-use musubi_model::series::{SeriesMove, anchor};
+use musubi_model::series::anchor;
 use musubi_model::store::CanonicalJson;
 use musubi_model::{EntityKind, MutationError};
-use musubi_recurrence::{Series, expand, recurrence_id};
 use serde_json::Value;
 
 use crate::{ingest, merge};
+
+mod places;
+mod until;
+
+use places::{Place, Places};
+
+pub(crate) use until::{RULES, bounded};
 
 /// The member the exceptions of a series are in.
 pub(crate) const OVERRIDES: &str = "recurrenceOverrides";
@@ -34,36 +40,44 @@ pub(crate) const TIMES: &[&str] = &[
     "excludedRecurrenceRules",
 ];
 
-/// `patch` on the series `doc` with what it makes of the exceptions the
-/// client did not mention: the patch that is accepted, stored and shown.
+/// `patch` on the series `doc` with what it makes of the end of its rules and
+/// of the exceptions the client did not mention: the patch that is accepted,
+/// stored and shown. Unchanged unless it changes a member of [`TIMES`].
 ///
-/// Unchanged unless it changes a member of [`TIMES`] of an item with
-/// exceptions; a patch that replaces `recurrenceOverrides` whole has said
+/// A rule the patch leaves as it is keeps its number of occurrences: its
+/// `UNTIL` moves with the series ([`until::moved`]).
+///
+/// An exception stays with its occurrence, as [`musubi_model::series::SeriesMove::pairs`] tells
+/// them. Of the exceptions, a patch that replaces `recurrenceOverrides` whole has said
 /// what becomes of them. An override the patch names whole is the client's,
-/// under the key of the edited series. Of the others a cancelled occurrence
-/// or an empty override that is no occurrence of the edited series any more
-/// goes, and a changed one there is refused with its pointer, as is one
-/// whose own time the edited series cannot hold (a time of day in an
-/// all-day series).
-pub fn follow(
+/// under the key of the edited series. The others go where the patch ends the
+/// series before them. Of those that are no occurrence of the edited series
+/// for another reason a cancelled one goes and a changed one is refused with
+/// its pointer, as is one whose own time the edited series cannot hold (a
+/// time of day in an all-day series).
+pub(crate) fn follow(
     kind: EntityKind,
     doc: &CanonicalJson,
     patch: &PatchObject,
 ) -> Result<PatchObject, MutationError> {
-    if patch.contains_key(OVERRIDES)
-        || !patch.keys().any(|k| TIMES.contains(&k.as_str()))
+    if !patch.keys().any(|k| TIMES.contains(&k.as_str()))
         || !matches!(kind, EntityKind::Event | EntityKind::Task)
     {
         return Ok(patch.clone());
     }
     let old = object(doc)?;
-    let was = overrides(&old)?;
-    if was.is_empty() {
-        return Ok(patch.clone());
-    }
-    let new = object(&merge::apply_patch(kind, Some(doc), patch)?)?;
+    let mut new = object(&merge::apply_patch(kind, Some(doc), patch)?)?;
     if TIMES.iter().all(|k| old.get(*k) == new.get(*k)) {
         return Ok(patch.clone());
+    }
+    let another_rule = RULES.iter().any(|k| old.get(*k) != new.get(*k));
+    let ends = until::moved(&old, &new)?;
+    new.extend(ends.clone());
+    let mut patch = patch.clone();
+    patch.extend(ends);
+    let was = overrides(&old)?;
+    if patch.contains_key(OVERRIDES) || was.is_empty() {
+        return Ok(patch);
     }
     let edited = overrides(&new)?;
     let named: BTreeSet<DateTime> = patch
@@ -75,25 +89,21 @@ pub fn follow(
         .filter(|(k, _)| named.contains(k))
         .map(|(k, v)| (*k, v.clone()))
         .collect();
-    let shift = SeriesMove::between(&old, &new);
-    let moved: Vec<_> = edited
+    let left: BTreeMap<DateTime, &Value> = edited
         .iter()
         .filter(|(k, _)| !named.contains(k))
-        .map(|(k, v)| (*k, shift.and_then(|s| s.key(*k)), v))
+        .map(|(k, v)| (*k, v))
         .collect();
-    let on_old = Rule::over(&old, moved.iter().map(|m| m.0))?;
-    let on_new = Rule::over(&new, moved.iter().filter_map(|m| m.1))?;
-    for (k, at, v) in moved {
+    let places = Places::between(&old, &new, another_rule, left.keys().copied())?;
+    for (k, v) in left {
         let refused = || unsupported(vec![pointer(k)]);
         let excluded = v.get("excluded") == Some(&Value::Bool(true));
         let content = !excluded && v.as_object().is_none_or(|o| !o.is_empty());
-        // A date of its own (an RDATE) was never one of the rule's.
-        let own_date = !excluded && !on_old.has(k);
-        let Some(at) = at.filter(|at| own_date || on_new.has(*at)) else {
-            if content {
-                return Err(refused());
-            }
-            continue;
+        let at = match places.of(k, excluded) {
+            Place::At(at) => at,
+            Place::Ended => continue,
+            Place::Nowhere if content => return Err(refused()),
+            Place::Nowhere => continue,
         };
         let v = match v {
             Value::Object(o) if content => Value::Object(content_of(k, at, o, &old, &new)?),
@@ -205,62 +215,6 @@ fn zone(item: &Map) -> Option<Option<TimeZone>> {
     ingest::zone(item.get("timeZone").and_then(Value::as_str), &zones).ok()
 }
 
-/// The occurrences the rules of a series give, without its exceptions.
-struct Rule {
-    zone: Option<TimeZone>,
-    on: BTreeSet<Timestamp>,
-}
-
-impl Rule {
-    /// The occurrences of `item` between the first and the last of `keys`.
-    fn over(item: &Map, keys: impl Iterator<Item = DateTime>) -> Result<Self, MutationError> {
-        // In a zone that is not known the rules still hold on the wall clock.
-        let zone = zone(item).flatten();
-        let at: Vec<Timestamp> = keys
-            .filter_map(|k| recurrence_id(k, zone.as_ref()).ok())
-            .collect();
-        let (Some(start), Some(&first), Some(&last)) =
-            (anchor(item), at.iter().min(), at.iter().max())
-        else {
-            return Ok(Self {
-                zone,
-                on: BTreeSet::new(),
-            });
-        };
-        let rules = |k: &str| -> Vec<String> {
-            let v = item.get(k).and_then(Value::as_array);
-            let texts = v.into_iter().flatten().filter_map(Value::as_str);
-            texts.map(str::to_owned).collect()
-        };
-        let series = Series {
-            start,
-            zone: zone.clone(),
-            duration: Span::new(),
-            rules: rules("recurrenceRules"),
-            exrules: rules("excludedRecurrenceRules"),
-            rdates: Vec::new(),
-            exdates: Vec::new(),
-            overrides: Vec::new(),
-        };
-        let unknown = || unsupported(vec![OVERRIDES.to_owned()]);
-        let end = last
-            .checked_add(jiff::SignedDuration::from_secs(1))
-            .map_err(|_| unknown())?;
-        let on = expand(&series, first..end, usize::MAX).map_err(|e| {
-            tracing::warn!(error = %e, "a series with exceptions does not expand; its move is refused");
-            unknown()
-        })?;
-        Ok(Self {
-            zone,
-            on: on.into_iter().map(|i| i.recurrence_id).collect(),
-        })
-    }
-
-    fn has(&self, at: DateTime) -> bool {
-        recurrence_id(at, self.zone.as_ref()).is_ok_and(|t| self.on.contains(&t))
-    }
-}
-
 pub(crate) fn object(doc: &CanonicalJson) -> Result<Map, MutationError> {
     serde_json::from_str(doc.get()).map_err(|e| MutationError::InvalidDocument {
         reason: e.to_string(),
@@ -304,6 +258,49 @@ pub(crate) fn times_of(edits: &PatchObject) -> PatchObject {
     times.map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
+/// `times`, which made the series `made` of `base`, without a rule whose end
+/// only followed the move: that is no change of the rule.
+pub(crate) fn asked(
+    kind: EntityKind,
+    base: &CanonicalJson,
+    made: &Map,
+    times: &PatchObject,
+) -> PatchObject {
+    let mut asked = without_rules(times);
+    let followed = moved(kind, base, &asked).and_then(|d| object(&d));
+    for k in RULES {
+        let only_followed = followed.as_ref().is_ok_and(|f| f.get(k) == made.get(k));
+        if let Some(v) = times.get(k).filter(|_| !only_followed) {
+            asked.insert(k.to_owned(), v.clone());
+        }
+    }
+    asked
+}
+
+/// The rules in `times`, an edit that made `ours`, as they are once the
+/// series also moves by `theirs`.
+pub(crate) fn along_with(
+    kind: EntityKind,
+    ours: &CanonicalJson,
+    times: &PatchObject,
+    theirs: &PatchObject,
+) -> Result<PatchObject, MutationError> {
+    let mut out = times.clone();
+    if RULES.iter().any(|k| times.contains_key(*k)) {
+        let there = object(&moved(kind, ours, &without_rules(theirs))?)?;
+        for k in RULES.iter().filter(|k| times.contains_key(**k)) {
+            let rules = there.get(*k).cloned().unwrap_or(Value::Null);
+            out.insert((*k).to_owned(), rules);
+        }
+    }
+    Ok(out)
+}
+
+fn without_rules(times: &PatchObject) -> PatchObject {
+    let times = times.iter().filter(|(k, _)| !RULES.contains(&k.as_str()));
+    times.map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 /// `doc` has exceptions.
 pub(crate) fn excepted(doc: &Map) -> bool {
     matches!(doc.get(OVERRIDES), Some(Value::Object(m)) if !m.is_empty())
@@ -337,5 +334,7 @@ pub(crate) fn override_edits(from: &Map, to: &Map) -> PatchObject {
     patch::diff(&only(from), &only(to))
 }
 
+#[cfg(test)]
+mod laws;
 #[cfg(test)]
 mod tests;

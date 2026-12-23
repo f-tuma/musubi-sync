@@ -210,11 +210,13 @@ fn same(a: &Option<Value>, b: &Option<Value>) -> bool {
 /// ([`musubi_model::patch::diff`]: one exception per occurrence, one
 /// participant, one alert); a list both changed (a contact's emails) merges
 /// per element: theirs, without the elements ours removed, with those ours
-/// added. A change against a deletion loses the whole document (`""`).
+/// added; not the rules of a series, which are one answer to when it is. A
+/// change against a deletion loses the whole document (`""`).
 ///
-/// Where ours moved a series with exceptions, the exceptions of theirs move
-/// with it ([`series::follow`]); where theirs moved it elsewhere, theirs
-/// wins the whole move with our changes of the exceptions.
+/// Where ours moved a series with exceptions or with an end, the exceptions
+/// and the end of theirs move with it ([`series::follow`]); where theirs
+/// moved it elsewhere, theirs wins the whole move with our changes of the
+/// exceptions.
 pub(crate) fn merge3(
     kind: EntityKind,
     base: Option<&CanonicalJson>,
@@ -228,8 +230,8 @@ pub(crate) fn merge3(
     moved.unwrap_or_else(|| merge_members(kind, base, ours, theirs))
 }
 
-/// [`merge3`] where ours moved a series that has exceptions in the base or
-/// in theirs; `None` where it did not.
+/// [`merge3`] where ours moved a series that has exceptions or an end;
+/// `None` where it did not.
 fn merge_moved(
     kind: EntityKind,
     base: &CanonicalJson,
@@ -241,17 +243,21 @@ fn merge_moved(
         series::object(ours).ok()?,
         series::object(theirs).ok()?,
     );
-    let times = series::times_of(&patch::diff(&b, &o));
-    if times.is_empty() || b == t || !(series::excepted(&b) || series::excepted(&t)) {
+    let changed = series::times_of(&patch::diff(&b, &o));
+    let follows = |m: &patch::Map| series::excepted(m) || series::bounded(m);
+    if changed.is_empty() || b == t || ![&b, &o, &t].into_iter().any(follows) {
         return None;
     }
+    let times = series::asked(kind, base, &o, &changed);
     let theirs_times = series::times_of(&patch::diff(&b, &t));
+    let theirs_times = series::asked(kind, base, &t, &theirs_times);
     let agreed = |(k, v): (&String, &Value)| theirs_times.get(k).is_none_or(|tv| tv == v);
     let from = series::moved(kind, base, &times).ok();
     if let (true, Some(from), Ok(to)) = (
         times.iter().all(agreed),
         &from,
-        series::moved(kind, theirs, &times),
+        series::along_with(kind, ours, &times, &theirs_times)
+            .and_then(|times| series::moved(kind, theirs, &times)),
     ) {
         return Some(merge_members(kind, Some(from), Some(ours), Some(&to)));
     }
@@ -266,7 +272,11 @@ fn merge_moved(
     });
     let mut lost: Vec<Lost> = lost.collect();
     let mut rest = o.clone();
-    for k in times.keys().map(String::as_str).chain([series::OVERRIDES]) {
+    for k in changed
+        .keys()
+        .map(String::as_str)
+        .chain([series::OVERRIDES])
+    {
         match b.get(k) {
             Some(v) => rest.insert(k.to_owned(), v.clone()),
             None => rest.remove(k),
@@ -326,7 +336,7 @@ fn merge_members(
         }
         match (bm.get(&k), om.get(&k), tm.get(&k)) {
             (Some(Value::Array(ba)), Some(Value::Array(oa)), Some(Value::Array(ta)))
-                if tp.contains_key(&k) =>
+                if tp.contains_key(&k) && !series::TIMES.contains(&k.as_str()) =>
             {
                 let mut merged: Vec<Value> = ta
                     .iter()
@@ -668,5 +678,60 @@ mod tests {
             doc["recurrenceOverrides"],
             json!({ "2026-12-03T11:00:00": { "title": "Demo" } })
         );
+    }
+
+    /// Every day at 9:00 of the zone-less [`event`]'s day until `until`.
+    fn until(until: &str) -> CanonicalJson {
+        let rule = format!("FREQ=DAILY;UNTIL={until}");
+        let made = json!({ "timeZone": "Etc/UTC", "recurrenceRules": [rule] });
+        apply_patch(EntityKind::Event, Some(&event()), &patch(made)).expect("series")
+    }
+
+    /// The start and the rules of the merge, and the lost fields.
+    fn merged(
+        base: &CanonicalJson,
+        ours: &CanonicalJson,
+        theirs: &CanonicalJson,
+    ) -> (Value, Value, Vec<String>) {
+        let (doc, lost) = merge3(EntityKind::Event, Some(base), Some(ours), Some(theirs));
+        let doc = json_of(&doc);
+        let lost = lost.into_iter().map(|l| l.field).collect();
+        (doc["start"].clone(), doc["recurrenceRules"].clone(), lost)
+    }
+
+    /// One side moves the series, the other ends it later: both hold, and
+    /// the last occurrence of the new end is in.
+    #[test]
+    fn an_end_changed_meanwhile_moves_with_the_series() {
+        let base = until("20261205T090000Z");
+        let edit = |v| series::moved(EntityKind::Event, &base, &patch(v)).expect("edit");
+        let moved = edit(json!({ "start": "2026-12-01T10:00:00" }));
+        let longer = edit(json!({ "recurrenceRules": ["FREQ=DAILY;UNTIL=20261208T090000Z"] }));
+        for (ours, theirs) in [(&moved, &longer), (&longer, &moved)] {
+            let (start, rules, lost) = merged(&base, ours, theirs);
+            assert_eq!(start, "2026-12-01T10:00:00");
+            assert_eq!(rules, json!(["FREQ=DAILY;UNTIL=20261208T100000Z"]));
+            assert!(lost.is_empty(), "{lost:?}");
+        }
+        // Moved on both sides: theirs, with its own end.
+        let theirs = edit(json!({ "start": "2026-12-01T11:00:00" }));
+        let (start, rules, lost) = merged(&base, &moved, &theirs);
+        assert_eq!(start, "2026-12-01T11:00:00");
+        assert_eq!(rules, json!(["FREQ=DAILY;UNTIL=20261205T110000Z"]));
+        assert_eq!(lost, ["start"]);
+    }
+
+    /// Two rules are not both the user's: theirs stands and ours is told.
+    #[test]
+    fn a_rule_changed_on_both_sides_is_theirs() {
+        let with = |r: &str| ev(json!({ "recurrenceRules": [r] }));
+        let (start, rules, lost) = merged(
+            &with("FREQ=DAILY"),
+            &with("FREQ=WEEKLY"),
+            &with("FREQ=MONTHLY"),
+        );
+        assert_eq!(start, json_of(&Some(event()))["start"]);
+        assert_eq!(rules, json!(["FREQ=MONTHLY"]));
+        assert_eq!(lost, ["recurrenceRules"]);
     }
 }

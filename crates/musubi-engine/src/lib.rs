@@ -48,12 +48,12 @@ mod series;
 mod task_index;
 mod writer;
 
-pub use accept::{Acceptance, Body, Proposal, Submitted};
+pub use accept::{Acceptance, Apart, Body, Proposal, Submitted, edited};
+pub use attendee::Attendance;
 pub use deliver::RecordLog;
 pub use deliver::resolve::{Resolve, Resolved, candidates, deleted_candidates};
 pub use deliver::status::MutationStatus;
 pub use overlay::OVERLAY_CAP;
-pub use series::follow;
 
 use writer::Writer;
 

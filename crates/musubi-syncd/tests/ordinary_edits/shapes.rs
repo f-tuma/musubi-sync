@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use musubi_engine::{Apart, Attendance};
 use musubi_google::{GoogleCodec, PeopleCodec, TasksCodec};
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::patch::Map;
@@ -29,12 +30,60 @@ pub struct Shape {
     pub stored: fn(Value) -> Map,
 }
 
+/// The address the account answers invitations under: a Google calendar's
+/// is the one Google marks as `self`. CalDAV gives none.
+fn own_address(provider: &str, raw: &Raw) -> Option<String> {
+    if provider != "Google Calendar" {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(&raw.body).expect("JSON");
+    let people = body["attendees"].as_array().into_iter().flatten();
+    let mut own = people
+        .chain([&body["organizer"], &body["creator"]])
+        .filter(|p| p["self"] == true);
+    Some(own.next()?["email"].as_str()?.to_owned())
+}
+
 impl Shape {
     pub fn edits(&self) -> Vec<Edit> {
         match self.kind {
-            EntityKind::Event => edits::event(&self.doc),
+            EntityKind::Event => edits::event(&self.doc, self.own().as_deref()),
             EntityKind::Task => edits::task(&self.doc),
             _ => edits::contact(&self.doc),
+        }
+    }
+
+    /// The shape once `edit` is written.
+    pub fn after(&self, edit: Map) -> Result<Shape, Unsupported> {
+        let raw = (self.encode)(&self.raw, edit)?;
+        let doc = (self.read)(&raw).expect("the written body reads");
+        Ok(Shape {
+            name: self.name.clone(),
+            raw,
+            doc,
+            ..*self
+        })
+    }
+
+    fn own(&self) -> Option<String> {
+        own_address(self.provider, &self.raw)
+    }
+
+    /// What the account may write of participants. Only Google delivers the
+    /// invitations of the calendars it has.
+    pub fn attendance(&self) -> Attendance {
+        Attendance {
+            own: self.own().into_iter().collect(),
+            channel: self.provider == "Google Calendar",
+        }
+    }
+
+    /// Where the provider keeps the exceptions of the series. A body is a
+    /// series without any at Google, where each is an object of its own.
+    pub fn apart(&self) -> Apart {
+        match self.provider {
+            "Google Calendar" => Apart::Objects { held: false },
+            _ => Apart::No,
         }
     }
 }

@@ -1,8 +1,8 @@
 //! A series that moves with its exceptions: each keeps its component, its
 //! content and its own time, and only the occurrence it names moves
 //! (`RECURRENCE-ID`, `EXDATE`, `RDATE`). The patches are those the engine
-//! accepts: the new time of the series and its overrides under their new
-//! keys (`musubi_engine::series`).
+//! accepts: the new time of the series and the overrides whose key changes
+//! under the new one (`musubi_engine::series`).
 
 use std::collections::BTreeMap;
 
@@ -174,13 +174,43 @@ fn another_time_of_day_keeps_each_exception() {
     insta::assert_snapshot!(changes(&base, &out));
 }
 
-/// Each exception takes the key another one had before.
+/// Mondays become Tuesdays.
 #[test]
-fn a_week_later_every_exception_goes_along() {
+fn on_another_weekday_every_exception_goes_along() {
     let base = standup();
     let d = decode(&base).expect("reads");
-    let out = written(&base, moved(&d, Span::new().weeks(1)).expect("moves"));
+    let mut patch = moved(&d, Span::new().days(1)).expect("moves");
+    patch["recurrenceRules"] = json!(["FREQ=WEEKLY;COUNT=10;BYDAY=TU"]);
+    let out = written(&base, patch);
     insta::assert_snapshot!(changes(&base, &out));
+}
+
+/// The Mondays from the second one on: each exception is on its day.
+#[test]
+fn a_later_start_leaves_the_exceptions_where_they_are() {
+    let base = standup();
+    let out = written(&base, json!({ "start": "2026-11-09T09:00:00" }));
+    insta::assert_snapshot!(changes(&base, &out));
+}
+
+/// Two extra dates next to each other: the second has the key the first
+/// one gets, and each keeps its own lines.
+#[test]
+fn neighbours_go_along_one_by_one() {
+    let extra = |day: &str, title: &str| {
+        format!(
+            "BEGIN:VEVENT\nUID:series-1@example.com\nDTSTAMP:20261111T080000Z\n\
+             RECURRENCE-ID;TZID=\"W. Europe Standard Time\":202611{day}T090000\n\
+             SUMMARY:{title}\nX-KEEP:{title}\n\
+             DTSTART;TZID=\"W. Europe Standard Time\":202611{day}T090000\n\
+             DTEND;TZID=\"W. Europe Standard Time\":202611{day}T091500\nEND:VEVENT\n"
+        )
+    };
+    let two = extra("18", "One") + &extra("19", "Two");
+    let base = standup().replace("END:VCALENDAR", &format!("{two}END:VCALENDAR"));
+    let d = decode(&base).expect("reads");
+    let out = written(&base, moved(&d, Span::new().days(1)).expect("moves"));
+    assert_eq!(contents(&base), contents(&out), "{out}");
 }
 
 #[test]
@@ -252,6 +282,21 @@ fn an_exception_without_an_occurrence_goes_only_when_named() {
     p.remove("recurrenceOverrides/2026-11-30T09:00:00");
     let e = encode(&base, patch).expect_err("30 November is not mentioned");
     assert_eq!(e.fields, ["start", "recurrenceOverrides"]);
+
+    let all_day = json!({
+        "start": "2026-11-02T00:00:00", "timeZone": null, "showWithoutTime": true,
+        "duration": "P1D",
+    });
+    let e = encode(&base, all_day).expect_err("no exception is mentioned");
+    assert_eq!(
+        e.fields,
+        [
+            "start",
+            "timeZone",
+            "showWithoutTime",
+            "recurrenceOverrides"
+        ]
+    );
 }
 
 /// Date lines in the forms other clients write: a list, UTC, another zone,
@@ -268,7 +313,7 @@ fn date_lines_keep_their_own_form() {
             "RDATE;VALUE=PERIOD:20261125T080000Z/PT1H,20261126T080000Z/20261126T083000Z\n",
         );
     let d = decode(&base).expect("reads");
-    let out = written(&base, moved(&d, Span::new().days(7)).expect("moves"));
+    let out = written(&base, moved(&d, Span::new().days(1)).expect("moves"));
     let dates = |s: &str| -> String {
         let own = s
             .lines()
@@ -334,8 +379,8 @@ fn contents(body: &str) -> Vec<String> {
     own.map(content).collect()
 }
 
-/// The law: every real series with exceptions moves by an hour, a day and a
-/// week, reads back as the patched item, and no component loses or changes a
+/// The law: every real series with exceptions moves by an hour, a day and
+/// two days, reads back as the patched item, and no component loses or changes a
 /// line that is not a time.
 #[test]
 fn every_real_series_moves_with_its_exceptions() {
@@ -346,7 +391,7 @@ fn every_real_series_moves_with_its_exceptions() {
         let d = decode(body).expect("reads");
         let all_day = d.get("showWithoutTime") == Some(&json!(true));
         let hour = Span::new().hours(1);
-        for by in [hour, Span::new().days(1), Span::new().weeks(1)] {
+        for by in [hour, Span::new().days(1), Span::new().days(2)] {
             if all_day && by.fieldwise() == hour.fieldwise() {
                 continue;
             }

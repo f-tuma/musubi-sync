@@ -56,21 +56,109 @@ fn exceptions_keep_their_content_when_the_series_moves() {
     );
 }
 
-/// A week on, every key is the one another exception had.
+/// The exceptions of the series `rule` from Monday 5 October 2026 at 9:00
+/// after `edit`.
+fn placed(rule: &str, exceptions: Value, edit: Value) -> Result<Value, MutationError> {
+    let doc = json!({
+        "uid": "u1", "title": "Standup", "start": "2026-10-05T09:00:00",
+        "duration": "PT30M", "timeZone": "Europe/Prague",
+        "recurrenceRules": [rule], "recurrenceOverrides": exceptions,
+    });
+    let doc = merge::apply_patch(EntityKind::Event, None, &patch(doc)).expect("event");
+    let new = after(E, &doc, edit)?;
+    Ok(new.get("recurrenceOverrides").cloned().unwrap_or(json!({})))
+}
+
+/// An occurrence the edited series still has keeps its exception, wherever
+/// the series now starts.
 #[test]
-fn a_move_by_a_whole_period_keeps_every_exception() {
-    let doc = standup(json!({
-        "2026-11-09T09:00:00": { "title": "A" },
-        "2026-11-16T09:00:00": { "title": "B" },
-    }));
-    let new = after(E, &doc, json!({ "start": "2026-11-09T09:00:00" })).expect("moves");
+fn an_exception_stays_on_the_day_the_series_still_has() {
+    let cancelled = |day: &str| json!({ format!("2026-{day}T09:00:00"): { "excluded": true } });
+    let renamed = |day: &str| json!({ format!("2026-{day}T09:00:00"): { "title": "Demo" } });
+    let week = "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR";
+    for (rule, start, exception) in [
+        ("FREQ=WEEKLY;BYDAY=MO", "10-06", cancelled("11-02")),
+        (week, "10-06", cancelled("10-28")),
+        (week, "10-06", cancelled("10-30")),
+        (week, "10-06", renamed("10-28")),
+        ("FREQ=WEEKLY;BYDAY=MO", "10-12", cancelled("11-02")),
+        ("FREQ=WEEKLY;BYDAY=MO", "10-12", renamed("11-09")),
+        ("FREQ=WEEKLY", "10-12", renamed("11-09")),
+        ("FREQ=DAILY", "10-06", cancelled("10-28")),
+        (
+            "FREQ=WEEKLY;BYDAY=MO;UNTIL=20261130T080000Z",
+            "10-06",
+            renamed("11-02"),
+        ),
+    ] {
+        let edit = json!({ "start": format!("2026-{start}T09:00:00") });
+        let now = placed(rule, exception.clone(), edit).expect("moves");
+        assert_eq!(now, exception, "{rule} from {start}");
+    }
+    // The day is the same, the time is the new one.
+    let edit = json!({ "start": "2026-10-06T10:00:00" });
     assert_eq!(
-        new["recurrenceOverrides"],
-        json!({
-            "2026-11-16T09:00:00": { "title": "A" },
-            "2026-11-23T09:00:00": { "title": "B" },
-        })
+        placed(week, renamed("10-28"), edit).expect("moves"),
+        json!({ "2026-10-28T10:00:00": { "title": "Demo" } })
     );
+}
+
+/// Where no day stays, each exception goes to the next in order.
+#[test]
+fn an_exception_goes_with_its_occurrence_to_another_day() {
+    let on = |a: &str, b: &str| {
+        json!({
+            format!("2026-{a}"): { "title": "Demo" }, format!("2026-{b}"): { "excluded": true },
+        })
+    };
+    for (rule, was, edit, now) in [
+        (
+            "FREQ=WEEKLY",
+            on("10-12T09:00:00", "10-19T09:00:00"),
+            json!({ "start": "2026-10-06T09:00:00" }),
+            on("10-13T09:00:00", "10-20T09:00:00"),
+        ),
+        (
+            "FREQ=WEEKLY;BYDAY=MO",
+            on("10-05T09:00:00", "10-19T09:00:00"),
+            json!({ "start": "2026-10-06T09:00:00", "recurrenceRules": ["FREQ=WEEKLY;BYDAY=TU"] }),
+            on("10-06T09:00:00", "10-20T09:00:00"),
+        ),
+        // The client moves the days of the rule along: Tuesdays stay in the
+        // series and yet each occurrence is a day later.
+        (
+            "FREQ=WEEKLY;BYDAY=MO,TU",
+            on("10-12T09:00:00", "10-13T09:00:00"),
+            json!({ "start": "2026-10-06T09:00:00", "recurrenceRules": ["FREQ=WEEKLY;BYDAY=TU,WE"] }),
+            on("10-13T09:00:00", "10-14T09:00:00"),
+        ),
+        // December starts on a Tuesday.
+        (
+            "FREQ=MONTHLY;BYDAY=1MO",
+            on("11-02T09:00:00", "12-07T09:00:00"),
+            json!({ "start": "2026-10-06T09:00:00", "recurrenceRules": ["FREQ=MONTHLY;BYDAY=1TU"] }),
+            on("11-03T09:00:00", "12-01T09:00:00"),
+        ),
+    ] {
+        assert_eq!(placed(rule, was, edit).expect("moves"), now, "{rule}");
+    }
+}
+
+/// Of a series that starts later, the first occurrences are gone: only a
+/// cancelled one goes with them.
+#[test]
+fn an_exception_before_the_new_start() {
+    let later = json!({ "start": "2026-10-12T09:00:00" });
+    let first = |o: Value| json!({ "2026-10-05T09:00:00": o });
+    let rule = "FREQ=WEEKLY;BYDAY=MO";
+    let gone = placed(rule, first(json!({ "excluded": true })), later.clone());
+    assert_eq!(gone.expect("moves"), json!({}));
+    match placed(rule, first(json!({ "title": "Demo" })), later) {
+        Err(MutationError::UnsupportedField { fields }) => {
+            assert_eq!(fields, ["recurrenceOverrides/2026-10-05T09:00:00"]);
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A moved occurrence stays at its moment in another zone; one moved exactly
@@ -91,29 +179,58 @@ fn an_own_time_is_a_moment() {
     );
 }
 
-/// What is no occurrence any more: a cancelled one goes, a changed one
-/// refuses the edit.
+/// Every exception after the end the client gives the series goes with it;
+/// an extra date that was after the old end too is no part of that.
 #[test]
-fn an_exception_without_an_occurrence() {
-    let rule = json!({ "recurrenceRules": ["FREQ=WEEKLY;COUNT=2"] });
-    let doc = standup(json!({
+fn exceptions_after_a_new_end_go() {
+    let all = json!({
         "2026-11-09T09:00:00": { "title": "A" },
         "2026-11-16T09:00:00": { "excluded": true },
+        "2026-11-18T09:00:00": {},
+        "2026-11-23T09:00:00": { "title": "B" },
+    });
+    let first = json!({ "2026-11-09T09:00:00": { "title": "A" } });
+    for end in ["COUNT=2", "UNTIL=20261109", "UNTIL=20261115T000000Z"] {
+        let rule = json!({ "recurrenceRules": [format!("FREQ=WEEKLY;{end}")] });
+        let new = after(E, &standup(all.clone()), rule).expect("ends");
+        assert_eq!(new["recurrenceOverrides"], first, "{end}");
+    }
+    let extra = json!({ "2026-12-24T09:00:00": {} });
+    let ended = after(
+        E,
+        &standup(extra.clone()),
+        json!({ "recurrenceRules": ["FREQ=WEEKLY;COUNT=5"],
+                "recurrenceOverrides/2026-12-24T09:00:00": {} }),
+    );
+    let ended = merge::apply_patch(E, None, &patch(ended.expect("named"))).expect("event");
+    let shorter = json!({ "recurrenceRules": ["FREQ=WEEKLY;COUNT=2"] });
+    let new = after(E, &ended, shorter).expect("ends");
+    assert_eq!(new["recurrenceOverrides"], extra);
+}
+
+/// What is no occurrence of the new rule, though the series goes on: a
+/// cancelled one goes, a changed one refuses the edit.
+#[test]
+fn an_exception_without_an_occurrence() {
+    let rule = json!({ "recurrenceRules": ["FREQ=WEEKLY;INTERVAL=2"] });
+    let doc = standup(json!({
+        "2026-11-09T09:00:00": { "excluded": true },
+        "2026-11-16T09:00:00": { "title": "A" },
     }));
     let new = after(E, &doc, rule.clone()).expect("drops the cancelled one");
     assert_eq!(
         new["recurrenceOverrides"],
-        json!({ "2026-11-09T09:00:00": { "title": "A" } })
+        json!({ "2026-11-16T09:00:00": { "title": "A" } })
     );
 
-    let doc = standup(json!({ "2026-11-16T09:00:00": { "title": "B" } }));
+    let doc = standup(json!({ "2026-11-09T09:00:00": { "title": "B" } }));
     assert_eq!(
         refused(E, &doc, rule.clone()),
-        ["recurrenceOverrides/2026-11-16T09:00:00"]
+        ["recurrenceOverrides/2026-11-09T09:00:00"]
     );
     // The client says itself that the change goes.
     let mut named = rule;
-    named["recurrenceOverrides/2026-11-16T09:00:00"] = Value::Null;
+    named["recurrenceOverrides/2026-11-09T09:00:00"] = Value::Null;
     let new = after(E, &doc, named).expect("named");
     assert!(
         new.get("recurrenceOverrides")

@@ -5,17 +5,25 @@
 //! field and the reason; anything not listed fails, and so does an entry
 //! nothing needs any more.
 //!
-//! The path is the one an edit takes from accept to the body: the
-//! exceptions follow their series ([`musubi_engine::follow`]), then the
+//! The path is the one an edit takes from accept to the body: accept checks
+//! it and makes what follows from it ([`musubi_engine::edited`]), then the
 //! codec encodes. A Google series with changed occurrences is no body of
-//! its own, so the refusal to move one is tested where it is made
-//! (`tests/series_move.rs`).
+//! its own, so the refusal to move one, or to repeat it by another rule, is
+//! tested through the API (`tests/series_move.rs`).
+//!
+//! A second law: a series that ends has as many occurrences after a move as
+//! before it, however its end is written. A third: no edit of a series brings
+//! a cancelled occurrence back or takes a change from one that is still
+//! there ([`exceptions`]).
 
 mod edits;
+mod ends;
+mod exceptions;
 mod shapes;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use musubi_engine::EngineError;
 use musubi_model::MutationError;
 use musubi_model::patch::{Map, apply, at, diff};
 use serde_json::Value;
@@ -30,7 +38,7 @@ struct Refusal {
     edit: &'static str,
     /// The files it is refused on, or [`ANY`].
     shapes: &'static [&'static str],
-    /// The fields the refusal names; the time of an occurrence is `*`.
+    /// The fields the refusal names; the time of an occurrence and the id of a participant are `*`.
     fields: &'static [&'static str],
     why: &'static str,
 }
@@ -38,8 +46,10 @@ struct Refusal {
 const NO_FIELD: &str = "the provider's API has no such field";
 const ONE_NOTE: &str = "a Google contact has one biography";
 const PROFILE: &str = "the value comes from the person's own Google profile, not from the contact";
-const NO_OCCURRENCE: &str = "a changed occurrence has no place in the series on the new day";
 const TIME_IN_ALL_DAY: &str = "an occurrence with a time or length of its own cannot be all-day";
+const NOT_OWN: &str = "only the account's own reply is the user's to give";
+const NO_ADDRESS: &str =
+    "a CalDAV account has no own address yet, so no reply is known to be its own";
 const NO_MASTER: &str = "the object holds single occurrences without their series";
 
 const REFUSED: &[Refusal] = &[
@@ -101,6 +111,21 @@ const REFUSED: &[Refusal] = &[
     },
     Refusal {
         provider: "Google People",
+        edit: "change type in phones",
+        shapes: &["person.json"],
+        fields: &["phones/2"],
+        why: "a mobile at work made private: Google has `workMobile` and no type for a mobile \
+              at home",
+    },
+    Refusal {
+        provider: "Google People",
+        edit: "change type in emails",
+        shapes: &["two_sources.json"],
+        fields: &["emails"],
+        why: PROFILE,
+    },
+    Refusal {
+        provider: "Google People",
         edit: "remove from emails",
         shapes: &["two_sources.json"],
         fields: &["emails"],
@@ -121,22 +146,18 @@ const REFUSED: &[Refusal] = &[
         why: PROFILE,
     },
     Refusal {
-        provider: "iCalendar event",
-        edit: "a day later",
-        shapes: &[
-            "google_event_meet.ics",
-            "outlook_recurring_exception.ics",
-            "series.ics",
-        ],
-        fields: &["recurrenceOverrides/*"],
-        why: NO_OCCURRENCE,
+        provider: "Google Calendar",
+        edit: "reply for another",
+        shapes: &[ANY],
+        fields: &["participants/*/participationStatus"],
+        why: NOT_OWN,
     },
     Refusal {
-        provider: "iCalendar task",
-        edit: "another day of start",
-        shapes: &["recurring.ics"],
-        fields: &["recurrenceOverrides/*"],
-        why: NO_OCCURRENCE,
+        provider: "iCalendar event",
+        edit: "reply for another",
+        shapes: &[ANY],
+        fields: &["participants/*/participationStatus"],
+        why: NO_ADDRESS,
     },
     Refusal {
         provider: "iCalendar event",
@@ -206,12 +227,26 @@ enum Outcome {
     Refused(Vec<String>),
 }
 
-fn outcome(s: &Shape, edit: &Map) -> Result<Outcome, String> {
+/// The patch `edit` is accepted as, or the fields it is refused for.
+fn accepted(s: &Shape, edit: &Map) -> Result<Result<Map, Vec<String>>, String> {
     let doc = serde_json::value::to_raw_value(&s.doc).map_err(|e| e.to_string())?;
-    let patch = match musubi_engine::follow(s.kind, &doc, edit) {
-        Ok(p) => p,
-        Err(MutationError::UnsupportedField { fields }) => return Ok(Outcome::Refused(fields)),
-        Err(e) => return Err(format!("not accepted: {e:?}")),
+    let (own, apart) = (|| Ok(s.attendance()), || Ok(s.apart()));
+    Ok(
+        match musubi_engine::edited(s.kind, &doc, edit, own, apart) {
+            Ok((patch, _)) => Ok(patch),
+            Err(EngineError::Mutation(
+                MutationError::UnsupportedField { fields }
+                | MutationError::NotOwnAttendee { fields },
+            )) => Err(fields),
+            Err(e) => return Err(format!("not accepted: {e:?}")),
+        },
+    )
+}
+
+fn outcome(s: &Shape, edit: &Map) -> Result<Outcome, String> {
+    let patch = match accepted(s, edit)? {
+        Ok(patch) => patch,
+        Err(fields) => return Ok(Outcome::Refused(fields)),
     };
     let mut want = Value::Object(s.doc.clone());
     apply(&mut want, &patch).map_err(|e| e.to_string())?;
@@ -243,10 +278,10 @@ fn outcome(s: &Shape, edit: &Map) -> Result<Outcome, String> {
     Ok(Outcome::Written(other.collect()))
 }
 
-/// `field` with `*` for the time of an occurrence.
+/// `field` with `*` for the time of an occurrence or the id of a participant.
 fn general(field: &str) -> String {
     let mut steps: Vec<&str> = field.split('/').collect();
-    if steps[0] == "recurrenceOverrides" && steps.len() > 1 {
+    if ["recurrenceOverrides", "participants"].contains(&steps[0]) && steps.len() > 1 {
         steps[1] = "*";
     }
     steps.join("/")

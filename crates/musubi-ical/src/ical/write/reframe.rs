@@ -3,9 +3,9 @@
 //! task's first time, a series that moves with its exceptions.
 //!
 //! An exception keeps its component with every line no member carries. Its
-//! `RECURRENCE-ID`, and each `EXDATE` and `RDATE` value, moves as far as
-//! the series does ([`SeriesMove`]), and its own times are written only
-//! where the patched item has other ones.
+//! `RECURRENCE-ID`, and each `EXDATE` and `RDATE` value, names the
+//! occurrence it is after the edit ([`SeriesMove`]), and its own times are
+//! written only where the patched item has other ones.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -235,10 +235,10 @@ fn unused_zones(
     Zones { kept, drops }
 }
 
-/// Where each occurrence of `keys` with an exception goes: as far as the
-/// series moves, or where it was when the patch names what is there now.
-/// Without a place in the patched item it goes when the patch names it;
-/// else the edit would lose it and is refused.
+/// Where each occurrence of `keys` with an exception goes: the key of the
+/// patched item it is ([`SeriesMove::of_exceptions`]). Without a place in
+/// the patched item it goes when the patch names it; else the edit would
+/// lose it, or leave it at a time the series no longer has, and is refused.
 fn targets(
     keys: &BTreeSet<DateTime>,
     old: &Map,
@@ -246,16 +246,28 @@ fn targets(
     named: Named,
 ) -> Res<BTreeMap<DateTime, Option<DateTime>>> {
     let there = overrides(named.patched)?;
-    let by = SeriesMove::between(old, new);
-    let shifted = |k: DateTime| match by {
-        Some(by) => by.key(k).filter(|to| there.contains_key(to)),
-        None => Some(k).filter(|k| there.contains_key(k)),
+    let places: BTreeSet<DateTime> = there.keys().copied().collect();
+    let was = overrides(old)?;
+    let but_when = |o: Option<&Map>| {
+        let mut o = o.cloned().unwrap_or_default();
+        o.retain(|m, _| !["start", "due"].contains(&m.as_str()));
+        o
     };
-    let taken: BTreeSet<DateTime> = keys.iter().filter_map(|k| shifted(*k)).collect();
+    let content = |k| but_when(was.get(&k));
+    let content_now = |at| but_when(there.get(&at));
+    let by = SeriesMove::between(old, new);
+    let daily = !several_a_day(new);
+    let left = |k| daily && by.is_some_and(|by| by.same_day(k) != Some(k));
+    let to = match by {
+        Some(by) => by.of_exceptions(keys, &places, |k, at| content(k) == content_now(at)),
+        None => keys.intersection(&places).map(|k| (*k, *k)).collect(),
+    };
     let mut out = BTreeMap::new();
     for &k in keys {
-        let to = shifted(k);
-        if to.is_none() && !named.names(&format!("recurrenceOverrides/{}", key(k)?)) {
+        let to = to.get(&k).copied();
+        if (to.is_none() || to == Some(k) && left(k))
+            && !named.names(&format!("recurrenceOverrides/{}", key(k)?))
+        {
             let mut fields: Vec<String> = ["start", "due", "timeZone", "showWithoutTime"]
                 .into_iter()
                 .filter(|m| changed(old, new, m))
@@ -267,10 +279,19 @@ fn targets(
                 "the patch does not say what becomes of an exception",
             );
         }
-        let stays = Some(k).filter(|k| there.contains_key(k) && !taken.contains(k));
-        out.insert(k, to.or(stays));
+        out.insert(k, to);
     }
     Ok(out)
+}
+
+/// The rules of `item` can give a day occurrences at several times.
+fn several_a_day(item: &Map) -> bool {
+    let rules = item.get("recurrenceRules").and_then(|r| r.as_array());
+    let mut rules = rules.into_iter().flatten().filter_map(|r| r.as_str());
+    let parts = [
+        "HOURLY", "MINUTELY", "SECONDLY", "BYHOUR", "BYMINUTE", "BYSECOND",
+    ];
+    rules.any(|r| parts.iter().any(|p| r.contains(p)))
 }
 
 /// `b` with its times edited in place from those of `old` to those of `new`.
