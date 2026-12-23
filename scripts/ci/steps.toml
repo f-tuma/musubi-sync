@@ -252,6 +252,7 @@ run = "cargo test -p musubi-store-sqlite --release --locked --test crash"
 name = "crash-accept"
 group = "crash"
 modes = ["nightly"]
+timeout_minutes = 45
 env = { MUSUBI_CRASH_ROUNDS = "1000" }
 run = "cargo test -p musubi-store-sqlite --features crash-points --release --locked --test accept_crash -- --nocapture"
 
