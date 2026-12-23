@@ -57,6 +57,10 @@ impl FakeGoogle {
     }
 }
 
+/// Marks the answer of a write that was handled, for [`FakeGoogle::answering`].
+#[derive(Clone)]
+pub(super) struct Committed;
+
 /// How the answer of a committed write is spoiled.
 #[derive(Clone, Copy)]
 pub(super) enum Spoil {
@@ -98,9 +102,16 @@ fn drop_answer() -> ! {
 }
 
 /// Answers `resp` unless the answer is to be spoiled.
-fn finish(mut s: std::sync::MutexGuard<'_, State>, endpoint: Endpoint, resp: Response) -> Response {
+fn finish(
+    mut s: std::sync::MutexGuard<'_, State>,
+    endpoint: Endpoint,
+    mut resp: Response,
+) -> Response {
     match s.spoil(endpoint) {
-        None => resp,
+        None => {
+            resp.extensions_mut().insert(Committed);
+            resp
+        }
         Some(Spoil::Garbled) => (StatusCode::OK, "<html>garbled</html>").into_response(),
         Some(Spoil::Dropped) => {
             drop(s);

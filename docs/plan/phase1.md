@@ -515,7 +515,7 @@ Výsledek je v [`docs/research/phase1/live-google.md`](../research/phase1/live-g
 
 ## 7. CI
 
-GitHub Actions, workflow `.github/workflows/ci.yml`, akce připnuté na SHA, cache `Swatinem/rust-cache`. Každý job s `--locked`.
+Platný seznam kontrol je v `scripts/ci/steps.toml`. Spouští je `scripts/ci.sh` na vývojovém stroji (viz `CONTRIBUTING.md`); workflow `.github/workflows/ci.yml` volá tentýž skript a na GitHubu je zatím vypnutý. Tabulka níže je původní plán fáze 1.
 
 | Job | Příkaz | Kdy |
 | --- | --- | --- |
