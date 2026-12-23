@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use common::Node;
 use common::whole::World;
 use jiff::Timestamp;
-use musubi_model::store::{ConflictRow, ProjectionWrite};
+use musubi_model::store::{ConflictRow, ProjectionWrite, PruneStep};
 use musubi_model::{EntityId, Storage, TenantId, TenantStore};
 use musubi_testkit::dav::{Config as DavConfig, FakeDav, Host, Kind, Profile};
 use musubi_testkit::google::{self, Endpoint, Fault};
@@ -1139,6 +1139,24 @@ async fn conflict_round(
         .await
         .expect("call");
     assert_eq!((s, &v["error"]), (409, &json!("resolved")), "{v}");
+
+    // Removed after the retention, the closed conflict is not found.
+    let mut store = n.app.storage().open(t).expect("tenant");
+    let cut = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1);
+    let mut next = Some(PruneStep::default());
+    while let Some(step) = next {
+        next = store.prune(cut, step).expect("prune").next;
+    }
+    let (s, v) = api
+        .call(
+            "POST",
+            &path,
+            Some(admin),
+            Some(json!({ "action": "dismiss" })),
+        )
+        .await
+        .expect("call");
+    assert_eq!((s, &v["error"]), (404, &json!("not_found")), "{v}");
 }
 
 /// A contact's name in `[given, surname]` order, which vCard `N` cannot keep,

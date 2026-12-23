@@ -95,6 +95,8 @@ fn run() -> Result<(), String> {
 async fn serve(c: Config) -> Result<(), String> {
     let app = App::open(&c)?;
     app.engine().catch_up().await.map_err(|e| e.to_string())?;
+    let queued = app.engine().queue_maintain(app.tenants()?).await;
+    queued.map_err(|e| e.to_string())?;
     // The scheduler runs until this handle drops at shutdown.
     let _engine = app.engine().start();
     // Stored items decoded by an older codec or schema; runs once, in the background.

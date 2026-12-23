@@ -158,11 +158,11 @@ class Backup(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    """The whole run with the node, docker, systemctl and Rustrak replaced."""
+    """The whole run with the node, docker, the disk, systemctl and Rustrak replaced."""
 
     def run_main(self, now_stats: dict | None, watch: dict,
                  day1_line: str = line("2026-12-14T23:05:00+00:00", DAY1),
-                 verified: str = "2026-12-17"
+                 verified: str = "2026-12-17", disk_used: int = 50
                  ) -> tuple[int, dict, str]:
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
@@ -187,6 +187,8 @@ class Main(unittest.TestCase):
               mock.patch.object(monitor, "read", lambda name: json.dumps(watch)),
               mock.patch.object(monitor, "node", node),
               mock.patch.object(monitor, "run", lambda args: d.name if args[0] == "docker" else ""),
+              mock.patch.object(monitor.shutil, "disk_usage",
+                                lambda _: mock.Mock(used=disk_used, total=100)),
               mock.patch.object(monitor, "check_in", status.append),
               mock.patch.object(monitor.datetime, "datetime", Clock),
               mock.patch("builtins.print")):
@@ -203,6 +205,12 @@ class Main(unittest.TestCase):
     def test_growth_under_the_threshold_checks_in_ok(self):
         code, rec, status = self.run_main(stats(2.26, 239), WATCH)
         self.assertEqual((code, status, rec["problems"]), (0, "ok", []))
+
+    def test_a_disk_over_the_threshold_is_an_error_check_in(self):
+        _, rec, _ = self.run_main(stats(2.26, 239), WATCH, disk_used=80)
+        self.assertEqual(rec["problems"], [])
+        code, rec, status = self.run_main(stats(2.26, 239), WATCH, disk_used=81)
+        self.assertEqual((code, status, rec["problems"]), (1, "error", ["disk"]))
 
     def test_stats_without_a_field_do_not_pass_as_no_growth(self):
         broken = stats(2.26, 239)

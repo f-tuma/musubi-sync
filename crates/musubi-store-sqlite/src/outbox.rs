@@ -56,13 +56,32 @@ pub enum IdemHit {
     },
 }
 
-/// Projection step 1 through the outbox's one writer (plan 4.3):
-/// `(tenant, recomputed, deliveries, stale)` as [`Outbox::insert_deliveries`].
+/// What the tenant writer has the outbox's one writer do.
+#[derive(Debug, Clone)]
+pub enum OutboxStep {
+    /// Projection step 1 (plan 4.3): [`Outbox::insert_deliveries`].
+    Deliveries {
+        /// The mutations projected.
+        recomputed: Vec<Pos>,
+        /// Their deliveries.
+        deliveries: Vec<DeliveryWrite>,
+        /// The mutations that lost a conflict.
+        stale: Vec<Pos>,
+    },
+    /// [`Outbox::prune_ended`].
+    PruneEnded {
+        /// What is older goes.
+        before: Timestamp,
+        /// Mutations at most.
+        limit: usize,
+    },
+}
+
+/// Runs an [`OutboxStep`] of a tenant on its outbox ([`Outbox::step`]).
 /// [`crate::acceptlog::Acceptor::outbox_writer`] makes one; a
 /// [`crate::SqliteStorage`] gets it from
 /// [`crate::SqliteStorage::set_outbox_writer`].
-pub type OutboxWriter =
-    Arc<dyn Fn(TenantId, &[Pos], &[DeliveryWrite], &[Pos]) -> Result<(), StoreError> + Send + Sync>;
+pub type OutboxWriter = Arc<dyn Fn(TenantId, OutboxStep) -> Result<(), StoreError> + Send + Sync>;
 
 /// An open `outbox.db`.
 pub struct Outbox {
@@ -214,6 +233,25 @@ fn revived(n: usize) -> String {
     )
 }
 
+/// [`Outbox::ended`]. A state not named here is not ended, nor is a delivery
+/// without the time it ended.
+fn ended(c: &Connection, before: Timestamp, limit: usize) -> Result<Vec<Pos>> {
+    let mut st = c.prepare_cached(&format!(
+        "SELECT pos FROM mutations m WHERE accepted_at < ?1
+           AND EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = m.pos
+                         AND d.state IN ('conflict', 'failed'))
+           AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = m.pos
+                         AND (d.state NOT IN ('synced', 'cancelled', 'conflict', 'failed')
+                              OR d.ended_at IS NULL OR d.ended_at >= ?1 OR {}))
+         ORDER BY pos LIMIT ?3",
+        revived(2)
+    ))?;
+    let rows = st.query_map(params![us(before), revivable_json()?, limit as i64], |r| {
+        Ok(Pos(r.get::<_, i64>(0)? as u64))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn revivable_json() -> Result<String> {
     serde_json::to_string(REVIVABLE).map_err(corrupt)
 }
@@ -235,6 +273,8 @@ enum Move {
 ///   (refused before anything was sent: `reauth_required`, `missing_scope`,
 ///   a gone collection). Any other outcome of a `pending` delivery needs a
 ///   `Sent` before it, which the log orders first: it cannot be of this log.
+/// - A `failed` delivery takes the reason of a later failure: a revival that
+///   finds its placement or collection gone is final, sent or not.
 /// - Nothing moves `synced`, `conflict` or `cancelled`: a record that reaches
 ///   one was overtaken (by a cancel in step 1 or an earlier outcome).
 fn transition(from: DeliveryState, m: Move) -> Step {
@@ -242,7 +282,7 @@ fn transition(from: DeliveryState, m: Move) -> Step {
     match (from, m) {
         (Pending | Sent | Uncertain | Failed, Move::Sent) => Step::To(Sent),
         (Sent | Uncertain, Move::Outcome(to)) => Step::To(to),
-        (Pending, Move::Outcome(Failed)) => Step::To(Failed),
+        (Pending | Failed, Move::Outcome(Failed)) => Step::To(Failed),
         (Pending, Move::Outcome(_)) => Step::Impossible,
         _ => Step::Overtaken,
     }
@@ -317,14 +357,16 @@ fn outcome(tx: &Connection, pos: Pos, b: &OutcomeBody) -> Result<()> {
             "UPDATE deliveries SET state = ?3, outcome = CASE
                WHEN ?3 = 'uncertain' AND json_extract(CAST(outcome AS TEXT), '$.stale')
                  THEN CAST(json_set(COALESCE(CAST(?4 AS TEXT), '{}'), '$.stale', json('true')) AS BLOB)
-               ELSE ?4 END
+               ELSE ?4 END,
+               ended_at = CASE WHEN ?3 = 'uncertain' THEN NULL ELSE ?5 END
              WHERE mutation = ?1 AND placement = ?2",
         )?
         .execute(params![
             pos_sql(b.mutation.0)?,
             b.placement.to_bytes(),
             enum_text(&to)?,
-            b.outcome.as_ref().map(|o| o.get().as_bytes())
+            b.outcome.as_ref().map(|o| o.get().as_bytes()),
+            us(Timestamp::now())
         ])?;
         Ok(())
     })
@@ -497,6 +539,25 @@ impl Outbox {
             ),
             params![entity.to_bytes(), revivable_json()?],
         )?)
+    }
+
+    /// Every [`outstanding`](Self::outstanding) mutation with its entity.
+    pub fn unsettled(&self) -> Result<Vec<(EntityId, Pos)>, StoreError> {
+        let r = (|| -> Result<Vec<(EntityId, Pos)>> {
+            let mut st = self.c.prepare_cached(&format!(
+                "SELECT DISTINCT m.entity, m.pos FROM deliveries d JOIN mutations m ON m.pos = d.mutation
+                 WHERE d.state IN ('pending', 'sent', 'uncertain') OR {}",
+                revived(1)
+            ))?;
+            let rows = st.query_map(params![revivable_json()?], |r| {
+                Ok((
+                    EntityId::from_bytes(r.get(0)?),
+                    Pos(r.get::<_, i64>(1)? as u64),
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })();
+        Ok(r?)
     }
 
     /// The mutation at `pos` ([`TenantStore::mutation`]).
@@ -713,7 +774,7 @@ impl Outbox {
                     }
                     // Nothing of these reached the provider: lost now.
                     let mut conflict = tx.prepare_cached(&format!(
-                        "UPDATE deliveries AS d SET state = 'conflict'
+                        "UPDATE deliveries AS d SET state = 'conflict', ended_at = ?3
                          WHERE d.mutation = ?1 AND (d.state = 'pending' OR {})",
                         revived(2)
                     ))?;
@@ -724,15 +785,17 @@ impl Outbox {
                          WHERE mutation = ?1 AND state IN ('sent', 'uncertain')",
                     )?;
                     let revivable = revivable_json()?;
+                    let now = us(Timestamp::now());
                     for &m in stale {
-                        conflict.execute(params![pos_sql(m.0)?, revivable])?;
+                        conflict.execute(params![pos_sql(m.0)?, revivable, now])?;
                         flag.execute([pos_sql(m.0)?])?;
                     }
                     let mut cancelled = tx.prepare_cached(
-                        "UPDATE deliveries SET state = 'cancelled' WHERE mutation = ?1 AND placement = ?2",
+                        "UPDATE deliveries SET state = 'cancelled', ended_at = ?3
+                         WHERE mutation = ?1 AND placement = ?2",
                     )?;
                     for (m, pl) in &cancel {
-                        cancelled.execute(params![pos_sql(m.0)?, pl.to_bytes()])?;
+                        cancelled.execute(params![pos_sql(m.0)?, pl.to_bytes(), now])?;
                     }
                 }
                 // Step 1 is written but not committed.
@@ -843,8 +906,9 @@ impl Outbox {
     /// (their keys become free, plan 3.3), and `lost_in_restore` rows written
     /// before it. A mutation is settled once every delivery it has is `synced`
     /// or `cancelled`; one with none (an update of an entity without
-    /// placements) is settled from the start. Returns the mutations pruned.
-    // shortcut: `failed` counts as unsettled (key stays taken): a new login or consent revives a `reauth_required` or `missing_scope` delivery (plan 5.2); K7 tells those from final failures.
+    /// placements) is settled from the start. One that ended in a conflict or a
+    /// failure stays, its key taken, for the retention
+    /// ([`Self::prune_ended`]). Returns the mutations pruned.
     pub fn prune(&mut self, before: Timestamp) -> Result<usize, StoreError> {
         const SETTLED: &str = "accepted_at < ?1
             AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = mutations.pos
@@ -868,6 +932,42 @@ impl Outbox {
             Ok(settled.len())
         });
         Ok(r?)
+    }
+
+    /// At most `limit` mutations whose deliveries all ended before `before`, at
+    /// least one in a conflict or a failure no new sign-in revives.
+    pub fn ended(&self, before: Timestamp, limit: usize) -> Result<Vec<Pos>, StoreError> {
+        Ok(ended(&self.c, before, limit)?)
+    }
+
+    /// Removes the mutations [`Self::ended`] finds with their deliveries: the
+    /// user could see how they ended for the retention.
+    pub fn prune_ended(&mut self, before: Timestamp, limit: usize) -> Result<usize, StoreError> {
+        // Durable before the keys are free, as in `prune`.
+        let r = self.with_synchronous(true, |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let found = ended(&tx, before, limit)?;
+            for pos in &found {
+                let pos = pos_sql(pos.0)?;
+                tx.execute("DELETE FROM deliveries WHERE mutation = ?1", [pos])?;
+                tx.execute("DELETE FROM mutations WHERE pos = ?1", [pos])?;
+            }
+            tx.commit()?;
+            Ok(found.len())
+        });
+        Ok(r?)
+    }
+
+    /// Runs `step`, as the outbox's writer.
+    pub fn step(&mut self, step: OutboxStep) -> Result<(), StoreError> {
+        match step {
+            OutboxStep::Deliveries {
+                recomputed,
+                deliveries,
+                stale,
+            } => self.insert_deliveries(&recomputed, &deliveries, &stale),
+            OutboxStep::PruneEnded { before, limit } => self.prune_ended(before, limit).map(drop),
+        }
     }
 
     /// Writes the restore marker into the existing outbox at `path` (plan 3.5):

@@ -100,7 +100,7 @@ All must hold on the exact commit that is deployed (pinned by image digest; Sent
 | G5 | No unexplained Rustrak error group; no panic; node restarts only planned ones | Rustrak, container restart count |
 | G6 | Drills pass: restart and `kill -9` lose no acknowledged mutation and duplicate nothing; restore drill behaves as phase 3 3.5 documents | drill notes in the report |
 | G7 | Push and polling stay alive: no Google collection without push for longer than one renewal period; account state stays `active` (no `missing` caused by token expiry) | `GET /v1/accounts/{id}`, A5 |
-| G8 | Resource bounds: `wal_bytes` stays under the configured limit, `reset_failures` 0, data dir growth roughly linear with items (watching the `Maintain` no-op `shortcut:`) | A5 |
+| G8 | Resource bounds: `wal_bytes` stays under the configured limit, `reset_failures` 0, data dir growth roughly linear with items (`Maintain` prunes daily; threshold in `docs/research/pilot-a/shortcuts.md` 2.1) | A5 |
 | G9 | Latency reported, not gated: live "write confirmed by provider" median and p95 per provider from the canary, compared with K11 10.6 (Google 365 / 1 719 ms, iCloud 560 / 774 ms); inbound change → SSE time for Google with push. A regression above 2× the K11 numbers is a P1 to explain | A6, report |
 
 About latency: the phase 3 gate Z2 was reworded (live-k11.md 10.7, accepted): it now bounds **core overhead** against fakes (p95 under 150 ms, median under 50 ms, met in CI), while the proposal's total target (median under 400 ms, p95 under 1 s) is reported only, because the provider itself takes most of it (People writes 1.6 s alone). **Q8.** Keep total latency a non-gate for Pilot A? Recommended: yes (G9 as above).
@@ -148,7 +148,7 @@ Order: A1, A4, A7 in parallel → A2, A6, A8 → A3, A5 → entry gates E1–E9 
 | Google refresh token expiry or revocation mid-pilot | Q5; G7 watches account state; re-consent is a P1, not a reset |
 | Canary floods the owner's real contacts on phones | prefix `musubi-pilot-`, at most a few live at once, deleted within the hour |
 | A provider outage makes a node built before S3 retry every 15 s for every placement | A7/A8; Rustrak grouping; S3 backs off per placement |
-| Unbounded growth (no maintenance job, in-memory replay) over 14 days | G8 metrics; A7 decides the threshold that stops the pilot |
+| Unbounded growth (pruning not keeping up, in-memory replay) over 14 days | G8 metrics; A7 decides the threshold that stops the pilot |
 | Second real writer (Musubi production) on the same calendars | intended; conflicts are recorded, never silently overwritten (K11 4) |
 | VPS disk not honouring FLUSH/FUA | stated assumption; backups limit the damage |
 

@@ -79,16 +79,14 @@ impl Applier {
                     let _ = reply.send(());
                     Ok(())
                 }
-                Fed::Deliveries {
+                Fed::Step {
                     tenant,
-                    recomputed,
-                    deliveries,
-                    stale,
+                    step,
                     reply,
                 } => {
                     // A failure goes to the tenant writer, which retries; the log goes on.
                     let r = match self.outbox(tenant, Pos(self.fed)) {
-                        Ok(Some(o)) => o.insert_deliveries(&recomputed, &deliveries, &stale),
+                        Ok(Some(o)) => o.step(step),
                         Ok(None) => Err(StoreError::NotFound),
                         Err(AcceptLogError::Store(e)) => Err(e),
                         Err(e) => Err(StoreError::Backend(e.to_string().into())),

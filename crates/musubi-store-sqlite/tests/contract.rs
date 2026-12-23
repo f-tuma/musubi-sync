@@ -8,7 +8,7 @@ use jiff::tz::TimeZone;
 use musubi_model::journal::{ChangeOp, ChangeTarget};
 use musubi_model::store::{
     CollectionError, CollectionStatus, Coverage, DiscoveryWrite, Include, OccurrenceWrite,
-    RangeQuery, SeriesExtension,
+    PruneClock, PruneInfo, PruneStep, RangeQuery, SeriesExtension,
 };
 use musubi_model::store::{OccurrenceRow, Occurrences};
 use musubi_model::{
@@ -119,13 +119,11 @@ fn seq_increases_and_survives_prune() {
     let h1 = t.apply_page(&page(col, vec![event("a", "1", 0)])).unwrap();
     let h2 = t.apply_page(&page(col, vec![event("a", "2", 0)])).unwrap();
     assert!(h2 > h1);
-    let all = t.changes(Seq(0), 100).unwrap();
-    assert!(all.changes.windows(2).all(|w| w[0].seq < w[1].seq));
-    assert_eq!(all.next, h2);
+    let read = t.changes(Seq(0), 100).unwrap();
+    assert!(read.changes.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(read.next, h2);
 
-    let info = t
-        .prune(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1))
-        .unwrap();
+    let info = prune(&mut t, all());
     assert_eq!(info.oldest, h2);
     assert_eq!(t.head().unwrap(), h2);
     assert!(matches!(
@@ -785,12 +783,10 @@ fn prune_removes_old_tombstones_and_orphaned_bodies() {
     t.apply_page(&rm).unwrap();
     let b = t.items_by_remote(col, &keys(&["b"])).unwrap()[0].clone();
 
-    let past = t.prune(common::t(-1000)).unwrap();
+    let past = prune(&mut t, common::t(-1000));
     assert_eq!((past.changes, past.tombstones), (0, 0));
     assert_eq!(past.raw, 1);
-    let info = t
-        .prune(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1))
-        .unwrap();
+    let info = prune(&mut t, all());
     assert_eq!(info.tombstones, 3); // b's placement, item and entity
     assert_eq!(info.raw, 1); // b's body
     assert!(t.items_by_remote(col, &keys(&["b"])).unwrap().is_empty());
@@ -810,6 +806,151 @@ fn prune_removes_old_tombstones_and_orphaned_bodies() {
         .raw
         .is_some()
     );
+}
+
+/// A prune is many bounded steps, and writes land between them: an object
+/// that is back at its key keeps its entity, one that is not goes whole.
+#[test]
+fn a_prune_gives_the_writer_back_between_bounded_steps() {
+    const N: usize = 4500;
+    const BATCH: u64 = 2000;
+    let (_d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let names: Vec<String> = (0..N).map(|i| format!("k{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    t.apply_page(&page(col, names.iter().map(|k| event(k, "1", 0)).collect()))
+        .unwrap();
+    let mut rm = page(col, vec![]);
+    rm.removals = keys(&names);
+    t.apply_page(&rm).unwrap();
+    let journal = t.head().unwrap().0;
+
+    let cut = all();
+    let mut total = PruneInfo::default();
+    let mut next = Some(PruneStep::default());
+    let mut steps = 0;
+    let mut back = 0;
+    while let Some(step) = next {
+        let info = t.prune(cut, step).unwrap();
+        // An item goes with its placement.
+        assert!(info.changes <= BATCH && info.raw <= BATCH && info.tombstones <= 2 * BATCH);
+        total = total.and(info);
+        next = info.next;
+        // The last key comes back after every step that did not remove it yet.
+        if !t
+            .items_by_remote(col, &keys(&["k4499"]))
+            .unwrap()
+            .is_empty()
+            && back < 3
+        {
+            back += 1;
+            let v = format!("back{back}");
+            t.apply_page(&page(col, vec![event("k4499", &v, 0)]))
+                .unwrap();
+        }
+        steps += 1;
+    }
+    assert!(steps > 10, "{steps} steps");
+    assert_eq!(back, 3);
+    assert!(total.changes >= journal, "{total:?}");
+    assert_eq!(total.tombstones, 3 * (N as u64 - 1));
+    assert_eq!(live_keys(&t, col, &names), ["k4499"]);
+    assert_eq!(t.items_by_remote(col, &keys(&names)).unwrap().len(), 1);
+}
+
+/// The clock guard skips one run per finding and never stops pruning, not
+/// even for a newest entry stamped far in the future.
+#[test]
+fn the_prune_clock_skips_one_run() {
+    let (d, _s, mut t) = setup();
+    let hours = jiff::SignedDuration::from_hours;
+    let start = all();
+    // The run at `start` + `h` hours with a retention of 100 hours.
+    let steady = |t: &mut musubi_store_sqlite::SqliteTenant, h: i64| {
+        let now = start + hours(h);
+        t.prune_clock(now, now - hours(100)).unwrap() == PruneClock::Steady
+    };
+    assert!(
+        steady(&mut t, 0),
+        "an empty store has nothing to compare with"
+    );
+    let col = collection(&mut t, "cal");
+    assert!(steady(&mut t, 24));
+    assert!(!steady(&mut t, 23), "behind the last run");
+    assert!(!steady(&mut t, 22), "behind it again");
+    assert!(steady(&mut t, 46));
+    assert!(steady(&mut t, 146), "exactly the retention");
+    assert!(!steady(&mut t, 247), "ahead by more");
+    assert!(steady(&mut t, 500), "the run after a skip prunes");
+
+    let head = t.apply_page(&page(col, vec![event("a", "1", 0)])).unwrap();
+    let main = d.path().join(format!("tenants/{}/main.db", common::TENANT));
+    rusqlite::Connection::open(&main)
+        .unwrap()
+        .execute(
+            "UPDATE changes SET at = ?1 WHERE seq = ?2",
+            [(start + hours(9999)).as_microsecond(), head.0 as i64],
+        )
+        .unwrap();
+    assert!(!steady(&mut t, 524), "behind the newest entry");
+    assert!(
+        steady(&mut t, 548),
+        "not for as long as that entry is ahead"
+    );
+}
+
+/// An entry stamped by a clock that was ahead does not keep the older and
+/// newer old entries, and goes with them.
+#[test]
+fn a_journal_entry_from_the_future_does_not_stop_the_prune() {
+    let (d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let ahead = t.apply_page(&page(col, vec![event("a", "1", 0)])).unwrap();
+    let last = t.apply_page(&page(col, vec![event("b", "1", 0)])).unwrap();
+    let main = d.path().join(format!("tenants/{}/main.db", common::TENANT));
+    let far = (all() + jiff::SignedDuration::from_hours(9999)).as_microsecond();
+    let n = rusqlite::Connection::open(&main)
+        .unwrap()
+        .execute(
+            "UPDATE changes SET at = ?1 WHERE seq = ?2",
+            [far, ahead.0 as i64],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    let cut = jiff::Timestamp::now();
+    let kept = t.apply_page(&page(col, vec![event("c", "1", 0)])).unwrap();
+    assert_eq!(prune(&mut t, cut).oldest, last);
+    let left = t.changes(last, 10).unwrap();
+    assert_eq!((left.changes.len(), left.next), (2, kept));
+}
+
+/// `main.db` stops growing once a retention period is full: each period
+/// reuses the pages the prune before it freed.
+#[test]
+fn prune_bounds_the_file() {
+    let (d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let main = d.path().join(format!("tenants/{}/main.db", common::TENANT));
+    let pages = || -> i64 {
+        rusqlite::Connection::open(&main)
+            .unwrap()
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap()
+    };
+    let mut period = |n: usize| {
+        let start = jiff::Timestamp::now();
+        for v in 0..20 {
+            let version = format!("{n}-{v}");
+            let items = (0..50).map(|i| event(&format!("k{i}"), &version, i));
+            t.apply_page(&page(col, items.collect())).unwrap();
+        }
+        // Keeps this period, drops the one before.
+        let info = prune(&mut t, start);
+        assert!(info.changes > 0);
+        pages()
+    };
+    let sizes: Vec<i64> = (0..8).map(&mut period).collect();
+    assert_eq!(sizes[2..], [sizes[2]; 6], "{sizes:?}");
 }
 
 #[test]

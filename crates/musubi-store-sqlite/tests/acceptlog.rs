@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind};
 use musubi_store_sqlite::acceptlog::{AcceptLog, RESTORE_GAP, Restore, restore_log};
+use musubi_store_sqlite::outbox::OutboxStep;
 
 const C: TenantId = TenantId::from_u128(0xC);
 
@@ -185,8 +186,13 @@ fn acceptlog_released_tenant() {
         body: vec![],
     };
     assert!(unknown(a.record(sent).err().unwrap()));
+    let step = OutboxStep::Deliveries {
+        recomputed: vec![b1],
+        deliveries: vec![],
+        stale: vec![],
+    };
     assert!(matches!(
-        a.outbox_writer()(B, &[b1], &[], &[]),
+        a.outbox_writer()(B, step),
         Err(StoreError::NotFound)
     ));
     assert_eq!(a.log().unwrap().acked(), head);

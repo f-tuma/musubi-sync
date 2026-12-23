@@ -291,13 +291,33 @@ pub trait TenantStore: Send {
     /// re-indexed meanwhile) is skipped.
     fn extend_occurrences(&mut self, w: &OccurrenceWrite) -> Result<(), StoreError>;
 
-    /// Removes tombstones and journal entries older than `older_than`, and raw
-    /// bodies no item refers to any more, whatever their age. Never makes `Seq`
-    /// values reusable.
-    fn prune(&mut self, older_than: Timestamp) -> Result<PruneInfo, StoreError>;
+    /// Whether a prune at `now` of what is older than `older_than` can trust
+    /// the clock; records `now` as the last run. A finding skips one run: the
+    /// next one, unless its clock went back again, gets
+    /// [`PruneClock::Steady`], so a node that was off for longer than the
+    /// retention goes on pruning.
+    fn prune_clock(
+        &mut self,
+        now: Timestamp,
+        older_than: Timestamp,
+    ) -> Result<PruneClock, StoreError>;
 
-    /// Runs a WAL checkpoint (the store's own checkpointer, phase 0 condition 4).
-    fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError>;
+    /// One bounded transaction of a prune, starting with
+    /// `PruneStep::default()` and going on with [`PruneInfo::next`] until it is
+    /// `None`; other writes may run between two steps, and a prune cut short
+    /// starts over. Removes what is older than `older_than`:
+    /// - journal entries, never making `Seq` values reusable;
+    /// - tombstones, unless a delivery of their entity may still reach the
+    ///   provider ([`TenantStore::outstanding`]) or a row that stays refers to
+    ///   them;
+    /// - conflicts resolved before it, once no mutation they settle may still
+    ///   reach the provider; an open conflict always stays;
+    /// - mutations whose deliveries all ended before it, at least one in a
+    ///   conflict or a failure no new sign-in revives (the accept log prunes
+    ///   the others itself);
+    ///
+    /// and raw bodies no item refers to any more, whatever their age.
+    fn prune(&mut self, older_than: Timestamp, step: PruneStep) -> Result<PruneInfo, StoreError>;
 
     /// Where the projection of `outbox.db` into `main.db` stands.
     fn projection(&self) -> Result<ProjectionState, StoreError>;
@@ -1073,29 +1093,52 @@ pub struct StoreStats {
     pub entities: u64,
 }
 
-/// Checkpoint mode.
+/// What [`TenantStore::prune_clock`] thinks of the clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckpointMode {
-    /// Copy what is possible without blocking (background).
-    Passive,
-    /// Copy everything and reset the WAL; waits for readers at most briefly.
-    Truncate,
+pub enum PruneClock {
+    /// Prune.
+    Steady,
+    /// Skip: it is behind `newest`, the last run or the newest journal entry.
+    Behind {
+        /// The time it is behind.
+        newest: Timestamp,
+    },
+    /// Skip: everything up to `last`, the last run (before the first one the
+    /// newest journal entry), would be too old to keep.
+    Ahead {
+        /// The last time known before now.
+        last: Timestamp,
+    },
 }
 
-/// Result of [`TenantStore::checkpoint`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckpointInfo {
-    /// Mode that ran.
-    pub mode: CheckpointMode,
-    /// For `Truncate`: whether the WAL was reset.
-    pub reset: bool,
-    /// WAL size before, in bytes.
-    pub wal_bytes_before: u64,
-    /// Duration.
-    pub took: Duration,
+/// Where the next [`TenantStore::prune`] starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneStep {
+    /// What it removes.
+    pub stage: PruneStage,
+    /// The last row of the stage already looked at.
+    pub after: i64,
 }
 
-/// Result of [`TenantStore::prune`].
+/// The stages of a prune, in order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PruneStage {
+    /// Journal entries.
+    #[default]
+    Journal,
+    /// Tombstoned items with their placements.
+    Items,
+    /// Tombstoned entities.
+    Entities,
+    /// Raw bodies.
+    Raw,
+    /// Resolved conflicts.
+    Conflicts,
+    /// Ended mutations.
+    Mutations,
+}
+
+/// Result of one [`TenantStore::prune`] step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PruneInfo {
     /// Journal entries removed.
@@ -1104,8 +1147,29 @@ pub struct PruneInfo {
     pub tombstones: u64,
     /// Raw bodies removed.
     pub raw: u64,
+    /// Resolved conflicts removed.
+    pub conflicts: u64,
+    /// Ended mutations removed.
+    pub mutations: u64,
     /// Oldest `since` [`TenantStore::changes`] still accepts.
     pub oldest: Seq,
+    /// The next step; `None` once the prune is complete.
+    pub next: Option<PruneStep>,
+}
+
+impl PruneInfo {
+    /// This prune so far, with its next step `n`.
+    pub fn and(self, n: PruneInfo) -> PruneInfo {
+        PruneInfo {
+            changes: self.changes + n.changes,
+            tombstones: self.tombstones + n.tombstones,
+            raw: self.raw + n.raw,
+            conflicts: self.conflicts + n.conflicts,
+            mutations: self.mutations + n.mutations,
+            oldest: n.oldest,
+            next: n.next,
+        }
+    }
 }
 
 /// Result of [`Storage::backup`].

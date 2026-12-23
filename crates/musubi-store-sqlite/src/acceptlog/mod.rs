@@ -40,9 +40,10 @@ use std::time::Duration;
 
 use musubi_model::TenantId;
 use musubi_model::error::StoreError;
-use musubi_model::store::{Cmd, CmdKind, DeliveryWrite, Pos};
+use musubi_model::store::{Cmd, CmdKind, Pos};
 
 use crate::LockFile;
+use crate::outbox::OutboxStep;
 
 #[cfg(feature = "crash-points")]
 pub use accept::Hold;
@@ -718,12 +719,10 @@ pub(super) enum Fed {
         tenant: TenantId,
         reply: SyncSender<()>,
     },
-    /// Projection step 1 of a tenant ([`crate::outbox::OutboxWriter`]).
-    Deliveries {
+    /// A step of a tenant's writer ([`crate::outbox::OutboxWriter`]).
+    Step {
         tenant: TenantId,
-        recomputed: Vec<Pos>,
-        deliveries: Vec<DeliveryWrite>,
-        stale: Vec<Pos>,
+        step: OutboxStep,
         reply: SyncSender<Result<(), StoreError>>,
     },
 }

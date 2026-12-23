@@ -53,7 +53,9 @@ mod retry;
 pub mod status;
 
 use crate::jobs::Cx;
-use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, merge, project};
+use crate::{
+    Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, merge, project,
+};
 
 /// Reason of a delivery refused because its account needs a sign-in; one of
 /// `musubi_model::store::REVIVABLE`.
@@ -438,7 +440,8 @@ impl<S: Storage + 'static> Engine<S> {
                     let reason = json!({ "reason": "merge_rounds" });
                     self.settle(tenant, p, &t.rows, DeliveryState::Conflict, Some(reason))
                         .await?;
-                    self.mark(tenant, p, Delivery::Conflict).await?;
+                    // Settled, it may be pruned by now.
+                    gone_ok(self.mark(tenant, p, Delivery::Conflict).await)?;
                     return Ok(false);
                 }
                 Step::Again => conflicts += 1,
@@ -1286,8 +1289,8 @@ impl<S: Storage + 'static> Engine<S> {
         let step = self.fail(tenant, p, t, reason, msg).await?;
         if t.entity.placements.len() == 1 {
             let settled: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
-            self.compensate_settled(tenant, t.entity.id, settled)
-                .await?;
+            // Settled, an entity the provider deleted may be pruned by now.
+            gone_ok(self.compensate_settled(tenant, t.entity.id, settled).await)?;
         }
         Ok(step)
     }
@@ -1449,7 +1452,8 @@ impl<S: Storage + 'static> Engine<S> {
         self.settle(tenant, p, &t.rows, DeliveryState::Failed, Some(o))
             .await?;
         if t.item.is_some() {
-            self.mark(tenant, p, Delivery::Failed).await?;
+            // Settled, it may be pruned by now.
+            gone_ok(self.mark(tenant, p, Delivery::Failed).await)?;
         }
         Ok(Step::GivenUp)
     }

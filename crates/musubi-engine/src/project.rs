@@ -892,9 +892,7 @@ mod tests {
                 .join("outbox.db");
             let outbox = Arc::new(Mutex::new(Outbox::open(&path).unwrap()));
             let w = outbox.clone();
-            storage.set_outbox_writer(Arc::new(move |_, recomputed, d, stale| {
-                w.lock().unwrap().insert_deliveries(recomputed, d, stale)
-            }));
+            storage.set_outbox_writer(Arc::new(move |_, step| w.lock().unwrap().step(step)));
             let mut t = storage.open(TENANT).unwrap();
             t.apply_discovery(&DiscoveryWrite {
                 account: AccountId::from_u128(0xacc),

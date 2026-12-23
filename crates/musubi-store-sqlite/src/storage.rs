@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use musubi_model::error::StoreError;
 use musubi_model::id::{Seq, TenantId};
-use musubi_model::store::{BackupInfo, CheckpointInfo, CheckpointMode, Storage};
+use musubi_model::store::{BackupInfo, Storage};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
@@ -650,7 +650,7 @@ impl Shared {
         Ok(r)
     }
 
-    fn truncate(&self, w: &mut Writer, size: u64) -> Result<(bool, Duration)> {
+    fn truncate(&self, w: &mut Writer, size: u64) -> Result<()> {
         // Copy what readers allow while they still run; busy (a background
         // PASSIVE) only leaves more for the TRUNCATE.
         let _ = w
@@ -675,8 +675,7 @@ impl Shared {
             }
             None => Ok(1),
         };
-        let took = start.elapsed();
-        let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.stats
             .truncate_max_us
             .fetch_max(micros, Ordering::Relaxed);
@@ -700,7 +699,8 @@ impl Shared {
             self.stats.reset_failures.fetch_add(1, Ordering::Relaxed);
             w.next_reset = (Instant::now() + RESET_BACKOFF, size + RESET_BACKOFF_GROWTH);
         }
-        Ok((reset?, took))
+        reset?;
+        Ok(())
     }
 
     fn passive(&self) -> Result<()> {
@@ -709,26 +709,5 @@ impl Shared {
         let r = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
         self.put_reader(c);
         Ok(r?)
-    }
-
-    pub(crate) fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointInfo> {
-        let wal_bytes_before = self.wal_size();
-        let start = Instant::now();
-        let reset = match mode {
-            CheckpointMode::Passive => {
-                self.passive()?;
-                false
-            }
-            CheckpointMode::Truncate => {
-                let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
-                self.truncate(&mut w, wal_bytes_before)?.0
-            }
-        };
-        Ok(CheckpointInfo {
-            mode,
-            reset,
-            wal_bytes_before,
-            took: start.elapsed(),
-        })
     }
 }

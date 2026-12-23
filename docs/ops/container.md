@@ -47,6 +47,33 @@ Minimal config for the container (see `config.rs` for the rest):
 }
 ```
 
+## Retention
+
+Once a day, the first time when it starts, the node removes for each tenant what
+is older than `sync.retention_days` (1 to 3650, default 30; the node refuses to
+start with another value): deleted items, change journal entries, resolved
+conflicts, and writes that ended in a conflict or failed for good. Provider
+bodies replaced by newer ones go whatever their age:
+
+```json
+"sync": { "retention_days": 30 }
+```
+
+- A client whose cursor is older gets `410 cursor_too_old` and reads everything
+  again. Set the retention longer than clients stay offline.
+- A deleted item with an unfinished write to the provider stays until the write
+  is settled. So does a write that failed until the account signs in again.
+- A write counts from when it ended at the provider, not from when it was made.
+- A conflict nobody resolved is never removed.
+- A run is skipped once, with the warning `pruning skipped once`, when the clock
+  is behind the newest entry or more than the retention ahead of the last run.
+  A node that was off that long prunes at its next run, a day later. A clock
+  that is still wrong then is believed: fix it when the warning appears.
+- `main.db` does not shrink; the freed space is reused. Each run logs
+  `tenant pruned` with the counts at `info`.
+- Backups keep what they held when they were made. A node restored from one
+  prunes it at the next run.
+
 ## Run
 
 ```sh

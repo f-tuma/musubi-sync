@@ -14,18 +14,19 @@ use musubi_model::kind::EntityKind;
 use musubi_model::placement::{Delivery, Direction, Origin, Projection, Role};
 use musubi_model::remote::{Cursor, MediaType, Raw, RawHash, RemoteKey, Validator};
 use musubi_model::store::{
-    CanonicalJson, CheckpointInfo, CheckpointMode, CollectionError, CollectionState,
-    CollectionStatus, ConflictRow, Correlation, Coverage, DeliveryWrite, DiscoveryWrite,
-    DueDelivery, EntityProjection, EntityView, Include, ItemState, ItemView, ItemWrite, Mutation,
-    OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView, OccurrenceWrite, PageWrite, PlacementView,
-    PlacementWrite, Pos, ProjectionState, ProjectionWrite, PruneInfo, RangeCursor, RangePage,
+    CanonicalJson, CollectionError, CollectionState, CollectionStatus, ConflictRow, Correlation,
+    Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery, EntityProjection, EntityView, Include,
+    ItemState, ItemView, ItemWrite, Mutation, OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView,
+    OccurrenceWrite, PageWrite, PlacementView, PlacementWrite, Pos, ProjectionState,
+    ProjectionWrite, PruneClock, PruneInfo, PruneStage, PruneStep, RangeCursor, RangePage,
     RangeQuery, SeriesRef, StoreStats, TenantStore,
 };
 use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde_json::value::RawValue;
 
-use crate::outbox::pos_sql;
+use crate::outbox::{OutboxStep, pos_sql};
+use crate::prune;
 use crate::schema::LONG_SPAN;
 use crate::storage::SqliteTenant;
 use crate::{Result, corrupt, enum_text, opt_ts, parse_enum, ts, us};
@@ -49,7 +50,7 @@ pub(crate) fn head(c: &Connection) -> Result<Seq> {
     Ok(Seq(v.unwrap_or(0) as u64))
 }
 
-fn meta(c: &Connection, k: &str) -> Result<i64> {
+pub(crate) fn meta(c: &Connection, k: &str) -> Result<i64> {
     Ok(c.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0))?)
 }
 
@@ -966,6 +967,20 @@ fn changes(c: &Connection, since: Seq, limit: u32) -> Result<ChangesPage> {
     })
 }
 
+impl SqliteTenant {
+    /// Has the outbox's writer run `step`.
+    fn outbox_step(&self, step: OutboxStep) -> Result<(), StoreError> {
+        // Read now, not at open: a writer set after this handle opened counts.
+        let w = self
+            .outbox_writer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| StoreError::Backend("an outbox step without its writer".into()))?;
+        w(self.tenant, step)
+    }
+}
+
 impl TenantStore for SqliteTenant {
     fn head(&self) -> Result<Seq, StoreError> {
         Ok(self.shared.read(|c| head(c))?)
@@ -1482,45 +1497,35 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
-    fn prune(&mut self, older_than: Timestamp) -> Result<PruneInfo, StoreError> {
-        Ok(self.shared.write(|c| {
-            let cut = us(older_than);
-            // Walks seq order up to the first young entry: cost follows what is
-            // pruned, not the journal size. Entries after a young one stay.
-            let first_kept: Option<i64> = c
-                .query_row(
-                    "SELECT seq FROM changes WHERE at >= ?1 ORDER BY seq LIMIT 1",
-                    [cut],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let last: Option<i64> = match first_kept {
-                Some(k) => Some(k - 1).filter(|l| *l > 0),
-                None => c.query_row("SELECT max(seq) FROM changes", [], |r| r.get(0))?,
-            };
-            let mut info = PruneInfo::default();
-            if let Some(last) = last {
-                info.changes = c.execute("DELETE FROM changes WHERE seq <= ?1", [last])? as u64;
-                c.execute("UPDATE meta SET v = max(v, ?1) WHERE k = 'oldest'", [last])?;
-            }
-            for table in ["placements", "items", "entities"] {
-                info.tombstones += c.execute(
-                    &format!("DELETE FROM {table} WHERE tombstone = 1 AND deleted_at < ?1"),
-                    [cut],
-                )? as u64;
-            }
-            // Bodies no item refers to any more (replaced content, pruned items).
-            info.raw = c.execute(
-                "DELETE FROM raw WHERE NOT EXISTS (SELECT 1 FROM items WHERE raw_hash = raw.hash)",
-                [],
-            )? as u64;
-            info.oldest = Seq(meta(c, "oldest")? as u64);
-            Ok(info)
-        })?)
+    fn prune_clock(
+        &mut self,
+        now: Timestamp,
+        older_than: Timestamp,
+    ) -> Result<PruneClock, StoreError> {
+        Ok(self.shared.write(|c| prune::clock(c, now, older_than))?)
     }
 
-    fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError> {
-        Ok(self.shared.checkpoint(mode)?)
+    fn prune(&mut self, older_than: Timestamp, step: PruneStep) -> Result<PruneInfo, StoreError> {
+        if step.stage == PruneStage::Mutations {
+            let limit = prune::BATCH as usize;
+            let ended = self.shared.outbox(|o| o.ended(older_than, limit))?.len();
+            if ended > 0 {
+                self.outbox_step(OutboxStep::PruneEnded {
+                    before: older_than,
+                    limit,
+                })?;
+            }
+            return Ok(PruneInfo {
+                mutations: ended as u64,
+                oldest: Seq(self.shared.read(|c| meta(c, "oldest"))? as u64),
+                next: (ended == limit).then_some(step),
+                ..PruneInfo::default()
+            });
+        }
+        let unsettled = prune::Unsettled::new(&self.shared.outbox(|o| o.unsettled())?)?;
+        Ok(self
+            .shared
+            .write(|c| prune::step(c, us(older_than), &unsettled, step))?)
     }
 
     fn projection(&self) -> Result<ProjectionState, StoreError> {
@@ -1547,16 +1552,11 @@ impl TenantStore for SqliteTenant {
         d: &[DeliveryWrite],
         stale: &[Pos],
     ) -> Result<(), StoreError> {
-        // Read now, not at open: a writer set after this handle opened counts.
-        let w = self
-            .outbox_writer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                StoreError::Backend("projection step 1 without the outbox writer".into())
-            })?;
-        w(self.tenant, recomputed, d, stale)?;
+        self.outbox_step(OutboxStep::Deliveries {
+            recomputed: recomputed.to_vec(),
+            deliveries: d.to_vec(),
+            stale: stale.to_vec(),
+        })?;
         // Step 1 is committed in `outbox.db`, step 2 has not started.
         #[cfg(feature = "crash-points")]
         crate::crash::point("deliveries-committed", true);

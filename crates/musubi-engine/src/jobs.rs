@@ -20,7 +20,7 @@ use musubi_model::provider::{
 use musubi_model::remote::RemoteRef;
 use musubi_model::store::{
     CollectionError, CollectionState, CollectionStatus, Coverage, DiscoveryWrite, Include,
-    OccurrenceWrite, PageWrite, SeriesExtension,
+    OccurrenceWrite, PageWrite, PruneClock, PruneInfo, PruneStep, SeriesExtension,
 };
 use musubi_model::{
     AccountId, ChangePage, CollectionId, ControlStore, Cursor, Provider, ReadId, ReauthReason,
@@ -32,7 +32,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     AccountRt, Codecs, CollectionRt, Engine, EngineError, MISSING_SCOPE, after, blocking,
-    discover_job, gone_ok, ingest, project, sync_dedup,
+    discover_job, extend_job, gone_ok, ingest, maintain_job, project, sync_dedup,
 };
 
 /// An account's provider context: the adapter's [`AccountCx`] with the
@@ -132,9 +132,12 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(e) => self.retry(job, e),
                 };
             }
-            // shortcut: a no-op; pruning and WAL checkpoints come with the
-            // maintenance checkpoint, before tenants accumulate tombstones.
-            JobKind::Maintain => return Outcome::Done,
+            JobKind::Maintain => {
+                return match self.maintain(job.spec.tenant).await {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => self.retry(job, e),
+                };
+            }
         };
         self.account_job(job, account, work).await
     }
@@ -749,15 +752,10 @@ impl<S: Storage + 'static> Engine<S> {
         };
         self.enqueue(discover_job(tenant, account, after(now, every)))
             .await?;
-        self.enqueue(JobSpec {
-            tenant,
-            lane: Lane::Background,
-            kind: JobKind::ExtendIndex,
-            priority: -10,
-            due: after(now, c.extend_every),
-            dedup: Some("extend".into()),
-        })
-        .await
+        self.enqueue(extend_job(tenant, after(now, c.extend_every)))
+            .await?;
+        self.enqueue(maintain_job(tenant, after(now, c.maintain_every)))
+            .await
     }
 
     async fn drop_collection(
@@ -1620,15 +1618,51 @@ impl<S: Storage + 'static> Engine<S> {
                 break;
             }
         }
-        self.enqueue(JobSpec {
-            tenant,
-            lane: Lane::Background,
-            kind: JobKind::ExtendIndex,
-            priority: -10,
-            due: after(now, c.extend_every),
-            dedup: Some("extend".into()),
-        })
-        .await
+        self.enqueue(extend_job(tenant, after(now, c.extend_every)))
+            .await
+    }
+
+    /// Prunes what the tenant's store kept longer than [`Config::retention`]
+    /// and asks for the next pass. The tenant's other writes run between its
+    /// steps. A run whose clock is in doubt is skipped
+    /// ([`TenantStore::prune_clock`]). SQLite reuses the freed pages, so
+    /// `main.db` stops growing once a retention period is full; it never
+    /// shrinks.
+    ///
+    /// [`Config::retention`]: crate::Config::retention
+    async fn maintain(&self, tenant: TenantId) -> Result<(), EngineError> {
+        let c = &self.inner.config;
+        let now = self.now();
+        // Out of range keeps everything.
+        let cut = now.saturating_sub(c.retention).unwrap_or(Timestamp::MIN);
+        match self.write(tenant, move |s| s.prune_clock(now, cut)).await? {
+            PruneClock::Steady => {
+                let mut p = PruneInfo::default();
+                let mut next = Some(PruneStep::default());
+                while let Some(step) = next {
+                    p = p.and(self.write(tenant, move |s| s.prune(cut, step)).await?);
+                    next = p.next;
+                }
+                tracing::info!(
+                    %tenant,
+                    changes = p.changes,
+                    tombstones = p.tombstones,
+                    raw = p.raw,
+                    conflicts = p.conflicts,
+                    mutations = p.mutations,
+                    oldest = p.oldest.0,
+                    "tenant pruned"
+                );
+            }
+            PruneClock::Behind { newest } => {
+                tracing::warn!(%tenant, %now, %newest, "pruning skipped once: the clock is behind what is stored")
+            }
+            PruneClock::Ahead { last } => {
+                tracing::warn!(%tenant, %now, %last, "pruning skipped once: the clock is ahead by more than the retention, or the node was off that long")
+            }
+        }
+        self.enqueue(maintain_job(tenant, after(now, c.maintain_every)))
+            .await
     }
 
     async fn set_status(

@@ -941,10 +941,11 @@ of the volume's filesystem and failed `musubi-pilot*` units to
 
 Problems are: `reset_failures` above 0, an account that is not `active`, disk use above 80 %, a
 failed unit, and the stop thresholds of gate G8 (`docs/research/pilot-a/shortcuts.md`,
-`jobs.rs:126`): `wal_bytes` above 64 MB, or `main_bytes` above twice its value in the last
+section 2.1): `wal_bytes` above 64 MB, or `main_bytes` above twice its value in the last
 capture of `day1` while `items` grew less than 20 %. Only on `day1` itself there is nothing to
 compare. A missing or unreadable `day1`, a `day1` after today and a `day1` file without stats
-are problems too, so the growth is never left unjudged.
+are problems too, so the growth is never left unjudged. `main.db` never shrinks, so on the day a
+node with pruning is first deployed set `day1` in `monitor.json` to that day.
 The script's tests: `python3 -m unittest discover -s scripts/pilot-a`.
 
 From 06:00 UTC on it is also a problem when no backup of the current day was verified in S3
