@@ -46,6 +46,14 @@ fn sqlite_is_built_without_memstatus() {
     assert!(opts.iter().any(|o| o == "DEFAULT_MEMSTATUS=0"), "{opts:?}");
 }
 
+/// Not in `PRAGMA compile_options`; Cargo gives this test the variable that
+/// built the bundled SQLite.
+#[test]
+fn sqlite_is_built_with_fdatasync() {
+    let flags = env!("LIBSQLITE3_FLAGS");
+    assert!(flags.split(' ').any(|f| f == "-DHAVE_FDATASYNC"), "{flags}");
+}
+
 #[test]
 fn older_file_migrates_and_newer_is_refused_untouched() {
     let d = TempDir::new();

@@ -102,9 +102,10 @@ A closed outbox keeps its `outbox.db-wal`, and a closed tenant its `main.db-wal`
 `.db` file does not have yet: copy, move or put back the two together, also with the node stopped.
 Plan disk space for these files:
 
-- A closed tenant keeps at most 256 KB of `main.db-wal`, plus a `main.db-shm` of 32 KB; one that grew
-  more is moved into `main.db` and removed when the tenant is closed. The 64 tenants that stay open
-  keep up to 8 MB each, more during an import.
+- A closed tenant keeps at most 256 KB of changes in `main.db-wal`, plus a `main.db-shm` of 32 KB; one
+  with more is moved into `main.db` and removed when the tenant is closed. On ext4 and XFS the file
+  also holds room for the next changes, so it is up to 512 KB long. The 64 tenants that stay open keep
+  up to 8 MB each, more during an import.
 - A closed outbox keeps at most 256 KB, plus an `outbox.db-shm` of 32 KB. While the node is busy, up to
   nine more than `open_outboxes` stay open until it has time to shorten their files. When more wait,
   or a reader holds the file at that moment, the file keeps its size (up to about 4 MB) until the next
