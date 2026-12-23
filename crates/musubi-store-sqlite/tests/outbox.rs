@@ -1330,3 +1330,43 @@ fn main_db_ends_only_the_send_it_names() {
     assert_eq!(markers(&dir), [2, 3, 4]);
     assert_eq!(due(&tenant), [(2, Sent)]);
 }
+
+/// An answer that arrived for a send the outbox has since ended otherwise, or
+/// is no longer sure of, does not change what the outbox says: only a delivery
+/// still `sent` waits for it.
+#[test]
+fn main_db_ends_no_delivery_the_outbox_moved_on_from() {
+    use DeliveryState::{Failed, Uncertain};
+    let dir = TempDir::new();
+    let (_s, mut tenant, applier) = open(&dir);
+    project_create(&mut tenant);
+    let p = PlacementId::from_u128(0xc1);
+    let ended = [
+        outcome(Pos(1), p, Uncertain),
+        failed(Pos(2), p, "invalid"),
+        outcome(Pos(3), p, DeliveryState::Conflict),
+    ];
+    for m in 1..=3 {
+        let a = accept(&format!("k{m}"), vec![p]);
+        applier.apply(&[(Pos(m), &a)]).unwrap();
+    }
+    for (m, end) in (1..=3).zip(&ended) {
+        let at = 2 + 2 * m;
+        applier
+            .apply(&[(Pos(at), &sent(Pos(m), p)), (Pos(at + 1), end)])
+            .unwrap();
+    }
+    watermark(&mut tenant, Pos(3));
+    for m in 1..=3 {
+        confirm(&mut tenant, Pos(m), p, 1);
+    }
+    let want = [Uncertain, Failed, DeliveryState::Conflict];
+    for (m, state) in (1..).map(Pos).zip(want) {
+        assert_eq!(applier.state(m, p), state);
+        assert_eq!(tenant.deliveries_of(m).unwrap()[0].state, state);
+    }
+    let due = tenant.due_deliveries(100).unwrap();
+    let due: Vec<_> = due.iter().map(|d| (d.mutation, d.state)).collect();
+    assert_eq!(due, [(Pos(1), Uncertain)]);
+    assert_eq!(tenant.unrecorded().unwrap(), []);
+}
