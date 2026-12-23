@@ -119,7 +119,8 @@ pub trait ControlStore: Send + Sync {
 
     /// Enqueues a job. If a not-yet-leased job with the same [`JobSpec::dedup`]
     /// exists, nothing is added: its `due` becomes the earlier of both and its id
-    /// is returned (coalescing of push notifications and polls).
+    /// is returned (coalescing of push notifications and polls). A job already
+    /// queued no later is returned without a write.
     fn enqueue(&self, job: &JobSpec) -> Result<JobId, StoreError>;
 
     /// Leases up to `limit` jobs of `lane` with `due <= now`, highest priority

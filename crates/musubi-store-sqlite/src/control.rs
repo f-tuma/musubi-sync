@@ -653,18 +653,27 @@ impl ControlStore for SqliteControl {
             if let Some(key) = &job.dedup {
                 // An unleased job, else one whose lease expired (its holder gets
                 // `LeaseLost`). `enqueue` has no `now`, so expiry is by the wall clock.
-                let existing: Option<i64> = c
-                    .query_row(
-                        "UPDATE jobs SET due = min(due, ?3), lease = NULL, lease_until = NULL
-                         WHERE id = (SELECT id FROM jobs
-                           WHERE tenant = ?1 AND dedup = ?2 AND (lease IS NULL OR lease_until <= ?4)
-                           ORDER BY lease IS NOT NULL, id LIMIT 1)
-                         RETURNING id",
-                        params![tenant, key, us(job.due), us(Timestamp::now())],
-                        |r| r.get(0),
-                    )
+                let existing: Option<(i64, i64, bool)> = c
+                    .prepare_cached(
+                        "SELECT id, due, lease IS NOT NULL FROM jobs
+                         WHERE tenant = ?1 AND dedup = ?2 AND (lease IS NULL OR lease_until <= ?3)
+                         ORDER BY lease IS NOT NULL, id LIMIT 1",
+                    )?
+                    .query_row(params![tenant, key, us(Timestamp::now())], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
                     .optional()?;
-                if let Some(id) = existing {
+                if let Some((id, due, leased)) = existing {
+                    // A job already queued no later stays as it is. Its row is
+                    // from a synced commit (only leases commit with NORMAL), and
+                    // a transaction that wrote nothing does no I/O.
+                    if leased || due > us(job.due) {
+                        c.prepare_cached(
+                            "UPDATE jobs SET due = min(due, ?2), lease = NULL, lease_until = NULL
+                             WHERE id = ?1",
+                        )?
+                        .execute(params![id, us(job.due)])?;
+                    }
                     return Ok(JobId(id as u64));
                 }
             }
