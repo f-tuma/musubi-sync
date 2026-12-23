@@ -439,7 +439,8 @@ struct Inner<S: Storage> {
     /// Reconnects per account (see [`Engine::account_writes`]); in-process
     /// like the jobs it guards against.
     reconnects: Arc<Mutex<HashMap<AccountId, u64>>>,
-    // Same shortcut, and lost on restart: one extra full read or watch request per restart.
+    /// In-process only: a restart costs each collection at most one extra full
+    /// read or watch request.
     collections: Mutex<HashMap<CollectionId, CollectionRt>>,
     /// The last [`Engine::touch`] of each tenant. Lost on restart by design
     /// (plan 7.3): at most one normal interval.

@@ -123,17 +123,113 @@ fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// The marker in the comment of `line`, up to the end of the line.
-fn marker(line: &str) -> Option<&str> {
-    let comment = &line[line.find("//").into_iter().chain(line.find("/*")).min()?..];
-    let word = |w: &str| {
-        comment.match_indices(w).map(|(i, _)| i).find(|&i| {
-            let part = |c: char| c.is_alphanumeric() || c == '_';
-            !comment[..i].ends_with(part) && !comment[i + w.len()..].starts_with(part)
+/// The comments of a Rust source, line by line as `(line number, text)`. What
+/// looks like a comment inside a string or character literal is none.
+fn comments(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(c) = text[at..].chars().next() {
+        let rest = &text[at..];
+        // An identifier, taken whole: its last letter is no literal prefix.
+        let word = rest
+            .find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        let len = if rest.starts_with("//") {
+            rest.find('\n').unwrap_or(rest.len())
+        } else if rest.starts_with("/*") {
+            block_comment(rest)
+        } else if word > 0 {
+            match &rest[..word] {
+                "r" | "br" | "cr" => word + raw_string(&rest[word..]).unwrap_or(0),
+                _ => word,
+            }
+        } else if c == '"' {
+            1 + quoted(&rest[1..], '"')
+        } else if c == '\'' {
+            1 + char_literal(&rest[1..])
+        } else {
+            c.len_utf8()
+        };
+        if rest.starts_with("//") || rest.starts_with("/*") {
+            let first = text[..at].matches('\n').count() + 1;
+            let lines = rest[..len].lines().enumerate();
+            out.extend(lines.map(|(n, l)| (first + n, l)));
+        }
+        at += len;
+    }
+    out
+}
+
+/// The length of the block comment `s` starts with; they nest.
+fn block_comment(s: &str) -> usize {
+    let (mut depth, mut at) = (0, 0);
+    loop {
+        let open = s[at..].starts_with("/*");
+        if open || s[at..].starts_with("*/") {
+            depth = if open { depth + 1 } else { depth - 1 };
+            at += 2;
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            let c = s[at..].chars().next().expect("a closed block comment");
+            at += c.len_utf8();
+        }
+    }
+}
+
+/// The length of `s` up to and with the first `end` that is not escaped.
+fn quoted(s: &str, end: char) -> usize {
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == end {
+            return i + c.len_utf8();
+        }
+        if c == '\\' {
+            chars.next();
+        }
+    }
+    panic!("a literal without its closing {end}");
+}
+
+/// The length of a raw string after its prefix: hashes, `"`, text, `"` and as
+/// many hashes. `None` for anything else (a raw identifier, a name).
+fn raw_string(s: &str) -> Option<usize> {
+    let hashes = s.find(|c| c != '#')?;
+    let text = s[hashes..].strip_prefix('"')?;
+    let end = format!("\"{}", "#".repeat(hashes));
+    let len = text.find(&end).expect("a closed raw string");
+    Some(hashes + 1 + len + end.len())
+}
+
+/// The length of a character literal after its `'`, or 0 for a lifetime.
+fn char_literal(s: &str) -> usize {
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some('\\'), _) | (Some(_), Some('\'')) => quoted(s, '\''),
+        _ => 0,
+    }
+}
+
+/// The marker in a line of a comment, up to the end of the line: one of the
+/// words in any case, `shortcut` only when it introduces a note.
+fn marker(comment: &str) -> Option<&str> {
+    let lower = comment.to_ascii_lowercase();
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let word = |w: &str, then: &[char]| {
+        lower.match_indices(w).map(|(i, _)| i).find(|&i| {
+            let after = &lower[i + w.len()..];
+            !lower[..i].ends_with(part)
+                && !after.starts_with(part)
+                && (then.is_empty() || after.starts_with(then))
         })
     };
-    let lower = comment.to_ascii_lowercase();
-    let at = [lower.find("shortcut:"), word("TODO"), word("FIXME")];
+    let at = [
+        word("shortcut", &[':', ',']),
+        word("todo", &[]),
+        word("fixme", &[]),
+        word("hack", &[]),
+    ];
     Some(&comment[at.into_iter().flatten().min()?..])
 }
 
@@ -146,11 +242,13 @@ fn problems(sources: &[(String, String)], allowed: &[(&str, &[&str])]) -> Vec<St
         .collect();
     let mut out = Vec::new();
     for (path, text) in sources {
-        for (n, line) in text.lines().enumerate() {
-            let Some(found) = marker(line) else { continue };
+        for (n, comment) in comments(text) {
+            let Some(found) = marker(comment) else {
+                continue;
+            };
             match left.iter().position(|(start, _)| found.starts_with(start)) {
                 Some(i) => drop(left.remove(i)),
-                None => out.push(format!("{path}:{}: fix it now: {found}", n + 1)),
+                None => out.push(format!("{path}:{n}: fix it now: {found}")),
             }
         }
     }
@@ -172,26 +270,59 @@ fn no_new_markers() {
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
 
+fn check(text: &str) -> Vec<String> {
+    problems(
+        &[("a.rs".into(), text.into())],
+        &[("S1", &["shortcut: known"])],
+    )
+}
+
 #[test]
 fn new_repeated_and_removed_markers_are_reported() {
-    // Put together here, so that this file holds no marker itself.
-    let line = |word: &str, rest: &str| format!("let x = 1; {} {word}{rest}\n", "//");
-    let check = |text: String| problems(&[("a.rs".into(), text)], &[("S1", &["shortcut: known"])]);
-
-    let known = line("shortcut:", " known, upgrade later");
-    assert_eq!(check(known.clone()), [""; 0]);
-    for (word, rest) in [
-        ("shortcut:", " new"),
-        ("Shortcut:", " new"),
-        ("TODO", " x"),
-        ("FIXME", "(me): x"),
-    ] {
-        let out = check(known.clone() + &line(word, rest));
-        assert_eq!(out, [format!("a.rs:2: fix it now: {word}{rest}")]);
-    }
-    assert_eq!(check(known.repeat(2)).len(), 1, "one entry, one marker");
+    let known = "let x = 1; // shortcut: known, upgrade later\n";
+    assert_eq!(check(known), [""; 0]);
+    assert_eq!(check(&known.repeat(2)).len(), 1, "one entry, one marker");
     assert_eq!(
-        check(line("VTODO", " is a component") + "const TODO: u8 = 1;\n"),
+        check("// VTODO is a component, hackney a cab, a shortcut a way\nconst TODO: u8 = 1;\n"),
         ["gone, delete its entry (S1): shortcut: known"]
     );
+}
+
+#[test]
+fn every_form_of_a_marker_is_found() {
+    for (text, found) in [
+        ("// shortcut: new", "2: fix it now: shortcut: new"),
+        (
+            "/// Same Shortcut, and lost",
+            "2: fix it now: Shortcut, and lost",
+        ),
+        ("//! TODO x", "2: fix it now: TODO x"),
+        ("f(); // todo: x", "2: fix it now: todo: x"),
+        ("// FIXME(me): x", "2: fix it now: FIXME(me): x"),
+        ("// a HACK for x", "2: fix it now: HACK for x"),
+        ("/* first\n   todo x */", "3: fix it now: todo x */"),
+        ("/* a /* b */\n * hack */ f();", "3: fix it now: hack */"),
+        // The literal before it ends where Rust ends it.
+        (r#"f("\"", '"', '\'', 'x'); // todo"#, "2: fix it now: todo"),
+        (
+            r##"f(r"\", r#"""#, br"//"); // todo"##,
+            "2: fix it now: todo",
+        ),
+        ("fn f<'a>(r#type: &'a u8) {} // todo", "2: fix it now: todo"),
+    ] {
+        let out = check(&format!("// shortcut: known\n{text}\n"));
+        assert_eq!(out, [format!("a.rs:{found}")], "{text}");
+    }
+}
+
+#[test]
+fn a_literal_holds_no_comment() {
+    for text in [
+        r#"f("https://tasks.googleapis.com", "TODO list");"#,
+        "f(\"PRODID:-//musubi//x\\r\\n\\\nUID:todo-1\");",
+        r##"f(r#"a " // todo"#, br"/* hack", c"// fixme");"##,
+        r#"f('"', "// todo", b'\'', "/* hack */");"#,
+    ] {
+        assert_eq!(check(&format!("// shortcut: known\n{text}\n")), [""; 0]);
+    }
 }
