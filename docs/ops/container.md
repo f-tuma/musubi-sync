@@ -95,7 +95,7 @@ many follows from the soft limit of open files: 64 with 1024 files, 1024 (the mo
 Start a container for more than 64 tenants with `--ulimit nofile=65536:65536`, or set `open_outboxes`
 in `config.json`. Tenants beyond the number work too; their outbox is opened for each write.
 
-With a limit below 1920 the node warns at the start (`the open-files limit has no room for the
+With a limit below 1947 the node warns at the start (`the open-files limit has no room for the
 outboxes kept open`): it still keeps 64 open, and with many busy tenants it can run out of files.
 
 A closed outbox keeps its `outbox.db-wal`. It holds changes `outbox.db` does not have yet: copy, move

@@ -26,6 +26,11 @@ use crate::outbox::{Outbox, OutboxMeta};
 /// more and the oldest is folded after the record that is being applied.
 const UNFOLDED: usize = 8;
 
+/// The most outboxes the applier has open for writing beyond
+/// [`super::AcceptorOptions::open_outboxes`]: those waiting, and the one the
+/// record being applied closed.
+pub const WAITING_OUTBOXES: usize = UNFOLDED + 1;
+
 /// A segment and the tenants with records in it above the restore marker.
 pub(super) struct Seg {
     pub first: u64,
