@@ -452,8 +452,11 @@ listed here.
 - **`calendar-query` is a small subset:** one comp-filter (`VEVENT` or
   `VTODO`) under `VCALENDAR`, optionally with a `time-range`. Overlap follows
   RFC 4791 9.9, but a recurring object matches every range from its start
-  on. A `TZID` is resolved as an IANA name; dates and floating times are read
-  in UTC. A time or duration the fake cannot resolve, a custom `TZID`
+  on. A `TZID` is resolved as an IANA name. Which zone a server reads a date
+  or a floating time in is not modelled: RFC 4791 leaves it to
+  `calendar-timezone` or the server, and there is no recording of iCloud's
+  answer. An item for which it would decide the answer (at most 14 h
+  from an edge of the range) panics. A time or duration the fake cannot resolve, a custom `TZID`
   included, panics; a range bound that is not a UTC date-time answers `400`.
   Property and text filters are ignored.
 - **ETags** are `"e{n}"` per object version; `Quirk::WeakEtag` makes them

@@ -116,9 +116,9 @@ pub(crate) fn lose_answer() -> ! {
     resume_unwind(Box::new(AnswerLost))
 }
 
-/// The answer of the route; a panic in it breaks the fake and goes on, so the
-/// client loses its connection.
-async fn answer(log: &Log, request: &str, next: impl Future<Output = Response>) -> Response {
+/// What `next`, a route or a task of the fake, gives; a panic in it breaks the
+/// fake and goes on, so the client of a route loses its connection.
+pub(crate) async fn guard<T>(log: &Log, name: &str, next: impl Future<Output = T>) -> T {
     let mut next = pin!(next);
     let caught = poll_fn(
         |cx| match catch_unwind(AssertUnwindSafe(|| next.as_mut().poll(cx))) {
@@ -135,8 +135,7 @@ async fn answer(log: &Log, request: &str, next: impl Future<Output = Response>) 
                     .map(String::as_str)
                     .or_else(|| panic.downcast_ref::<&str>().copied())
                     .unwrap_or("its message is on stderr");
-                log.broken
-                    .get_or_init(|| format!("{request} panicked: {why}"));
+                log.broken.get_or_init(|| format!("{name} panicked: {why}"));
             }
             resume_unwind(panic)
         }
@@ -157,7 +156,7 @@ pub(crate) async fn record(State(log): State<Log>, req: Request<Body>, next: Nex
     let method = req.method().to_string();
     let path = req.uri().path().to_owned();
     let start = Instant::now();
-    let mut resp = answer(&log, &format!("{method} {path}"), next.run(req)).await;
+    let mut resp = guard(&log, &format!("{method} {path}"), next.run(req)).await;
     let took = start.elapsed();
     let names = resp
         .extensions_mut()
@@ -172,4 +171,20 @@ pub(crate) async fn record(State(log): State<Log>, req: Request<Body>, next: Nex
         took,
     });
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[should_panic(expected = "the fake is broken: the notifier panicked: no channel 7")]
+    async fn a_panic_in_a_task_breaks_the_fake() {
+        let log = Log::default();
+        let task = log.clone();
+        let work = async { panic!("no channel {}", 7) };
+        let run = tokio::spawn(async move { guard::<()>(&task, "the notifier", work).await });
+        run.await.expect_err("the panic goes on");
+        log.check();
+    }
 }
