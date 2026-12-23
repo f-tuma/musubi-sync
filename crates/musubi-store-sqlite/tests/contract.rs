@@ -484,6 +484,51 @@ fn exceptions_of_lists_live_exceptions_of_the_masters() {
     assert!(t.exceptions_of(col, &[]).unwrap().is_empty());
 }
 
+/// `stray_exceptions` lists the live exceptions whose master is tombstoned or
+/// absent in their own collection, never those of a live series.
+#[test]
+fn stray_exceptions_lists_live_exceptions_without_a_live_series() {
+    let (_d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let other = collection(&mut t, "other");
+    let ex = |key: &str, master: &str| {
+        let mut w = event(key, "1", 25);
+        w.correlation = Some(musubi_model::store::Correlation {
+            uid: master.into(),
+            recurrence_id: Some(common::t(25)),
+        });
+        w
+    };
+    let mut own = event("single", "1", 1);
+    own.correlation = Some(musubi_model::store::Correlation {
+        uid: "single".into(),
+        recurrence_id: None,
+    });
+    t.apply_page(&page(
+        col,
+        vec![
+            series("live", 1, 3, Some(3)),
+            series("dead", 1, 3, Some(3)),
+            ex("live_1", "live"),
+            ex("dead_2", "dead"),
+            ex("dead_1", "dead"),
+            ex("never_1", "never"),
+            own,
+        ],
+    ))
+    .unwrap();
+    t.apply_page(&page(other, vec![series("never", 1, 3, Some(3))]))
+        .unwrap();
+    let mut gone = page(col, Vec::new());
+    gone.removals = keys(&["dead", "dead_2"]);
+    t.apply_page(&gone).unwrap();
+
+    let found = t.stray_exceptions(col).unwrap();
+    let found: Vec<&str> = found.iter().map(|v| v.key.0.as_str()).collect();
+    assert_eq!(found, ["dead_1", "never_1"]);
+    assert!(t.stray_exceptions(other).unwrap().is_empty());
+}
+
 /// `item` as a task whose rows are done where `done(row index)`.
 fn task(
     mut w: musubi_model::store::ItemWrite,

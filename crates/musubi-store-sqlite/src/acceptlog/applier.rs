@@ -147,7 +147,12 @@ impl Applier {
         if !open {
             self.hold(HoldAt::BeforeOpen, at);
             let o = Outbox::open(&outbox_path(&self.tenants, t))?;
-            drop(self.outboxes.put(t, o));
+            if let Some((old, o)) = self.outboxes.put(t, o)
+                // Its commits are in the WAL and the log; the barrier tries again.
+                && let Err(e) = o.fold_wal()
+            {
+                tracing::warn!("folding the WAL of tenant {old}'s closed outbox: {e}");
+            }
         }
         Ok(self.outboxes.get(t))
     }

@@ -57,7 +57,7 @@ use musubi_store_sqlite::datadir::{self, StartRefused};
 use musubi_store_sqlite::{SqliteControl, SqliteStorage, SqliteTenant};
 
 use musubi_testkit::lazyfs::Lazy;
-use prune::check_pruned_key;
+use prune::{check_folded_wal, check_pruned_key, check_repeated_barrier};
 use verify::{check_markers, verify};
 
 const TENANTS: u128 = 16;
@@ -99,8 +99,8 @@ fn options(dir: &Path) -> AcceptorOptions {
     o.log.commit_idle = Duration::from_millis(1);
     o.clock = Arc::new(|| NOW.parse().unwrap());
     // Every other round fewer than the tenants: outboxes are closed and opened
-    // all the time. Closing syncs, so in the rest every outbox stays open and
-    // only the barrier makes its commits durable.
+    // all the time, with a WAL that outlives its connection. In the rest every
+    // outbox stays open. Only the barrier makes commits durable in both.
     let odd = std::env::var("MUSUBI_PL_ROUND").is_ok_and(|r| r.parse::<u64>().unwrap() % 2 == 1);
     o.open_outboxes = if odd { TENANTS as usize } else { 4 };
     o
@@ -121,6 +121,7 @@ fn body(key: &str) -> Vec<u8> {
         op: MutationOp::Update,
         base_rev: Some(1),
         patch: serde_json::value::to_raw_value(&serde_json::json!({ "title": key })).unwrap(),
+        edits: None,
         placements: vec![PL1],
         at: NOW.parse().unwrap(),
     }
@@ -494,6 +495,8 @@ fn powerloss() {
     let exe = std::env::current_exe().unwrap();
     let pruned = lazy.mnt().join("prune");
     check_pruned_key(&exe, &mut lazy, &pruned);
+    check_repeated_barrier(&mut lazy, &pruned);
+    check_folded_wal(&mut lazy, &pruned);
     let mut acked = Acked::default();
     let mut head = 0u64;
     let mut modes: BTreeMap<&str, u64> = BTreeMap::new();

@@ -136,6 +136,11 @@ pub trait TenantStore: Send {
         masters: &[RemoteKey],
     ) -> Result<Vec<(RemoteKey, RemoteKey)>, StoreError>;
 
+    /// The live items of `col` that are exceptions of a series that is not live
+    /// there: its master is tombstoned or was never stored. In key order,
+    /// without raw content; provisional items are left out.
+    fn stray_exceptions(&self, col: CollectionId) -> Result<Vec<ItemView>, StoreError>;
+
     /// Occurrences overlapping `q.window`, one page.
     fn range(&self, q: &RangeQuery) -> Result<RangePage, StoreError>;
 
@@ -474,6 +479,13 @@ pub struct Mutation {
     /// The [`crate::write::KindWrite::Patch`] of `kind` as canonical JSON:
     /// its `serde_json` text, keys sorted. `{}` for a delete.
     pub patch: CanonicalJson,
+    /// The parts of the patch that changed the entity as the accept path saw
+    /// it, as JSON pointers into the entity after it (without the leading
+    /// `/`; one that ends in `/-` names a list that lost an item): what else
+    /// the patch holds only repeats a value. `None` when nobody can say it:
+    /// accepted by an older version, or repeating a value of such a mutation
+    /// that was still on its way. A create changes all it has.
+    pub edits: Option<Vec<String>>,
     /// When the accept path took it ([`AcceptBody::at`]).
     pub accepted_at: Timestamp,
 }
@@ -1352,6 +1364,9 @@ pub struct AcceptBody {
     pub base_rev: Option<u64>,
     /// [`Mutation::patch`].
     pub patch: CanonicalJson,
+    /// [`Mutation::edits`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<String>>,
     /// The entity's placements to deliver to. A create lists none: its one
     /// placement is [`created_placement`].
     pub placements: Vec<PlacementId>,

@@ -346,7 +346,8 @@ changed between `R` and `C`, the older binary refuses the newer files (`SchemaTo
 `crates/musubi-store-sqlite/src/schema.rs`) and the task stops; then restore
 the backup of step 2 by section 10.1, steps 5 to 10: `pre-deploy-$C`, or in Pilot A `$B/data`. Its step 8
 deploys `R` on the restored volume, and step 10 says what clients see of the mutations accepted after that
-backup.
+backup. The column `mutations.edits` of `outbox.db` (`OUTBOX_V4`) is such a change: it only adds, but the
+first start of the newer node raises the file's version, so from then on going back needs that backup.
 
 ## 8. Tenant and accounts
 
@@ -585,7 +586,7 @@ still running.
   `/data` volume (`tenants/<tenant>`) aside. Then choose one, and record the choice in the pilot
   log:
   1. **The original file still exists** (moved, renamed): put it back as `outbox.db`, with its `-wal`
-     file if there is one, owned by `10001:10001`. If an empty `outbox.db` took its place, remove that
+     file if there is one (the one still in the directory belongs to it too), owned by `10001:10001`. If an empty `outbox.db` took its place, remove that
      one with its `-wal` and `-shm` first. Nothing is lost.
   2. **Restore the whole node** from the last good backup (section 10.1, from step 5). The host still
      has the accept log, so copy it as step 7 says. The changes accepted after the backup are lost for
@@ -600,7 +601,9 @@ still running.
      reached the provider are gone; the accounts stay connected and every collection is read again in
      full right after the start: retries that were waiting are due at once. The ids of the lost changes answer `410 lost_in_restore`,
      and so do their idempotency keys that the accept log still has; for the others step 10 of section
-     10.1 applies. An empty outbox is kept as `outbox.db.lost-<seconds>`.
+     10.1 applies. An empty outbox is kept as
+     `outbox.db.lost-<seconds>`, a `-wal` and `-shm` left of the lost one as the same name with `-wal` and
+     `-shm`. A second loss in the same second gets `.1` after the seconds; nothing is overwritten.
 
   Start the node (`docker service scale "$APP=1"`) and run `make`. A tenant in this state cannot be
   deleted either; `DELETE /v1/admin/tenants/{id}` works again after one of the three. If option 3

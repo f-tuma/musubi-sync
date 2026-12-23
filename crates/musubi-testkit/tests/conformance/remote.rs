@@ -11,7 +11,9 @@ use musubi_testkit::google::{self, Endpoint};
 use musubi_testkit::radicale;
 use serde_json::{Value, json};
 
-use super::{DavTarget, GoogleTarget, RadicaleTarget};
+use super::dav_target::DavTarget;
+use super::google_target::GoogleTarget;
+use super::radicale_target::RadicaleTarget;
 
 /// The iCalendar or vCard property a [`Field`] of `kind` is.
 fn property(kind: Kind, field: Field) -> &'static str {

@@ -151,6 +151,15 @@ impl Daemon {
         log.lines[log.lines.len().saturating_sub(n)..].join("\n")
     }
 
+    /// Kills the process and returns everything it wrote to stderr.
+    pub fn into_log(mut self) -> String {
+        self.kill();
+        let (log, closed) = &*self.log;
+        let log = log.lock().expect("log");
+        let log = closed.wait_while(log, |l| !l.closed).expect("log");
+        log.lines.join("\n")
+    }
+
     /// Process id.
     pub fn pid(&self) -> u32 {
         self.child.id()

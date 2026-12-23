@@ -16,6 +16,9 @@
 //!
 //! Synchronous, `&self`: implementations serialise writers internally.
 
+use std::sync::Weak;
+
+use async_trait::async_trait;
 use jiff::Timestamp;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -24,7 +27,21 @@ use crate::capability::ProviderId;
 use crate::error::StoreError;
 use crate::id::{AccountId, CollectionId, TenantId};
 use crate::kind::EntityKind;
-use crate::provider::{ChannelId, Endpoint, Subscription};
+use crate::provider::{ChannelId, Clock, Endpoint, Subscription};
+
+/// Called with a lane that may have a job leasable earlier than
+/// [`ControlStore::next_due`] last said. Runs on the thread that committed the
+/// change: it must not block or call the store.
+pub type JobWaker = dyn Fn(Lane) + Send + Sync;
+
+/// A clock the scheduler can sleep on.
+#[async_trait]
+pub trait Alarm: Clock {
+    /// Returns once [`Clock::now`] is at least `at`: also when the clock is set
+    /// past `at` or the machine slept over it, and not before `at` when the
+    /// clock is set back. An error says nothing about the time.
+    async fn reached(&self, at: Timestamp) -> std::io::Result<()>;
+}
 
 /// Control plane store. Implemented by `musubi-store-sqlite`.
 pub trait ControlStore: Send + Sync {
@@ -119,7 +136,8 @@ pub trait ControlStore: Send + Sync {
 
     /// Enqueues a job. If a not-yet-leased job with the same [`JobSpec::dedup`]
     /// exists, nothing is added: its `due` becomes the earlier of both and its id
-    /// is returned (coalescing of push notifications and polls).
+    /// is returned (coalescing of push notifications and polls). A job already
+    /// queued no later is returned without a write.
     fn enqueue(&self, job: &JobSpec) -> Result<JobId, StoreError>;
 
     /// Leases up to `limit` jobs of `lane` with `due <= now`, highest priority
@@ -132,6 +150,19 @@ pub trait ControlStore: Send + Sync {
         limit: u32,
         lease_for: std::time::Duration,
     ) -> Result<Vec<Job>, StoreError>;
+
+    /// When a job of `lane` becomes leasable: the earliest time at which
+    /// [`ControlStore::lease_due`] returns one, in the past if it does now.
+    /// `None` without jobs. A read: it takes no write lock.
+    fn next_due(&self, lane: Lane) -> Result<Option<Timestamp>, StoreError>;
+
+    /// Registers `wake`, called after every commit that can make
+    /// [`ControlStore::next_due`] of a lane earlier, through any handle this
+    /// process has on the same store. A dropped waker is forgotten.
+    ///
+    /// Register first, then read `next_due`: a change is then either in what
+    /// was read or announced after it.
+    fn on_earlier_job(&self, wake: Weak<JobWaker>);
 
     /// Extends a held lease to `now + lease_for` (a long full read). Returns the
     /// new lease end. `LeaseLost` as for [`ControlStore::complete`].

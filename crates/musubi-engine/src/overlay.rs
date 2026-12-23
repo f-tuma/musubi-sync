@@ -14,13 +14,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use musubi_model::event::PatchObject;
 use musubi_model::placement::{Delivery, Direction, Origin, Projection, Role};
 use musubi_model::store::{
     CanonicalJson, EntityView, MutationOp, PlacementView, Pos, created_item, created_placement,
 };
 use musubi_model::{EntityId, EntityKind, Seq, TenantId};
 use tokio::sync::watch;
+
+use crate::edits::Change;
 
 /// Default cap of a tenant's overlay (plan 4.4).
 pub const OVERLAY_CAP: usize = 10_000;
@@ -88,11 +89,10 @@ pub(crate) struct State {
 pub(crate) struct Entry {
     pub pos: Pos,
     pub kind: EntityKind,
-    pub op: MutationOp,
+    /// What it does, to apply it again over a new base ([`State::rebase`]).
+    pub change: Arc<Change>,
     /// The entity's revision after it.
     pub rev: u64,
-    /// Its change, to apply it again over a new base ([`State::rebase`]).
-    pub patch: PatchObject,
     /// The entity's canonical form after it; `None` for a delete.
     pub canonical: Option<CanonicalJson>,
     /// The log acknowledged it; until then a read does not show it.
@@ -110,11 +110,18 @@ impl State {
         self.entities.get(&e).and_then(|v| v.last())
     }
 
+    /// The mutations of `e`, durable or not.
+    pub(crate) fn changes(&self, e: EntityId) -> Vec<Arc<Change>> {
+        let all = self.entities.get(&e).into_iter().flatten();
+        all.map(|x| x.change.clone()).collect()
+    }
+
     /// The create of `e` still in the overlay.
     pub(crate) fn create_of(&self, e: EntityId) -> Option<&Entry> {
-        self.entities
-            .get(&e)
-            .and_then(|v| v.iter().find(|x| matches!(x.op, MutationOp::Create { .. })))
+        self.entities.get(&e).and_then(|v| {
+            v.iter()
+                .find(|x| matches!(x.change.op, MutationOp::Create { .. }))
+        })
     }
 
     /// The durable mutation at `pos`, with its entity.
@@ -160,7 +167,9 @@ impl State {
     /// that no longer applies is no change, as its projection makes it.
     pub(crate) fn rebase(&mut self, id: EntityId, mut doc: Option<CanonicalJson>, mut rev: u64) {
         for x in self.entities.get_mut(&id).into_iter().flatten() {
-            if let Ok(next) = crate::merge::apply_op(x.kind, x.op, doc.as_ref(), &x.patch) {
+            if let Ok(next) =
+                crate::merge::apply_op(x.kind, x.change.op, doc.as_ref(), &x.change.patch)
+            {
                 doc = next;
                 rev += 1;
             }
@@ -201,7 +210,7 @@ impl State {
             None => (Seq::default(), Vec::new()),
         };
         if let Some(c) = self.create_of(id).filter(|c| c.durable)
-            && let MutationOp::Create { collection } = c.op
+            && let MutationOp::Create { collection } = c.change.op
         {
             placements = vec![created_view(tenant, c.pos, collection)];
         }

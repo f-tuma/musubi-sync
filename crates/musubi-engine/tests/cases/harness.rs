@@ -169,8 +169,7 @@ impl H {
                 &control,
                 vault.clone(),
                 &clock,
-                &fake,
-                Codecs::default(),
+                Providers::new().with(Arc::new(fake.clone()), Codecs::default()),
                 &commits,
                 &config,
             ),
@@ -208,13 +207,17 @@ impl H {
 
     /// A new engine over the same stores with these codecs.
     fn engine_codecs(&self, vault: Arc<dyn TokenVault>, codecs: Codecs) -> TestEngine {
+        self.engine_providers(vault, Providers::new().with(Arc::new(self.fake.clone()), codecs))
+    }
+
+    /// A new engine over the same stores that serves `providers`.
+    fn engine_providers(&self, vault: Arc<dyn TokenVault>, providers: Providers) -> TestEngine {
         engine_for(
             &self.storage,
             &self.control,
             vault,
             &self.clock,
-            &self.fake,
-            codecs,
+            providers,
             &self.commits,
             &self.config,
         )
@@ -354,14 +357,12 @@ impl H {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn engine_for(
     storage: &Arc<SqliteStorage>,
     control: &Arc<SqliteControl>,
     vault: Arc<dyn TokenVault>,
     clock: &ManualClock,
-    fake: &FakeProvider,
-    codecs: Codecs,
+    providers: Providers,
     commits: &Arc<Mutex<Vec<Seq>>>,
     config: &Config,
 ) -> TestEngine {
@@ -373,7 +374,7 @@ fn engine_for(
     });
     Engine::new(
         storage.clone(),
-        Providers::new().with(Arc::new(fake.clone()), codecs),
+        providers,
         control.clone(),
         vault,
         Arc::new(clock.clone()),
@@ -395,6 +396,16 @@ fn single(uid: &str, start: Timestamp) -> CalendarEvent {
 
 fn ts(s: &str) -> Timestamp {
     s.parse().unwrap()
+}
+
+/// Lets `d` pass in paused time, which moves only while no task and no store
+/// call can run on. After it, everything that was going on has ended or waits
+/// for a lock, for a held provider call or for a timer later than `d`. Panics
+/// on a multi-thread runtime and in a test that already paused its time.
+async fn idle_for(d: Duration) {
+    tokio::time::pause();
+    tokio::time::sleep(d).await;
+    tokio::time::resume();
 }
 
 /// Waits until `f` holds, failing after five seconds.

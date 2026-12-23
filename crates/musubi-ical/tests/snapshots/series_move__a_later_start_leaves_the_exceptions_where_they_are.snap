@@ -1,0 +1,8 @@
+---
+source: crates/musubi-ical/tests/series_move.rs
+expression: "changes(&base, &out)"
+---
+-DTSTART;TZID="W. Europe Standard Time":20261102T090000
+-DTEND;TZID="W. Europe Standard Time":20261102T091500
++DTSTART;TZID="W. Europe Standard Time":20261109T090000
++DTEND;TZID="W. Europe Standard Time":20261109T091500

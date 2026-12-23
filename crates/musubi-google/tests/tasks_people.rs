@@ -43,7 +43,7 @@ async fn env() -> Env {
     google.people_base = g.people_api().parse().unwrap();
     google.token_url = g.token_url().parse().unwrap();
     google.discover_tasks_people = true;
-    let p = GoogleProvider::new(google, Arc::new(WallClock)).unwrap();
+    let p = GoogleProvider::new(google, Arc::new(WallClock), |a| Ok(a.to_string())).unwrap();
     let mut cx = account_cx(AccountId::from_u128(1), Timestamp::now());
     cx.credential = Credential::Bearer(g.access_token().into());
     cx.clock = Arc::new(WallClock);
@@ -268,7 +268,7 @@ async fn discovery_without_the_flag_is_phase_1() {
     google.tasks_base = e.g.tasks_api().parse().unwrap();
     google.people_base = e.g.people_api().parse().unwrap();
     google.token_url = e.g.token_url().parse().unwrap();
-    let p = GoogleProvider::new(google, Arc::new(WallClock)).unwrap();
+    let p = GoogleProvider::new(google, Arc::new(WallClock), |a| Ok(a.to_string())).unwrap();
     let d = p.discover(&e.cx).await.unwrap();
     assert!(d.collections.iter().all(|c| c.kind == EntityKind::Event));
     assert!(d.unauthorized.is_empty());

@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::Writable;
 use super::value::{flag, member, moment, signed_duration, utc_stamp};
 use super::zone::zone_lines;
-use crate::patch::{Map, Res, escape, param_value, refuse_fields, str_of};
+use crate::patch::{Res, escape, param_value, refuse_fields, str_of};
 
 /// Parameters and `Z` of a new time in zone `zone` (`""`: floating), and
 /// the IANA zone whose VTIMEZONE the body must carry.
@@ -23,11 +23,16 @@ pub(super) fn zone_form<'z>(
         _ if date => Ok((";VALUE=DATE".into(), false, None)),
         "" => Ok((String::new(), false, None)),
         "Etc/UTC" => Ok((String::new(), true, None)),
-        z if !z.starts_with('/') => Ok((format!(";TZID={z}"), false, Some(z))),
-        _ => refuse_fields(
-            vec![field.into(), "timeZone".into()],
-            "custom time zones are not written",
-        ),
+        z => match z.strip_prefix('/') {
+            None => Ok((format!(";TZID={z}"), false, Some(z))),
+            Some(id) if !id.is_empty() => {
+                Ok((format!(";TZID={}", param_value(id)), false, Some(z)))
+            }
+            Some(_) => refuse_fields(
+                vec![field.into(), "timeZone".into()],
+                "a custom zone without a name",
+            ),
+        },
     }
 }
 
@@ -77,70 +82,37 @@ pub(super) fn template<T: Writable>(patch: &PatchObject) -> Res<String> {
     Ok(lines.iter().map(|l| format!("{l}\r\n")).collect())
 }
 
-/// VALARM components for alerts on an item without any: alert `k` is the
-/// `k`th VALARM, as the decoder keys them.
-pub(super) fn alarms(new: &Map) -> Res<Vec<Vec<String>>> {
-    let alerts = new.get("alerts").and_then(Value::as_object);
-    let alerts = alerts.cloned().unwrap_or_default();
-    let mut out = Vec::new();
-    for k in 1..=alerts.len() {
-        let key = format!("{k}");
-        let field = || vec![format!("alerts/{key}")];
-        let Some(a) = alerts.get(&key) else {
-            return refuse_fields(
-                vec!["alerts".into()],
-                "alert ids are written as their VALARM positions 1..n",
-            );
-        };
-        let a: Alert = serde_json::from_value(a.clone())
-            .map_err(|e| Unsupported::new(format!("alerts/{key}: {e}")))?;
-        let trigger = match a.trigger {
-            AlertTrigger::Offset {
-                offset,
-                relative_to,
-            } => {
-                let related = if relative_to == RelativeTo::End {
-                    ";RELATED=END"
-                } else {
-                    ""
-                };
-                format!("TRIGGER{related}:{}", signed_duration(offset)?)
-            }
-            AlertTrigger::Absolute { when } => {
-                format!("TRIGGER;VALUE=DATE-TIME:{}", utc_stamp(when))
-            }
-            _ => return refuse_fields(field(), "unknown alert trigger"),
-        };
-        if a.action != AlertAction::Display {
-            // shortcut: an EMAIL alarm needs an ATTENDEE recipient the alert does not carry;
-            // upgrade if e-mail alerts are created.
-            return refuse_fields(field(), "only display alerts are written");
+/// The VALARM component of alert `a`, named `field` in a refusal.
+pub(super) fn alarm(a: &Value, field: &str) -> Res<Vec<String>> {
+    let a: Alert =
+        serde_json::from_value(a.clone()).map_err(|e| Unsupported::new(format!("{field}: {e}")))?;
+    let trigger = match a.trigger {
+        AlertTrigger::Offset {
+            offset,
+            relative_to,
+        } => {
+            let related = if relative_to == RelativeTo::End {
+                ";RELATED=END"
+            } else {
+                ""
+            };
+            format!("TRIGGER{related}:{}", signed_duration(offset)?)
         }
-        out.push(vec![
-            "BEGIN:VALARM".to_owned(),
-            "ACTION:DISPLAY".to_owned(),
-            "DESCRIPTION:Reminder".to_owned(),
-            trigger,
-            "END:VALARM".to_owned(),
-        ]);
-    }
-    Ok(out)
-}
-
-/// The `ORGANIZER` line of participant `p` (an e-mail and a name).
-pub(super) fn organizer(id: &str, p: &Value) -> Res<String> {
-    let email = str_of(p.get("email"));
-    if email.is_empty() {
-        return refuse_fields(
-            vec![format!("participants/{id}")],
-            "an organizer is written with an e-mail",
-        );
-    }
-    let cn = str_of(p.get("name"));
-    let cn = if cn.is_empty() {
-        String::new()
-    } else {
-        format!(";CN={}", param_value(cn))
+        AlertTrigger::Absolute { when } => {
+            format!("TRIGGER;VALUE=DATE-TIME:{}", utc_stamp(when))
+        }
+        _ => return refuse_fields(vec![field.into()], "unknown alert trigger"),
     };
-    Ok(format!("ORGANIZER{cn}:mailto:{email}"))
+    if a.action != AlertAction::Display {
+        // An EMAIL alarm needs an ATTENDEE recipient the alert does not carry:
+        // `project` shows a new one instead, so none comes here from it.
+        return refuse_fields(vec![field.into()], "only display alerts are written");
+    }
+    Ok(vec![
+        "BEGIN:VALARM".to_owned(),
+        "ACTION:DISPLAY".to_owned(),
+        "DESCRIPTION:Reminder".to_owned(),
+        trigger,
+        "END:VALARM".to_owned(),
+    ])
 }
