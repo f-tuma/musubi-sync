@@ -67,7 +67,7 @@ struct Inner {
     /// What the checkpointer sleeps on.
     bell: Arc<Bell>,
     checkpoint_after: Duration,
-    /// Set by [`SqliteStorage::write_ahead_everywhere`].
+    /// Set only by the tests' `write_ahead_everywhere`, false without it.
     ahead_everywhere: AtomicBool,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
     lost: LostOutboxes,
@@ -157,6 +157,8 @@ impl SqliteStorage {
 
     /// Tenants opened from now on write their WAL ahead on every file system,
     /// not only where it saves a flush: for the tests of it, which run on any.
+    /// The node has no such switch.
+    #[cfg(feature = "crash-points")]
     pub fn write_ahead_everywhere(&self) {
         self.inner.ahead_everywhere.store(true, Ordering::Relaxed);
     }
