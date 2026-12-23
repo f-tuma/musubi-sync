@@ -75,10 +75,16 @@ impl CodecWrite<Task> for IcalCodec {
         encode::<CalendarTask>(base, &patch.0).map_err(|e| naming(e, || members(&patch.0)))
     }
 
-    /// Everything but `hidden` (Google only).
+    /// Everything but `hidden` (Google only), and the form and zone of the
+    /// times of a task that has none.
     fn project(canonical: &CalendarTask) -> CalendarTask {
         let mut c = canonical.clone();
         c.hidden = false;
+        if c.start.is_none() && c.due.is_none() {
+            c.show_without_time = false;
+            c.time_zone = None;
+            c.time_zones.clear();
+        }
         c
     }
 

@@ -5,9 +5,10 @@
 
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::event::PatchObject;
+use musubi_model::patch::diff;
 use musubi_model::remote::MediaType;
 use musubi_model::write::{CodecWrite, ContactPatch, EventPatch, TaskPatch, Unsupported};
-use musubi_model::{Contact, Event, Raw, Task};
+use musubi_model::{Codec, Contact, Decoded, Event, Raw, Task};
 use serde_json::{Value, json};
 
 fn raw(path: &str) -> Raw {
@@ -913,6 +914,41 @@ fn a_replacing_time_keeps_the_body_s_tzid() {
         text.contains("DUE;TZID=\"W. Europe Standard Time\":20261114T170000"),
         "{text}"
     );
+}
+
+/// The form and zone of a task's times go with its last time and come with
+/// its first: without a time they say nothing, so nothing keeps them.
+#[test]
+fn the_form_of_a_task_s_times_goes_and_comes_with_them() {
+    let encode = <IcalCodec as CodecWrite<Task>>::encode;
+    let task = |raw: &Raw| match <IcalCodec as Codec<Task>>::decode(raw) {
+        Decoded::Canonical(t) => t,
+        d => panic!("no task: {d:?}"),
+    };
+    let body = |due: &str| {
+        body_raw(&format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nBEGIN:VTODO\r\nUID:u\r\n\
+             DTSTAMP:20260101T000000Z\r\nSUMMARY:t\r\n{due}END:VTODO\r\nEND:VCALENDAR\r\n"
+        ))
+    };
+    for (due, back) in [
+        ("DUE;VALUE=DATE:20261201\r\n", "2026-12-01T00:00:00"),
+        ("DUE:20261201T100000Z\r\n", "2026-12-01T10:00:00"),
+    ] {
+        let base = body(due);
+        let mut entity = task(&base);
+        entity.due = None;
+        let projected = <IcalCodec as CodecWrite<Task>>::project(&entity);
+        let of = |t: &musubi_model::CalendarTask| serde_json::to_value(t).expect("json");
+        let patch = diff(&object(of(&task(&base))), &object(of(&projected)));
+        let bare = encode(Some(&base), &TaskPatch(patch.clone())).expect("no due date");
+        assert!(!text_of(bare.clone()).contains("DUE"), "{patch:?}");
+        assert_eq!(task(&bare), projected);
+        entity.due = Some(back.parse().expect("a time"));
+        let again = diff(&object(of(&projected)), &object(of(&entity)));
+        let again = encode(Some(&bare), &TaskPatch(again)).expect("a due date");
+        assert!(text_of(again.clone()).contains(due), "{}", text_of(again));
+    }
 }
 
 /// Members the create path does not write, with the reason (M5): the rest
