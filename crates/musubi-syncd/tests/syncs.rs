@@ -358,12 +358,12 @@ async fn a_write_costs_exactly_its_syncs() {
         let s = n.cost().await;
         println!("a change at Google: {s:?}");
         // `control.db`: the push queues a sync, which queues the next poll and
-        // ends. `main.db`: the page and the state of the collection.
+        // ends. `main.db`: the page with the state of the collection.
         assert_eq!(
             (s.log, s.outbox_wal.len(), s.outbox_db, s.control_wal),
             (0, 0, 0, 3),
             "{s:?}"
         );
-        check_main(&s, 2, took);
+        check_main(&s, 1, took);
     }
 }

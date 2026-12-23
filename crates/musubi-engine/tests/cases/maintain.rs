@@ -451,6 +451,7 @@ fn pruned_at_once(h: &H, log: &Log) {
                 read: None,
                 last: true,
                 cursor: None,
+                synced_at: None,
                 upserts: Vec::new(),
                 unchanged: Vec::new(),
                 removals: vec![RemoteKey("a".into())],

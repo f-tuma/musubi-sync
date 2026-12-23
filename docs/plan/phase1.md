@@ -166,7 +166,7 @@ Závazné signatury, typy a jejich kontrakty jsou od K0 v `crates/musubi-model/s
 - Pojistka hromadného mazání: `unseen_count` řekne, kolik položek by `finish_full_read` smazal, `unseen` vrátí jejich klíče po stránkách (keyset podle klíče). Engine je ověří přes `Provider::fetch`; objekty, které stále existují, znovu označí jako viděné přes `apply_page` s `read: Some(r)`, `cursor: None` a klíči v `unchanged` (nebo v `upserts`, pokud se změnily). Zbytek smaže `finish_full_read`.
 - `finish_full_read` označí nepřítomnou položku za smazanou i s entitou. To platí jen ve fázi 1, kde má entita jedno umístění. Ve fázích 3 a 4 s více umístěními nepřítomnost položky jen odpojí dané umístění a entita zůstane (návrh 12.7); operace se tehdy změní.
 - `purge_collection` odstraní kolekci, kterou engine přestal synchronizovat (zmizela z úplného objevení a je to potvrzené, nebo se odpojuje její účet): náhrobky všech položek s entitami a výskyty, záznamy v žurnálu, smazání kolekce. Její `CollectionId` se znovu nepoužije. Tím má `CollectionState::gone` operaci, která ho ukončí.
-- `CollectionStatus` nese i `synced_at` (konec posledního úspěšného čtení jakéhokoli průchodu, návrh 3.1) a `full_read_at` (konec posledního dokončeného úplného čtení) pro stav v API.
+- `CollectionStatus` nese i `synced_at` (konec posledního úspěšného čtení jakéhokoli průchodu, návrh 3.1; delta ho zapíše v commitu své poslední stránky přes `PageWrite::synced_at`, a když nic nepřinesla, drží ho jen engine v paměti, takže po restartu může být starší, nikdy novější než čtení) a `full_read_at` (konec posledního dokončeného úplného čtení) pro stav v API.
 - Hash surového obsahu je SHA-256 (`Raw::hash`, typ `RawHash`).
 - Každá položka nese `schema_version` kanonického tvaru (`Kind::SCHEMA_VERSION`) a `mapping_version` kodeku; `ItemState` vrací obojí, takže zapisovatel pozná položku dekódovanou starším tvarem. Operace, která takové položky vyjmenuje pro nové dekódování ze surové vrstvy, ve fázi 1 není: `Event::SCHEMA_VERSION` je 1 a nic se nepřevádí. Přidá ji první změna kanonického tvaru (nejpozději fáze 2).
 - Výjimky série u Googlu jsou ve fázi 1 samostatné položky a entity. Spojuje je `Correlation { uid, recurrence_id }`: výskyt hlavní série nahrazený výjimkou se z `range` vynechá. `recurrence_id` je `Timestamp` (stejně v `OccurrenceRow`, `RangeCursor` a `OccurrenceView`): u výskytu v zóně skutečný okamžik; u plovoucího a celodenního výskytu místní datum a čas zapsaný, jako by byl v UTC. Obě strany korelace tak porovnávají stejná čísla bez zóny.
@@ -190,7 +190,8 @@ Obnova (`restore`) je offline příkaz `musubi-syncd restore`, ne operace traitu
 Invarianty, které hlídají kontraktní testy traitu (běží proti každé implementaci):
 
 - stránka je celá i s kurzorem, nebo není vůbec;
-- opakovaná stránka se stejnými validátory nezmění položky, entity ani žurnál a neposune `seq`; jen zaznamená, že ji úplné čtení vidělo;
+- opakovaná stránka se stejnými validátory nezmění položky, entity ani žurnál a neposune `seq`; jen zaznamená, že ji úplné čtení vidělo; mimo úplné čtení a se stejným kurzorem nezapíše nic (žádná stránka ve WAL);
+- commit přepíše jen stránky tabulek a indexů, jejichž hodnoty se mění: přejmenování nesahá na výskyty ani na indexy položek a entit; přesný seznam pro každý druh commitu hlídá test `musubi-syncd/tests/pages.rs`;
 - `seq` roste a nikdy se znovu nepoužije, ani po prořezu a pádu;
 - dokud je úplné čtení `r` aktivní, každá stránka kolekce (i delta stránka po jeho poslední stránce) označí své klíče jako viděné čtením `r`; `finish_full_read(col, r)` projde jen po stránce `r` s `last` a označí jako smazané jen živé položky, které `r` nevidělo;
 - jedna položka na (kolekce, vzdálený klíč), jedna entita na položku (ve fázi 1);
@@ -515,7 +516,7 @@ Co která kontrola zachytí:
 
 B6 (velikost WAL) a počty požadavků a vláken na rychlosti stroje nezávisí. B3, B3t a B4 berou i v malém 200 vzorků, protože p99 z méně než 100 je nejhorší vzorek.
 
-**Plný běh soudí v Z7 a B5 uzel, ne disk.** Zápis v Z7 čeká na pět synchronizací za sebou (přijetí, promítnutí, `Sent`, stav poskytovatele, výsledek; po checkpointu `main.db` ještě na šestou, viz `phase3.md` 4.1), inkrement v B5 na jednu (commit, který změnu přinese; druhý commit synchronizace přijde až po události), takže oba časy určuje hlavně disk. Těsně před každým vzorkem se proto změří samotný disk se stejným sledem synchronizací ve stejném souborovém systému: za zápis do logu přídavek 4 KiB a `fdatasync`, za commit v `main.db` přepis tří rámců WAL a `fsync` (přibalené SQLite je přeložené bez `HAVE_FDATASYNC`).
+**Plný běh soudí v Z7 a B5 uzel, ne disk.** Zápis v Z7 čeká na pět synchronizací za sebou (přijetí, promítnutí, `Sent`, stav poskytovatele, výsledek; po checkpointu `main.db` ještě na šestou, viz `phase3.md` 4.1), inkrement v B5 na jednu (commit poslední stránky, který nese změnu i stav kolekce), takže oba časy určuje hlavně disk. Těsně před každým vzorkem se proto změří samotný disk se stejným sledem synchronizací ve stejném souborovém systému: za zápis do logu přídavek 4 KiB a `fdatasync`, za commit v `main.db` přepis tří rámců WAL a `fsync` (přibalené SQLite je přeložené bez `HAVE_FDATASYNC`).
 
 - Rozpočty jsou v Z7 p50 pod 15 ms a p99 pod 20 ms z 2 000 zápisů, v B5 p99 pod 20 ms z 200.
 - Každý se posuzuje, jen když je tentýž percentil samotného disku pod polovinou meze (u p50 v Z7 pod 7,5 ms). Jinak je výsledek NOT VALID: ani splněno, ani nesplněno. Souhrn `scripts/ci.sh` takový krok jmenuje hned pod výsledkem a běh kvůli němu není zelený.
