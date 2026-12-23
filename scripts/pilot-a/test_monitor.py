@@ -29,7 +29,7 @@ def line(at: str, st: dict | None) -> str:
 # The pilot's own numbers (docs/research/pilot-a/report.md, section 4): day 1 ended at
 # 1.23 MB with 238 items.
 DAY1 = stats(1.23, 238)
-WATCH = {"tenant": "t", "accounts": [], "day1": "2026-12-14"}
+WATCH = {"tenant": "t", "accounts": [], "day1": "2026-12-14", "backup": "s3"}
 
 
 class Baseline(unittest.TestCase):
@@ -133,7 +133,8 @@ class Growth(unittest.TestCase):
 
 
 class Backup(unittest.TestCase):
-    def problems(self, at: str, verified: str | None) -> list[str]:
+    def problems(self, at: str, verified: str | None, watch: str = json.dumps(WATCH),
+                 rec: dict | None = None) -> list[str]:
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         path = f"{d.name}/backup-verified"
@@ -141,8 +142,9 @@ class Backup(unittest.TestCase):
             with open(path, "w") as f:
                 f.write(verified)
         out: list[str] = []
-        with mock.patch.object(monitor, "BACKUP_VERIFIED", path):
-            monitor.backup(datetime.datetime.fromisoformat(at), {}, out)
+        with (mock.patch.object(monitor, "BACKUP_VERIFIED", path),
+              mock.patch.object(monitor, "read", lambda name: watch)):
+            monitor.backup(datetime.datetime.fromisoformat(at), {} if rec is None else rec, out)
         return out
 
     def test_the_days_backup_is_due_from_six(self):
@@ -155,6 +157,27 @@ class Backup(unittest.TestCase):
         self.assertEqual(self.problems("2026-12-17T01:05:00+00:00", None),
                          ["backup: FileNotFoundError"])
         self.assertEqual(self.problems("2026-12-17T01:05:00+00:00", ""), ["backup: ValueError"])
+
+    def test_a_pilot_configured_without_a_backup_misses_none(self):
+        rec: dict = {}
+        self.assertEqual(self.problems("2026-12-17T06:05:00+00:00", None,
+                                       json.dumps(dict(WATCH, backup="none")), rec), [])
+        self.assertEqual(rec, {"backup": "none"})
+
+    def test_a_missing_or_unknown_setting_is_a_problem_even_with_a_fresh_backup(self):
+        unset = {k: v for k, v in WATCH.items() if k != "backup"}
+        for watch, want in (
+                (unset, "backup: no backup setting in monitor.json"),
+                (dict(WATCH, backup=None), "backup: no backup setting in monitor.json"),
+                (dict(WATCH, backup=""), "backup: unknown setting '' in monitor.json"),
+                (dict(WATCH, backup=False), "backup: unknown setting False in monitor.json"),
+                (dict(WATCH, backup="off"), "backup: unknown setting 'off' in monitor.json")):
+            self.assertEqual(self.problems("2026-12-17T06:05:00+00:00", "2026-12-17\n",
+                                           json.dumps(watch)), [want])
+
+    def test_an_unreadable_config_is_a_problem(self):
+        self.assertEqual(self.problems("2026-12-17T06:05:00+00:00", "2026-12-17\n", "{"),
+                         ["backup: JSONDecodeError"])
 
 
 class Main(unittest.TestCase):
@@ -235,6 +258,16 @@ class Main(unittest.TestCase):
         code, rec, status = self.run_main(stats(2.26, 239), WATCH, verified="2026-12-16")
         self.assertEqual((code, status, rec["problems"]),
                          (1, "error", ["backup: none in S3 since 2026-12-16"]))
+
+    def test_no_backup_is_ok_only_where_the_config_says_none(self):
+        old = "2026-12-01"
+        code, rec, status = self.run_main(stats(2.26, 239), dict(WATCH, backup="none"),
+                                          verified=old)
+        self.assertEqual((code, status, rec["problems"], rec["backup"]), (0, "ok", [], "none"))
+        unset = {k: v for k, v in WATCH.items() if k != "backup"}
+        code, rec, status = self.run_main(stats(2.26, 239), unset, verified=old)
+        self.assertEqual((code, status, rec["problems"]),
+                         (1, "error", ["backup: no backup setting in monitor.json"]))
 
     def test_an_unreachable_node_is_reported_once(self):
         code, rec, status = self.run_main(None, WATCH)

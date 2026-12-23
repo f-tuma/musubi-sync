@@ -21,8 +21,9 @@
 # accept is in.
 #
 # H1=1 runs the plan's "kill, restart, repeat, power loss" instead: the first
-# child is killed at acceptlog-after-write:$KILL_AT (after `write`, before
-# `fdatasync`), the second (`powerloss_repeat_child`) starts over the
+# child accepts only (no `Sent` or `Outcome`, so any write holds an accept)
+# and is killed at acceptlog-after-write:$KILL_AT (after `write`, before
+# `fdatasync`), the second (`h1::powerloss_repeat_child`) starts over the
 # page-cache tail, repeats every key the first one got no answer for with the
 # same key, prints the answers and gets kill -9; then the mark `h1`. The power
 # loss is the last FUA point before `h1`: there every accept acknowledged so
@@ -73,7 +74,8 @@ sync
 dmsetup message musubi-log 0 mark setup
 # One child up to its stop line on stderr (a crash point, or the end of the
 # repeats): stderr goes through a fifo so the kill waits for the line itself,
-# not for a time.
+# not for a time. Lines before it are shown; a child that ends without it fails
+# the run.
 # child <round> <test> <stop line prefix> [VAR=value...]
 child() {
   local round=$1 test=$2 stop=$3
@@ -82,14 +84,19 @@ child() {
   env MUSUBI_PL_DIR="$mnt/node" MUSUBI_PL_ROUND="$round" "$@" \
     "$exe" "$test" --ignored --exact --nocapture --test-threads=1 \
     >"$work/acked$round" 2>"$work/err$round" &
-  local pid=$!
-  grep -m1 -q "^$stop" "$work/err$round"
+  local pid=$! line stopped=
+  while IFS= read -r line; do
+    [[ $line != "$stop"* ]] || { stopped=1; break; }
+    printf '%s\n' "$line" >&2
+  done <"$work/err$round"
+  [ -n "$stopped" ] || { echo "dm-log-writes: $test ended before '$stop'" >&2; exit 1; }
   kill -9 "$pid"
   wait "$pid" || true
 }
 if [ "$H1" = 1 ]; then
-  child 0 powerloss_child 'musubi-crashpoint: ' MUSUBI_CRASH_AT="acceptlog-after-write:$KILL_AT"
-  child 1 powerloss_repeat_child 'musubi-pl: repeated ' MUSUBI_PL_REPEAT="$work/acked0"
+  child 0 powerloss_child 'musubi-crashpoint: ' MUSUBI_CRASH_AT="acceptlog-after-write:$KILL_AT" \
+    MUSUBI_PL_ACCEPTS_ONLY=1
+  child 1 h1::powerloss_repeat_child 'musubi-pl: repeated ' MUSUBI_PL_REPEAT="$work/acked0"
   dmsetup message musubi-log 0 mark h1
   # A repeat answered from the recovered tail is what H1 is about.
   grep -q 'repeat .* duplicate$' "$work/acked1" ||

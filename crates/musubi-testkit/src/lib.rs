@@ -22,13 +22,17 @@
 //! [`dav`] is the in-process fake CalDAV/CardDAV server, [`radicale`] runs a
 //! local Radicale, and [`conformance`] holds the scenario format and the
 //! `Target` trait of the conformance runner (`tests/conformance.rs`).
+//! [`canonical`] generates random canonical documents for property tests
+//! and [`laws`] holds the laws a codec keeps for them.
 //! [`store`] turns tenant files back into earlier schemas for upgrade tests.
 //! [`lazyfs`] drives a LazyFS mount for the power-loss tests.
 
+pub mod canonical;
 pub mod conformance;
 pub mod dav;
 pub mod google;
 pub mod harness;
+pub mod laws;
 pub mod lazyfs;
 pub mod radicale;
 pub mod served;
@@ -51,6 +55,7 @@ use musubi_model::capability::{
     ClientIdCharset, ClientIdRule, ConditionalWrite, DeltaSupport, Fidelity, KindCapabilities,
     Limits, ProviderId, PushSupport, RecurrenceSupport, ZoneSupport,
 };
+use musubi_model::control::Alarm;
 use musubi_model::control::Credentials;
 use musubi_model::provider::ChannelId;
 use musubi_model::provider::Decoded;
@@ -1321,24 +1326,32 @@ impl Clock for FixedClock {
 
 /// A clock that moves only when told to. Cheap to clone; clones share the time.
 #[derive(Debug, Clone)]
-pub struct ManualClock(Arc<Mutex<Timestamp>>);
+pub struct ManualClock(tokio::sync::watch::Sender<Timestamp>);
 
 impl ManualClock {
     /// A clock standing at `t`.
     pub fn new(t: Timestamp) -> Self {
-        Self(Arc::new(Mutex::new(t)))
+        Self(tokio::sync::watch::Sender::new(t))
     }
 
-    /// Moves the clock forward by `d`.
+    /// Moves the clock by `d`; back if negative.
     pub fn advance(&self, d: SignedDuration) {
-        let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *t += d;
+        self.0.send_modify(|t| *t += d);
     }
 }
 
 impl Clock for ManualClock {
     fn now(&self) -> Timestamp {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *self.0.borrow()
+    }
+}
+
+#[async_trait]
+impl Alarm for ManualClock {
+    async fn reached(&self, at: Timestamp) -> std::io::Result<()> {
+        // The sender lives in `self`, so the wait ends only with the time.
+        let _ = self.0.subscribe().wait_for(|t| *t >= at).await;
+        Ok(())
     }
 }
 
@@ -1449,25 +1462,55 @@ pub fn account_cx(account: AccountId, now: Timestamp) -> AccountCx {
     )
 }
 
-/// Polls a future that never returns `Pending` (everything in this crate).
-///
-/// shortcut: busy-polls with a no-op waker; use a real executor for futures that wait.
-pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
-    let mut f = std::pin::pin!(f);
+/// The output of a future that is ready at once, as every future of
+/// [`FakeProvider`] without a hold. Panics on one that waits: nothing would
+/// wake it here.
+pub fn block_on<F: Future>(f: F) -> F::Output {
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    loop {
-        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-            return v;
-        }
+    match std::pin::pin!(f).poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("block_on: the future waits; use a runtime"),
     }
 }
 
-/// Collects a stream of ready items (see [`block_on`]).
+/// Every item of a stream that is ready at once, up to its end (see
+/// [`block_on`]).
 pub fn collect<S: Stream + Unpin>(mut s: S) -> Vec<S::Item> {
-    let mut cx = Context::from_waker(std::task::Waker::noop());
     let mut out = Vec::new();
-    while let Poll::Ready(Some(item)) = Pin::new(&mut s).poll_next(&mut cx) {
+    while let Some(item) = block_on(std::future::poll_fn(|cx| Pin::new(&mut s).poll_next(cx))) {
         out.push(item);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "the future waits")]
+    fn block_on_panics_on_a_future_that_waits() {
+        block_on(std::future::pending::<()>());
+    }
+
+    /// One item, then never ready again.
+    struct Stuck(bool);
+
+    impl Stream for Stuck {
+        type Item = ();
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<()>> {
+            if std::mem::replace(&mut self.0, true) {
+                Poll::Pending
+            } else {
+                Poll::Ready(Some(()))
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the future waits")]
+    fn collect_panics_on_a_stream_that_waits() {
+        collect(Stuck(false));
+    }
 }

@@ -243,6 +243,59 @@ fn enqueue_coalesces_unleased_jobs_per_tenant() {
     );
 }
 
+/// Only an enqueue that changes the queue commits. The size of the WAL counts
+/// the commits: each one appends at least a page, and nothing checkpoints it
+/// before 1000 pages.
+#[test]
+fn enqueue_commits_only_a_change() {
+    let (d, c) = open();
+    let wal = || {
+        std::fs::metadata(d.path().join("control.db-wal"))
+            .unwrap()
+            .len()
+    };
+    let sync = JobKind::Sync {
+        account: A1,
+        collection: CollectionId::from_u128(5),
+    };
+    let enqueue = |due| c.enqueue(&job(sync.clone(), 0, due, Some("k"))).unwrap();
+    let wrote = |due| {
+        let before = wal();
+        (enqueue(due), wal() > before)
+    };
+
+    let (a, first) = wrote(10);
+    assert!(first);
+    for i in 0..100 {
+        assert_eq!(wrote(10 + i), (a, false), "queued no later");
+    }
+    assert_eq!(wrote(5), (a, true), "queued later: due moves");
+
+    // Running: a notification may be about a change the run has already
+    // passed, so it queues a second run, and the rest join that one.
+    let now = jiff::Timestamp::now();
+    assert_eq!(c.lease_due(Lane::Sync, now, 1, LEASE).unwrap()[0].id, a);
+    let (b, second) = wrote(5);
+    assert!(b != a && second);
+    assert_eq!(wrote(5), (b, false));
+    let run = c.lease_due(Lane::Sync, now, 1, LEASE).unwrap();
+    assert_eq!(run[0].id, b);
+    c.complete(b, run[0].lease).unwrap();
+
+    // Leased long ago: the job is taken over even though it is due earlier.
+    c.release_leases().unwrap();
+    let old = c.lease_due(Lane::Sync, t(5), 1, LEASE).unwrap();
+    assert_eq!(wrote(20), (a, true), "expired lease");
+    assert!(matches!(
+        c.complete(a, old[0].lease),
+        Err(StoreError::LeaseLost)
+    ));
+    assert_eq!(wrote(20), (a, false));
+    let left = c.lease_due(Lane::Sync, now, 10, LEASE).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].spec.due, t(5), "the earlier due stays");
+}
+
 #[test]
 fn expired_lease_absorbs_and_reschedule_merges_duplicates() {
     let (_d, c) = open();

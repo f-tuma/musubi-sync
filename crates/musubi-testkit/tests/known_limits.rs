@@ -11,10 +11,6 @@ use std::path::Path;
 /// named, so a marker may move with its code.
 const ALLOWED: &[(&str, &[&str])] = &[
     (
-        "S2",
-        &["shortcut: a delta interrupted before its last page"],
-    ),
-    (
         "S3b",
         &[
             "shortcut: until that retry, and for an exception the read",
@@ -22,20 +18,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "S5",
-        &[
-            "shortcut: an EMAIL alarm needs an ATTENDEE recipient the",
-            "shortcut: VALARMs are only added to an item without any;",
-            "shortcut: an end in another zone than the start is not",
-            "shortcut: DTSTART and DUE in different zones are not",
-        ],
-    ),
-    (
         "S5b",
         &[
             "shortcut: an item of exceptions only (an invitation to",
-            "shortcut: a VTIMEZONE is generated for creates only;",
-            "shortcut: a series without COUNT or UNTIL (or one reaching",
             "shortcut: without the recurrence core (the dependency",
         ],
     ),
@@ -55,18 +40,12 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "S9",
         &[
             "shortcut: only a new attendee needs the channel; a change",
-            "shortcut: the `PARTSTAT` of any attendee is written, the",
-            "shortcut: adding or removing attendees is the organizer",
             "shortcut: the account's calendar-user-address-set (RFC",
         ],
     ),
-    ("S17", &["shortcut: a label needs an Apple group"]),
     (
         "S21",
-        &[
-            "shortcut: per process and per AccountId, so two daemons or",
-            "shortcut: a series update with instances is located by the",
-        ],
+        &["shortcut: a series update with instances is located by the"],
     ),
     (
         "S22",
@@ -89,12 +68,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "shortcut: series past this are left out until",
             "shortcut: SystemRandom fails only without an OS RNG, where",
             "shortcut: series whose index ends inside the window are",
-            "shortcut: serve errors end the task silently; tests then",
-            "shortcut: TZID and floating times are widened by 14 h",
-            "shortcut: serve errors end the task silently; tests then",
-            "shortcut: any day from the series start at its local time",
             "shortcut: a timeout detects LazyFS hanging (seen once in",
-            "shortcut: busy-polls with a no-op waker; use a real",
         ],
     ),
     (

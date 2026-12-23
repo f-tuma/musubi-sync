@@ -50,7 +50,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -70,6 +70,11 @@ pub struct Config {
     /// `<data_dir>/accept-log`. It may lie on another disk (R13).
     #[serde(default)]
     pub accept_log_dir: Option<PathBuf>,
+    /// Tenant outboxes kept open, about 6 file descriptors each; default what
+    /// the soft limit of open files (`ulimit -n`) leaves room for, 64 to 1024.
+    /// A tenant beyond them works too, its outbox is opened for each write.
+    #[serde(default)]
+    pub open_outboxes: Option<NonZeroUsize>,
     /// External base URL of this node; the OAuth redirect is
     /// `<public_url>/v1/oauth/google/callback`.
     pub public_url: String,
@@ -265,6 +270,7 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("listen", &self.listen)
             .field("data_dir", &self.data_dir)
+            .field("open_outboxes", &self.open_outboxes)
             .field("public_url", &self.public_url)
             .field("admin_key", &REDACTED)
             .field("signing_key", &REDACTED)
@@ -369,6 +375,7 @@ mod tests {
             listen: "127.0.0.1:1".parse().unwrap(),
             data_dir: "/d".into(),
             accept_log_dir: None,
+            open_outboxes: None,
             public_url: "http://x/".into(),
             admin_key: admin.into(),
             signing_key: "signing-secret".into(),
