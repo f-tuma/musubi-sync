@@ -4,9 +4,9 @@
 //! A projection that inserted deliveries wakes it (plus a pass every 15 s
 //! that recovers what a wake missed and retries what failed in passing, each
 //! placement after its own growing delay, `retry`).
-//! Placements run concurrently, each serially; contacts of one account one
-//! at a time (Google People O8); at most `max_concurrency_per_account`
-//! deliveries of an account at once.
+//! Placements run concurrently, each serially; at most
+//! `max_concurrency_per_account` deliveries of an account at once. A provider
+//! that needs less at once serialises its own requests (Google People O8).
 //!
 //! A delivery is stateful: the placement's due mutations leave as one write,
 //! the patch from the item's last observed state to the projection of the
@@ -39,8 +39,8 @@ use musubi_model::store::{
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
 use musubi_model::{
-    AccountId, CollectionRef, EntityKind, MutationError, PlacementId, Raw, RemoteKey, RemoteObject,
-    Storage, StoreError, SyncError, TenantId, TenantStore, Validator,
+    AccountId, CollectionRef, MutationError, PlacementId, Raw, RemoteKey, RemoteObject, Storage,
+    StoreError, SyncError, TenantId, TenantStore, Validator,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -100,8 +100,6 @@ pub(crate) struct Worker {
     retries: Mutex<retry::Retries>,
     /// Placements whose create waits for its collection's first listing.
     unlisted: Mutex<HashMap<(TenantId, PlacementId), unlisted::Unlisted>>,
-    /// Contact deliveries of an account, one at a time.
-    people: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Creates of an account that are found by content: shared by those being
     /// sent, exclusive for one being located (`candidates`).
     naming: Mutex<HashMap<AccountId, Arc<tokio::sync::RwLock<()>>>>,
@@ -637,19 +635,9 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Step::Wait);
         };
 
-        // Account-wide limits, held across the provider calls.
+        // The account-wide limit, held across the provider calls.
         let _slot = match self.rt(&rec).running {
             Some(s) => Some(s.acquire_owned().await.map_err(|_| EngineError::Stopped)?),
-            None => None,
-        };
-        let people = (kind == EntityKind::Contact).then(|| {
-            lock(&self.inner.delivery.people)
-                .entry(rec.id)
-                .or_default()
-                .clone()
-        });
-        let _people = match &people {
-            Some(m) => Some(m.lock().await),
             None => None,
         };
 
@@ -1876,7 +1864,7 @@ fn decode(cx: &Cx, o: &RemoteObject, index: ingest::Index) -> Option<CanonicalJs
 #[cfg(test)]
 mod tests {
     use super::*;
-    use musubi_model::EntityId;
+    use musubi_model::{EntityId, EntityKind};
 
     fn row(m: u64, p: PlacementId, state: DeliveryState) -> DueDelivery {
         DueDelivery {
