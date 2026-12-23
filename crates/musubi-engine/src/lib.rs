@@ -872,18 +872,34 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
+    /// Extends the job's lease until it is lost. A failed extension leaves
+    /// the lease as it was, so the next beat tries again; when that one would
+    /// come after the lease ends, the job is given up before another runner
+    /// can take it.
     async fn heartbeat(&self, job: &Job) {
         let lease_for = self.inner.config.lease_for;
+        let beat = lease_for / 3;
         let (id, lease) = (job.id, job.lease);
+        let mut until = job.lease_until;
         loop {
-            tokio::time::sleep(lease_for / 3).await;
+            tokio::time::sleep(beat).await;
             let now = self.now();
-            if let Err(e) = self
+            match self
                 .ctl(move |c| c.extend_lease(id, lease, now, lease_for))
                 .await
             {
-                tracing::warn!(job = id.0, error = %e, "lease lost; job abandoned");
-                return;
+                Ok(end) => until = end,
+                Err(EngineError::Store(StoreError::LeaseLost)) => {
+                    tracing::warn!(job = id.0, "lease lost; job abandoned");
+                    return;
+                }
+                Err(e) if after(self.now(), beat) >= until => {
+                    tracing::warn!(job = id.0, error = %e, "lease runs out; job abandoned");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(job = id.0, error = %e, "extending the lease failed; trying again");
+                }
             }
         }
     }
