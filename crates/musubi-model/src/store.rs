@@ -136,6 +136,11 @@ pub trait TenantStore: Send {
         masters: &[RemoteKey],
     ) -> Result<Vec<(RemoteKey, RemoteKey)>, StoreError>;
 
+    /// The live items of `col` that are exceptions of a series that is not live
+    /// there: its master is tombstoned or was never stored. In key order,
+    /// without raw content; provisional items are left out.
+    fn stray_exceptions(&self, col: CollectionId) -> Result<Vec<ItemView>, StoreError>;
+
     /// Occurrences overlapping `q.window`, one page.
     fn range(&self, q: &RangeQuery) -> Result<RangePage, StoreError>;
 

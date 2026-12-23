@@ -106,9 +106,9 @@ pub(crate) struct Exception {
 /// How a delta came to an [`Exception`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Seen {
-    /// Listed live.
+    /// Listed, or stored, as not cancelled.
     Live,
-    /// Listed as a cancelled occurrence.
+    /// Listed, or stored, as a cancelled occurrence.
     Cancelled,
     /// Stored, joined to a master the delta removed.
     Stored,
@@ -133,6 +133,28 @@ pub(crate) fn exceptions(objects: &[RemoteObject], codecs: &Codecs) -> Vec<Excep
             })
         })
         .collect()
+}
+
+/// The exceptions `views` as the provider last showed them.
+pub(crate) fn stored_exceptions(views: &[ItemView]) -> Result<Vec<Exception>, StoreError> {
+    let mut out = Vec::new();
+    for v in views {
+        let (Some(c), Some(doc)) = (&v.correlation, &v.observed) else {
+            continue;
+        };
+        let ev: CalendarEvent = serde_json::from_str(doc.get()).map_err(|e| {
+            StoreError::Corrupt(format!("canonical form of {} not readable: {e}", v.key.0))
+        })?;
+        out.push(Exception {
+            key: v.key.clone(),
+            master: RemoteKey(c.uid.clone()),
+            seen: match ev.status {
+                EventStatus::Cancelled => Seen::Cancelled,
+                _ => Seen::Live,
+            },
+        });
+    }
+    Ok(out)
 }
 
 /// Keys of the `exceptions` whose series is gone, given whether each master
