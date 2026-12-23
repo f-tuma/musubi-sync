@@ -23,9 +23,9 @@ use musubi_model::store::{
     OccurrenceWrite, PageWrite, PruneClock, PruneInfo, PruneStep, SeriesExtension,
 };
 use musubi_model::{
-    AccountId, ChangePage, CollectionId, ControlStore, Cursor, Provider, ReadId, ReauthReason,
-    RemoteKey, RemoteObject, Seq, Storage, StoreError, SyncError, TenantId, TenantStore,
-    TimeWindow, TokenVault,
+    AccountId, ChangePage, CollectionId, ControlStore, Cursor, EntityKind, Provider, ReadId,
+    ReauthReason, RemoteKey, RemoteObject, Seq, Storage, StoreError, SyncError, TenantId,
+    TenantStore, TimeWindow, TokenVault,
 };
 use secrecy::SecretString;
 use tokio::sync::Semaphore;
@@ -699,12 +699,15 @@ impl<S: Storage + 'static> Engine<S> {
             self.ctl(move |c| c.set_missing(account, &kinds)).await?;
         }
         self.with_rt(rec, |rt| rt.discovered = rt.discovered.max(number));
-        let cols: Vec<_> = self
+        let mut cols: Vec<_> = self
             .collections(tenant)
             .await?
             .into_iter()
             .filter(|c| c.account == account)
             .collect();
+        // Calendars are queued first: the account's requests are spaced, so a
+        // new account shows its events before its tasks and contacts are read.
+        cols.sort_by_key(|c| c.remote.kind != EntityKind::Event);
         for col in cols.iter().filter(|c| c.gone) {
             // A job still on it: the next discovery drops it.
             let Ok(_lock) = self.lock(col.id).try_lock_owned() else {
