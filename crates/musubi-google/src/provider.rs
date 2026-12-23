@@ -91,7 +91,7 @@ pub struct GoogleProvider {
     pub(crate) config: GoogleConfig,
     /// Used by [`PushSource::verify`], which has no [`AccountCx`].
     pub(crate) clock: Arc<dyn Clock>,
-    /// One People write or `locate` at a time per Google user (plan K5).
+    /// One contact delivered at a time per Google user (plan K5).
     pub(crate) people_locks: PeopleLocks,
 }
 
@@ -110,8 +110,9 @@ impl GoogleProvider {
     /// installed yet: reqwest is built with `rustls-no-provider` (no aws-lc-rs)
     /// and takes the process default.
     ///
-    /// `user_of` names the Google user (`sub`) of an account: the contact
-    /// writes of all accounts of one user go out one at a time. It may block.
+    /// `user_of` names the Google user (`sub`) of an account: the contacts
+    /// of all accounts of one user go out in turn ([`Self::turn`]). It may
+    /// block.
     pub fn new(
         config: GoogleConfig,
         clock: Arc<dyn Clock>,

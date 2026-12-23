@@ -64,11 +64,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use jiff::Timestamp;
 use musubi_dav::{DavConfig, DavProvider, DavSetup, Profile};
-use musubi_engine::{Codecs, DecodeFn, Engine, Providers, WriteFn};
+use musubi_engine::{Codecs, DecodeFn, Engine, Providers, Turn, TurnFn, WriteFn};
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::control::{ApiKeyHash, Scope};
-use musubi_model::provider::Clock;
+use musubi_model::provider::{Clock, Provider as _};
 use musubi_model::{Contact, Event, Task};
 use musubi_model::{ControlStore, Seq, Storage, StoreError, TenantId};
 use musubi_store_sqlite::acceptlog::Acceptor;
@@ -192,9 +192,20 @@ impl App {
         let bus = Arc::new(CommitBus::default());
         let sink = bus.clone();
         let callback = public.join("v1/webhooks/google").map_err(err)?;
+        let turns: TurnFn = {
+            let google = google.clone();
+            Arc::new(move |account, kind| {
+                let google = google.clone();
+                Box::pin(async move {
+                    let turn = google.turn(account, kind).await?;
+                    Ok(turn.map(|t| Box::new(t) as Turn))
+                })
+            })
+        };
         let engine = Engine::new(
             storage.clone(),
             Providers::new()
+                .with_turns(google.descriptor().id.clone(), turns)
                 .with(
                     google.clone(),
                     Codecs {

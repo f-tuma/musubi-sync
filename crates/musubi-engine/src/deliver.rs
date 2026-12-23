@@ -6,7 +6,9 @@
 //! placement after its own growing delay, `retry`).
 //! Placements run concurrently, each serially; at most
 //! `max_concurrency_per_account` deliveries of an account at once. A provider
-//! that needs less at once serialises its own requests (Google People O8).
+//! that needs less at once grants turns (`Providers::with_turns`; Google
+//! People O8): a delivery waits for its own before it takes a request slot and
+//! before `Sent`, whose time `locate` counts from.
 //!
 //! A delivery is stateful: the placement's due mutations leave as one write,
 //! the patch from the item's last observed state to the projection of the
@@ -619,9 +621,6 @@ impl<S: Storage + 'static> Engine<S> {
         if rec.state != AccountState::Active || (failed && missing_scope) {
             return Ok(Step::Wait);
         }
-        if self.rt(&rec).blocked_until.is_some_and(|u| u > self.now()) {
-            return Ok(Step::Wait);
-        }
         if self.backing_off(tenant, p) {
             return Ok(Step::Wait);
         }
@@ -632,6 +631,20 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(wf), true) = (codecs.writer(kind), provider.writer().is_some()) else {
             return Ok(Step::Wait);
         };
+
+        let turn = self.inner.providers.turn(&rec.provider, rec.id, kind);
+        let _turn = match turn.await {
+            Ok(turn) => turn,
+            Err(e) => {
+                let step = Step::Down(e.into());
+                self.note_attempt(tenant, p, rec.id, &step);
+                return Ok(step);
+            }
+        };
+        // After the turn: the delivery before may have been told to wait.
+        if self.rt(&rec).blocked_until.is_some_and(|u| u > self.now()) {
+            return Ok(Step::Wait);
+        }
 
         // The account-wide limit, held across the provider calls.
         let _slot = match self.rt(&rec).running {

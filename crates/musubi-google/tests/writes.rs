@@ -181,6 +181,17 @@ fn writes(g: &FakeGoogle, method: &str) -> Vec<String> {
 }
 
 impl Env {
+    /// `call` in the turn of `cx`'s account, as the engine delivers.
+    async fn in_turn<T>(
+        &self,
+        cx: &AccountCx,
+        kind: EntityKind,
+        call: impl Future<Output = T>,
+    ) -> T {
+        let _turn = self.p.turn(cx.account, kind).await.unwrap();
+        call.await
+    }
+
     async fn apply(&self, req: &WriteRequest) -> ApplyOutcome {
         self.p.apply(&self.cx, req).await.unwrap()
     }
@@ -700,11 +711,15 @@ async fn people_writes_of_two_accounts_of_one_user_run_one_at_a_time() {
         cx
     };
     let (ada, ada2, bea) = (cx(1), cx(2), cx(3));
+    let contact = EntityKind::Contact;
     let a = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
     let b = create(EntityKind::Contact, contacts(), "b", new_contact("Bea"));
     // The latency gives a second request room to overlap the first.
     e.g.set_latency(Duration::from_millis(100));
-    let (x, y) = tokio::join!(e.p.apply(&ada, &a), e.p.apply(&ada2, &b));
+    let (x, y) = tokio::join!(
+        e.in_turn(&ada, contact, e.p.apply(&ada, &a)),
+        e.in_turn(&ada2, contact, e.p.apply(&ada2, &b)),
+    );
     applied(x.unwrap());
     applied(y.unwrap());
     assert_eq!(e.g.max_in_flight(), 1);
@@ -719,21 +734,28 @@ async fn people_writes_of_two_accounts_of_one_user_run_one_at_a_time() {
             .expect("two users were serialised");
         e.g.release();
     };
-    let (x, y, ()) = tokio::join!(e.p.apply(&ada, &c), e.p.apply(&bea, &d), both);
+    let (x, y, ()) = tokio::join!(
+        e.in_turn(&ada, contact, e.p.apply(&ada, &c)),
+        e.in_turn(&bea, contact, e.p.apply(&bea, &d)),
+        both,
+    );
     applied(x.unwrap());
     applied(y.unwrap());
 }
 
-/// Without the user there is no lock to take: nothing is sent.
 #[tokio::test]
-async fn a_people_write_of_an_unknown_user_is_not_sent() {
+async fn an_unknown_user_gets_no_turn_for_a_contact() {
     let e = env().await;
-    let mut cx = account_cx(AccountId::from_u128(4), Timestamp::now());
-    cx.credential = Credential::Bearer(e.g.access_token().into());
-    let req = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
-    let err = e.p.apply(&cx, &req).await.unwrap_err();
+    let unknown = AccountId::from_u128(4);
+    let err = e.p.turn(unknown, EntityKind::Contact).await.unwrap_err();
     assert!(matches!(err, SyncError::Transient(_)), "{err:?}");
-    assert!(e.g.requests().is_empty());
+    // The other kinds have no order.
+    assert!(
+        e.p.turn(unknown, EntityKind::Event)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -767,16 +789,17 @@ async fn people_writes_run_one_at_a_time_per_account() {
     let (a, b) = (contact("a"), contact("b"));
     let update = update(EntityKind::Contact, &changed, contacts(), next);
     let delete = delete(EntityKind::Contact, &deleted, contacts());
+    let kind = EntityKind::Contact;
     // The latency gives a second request room to overlap the first.
     e.g.set_latency(Duration::from_millis(100));
     let (w, x, y, z, lc, lu, ld) = tokio::join!(
-        e.p.apply(&e.cx, &a),
-        e.p.apply(&e.cx, &b),
-        e.p.apply(&e.cx, &update),
-        e.p.apply(&e.cx, &delete),
-        e.p.locate(&e.cx, &a),
-        e.p.locate(&e.cx, &update),
-        e.p.locate(&e.cx, &delete),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &a)),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &b)),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &update)),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &delete)),
+        e.in_turn(&e.cx, kind, e.p.locate(&e.cx, &a)),
+        e.in_turn(&e.cx, kind, e.p.locate(&e.cx, &update)),
+        e.in_turn(&e.cx, kind, e.p.locate(&e.cx, &delete)),
     );
     for out in [w, x, y] {
         applied(out.unwrap());
@@ -798,7 +821,11 @@ async fn people_writes_run_one_at_a_time_per_account() {
             .expect("calendar writes were serialised");
         e.g.release();
     };
-    let (x, y, ()) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b), both);
+    let (x, y, ()) = tokio::join!(
+        e.in_turn(&e.cx, EntityKind::Event, e.p.apply(&e.cx, &a)),
+        e.in_turn(&e.cx, EntityKind::Event, e.p.apply(&e.cx, &b)),
+        both,
+    );
     applied(x.unwrap());
     applied(y.unwrap());
     assert_eq!(e.g.max_in_flight(), 2);

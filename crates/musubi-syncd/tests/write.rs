@@ -578,6 +578,64 @@ async fn a_task_write_without_its_scope_fails_and_tenants_stay_apart() {
     );
 }
 
+/// Two tenants connect the same Google user and create contacts at once: they
+/// go out one at a time, and each is recorded as sent only when it goes. A
+/// lost create is searched for by that time, so a wait must not be part of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn tenants_of_one_google_user_deliver_contacts_one_at_a_time() {
+    let (n, api, _engine, _delivery) = node().await;
+    let mut tenants = Vec::new();
+    for _ in 0..2 {
+        let t = n.tenant().await;
+        let (admin, _) = n.key(t, "admin").await;
+        let (read, _) = n.key(t, "read").await;
+        api.connect(&admin).await;
+        let col = collection(&api, &read, "contact").await;
+        tenants.push((t, admin, col));
+    }
+    // Room for a second request to overlap the first.
+    let latency = Duration::from_millis(100);
+    n.google
+        .set_endpoint_latency(Endpoint::PeopleCreate, latency, Duration::ZERO);
+    let create = async |tenant: usize, name: &str| {
+        let (_, admin, col) = &tenants[tenant];
+        let body = json!({
+            "op": "create", "kind": "contact", "collection": col,
+            "patch": { "uid": format!("{name}@musubi.test"), "name": { "full": name } },
+        });
+        let query = "?wait=all&timeout_ms=20000";
+        let (s, v) = post(&api, admin, Some(name), query, &body).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    };
+    tokio::join!(
+        create(0, "Ada"),
+        create(0, "Bob"),
+        create(1, "Cyd"),
+        create(1, "Dan"),
+    );
+    let mut writes = n.google.served().await;
+    writes.retain(|r| r.method == "POST" && r.path.ends_with("people:createContact"));
+    writes.sort_by_key(|r| r.start);
+    assert_eq!(writes.len(), 4);
+    for w in writes.windows(2) {
+        assert!(w[0].end() <= w[1].start, "two at once: {w:?}");
+    }
+    let mut sent = Vec::new();
+    for (t, ..) in &tenants {
+        let db = n.dir.path().join(format!("data/tenants/{t}/outbox.db"));
+        let db = rusqlite::Connection::open(db).expect("outbox");
+        let mut q = db.prepare("SELECT sent_at FROM deliveries").expect("query");
+        let rows = q.query_map([], |r| r.get::<_, i64>(0)).expect("rows");
+        sent.extend(rows.map(|r| r.expect("a sent delivery")));
+    }
+    sent.sort_unstable();
+    assert_eq!(sent.len(), 4);
+    for s in sent.windows(2) {
+        let apart = Duration::from_millis((s[1] - s[0]).unsigned_abs());
+        assert!(apart >= latency, "recorded as sent while waiting: {sent:?}");
+    }
+}
+
 /// A write without its scope fails `missing_scope`; once the user grants the
 /// scope again (a new consent, which rediscovers the account), the same
 /// mutation is delivered, once.

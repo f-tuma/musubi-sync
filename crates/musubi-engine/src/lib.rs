@@ -15,6 +15,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use http::Uri;
 use jiff::Timestamp;
 use musubi_model::capability::{ProviderId, SchedulingMode};
@@ -194,11 +195,23 @@ impl Codecs {
     }
 }
 
+/// The turn of one delivery, given back when dropped.
+pub type Turn = Box<dyn Send>;
+
+/// Waits for the turn of an account to deliver an entity of a kind; `None`
+/// where the provider sets no order.
+pub type TurnFn = Arc<
+    dyn Fn(AccountId, EntityKind) -> BoxFuture<'static, Result<Option<Turn>, SyncError>>
+        + Send
+        + Sync,
+>;
+
 /// The providers an engine serves, by [`ProviderId`]; an account's provider
 /// selects its instance (plan 3.6). The engine never branches on the id.
 #[derive(Clone, Default)]
 pub struct Providers {
     map: HashMap<ProviderId, (Arc<dyn Provider>, Codecs)>,
+    turns: HashMap<ProviderId, TurnFn>,
 }
 
 impl Providers {
@@ -212,6 +225,26 @@ impl Providers {
         self.map
             .insert(provider.descriptor().id.clone(), (provider, codecs));
         self
+    }
+
+    /// Provider `id` orders deliveries: each takes its turn from `turns`
+    /// before it is recorded as sent, and holds it until it is answered.
+    pub fn with_turns(mut self, id: ProviderId, turns: TurnFn) -> Self {
+        self.turns.insert(id, turns);
+        self
+    }
+
+    /// Waits for the turn of a delivery, where the provider sets an order.
+    async fn turn(
+        &self,
+        id: &ProviderId,
+        account: AccountId,
+        kind: EntityKind,
+    ) -> Result<Option<Turn>, SyncError> {
+        match self.turns.get(id) {
+            Some(turns) => turns(account, kind).await,
+            None => Ok(None),
+        }
     }
 
     fn get(&self, id: &ProviderId) -> Option<&(Arc<dyn Provider>, Codecs)> {
