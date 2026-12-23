@@ -17,9 +17,13 @@
 //! because a retried write would leave garbage behind later valid writes.
 
 mod accept;
+mod applier;
 mod format;
+mod lru;
 mod recover;
 mod restore;
+mod slots;
+mod start;
 #[cfg(test)]
 mod tail_scan;
 #[cfg(test)]
@@ -42,7 +46,9 @@ use crate::LockFile;
 
 #[cfg(feature = "crash-points")]
 pub use accept::Hold;
-pub use accept::{Accepted, Acceptor, AcceptorOptions, Clock, DEDUP_WINDOW, HoldAt, OnApplied};
+pub use accept::{
+    Accepted, Acceptor, AcceptorOptions, Clock, DEDUP_WINDOW, HoldAt, OPEN_OUTBOXES, OnApplied,
+};
 use format::MAX_BATCH_BYTES;
 pub use recover::Record;
 use recover::Recovered;
@@ -509,17 +515,18 @@ impl AcceptLog {
     /// the writer. Returns the valid records for replay. Fails closed: any
     /// damage the crash model does not explain is an error and nothing is cut.
     pub fn open(o: Options) -> Result<(AcceptLog, Vec<Record>), AcceptLogError> {
-        let (log, r) = Self::read(o)?.start(None)?;
-        Ok((log, r.records))
+        let mut records = Vec::new();
+        let (log, _) = Self::read(o, &mut |_, r| records.push(r))?.start(None)?;
+        Ok((log, records))
     }
 
     /// The first half of [`AcceptLog::open`]: takes the directory lock and
     /// reads the log, writing nothing, so a caller can check what it found
-    /// (plan 3.2 point 6) before [`Opening::start`] cuts and seals.
-    // shortcut: every data record of the log is held in memory for replay; stream it when logs regularly span many segments.
-    fn read(o: Options) -> Result<Opening, AcceptLogError> {
+    /// (plan 3.2 point 6) before [`Opening::start`] cuts and seals. `visit`
+    /// gets every valid record in order, see [`recover::read`].
+    fn read(o: Options, visit: &mut dyn FnMut(u64, Record)) -> Result<Opening, AcceptLogError> {
         let lock = lock_dir(&o.dir)?;
-        let found = recover::read(&o.dir, o.log_id, o.first_pos.0)?;
+        let found = recover::read(&o.dir, o.log_id, o.first_pos.0, visit)?;
         Ok(Opening { o, lock, found })
     }
 }
@@ -541,7 +548,6 @@ impl Opening {
         let probe = Probe::new(&o);
         let Recovered {
             head,
-            records,
             segments,
             active,
         } = found.finish(&o.dir, o.log_id, &probe)?;
@@ -568,11 +574,7 @@ impl Opening {
                 writer: Some(writer),
                 _lock: lock,
             },
-            Recovery {
-                head,
-                records,
-                segments,
-            },
+            Recovery { head, segments },
         ))
     }
 }
@@ -698,12 +700,11 @@ fn lock_dir(dir: &Path) -> Result<LockFile, AcceptLogError> {
 /// What recovery found, for the applier.
 pub(super) struct Recovery {
     pub head: u64,
-    pub records: Vec<Record>,
     /// First position and path of every segment, the new one last.
     pub segments: Vec<(u64, PathBuf)>,
 }
 
-/// What the applier gets: from the writer in log order, and prune requests.
+/// What the applier gets: from the writer in log order, and requests.
 pub(super) enum Fed {
     /// A durable batch, before its replies go out.
     Batch(Vec<Record>),
@@ -711,6 +712,11 @@ pub(super) enum Fed {
     Rotated(u64),
     /// Prune the outboxes now; the reply is the mutations pruned.
     Prune(SyncSender<Result<usize, String>>),
+    /// Close the outbox of a deleted tenant ([`Acceptor::release`]).
+    Release {
+        tenant: TenantId,
+        reply: SyncSender<()>,
+    },
     /// Projection step 1 of a tenant ([`crate::outbox::OutboxWriter`]).
     Deliveries {
         tenant: TenantId,

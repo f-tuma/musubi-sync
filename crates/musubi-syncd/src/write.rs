@@ -64,8 +64,7 @@ pub(crate) fn open_acceptor(
     let log = Arc::downgrade(&acceptor);
     engine.record_log(Arc::new(move |cmd| {
         let a = log.upgrade().ok_or(EngineError::Stopped)?;
-        a.log()
-            .and_then(|l| l.submit(cmd))
+        a.record(cmd)
             .and_then(Ticket::wait)
             .map_err(|e| StoreError::Backend(e.into()).into())
     }));

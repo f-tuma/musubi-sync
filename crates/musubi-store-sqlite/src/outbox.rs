@@ -826,10 +826,11 @@ impl Outbox {
             AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = mutations.pos
                             AND d.state NOT IN ('synced', 'cancelled'))";
         let at = us(before);
-        let r = (|| -> Result<usize> {
-            let tx = self
-                .c
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // A freed key can be accepted again at once: the prune is durable
+        // before, or a power loss brings the old mutation back beside a
+        // new record with its key and the next start stops.
+        let r = self.with_synchronous(true, |c| {
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let settled: Vec<i64> = tx
                 .prepare(&format!("SELECT pos FROM mutations WHERE {SETTLED}"))?
                 .query_map([at], |r| r.get(0))?
@@ -841,7 +842,7 @@ impl Outbox {
             tx.execute("DELETE FROM lost_in_restore WHERE restored_at < ?1", [at])?;
             tx.commit()?;
             Ok(settled.len())
-        })();
+        });
         Ok(r?)
     }
 

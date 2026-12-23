@@ -107,7 +107,7 @@ Soubor `.commit` vedle segmentu není: záznam o potvrzení leží v témže sou
 
    Záznamy s pozicí do značky obnovy `meta.restored_at_pos` se proti control plane nekontrolují ani nepřehrávají (kapitola 3.5).
 7. **Vyprázdnění a nový segment před čímkoli dalším.** Po odříznutí (`set_len(k)`) obnova zapečetí poslední segment: má-li dávku, zapíše `C` jeho poslední dávky a zavolá `fdatasync`. Tím je trvalý i ponechaný konec, který po `kill -9` přežil jen v page cache. Prázdný poslední segment (bez dávky nebo s utrženou hlavičkou) smaže. Pak založí nový segment s novým `seg_id` (hlavička, `fdatasync`, `fsync` adresáře). Zápis tak nikdy nepokračuje za místem odříznutí ve starém segmentu a `w` začíná v novém segmentu od 0. **Teprve potom** běží replay a API obslouží první požadavek nebo opakování.
-8. Další pozice je `max(hlava logu, meta.restored_at_pos, meta.applied všech outboxů) + 1`. Díky bodu 6 a pravidlu z kapitoly 3.5 je maximum vždy hlava logu. Kdyby vyšlo výš, start se zastaví (`PositionInvariant`) a uzel pozice nepřeskočí ani nezopakuje. Uzel pak každému tenantovi přehraje záznamy nad jeho `meta.applied` (ve stejné transakci posune `meta.applied`). Replay je idempotentní.
+8. Další pozice je `max(hlava logu, meta.restored_at_pos, meta.applied všech outboxů) + 1`. Díky bodu 6 a pravidlu z kapitoly 3.5 je maximum vždy hlava logu. Kdyby vyšlo výš, start se zastaví (`PositionInvariant`) a uzel pozice nepřeskočí ani nezopakuje. Uzel pak každému tenantovi přehraje záznamy nad jeho `meta.applied` (ve stejné transakci posune `meta.applied`). Replay je idempotentní. Kontroly z bodu 6 proběhnou při prvním čtení logu, dřív, než se cokoli odřízne nebo zapíše; v paměti po nich zůstanou jen klíče nepřehraných záznamů. Replay pak čte segmenty znovu od nejstaršího, jen ty s nepřehraným záznamem, a drží v paměti nejvýš jeden segment.
 
 **Co zastaví start a co se odřízne.** K2 ověří každý řádek při skutečném výpadku napájení:
 
@@ -145,16 +145,22 @@ Soubor `.commit` vedle segmentu není: záznam o potvrzení leží v témže sou
   - všichni tenanti se záznamy v S nad `meta.restored_at_pos` mají `meta.durable` ≥ poslední pozice S. Tenanti s náhrobkem se nepočítají (kapitola 3.4);
   - poslední pozice S je ≤ `meta.restored_at_pos`: takové záznamy se nikdy nepřehrají (kapitola 3.5).
 
-  `meta.durable` zapisuje zapisovatel outboxu **bariérou trvanlivosti**: jedna transakce se `synchronous=FULL` (v režimu WAL synchronizuje WAL včetně dřívějších transakcí se `synchronous=NORMAL`). Bariéru spouští rotace, ne každé přijetí. Teprve potom `unlink` segmentu a `fsync` adresáře. Tenant otevřený jen kvůli bariéře se zavře podle LRU. Zaostávající tenant tak zdrží mazání všech novějších segmentů, ale díru v logu nikdy nezpůsobí.
+  `meta.durable` zapisuje zapisovatel outboxu **bariérou trvanlivosti**: jedna transakce se `synchronous=FULL` (v režimu WAL synchronizuje WAL včetně dřívějších transakcí se `synchronous=NORMAL`). Bariéru spouští rotace, ne každé přijetí. Teprve potom `unlink` segmentu a `fsync` adresáře. Aplikátor i kontrola duplicit drží otevřené každý nejvýš `open_outboxes` outboxů (výchozí 64), déle nepoužitý se zavře podle LRU; zavření trvanlivost nemění, protože bariéra synchronizuje celý WAL i po novém otevření. Zaostávající tenant tak zdrží mazání všech novějších segmentů, ale díru v logu nikdy nezpůsobí.
 - **Okno deduplikace** (24 h, rozhodnuto 29. 11. 2026; kratší jen v testech s pevnými hodinami) nežije v logu, takže rotaci přežije:
   - klíče přijetí jsou v `outbox.db` (sloupec `mutations.idem_key` s unikátním indexem, `accepted_at`, `request_hash`); zapisuje je aplikátor v téže transakci jako mutaci;
   - zapisovač logu drží v paměti jen klíče záznamů, které aplikátor ještě nezapsal (fronta aplikátoru). **Pořadí kontroly:** nejdřív tato množina, potom bodový dotaz do `outbox.db` tenanta, potom tabulka `lost_in_restore` (kapitola 3.5). Klíč z množiny zmizí až po commitu transakce aplikátoru, která ho zapsala do `outbox.db`. Kontrola ho tak najde vždy aspoň na jednom z obou míst;
   - opakovaný požadavek se stejným klíčem a stejným hashem dostane původní pozici a odpověď bez nového záznamu v logu; se stejným klíčem a jiným hashem `422 idempotency_key_reused`;
-  - **životní cyklus klíče:** dokud mutace není vyřízená (doručení `pending`, `sent`, `uncertain`, `conflict` nebo `failed` s možností opakování), je klíč obsazený i po 24 h. Zapisovatel outboxu prořezává jen vyřízené mutace (všechna doručení `synced`, `cancelled` nebo `failed` bez opakování) starší než okno, a s nimi jejich klíče. Teprve potom je stejný klíč nová mutace (dokumentované chování API). Aplikátor tak nikdy nenarazí na porušení unikátního indexu po potvrzení a kontrola duplicitních klíčů při startu (kapitola 3.2, bod 6) s tím počítá.
+  - **životní cyklus klíče:** dokud mutace není vyřízená (doručení `pending`, `sent`, `uncertain`, `conflict` nebo `failed` s možností opakování), je klíč obsazený i po 24 h. Zapisovatel outboxu prořezává jen vyřízené mutace (všechna doručení `synced`, `cancelled` nebo `failed` bez opakování) starší než okno, a s nimi jejich klíče. Prořezání se commituje se `synchronous=FULL`: kdyby ho výpadek napájení vrátil, stál by starý klíč v outboxu proti novému záznamu v logu a start by se zastavil. Teprve potom je stejný klíč nová mutace (dokumentované chování API). Aplikátor tak nikdy nenarazí na porušení unikátního indexu po potvrzení a kontrola duplicitních klíčů při startu (kapitola 3.2, bod 6) s tím počítá.
 
 ### 3.4 Smazání tenanta
 
-`delete_tenant` zapíše do `control.db` náhrobek tenanta (`tenants.deleted_at`) dřív, než smaže jeho soubory. Obnova logu záznamy tenanta s náhrobkem přeskočí a podmínka mazání segmentu (kapitola 3.3) ho nepočítá. Náhrobek se smí odstranit až po smazání posledního segmentu s jeho záznamy. Bez toho by smazaný tenant zastavil start uzlu (pravidlo „neznámý tenant").
+Mazání má pevné pořadí:
+
+1. `delete_tenant` zapíše do `control.db` náhrobek tenanta (`tenants.deleted_at`). Od té chvíle log pro tenanta nic nepřijme.
+2. `Acceptor::release` počká, až aplikátor dokončí rozdělanou práci tenanta, a zavře jeho outboxy. Potom už je nikdo neotevře: záznamy tenanta s náhrobkem aplikátor přeskočí. Bez tohoto kroku by aplikátor mohl otevírat outbox v právě mazaném adresáři a jeho chyba by zastavila log všem tenantům.
+3. Teprve potom se smažou soubory tenanta.
+
+Obnova logu záznamy tenanta s náhrobkem přeskočí a podmínka mazání segmentu (kapitola 3.3) ho nepočítá. Náhrobek se smí odstranit až po smazání posledního segmentu s jeho záznamy a po smazání jeho adresáře (se synchronizací `tenants/`). Bez toho by smazaný tenant zastavil start uzlu (pravidlo „neznámý tenant"), nebo by jeho data zůstala na disku bez stopy. Mazání přerušené mezi kroky 1 a 3 dokončí nový požadavek na smazání, nebo příští start uzlu.
 
 ### 3.5 Záloha a obnova ze starší zálohy
 

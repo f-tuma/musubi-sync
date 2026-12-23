@@ -66,6 +66,7 @@ pub(crate) async fn delete_tenant(
 ) -> Result<StatusCode, ApiError> {
     caller.admin()?;
     tokio::spawn(async move {
+        let _one = app.removing.lock().await;
         app.deleting().insert(id);
         let res = remove_tenant(&app, id).await;
         app.deleting().remove(&id);
@@ -85,12 +86,20 @@ async fn remove_tenant(app: &Arc<App>, id: TenantId) -> Result<(), ApiError> {
             .map_err(|e| ApiError::internal(&e))?;
     }
     app.run(move |a| {
-        a.control.delete_tenant(id)?;
+        // A tombstoned tenant whose files are still there: the deletion before
+        // this one stopped halfway, and this one finishes it.
+        let again = match a.control.delete_tenant(id) {
+            Ok(()) => false,
+            Err(StoreError::NotFound) if a.control.tombstones()?.contains(&id) => true,
+            Err(e) => return Err(e.into()),
+        };
         a.engine.forget_tenant(id);
         a.bus.remove(id);
+        // The files go only after the applies in flight (docs/plan/phase3.md 3.4).
+        a.acceptor.release(id);
         match a.storage.delete_tenant(id) {
-            Ok(()) | Err(StoreError::NotFound) => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(StoreError::NotFound) if !again => Ok(()),
+            r => Ok(r?),
         }
     })
     .await
