@@ -8,7 +8,7 @@ use std::process::{Child, Command, Output};
 use std::time::Duration;
 
 use common::whole::{World, open};
-use common::{ADMIN_KEY, config_json, event, page, write};
+use common::{ADMIN_KEY, config_json, event, page, until, write};
 use musubi_model::{AccountId, Storage, TenantId, TenantStore};
 use musubi_store_sqlite::SqliteStorage;
 use musubi_testkit::google::{Endpoint, FakeGoogle, Fault};
@@ -292,7 +292,7 @@ async fn stop_signal_ends_serve_with_a_stream_open() {
 /// and collection, not again by the adapter.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_permanent_provider_error_is_logged_once() {
-    let w = World::start(Default::default(), &[]).await;
+    let mut w = World::start(Default::default(), &[]).await;
     w.converge(Duration::from_secs(30), |w| {
         !w.fake.channels().is_empty() && w.channels_open()
     })
@@ -307,10 +307,15 @@ async fn a_permanent_provider_error_is_logged_once() {
         json!({ "summary": "x", "start": when, "end": when }),
     );
     let mark = "permanent provider error";
-    let line = w.node().wait_line(mark, Duration::from_secs(30));
-    assert!(line.is_some(), "{}", w.node().tail(40));
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let log = w.node().tail(usize::MAX);
+    // The job stores the error after both the adapter and the engine could
+    // log it, and is not retried.
+    until("the stored error", async || {
+        let failed = "SELECT count(*) FROM collections WHERE err_permanent = 1";
+        let n = w.main_db().query_row(failed, [], |r| r.get::<_, i64>(0));
+        (n.expect("collections") == 1).then_some(())
+    })
+    .await;
+    let log = w.node.take().expect("node running").into_log();
     assert_eq!(log.matches(mark).count(), 1, "{log}");
 }
 

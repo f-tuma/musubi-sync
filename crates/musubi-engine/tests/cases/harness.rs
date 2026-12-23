@@ -397,6 +397,15 @@ fn ts(s: &str) -> Timestamp {
     s.parse().unwrap()
 }
 
+/// Lets `d` pass in paused time, which moves only while no task and no store
+/// call can run on. After it, everything that was going on has ended or waits
+/// for a lock, for a held provider call or for a timer later than `d`.
+async fn idle_for(d: Duration) {
+    tokio::time::pause();
+    tokio::time::sleep(d).await;
+    tokio::time::resume();
+}
+
 /// Waits until `f` holds, failing after five seconds.
 async fn until(mut f: impl FnMut() -> bool) {
     for _ in 0..500 {

@@ -5,6 +5,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use axum::http::HeaderValue;
 use common::{get, get_anon, keys, post_form, post_json, receiver, set, write};
 use jiff::Timestamp;
 use musubi_testkit::google::{Config, Endpoint, FakeGoogle, Fault, Seed, Step};
@@ -977,10 +978,23 @@ async fn watch_delivers_sync_then_change_notifications_until_stopped() {
         "primary",
         timed("y", "2026-11-12T10:00:00Z", "2026-11-12T11:00:00Z"),
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(rx.try_recv().is_err(), "a stopped channel stays quiet");
-    assert_eq!(g.deliveries().len(), 2);
-    assert!(g.deliveries().iter().all(|d| d.result == Ok(200)));
+    // Notifications go out one at a time in the order of what caused them, so
+    // one about "y" would come before the first of a channel opened after it.
+    let body = json!({ "id": "ch-2", "type": "web_hook", "address": hook });
+    assert_eq!(post_json(&watch, &t, &body).await.status, 200);
+    let h = next_hook(&mut rx).await;
+    assert_eq!(
+        (&h["x-goog-channel-id"], &h["x-goog-resource-state"]),
+        (
+            &HeaderValue::from_static("ch-2"),
+            &HeaderValue::from_static("sync")
+        ),
+        "a stopped channel stays quiet"
+    );
+    let sent = g.deliveries();
+    let first: Vec<_> = sent.iter().filter(|d| d.channel == "ch-1").collect();
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|d| d.result == Ok(200)));
 }
 
 /// Live-verified 12. 11. 2026 (FIDELITY.md, watch): one resource id per
