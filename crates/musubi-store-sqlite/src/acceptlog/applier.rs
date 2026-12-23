@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use jiff::{SignedDuration, Timestamp};
-use musubi_model::TenantId;
 use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind, Pos};
+use musubi_model::{Chain, TenantId};
 
 #[cfg(feature = "crash-points")]
 use super::accept::Hold;
@@ -98,17 +98,7 @@ impl Applier {
             };
             if let Err(e) = r {
                 // Returning drops `rx`: the writer's next feed fails and the log stops.
-                // The whole source chain: `StoreError::Backend` shows none of its cause.
-                let mut why = e.to_string();
-                let mut src = std::error::Error::source(&e);
-                while let Some(s) = src {
-                    let s_text = s.to_string();
-                    // A variant that prints its source already ends with it.
-                    if !why.ends_with(&s_text) {
-                        why = format!("{why}: {s_text}");
-                    }
-                    src = s.source();
-                }
+                let why = Chain(&e).to_string();
                 tracing::error!("accept applier stopped: {why}");
                 *lock(&self.log.applier_error) = Some(why);
                 return Err(e);
@@ -151,7 +141,10 @@ impl Applier {
                 // Its commits are in the WAL and the log; the barrier tries again.
                 && let Err(e) = o.fold_wal()
             {
-                tracing::warn!("folding the WAL of tenant {old}'s closed outbox: {e}");
+                tracing::warn!(
+                    "folding the WAL of tenant {old}'s closed outbox: {}",
+                    Chain(&e)
+                );
             }
         }
         Ok(self.outboxes.get(t))
@@ -275,7 +268,10 @@ impl Applier {
                 // Every segment stays: the tenant's `applied` must pass each
                 // deleted one, or the next start finds it behind the log.
                 Err(e) => {
-                    tracing::warn!("durability barrier and pruning of tenant {t}: {e}");
+                    tracing::warn!(
+                        "durability barrier and pruning of tenant {t}: {}",
+                        Chain(&e)
+                    );
                     failed = true;
                 }
             }

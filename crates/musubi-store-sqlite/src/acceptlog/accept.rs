@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use jiff::{SignedDuration, Timestamp};
-use musubi_model::TenantId;
 use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind, Pos};
+use musubi_model::{Chain, TenantId};
 
 use super::applier::{Applier, Seg};
 use super::lru::Lru;
@@ -418,7 +418,7 @@ impl Acceptor {
 impl Drop for Acceptor {
     fn drop(&mut self) {
         if let Err(e) = self.stop() {
-            tracing::error!("closing the acceptor: {e}");
+            tracing::error!("closing the acceptor: {}", Chain(&e));
         }
     }
 }

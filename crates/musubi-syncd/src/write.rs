@@ -16,8 +16,8 @@ use musubi_model::control::Scope;
 use musubi_model::event::PatchObject;
 use musubi_model::store::{DeliveryState, DueDelivery, MutationOp, Pos};
 use musubi_model::{
-    CollectionId, EntityId, EntityKind, MutationError, RemoteKey, Storage, StoreError, TenantId,
-    TenantStore,
+    Chain, CollectionId, EntityId, EntityKind, MutationError, RemoteKey, Storage, StoreError,
+    TenantId, TenantStore,
 };
 use musubi_store_sqlite::acceptlog::{AcceptLogError, Accepted, Acceptor, AcceptorOptions, Ticket};
 use musubi_store_sqlite::{SqliteControl, SqliteStorage};
@@ -153,7 +153,7 @@ impl From<AcceptLogError> for ApiError {
                 "too_large",
                 "the mutation does not fit the accept log",
             ),
-            e => Self::internal(&e),
+            e => Self::internal(&Chain(&e)),
         }
     }
 }

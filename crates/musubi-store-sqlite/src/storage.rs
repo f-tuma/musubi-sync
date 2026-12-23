@@ -25,6 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use musubi_model::Chain;
 use musubi_model::error::StoreError;
 use musubi_model::id::{Seq, TenantId};
 use musubi_model::store::{BackupInfo, Storage};
@@ -656,7 +657,7 @@ impl Shared {
         if size >= wal_hard() && (Instant::now() >= w.next_reset.0 || size >= w.next_reset.1) {
             // The page is committed; a failed reset only delays the next one.
             if let Err(e) = self.truncate(&mut w, size) {
-                tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL reset failed");
+                tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL reset failed");
             }
         }
         Ok(r)
@@ -747,7 +748,7 @@ impl Shared {
         if !failing.swap(e.is_some(), Ordering::Relaxed)
             && let Some(e) = e
         {
-            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL checkpoint failed");
+            tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL checkpoint failed");
         }
     }
 }
