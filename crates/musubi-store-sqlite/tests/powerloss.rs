@@ -27,6 +27,8 @@
 
 #![cfg(feature = "crash-points")]
 
+#[path = "powerloss/h1.rs"]
+mod h1;
 #[path = "powerloss/prune.rs"]
 mod prune;
 #[path = "powerloss/verify.rs"]
@@ -279,49 +281,10 @@ fn powerloss_step() {
     }
 }
 
-/// H1 of `scripts/powerloss/dm-log-writes.sh`, a no-op unless
-/// `MUSUBI_PL_REPEAT=<file>` is set: the client after the kill. The file is
-/// the killed [`powerloss_child`]'s output; every key it tried without an
-/// answer is repeated with the same key on the node at `MUSUBI_PL_DIR`, as
-/// `powerloss` does after a `kill` round, and each answer is printed as
-/// `acked`, with a line `repeat <tenant> <key> new|duplicate` (`duplicate`:
-/// the start found it in the tail). Then `musubi-pl: repeated N` on stderr, and the child waits for
-/// its `kill -9` (the power loss), so nothing after the answers syncs.
-#[test]
-#[ignore = "a step of scripts/powerloss/dm-log-writes.sh"]
-fn powerloss_repeat_child() {
-    let Ok(file) = std::env::var("MUSUBI_PL_REPEAT") else {
-        return;
-    };
-    let mut tried: Vec<(TenantId, String)> = vec![];
-    let mut got: HashSet<(TenantId, String)> = HashSet::new();
-    for l in std::fs::read_to_string(file).unwrap().lines() {
-        let v: Vec<&str> = l.rsplit(" ... ").next().unwrap().split(' ').collect();
-        match v[..] {
-            ["try", t, k] => tried.push((t.parse().unwrap(), k.into())),
-            ["acked", t, k, _] => {
-                got.insert((t.parse().unwrap(), k.into()));
-            }
-            _ => {}
-        }
-    }
-    tried.retain(|tk| !got.contains(tk));
-    // A kill after `write` leaves at least the written batch unanswered.
-    assert!(!tried.is_empty(), "nothing to repeat");
-    let a = open(Path::new(&env("MUSUBI_PL_DIR"))).unwrap();
-    for (t, key) in &tried {
-        let (pos, new) = put(&a, *t, key).unwrap();
-        println!("acked {t} {key} {}", pos.0);
-        println!("repeat {t} {key} {}", if new { "new" } else { "duplicate" });
-    }
-    eprintln!("musubi-pl: repeated {}", tried.len());
-    loop {
-        std::thread::park();
-    }
-}
-
 /// The workload; a no-op unless `MUSUBI_PL_DIR` is set (`powerloss` runs it).
-/// Prints a line for every acknowledged command.
+/// Prints a line for every acknowledged command. With `MUSUBI_PL_ACCEPTS_ONLY`
+/// it records no `Sent` or `Outcome`, so every batch the log writes holds an
+/// accept, and a kill after any write leaves one unanswered.
 #[test]
 #[ignore = "the child of powerloss"]
 fn powerloss_child() {
@@ -329,6 +292,7 @@ fn powerloss_child() {
         return;
     };
     let round = std::env::var("MUSUBI_PL_ROUND").unwrap();
+    let accepts_only = std::env::var_os("MUSUBI_PL_ACCEPTS_ONLY").is_some();
     let dir = PathBuf::from(dir);
     let a = open(&dir).unwrap();
     let s = SqliteStorage::new(&dir, TENANTS as usize).unwrap();
@@ -350,7 +314,11 @@ fn powerloss_child() {
                     let (pos, new) = put(a, t, &key).unwrap();
                     assert!(new);
                     println!("acked {t} {key} {}", pos.0);
-                    for p in project_all(&mut tns[i]) {
+                    let projected = project_all(&mut tns[i]);
+                    if accepts_only {
+                        continue;
+                    }
+                    for p in projected {
                         let sent = SentBody {
                             mutation: p,
                             placement: PL1,

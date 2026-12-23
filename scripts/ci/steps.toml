@@ -130,12 +130,12 @@ run = "cargo test -p musubi-syncd --features crash-points --release --locked --n
 # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
 # (`accept_crash`), with named crash points; the accept path with a
 # held applier (`acceptlog`); every other `*_crash` target, like a killed restore and its
-# rerun (`restore_crash`).
+# rerun (`restore_crash`); of `powerloss` only what needs no LazyFS.
 [[step]]
 name = "test-acceptlog"
 group = "test"
 modes = ["full"]
-run = "cargo test -p musubi-store-sqlite --features crash-points --release --locked --no-fail-fast --lib --test '*_crash' --test acceptlog --test acceptlog_killed -- --nocapture"
+run = "cargo test -p musubi-store-sqlite --features crash-points --release --locked --no-fail-fast --lib --test '*_crash' --test acceptlog --test acceptlog_killed --test powerloss -- --nocapture"
 
 # Phase 2 (plan 8.1, 8.3, 11.1): the conformance suite, with a local Radicale.
 # The runner spawns the musubi-syncd binary next to it, so that is built in the same step.
