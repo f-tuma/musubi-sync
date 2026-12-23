@@ -16,6 +16,7 @@ use musubi_testkit::harness::Sse;
 use serde_json::{Value, json};
 
 use super::whole::{World, open};
+use super::within;
 
 /// Where a mutation goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -552,10 +553,13 @@ impl Writes {
 
     /// Waits until a write to `t` is held.
     pub async fn held(&self, t: Target) {
-        match t {
-            Target::Google => self.w.fake.holding(1).await,
-            Target::Dav => self.dav.reached(1).await,
-        }
+        within(WAIT, "a held write", async {
+            match t {
+                Target::Google => self.w.fake.holding(1).await,
+                Target::Dav => self.dav.reached(1).await,
+            }
+        })
+        .await
     }
 
     pub fn release(&self, t: Target) {
@@ -751,7 +755,7 @@ pub fn meta(db: &rusqlite::Connection, k: &str) -> u64 {
     .unwrap_or_else(|e| panic!("meta {k}: {e}")) as u64
 }
 
-/// Longest wait for a commit that must come.
+/// Longest wait for a commit or a held write that must come.
 pub const WAIT: Duration = Duration::from_secs(60);
 
 /// The API ids of the Google and the DAV collection of `kind`, once

@@ -156,9 +156,7 @@ async fn an_exception_changed_during_its_hand_over_keeps_the_newer_state() {
     let engine = h.engine.clone();
     let sync = tokio::spawn(async move { engine.run_until_idle().await });
     // The sync may need a read of its own; its page is stored before or after.
-    while h.store().items_by_remote(h.col("cal1"), &[RemoteKey("a_x".into())]).unwrap().is_empty() {
-        tokio::task::yield_now().await;
-    }
+    until(|| !h.store().items_by_remote(h.col("cal1"), &[RemoteKey("a_x".into())]).unwrap().is_empty()).await;
     h.fake.release(Op::Fetch);
     sync.await.unwrap().unwrap();
     run.await.unwrap().unwrap();
