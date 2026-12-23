@@ -171,6 +171,14 @@ Stav konce v posledním stavu byl na všech FS `NoBatch`. Doba ext4 je delší k
 
 Při `kill -9` v `acceptlog-after-write` zůstane bez odpovědi jen dávka, kterou zapisovač právě zapsal. Opakování je proto v běhu jen jedno až tři.
 
+**Opakování s opraveným skriptem** (2026-12-23, commit `4d7dbd0`, kód uzlu shodný s `28a9952` na `main`, jádro 7.3.9, `KILL_AT=60`): **na všech třech FS bez nálezu** v žádném z 1101 bodů. Výchozí varianta na ext4 s týmž skriptem prošla také (964 bodů, 151 potvrzených).
+
+| FS | mount | FUA bodů | potvrzených přijetí | z toho opakovaných (`duplicate`) | bod výpadku (záznam, stav konce) | `NoCommit` | `NoBatch` | `Sealed` | `TornAfterBatch` | `CommitThenPartialBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 432 | 70 | 1 (1) | 4321, `NoBatch` | 236 | 139 | 47 | 9 | 1 | 55 s |
+| XFS | výchozí | 432 | 62 | 2 (1) | 1685, `NoCommit` | 265 | 132 | 35 | 0 | 0 | 66 s |
+| btrfs | `nodatacow` | 237 | 68 | 1 (1) | 4945, `NoBatch` | 119 | 88 | 30 | 0 | 0 | 31 s |
+
 ### VM a prostředí
 
 - Hostitel: CachyOS, jádro `7.3.8-1-cachyos`, QEMU 11.1.4 s KVM.
@@ -212,7 +220,7 @@ Skript před během z 12. 12. 2026 nikdy neběžel a měl tři chyby; čtvrtou u
 - Chování konkrétního FS při výpadku testem LazyFS: ten simuluje jen ztrátu nesynchronizovaných dat a utržené zápisy nad svou cache. Ext4, XFS a btrfs s `nodatacow` pokryl `dm-log-writes` (kapitola 6), ale jen nad accept logem a outboxy:
   - body jsou jen FUA zápisy, ne samotné flush bez FUA a ne stavy mezi nimi (stejně jako xfstests generic/482); přeuspořádání zápisů mezi dvěma FUA body nepřehrává;
   - `powerloss_step` kontroluje přijetí (mutace v outboxech), ne `Sent`, `Outcome`, `main.db` ani `meta.projected`; ty kryje jen LazyFS;
-  - jedna zátěž (2 potomci, `KILL_AT=60`, `END_AT=200`), jeden běh na FS;
+  - jedna zátěž (2 potomci, `KILL_AT=60`, `END_AT=200`), na každém FS jen pár běhů;
   - varianta H1 jen s jedním bodem zabití (`acceptlog-after-write:60`), jedním až třemi opakovanými klíči a výpadkem jen v posledním FUA bodu před značkou `h1`; po výpadku H1 už žádný potomek nepřijímá.
 - `torn-op` cílí jen na první segment potomka; utržené zápisy do WAL `outbox.db`/`main.db` test nevkládá (SQLite má vlastní kontrolní součty WAL).
 - Záloha je uzel přesunutý stranou, ne kopie běžícího uzlu (`admin::backup_into`); obnova z ní je ale kód `musubi-syncd restore` (`datadir::restore`).
