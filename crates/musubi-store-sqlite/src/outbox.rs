@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use musubi_model::error::StoreError;
@@ -18,6 +19,7 @@ use musubi_model::store::{
     AcceptBody, Cmd, CmdKind, DeliveryState, DeliveryWrite, DueDelivery, Mutation, MutationOp,
     OutcomeBody, Pos, REVIVABLE, SentBody, created_placement, reserved_key,
 };
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde_json::value::RawValue;
 
@@ -25,6 +27,10 @@ use crate::schema::{OUTBOX_MIGRATIONS, main_version, migrate, open_probe};
 use crate::{
     Result, checkpoint_close, connect, connect_new, corrupt, enum_text, parse_enum, sync_dir, us,
 };
+
+/// The WAL a barrier and the applier's closing leave beside the file, in bytes.
+/// Folding one in costs two syncs, so a tenant that writes little keeps its own.
+const WAL_KEPT: u64 = 256 << 10;
 
 /// The positions an outbox records (plan 3.5 and 4.2); a missing key is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -403,11 +409,13 @@ impl Outbox {
     /// file that another connection has open fails with `SQLITE_BUSY` at once,
     /// without the busy timeout. If another creator links first, its file is
     /// kept. The storage clears what a crash leaves aside when it starts.
+    /// `Corrupt` when the `-wal` or `-shm` of a lost file is at `path`.
     pub(crate) fn create_with(
         path: &Path,
         finish: impl FnOnce(&Path) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
+        crate::refuse_left_behind(path)?;
         let mut name = path.file_name().unwrap_or_default().to_owned();
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         name.push(format!(".{}.{n}.new", std::process::id()));
@@ -436,6 +444,14 @@ impl Outbox {
     /// Opens and migrates the outbox at `path`. A missing file is an error,
     /// never created: its mutations would be gone unseen. A newer file is
     /// `SchemaTooNew` before any pragma or write touches it.
+    ///
+    /// Closing it writes and syncs nothing: the `-wal` stays beside the file,
+    /// a part of it, with commits as durable as they were. At its close SQLite
+    /// would checkpoint and remove it (three syncs with the next one's header),
+    /// for each applied record once more tenants write than stay open. Nothing
+    /// bounds that `-wal` while each commit has its own connection (SQLite
+    /// starts it anew only on the one that checkpointed it), so whoever closes
+    /// a writer calls [`Outbox::fold_wal`] first.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         std::fs::metadata(path).map_err(StoreError::Io)?;
         let found = crate::schema::probe_version(path)?;
@@ -444,6 +460,8 @@ impl Outbox {
             return Err(StoreError::SchemaTooNew { found, supported });
         }
         let mut c = connect(path, "NORMAL", 1000)?;
+        c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(crate::Error::from)?;
         migrate(&mut c, OUTBOX_MIGRATIONS)?;
         Ok(Outbox { c })
     }
@@ -842,7 +860,23 @@ impl Outbox {
     /// `meta.durable` = `meta.applied`, syncing the WAL with every earlier
     /// `NORMAL` commit. The applier passes the last position it was fed: every
     /// record of the tenant up to there is applied. Returns `meta.durable`.
+    ///
+    /// SQLite writes, and so syncs, nothing for the values that are there: a
+    /// process killed before its sync left them, then the WAL is synced as it is.
+    ///
+    /// Then [`Outbox::fold_wal`], also for the outboxes that stay open.
     pub fn durability_barrier(&mut self, through: u64) -> Result<u64, StoreError> {
+        let durable = self.raise_durable(through)?;
+        self.fold_wal()?;
+        Ok(durable)
+    }
+
+    fn raise_durable(&mut self, through: u64) -> Result<u64, StoreError> {
+        let m = self.meta()?;
+        if m.applied >= through && m.durable == m.applied {
+            self.sync_wal()?;
+            return Ok(m.durable);
+        }
         let r = self.with_synchronous(true, |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let applied = meta_of(&tx)?.applied.max(through);
@@ -852,6 +886,40 @@ impl Outbox {
             Ok(applied)
         });
         Ok(r?)
+    }
+
+    /// Checkpoints and truncates a WAL over [`WAL_KEPT`]. One that a reader
+    /// holds stays for the next call: the applier does not wait for it. That of
+    /// a lost file stays as it is, `Corrupt`.
+    pub(crate) fn fold_wal(&self) -> Result<(), StoreError> {
+        let path = Path::new(self.c.path().unwrap_or_default());
+        crate::refuse_left_behind(path)?;
+        let wal = crate::beside(path, "-wal");
+        if std::fs::metadata(wal).map_err(StoreError::Io)?.len() <= WAL_KEPT {
+            return Ok(());
+        }
+        let folded = (|| -> Result<()> {
+            self.c.busy_timeout(Duration::ZERO)?;
+            // The row says whether a reader blocked it.
+            let r = self
+                .c
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.c.busy_timeout(crate::BUSY_TIMEOUT)?;
+            Ok(r?)
+        })();
+        Ok(folded?)
+    }
+
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        let path = Path::new(self.c.path().unwrap_or_default());
+        let wal = crate::beside(path, "-wal");
+        let f = std::fs::File::open(&wal).map_err(StoreError::Io)?;
+        // Without frames everything is in the database file, synced by the checkpoint.
+        if f.metadata().map_err(StoreError::Io)?.len() == 0 {
+            return Ok(());
+        }
+        f.sync_all().map_err(StoreError::Io)?;
+        sync_dir(path.parent().unwrap_or(Path::new("."))).map_err(StoreError::Io)
     }
 
     /// Who holds idempotency key `key` in this outbox (plan 3.3: asked after
@@ -1013,10 +1081,9 @@ impl Outbox {
                 )?;
             }
             tx.commit()?;
-            o.c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            checkpoint_close(o.c)?;
             Ok(before)
         })()?;
-        drop(o);
         std::fs::File::open(path)
             .and_then(|f| f.sync_all())
             .map_err(StoreError::Io)?;

@@ -168,11 +168,140 @@ fn an_empty_outbox_in_place_of_a_lost_one_is_refused() {
     drop(s);
 
     let done = accept(&n, A).unwrap();
-    assert!(done.aside.unwrap().exists(), "the empty file is kept");
+    assert!(done.aside[0].exists(), "the empty file is kept");
     let s = open_storage(d.path());
     let a = log(&n, &s);
     s.open(A).unwrap();
     a.close().unwrap();
+}
+
+const FILES: [&str; 3] = ["outbox.db", "outbox.db-wal", "outbox.db-shm"];
+
+/// The files of the tenant's directory with their content, by name.
+fn files(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+    entries
+        .map(|e| {
+            let name = e.file_name().into_string().unwrap();
+            (name, std::fs::read(e.path()).unwrap())
+        })
+        .collect()
+}
+
+/// Every combination of the outbox's three files left. With `outbox.db` the
+/// tenant has its change, from the log if its WAL is gone. Without it the
+/// tenant is refused, not created anew, not backed up, nothing of it is
+/// changed, and accepting the loss keeps what was left under another name.
+#[test]
+fn every_combination_of_the_outbox_files() {
+    for left in 0..8 {
+        let kept: Vec<&str> = (0..3)
+            .filter(|i| left & (1 << i) != 0)
+            .map(|i| FILES[i])
+            .collect();
+        let d = TempDir::new().unwrap();
+        let (n, s) = node(d.path());
+        let a = log(&n, &s);
+        let (a1, _) = put(&a, A, "a1", 1).unwrap();
+        a.close().unwrap();
+        drop(s);
+        let dir = n.dir.join("tenants").join(A.to_string());
+        for f in FILES {
+            assert!(dir.join(f).exists(), "{f} stays after a close");
+            if !kept.contains(&f) {
+                std::fs::remove_file(dir.join(f)).unwrap();
+            }
+        }
+        let before = files(&dir);
+
+        let s = open_storage(d.path());
+        if kept.contains(&"outbox.db") {
+            let a = log(&n, &s);
+            s.open(A).unwrap();
+            assert_eq!(put(&a, A, "a1", 1).unwrap(), (a1, false), "{kept:?}");
+            assert_eq!(n.meta(A).applied, a1.0, "{kept:?}");
+            a.close().unwrap();
+            continue;
+        }
+        assert!(refused(&s.open(A).err().unwrap()), "{kept:?}");
+        assert!(refused(&s.check_outbox(A).unwrap_err()), "{kept:?}");
+        assert!(matches!(s.create_tenant(A), Err(StoreError::AlreadyExists)));
+        let copy = d.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        assert!(refused(&s.backup(A, &copy).unwrap_err()), "{kept:?}");
+        let a = log(&n, &s);
+        assert!(put(&a, A, "a2", 1).is_err(), "{kept:?}");
+        a.close().unwrap();
+        drop(s);
+        assert!(files(&dir) == before, "{kept:?}: the files changed");
+
+        let done = accept(&n, A).unwrap();
+        assert_eq!(done.aside.len(), kept.len(), "{kept:?}");
+        for (f, to) in kept.iter().zip(&done.aside) {
+            assert!(std::fs::read(to).unwrap() == before[*f], "{f} is kept");
+        }
+        assert_eq!(n.meta(A).applied, done.r.0, "{kept:?}");
+        assert_eq!(n.meta(A).restored_at_pos, done.r.0, "{kept:?}");
+        let s = open_storage(d.path());
+        let a = log(&n, &s);
+        s.open(A).unwrap();
+        assert!(put(&a, A, "a2", 1).unwrap().1);
+        a.close().unwrap();
+        // Removing the tenant is asked for by name and takes all of it.
+        s.delete_tenant(A).unwrap();
+        assert!(!dir.exists());
+    }
+}
+
+/// A tenant from before phase 3 gets its first outbox only without a rest of
+/// one, and a backup makes none for it either.
+#[test]
+fn a_rest_of_an_outbox_is_a_lost_one_for_an_old_tenant_too() {
+    for rest in ["outbox.db-wal", "outbox.db-shm"] {
+        let d = TempDir::new().unwrap();
+        let (n, s) = node(d.path());
+        lose(&n, A, &d.path().join("away"));
+        drop(s);
+        downgrade_to_main_v3(&main_db(&n, A));
+        std::fs::write(n.outbox(A).with_file_name(rest), "").unwrap();
+        let s = open_storage(d.path());
+        let copy = d.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        assert!(refused(&s.backup(A, &copy).unwrap_err()), "{rest}");
+        assert!(refused(&s.open(A).err().unwrap()), "{rest}");
+        assert!(!n.outbox(A).exists(), "{rest}");
+        drop(s);
+        assert_eq!(accept(&n, A).unwrap().aside.len(), 1, "{rest}");
+        open_storage(d.path()).open(A).unwrap();
+    }
+}
+
+/// Every combination of the three files of `main.db` without the file: the
+/// tenant does not open, no new file appears and what is left stays.
+#[test]
+fn a_lost_main_db_is_never_created_anew() {
+    for left in 0..4 {
+        let d = TempDir::new().unwrap();
+        let (n, s) = node(d.path());
+        let main = main_db(&n, A);
+        std::fs::remove_file(&main).unwrap();
+        for (i, f) in ["main.db-wal", "main.db-shm"].iter().enumerate() {
+            if left & (1 << i) != 0 {
+                std::fs::write(main.with_file_name(f), "rest").unwrap();
+            }
+        }
+        let before = files(main.parent().unwrap());
+        assert!(matches!(s.open(A), Err(StoreError::NotFound)), "{left}");
+        assert!(matches!(s.create_tenant(A), Err(StoreError::AlreadyExists)));
+        let copy = d.path().join("copy");
+        std::fs::create_dir(&copy).unwrap();
+        assert!(s.backup(A, &copy).is_err());
+        assert!(accept(&n, A).is_err(), "{left}");
+        drop(s);
+        let s = open_storage(d.path());
+        assert!(matches!(s.open(A), Err(StoreError::NotFound)), "{left}");
+        assert!(files(main.parent().unwrap()) == before, "{left}");
+    }
 }
 
 fn accept(n: &Node, t: TenantId) -> Result<musubi_store_sqlite::outbox_loss::Loss, LossError> {
@@ -252,6 +381,29 @@ fn accepting_the_loss_reopens_the_tenant_and_reads_everything_again() {
     let (a2, new) = put(&a, A, "a2", 1).unwrap();
     assert!(new && a2 > a1);
     a.close().unwrap();
+}
+
+/// Losses accepted within one second each keep what was left under a name of
+/// their own.
+#[test]
+fn a_second_loss_in_the_same_second_keeps_the_first_rest() {
+    let d = TempDir::new().unwrap();
+    let (n, s) = node(d.path());
+    log(&n, &s).close().unwrap();
+    drop(s);
+    let mut kept = Vec::new();
+    for i in 0u8..3 {
+        std::fs::remove_file(n.outbox(A)).unwrap();
+        for f in ["outbox.db-wal", "outbox.db-shm"] {
+            std::fs::write(n.outbox(A).with_file_name(f), [i; 9]).unwrap();
+        }
+        let aside = accept(&n, A).unwrap().aside;
+        assert_eq!(aside.len(), 2);
+        kept.extend(aside.into_iter().map(|p| (p, [i; 9])));
+        for (p, bytes) in &kept {
+            assert_eq!(std::fs::read(p).unwrap(), bytes, "{}", p.display());
+        }
+    }
 }
 
 /// A log that ends before what the tenant holds cannot give a position.

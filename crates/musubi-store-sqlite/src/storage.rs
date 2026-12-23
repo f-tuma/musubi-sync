@@ -327,7 +327,8 @@ impl Storage for SqliteStorage {
             if name == "outbox.db" && !src.try_exists().map_err(StoreError::Io)? {
                 // A tenant from before phase 3 that was not opened since has
                 // none: nothing was accepted for it, which an empty one says.
-                if !never_had_outbox(&dest.join("main.db"))? {
+                let left = crate::left_behind(&src).map_err(StoreError::Io)?;
+                if !left.is_empty() || !never_had_outbox(&dest.join("main.db"))? {
                     return Err(StoreError::Corrupt(format!(
                         "{} was lost: it is missing",
                         src.display()

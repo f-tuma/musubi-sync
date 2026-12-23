@@ -88,6 +88,28 @@ docker run -d --name musubi-syncd \
 `docker stop` sends SIGTERM; the node stops taking requests, waits up to 5 s
 for open ones and exits 0.
 
+## Many tenants
+
+The node keeps the outboxes of the last tenants that wrote open, about 6 file descriptors each. How
+many follows from the soft limit of open files: 64 with 1024 files, 1024 (the most) from about 7,700.
+Start a container for more than 64 tenants with `--ulimit nofile=65536:65536`, or set `open_outboxes`
+in `config.json`. Tenants beyond the number work too; their outbox is opened for each write.
+
+With a limit below 1920 the node warns at the start (`the open-files limit has no room for the
+outboxes kept open`): it still keeps 64 open, and with many busy tenants it can run out of files.
+
+A closed outbox keeps its `outbox.db-wal`. It holds changes `outbox.db` does not have yet: copy, move
+or put back the two together, also with the node stopped. Plan disk space for these files:
+
+- A closed outbox keeps at most 256 KB, plus an `outbox.db-shm` of 32 KB. A reader that holds the file
+  at that moment delays this to the next time the outbox is closed or the accept log rotates (hourly,
+  sooner after 64 MB).
+- An open outbox that is written a lot keeps about 4 MB until the rotation.
+
+Measured with 512 tenants and 64 open outboxes: at most 148 MB when all write in turn, and 357 MB when
+64 of them write a lot. A higher `open_outboxes` allows about 4 MB for each busy tenant: about 2 GB
+with 512 busy ones all open. On a small disk keep it low.
+
 ## Backup and restore
 
 `backup` runs next to a running node, so it goes through `docker exec`
@@ -116,7 +138,9 @@ Restoring into a new volume, copy the old volume's `accept-log` directory into i
 retry with the `Idempotency-Key` of a change accepted after the backup is a new change, and a create
 that was already delivered is made twice (`docs/ops/pilot-a.md` section 10.1, steps 7 and 10).
 
-A tenant whose `outbox.db` is missing is refused (`500 tenant_damaged`) while the others run on. If the
+A tenant whose `outbox.db` is missing is refused (`500 tenant_damaged`) while the others run on, also
+when its `-wal` or `-shm` is still there. A node without `control.db` but with its `-wal` or `-shm` does
+not start. Do not delete those files: with the original file put back they belong to it. If the
 file cannot be put back, either restore, or give up the tenant's undelivered changes with a one-off
 container and the node stopped: `accept-outbox-loss --config /etc/musubi-syncd/config.json --tenant
 <id>` (`docs/ops/pilot-a.md` section 9.4).

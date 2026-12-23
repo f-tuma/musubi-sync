@@ -51,6 +51,7 @@ pub(crate) fn open_acceptor(
         .map_err(|e| format!("the accept log needs the async runtime: {e}"))?;
     let mut o = AcceptorOptions::new(c.accept_log_dir(), c.data_dir.join("tenants"));
     o.lost = storage.lost_outboxes();
+    o.open_outboxes = crate::descriptors::open_outboxes(c);
     let cue = engine.clone();
     o.on_applied = Some(Arc::new(move |tenant, _| {
         let e = cue.clone();

@@ -277,6 +277,49 @@ fn acceptlog_open_outboxes() {
     a.close().unwrap();
 }
 
+/// The sizes of the `-wal` files of `ts`.
+fn wals(n: &Node, ts: &[TenantId]) -> Vec<u64> {
+    let size = |&t: &TenantId| {
+        let wal = n.outbox(t).with_file_name("outbox.db-wal");
+        std::fs::metadata(wal).unwrap().len()
+    };
+    ts.iter().map(size).collect()
+}
+
+/// With more tenants writing in turn than outboxes stay open each change
+/// closes one, and nothing but that bounds the WAL it leaves: without a
+/// rotation every closed outbox stays at 256 KB or less.
+#[test]
+fn acceptlog_closed_outboxes_keep_a_small_wal() {
+    const OPEN: usize = 2;
+    let ts: Vec<TenantId> = (1..=6).map(TenantId::from_u128).collect();
+    let d = TempDir::new().unwrap();
+    let mut n = Node::new(d.path(), &ts);
+    n.segment_bytes = 64 << 20;
+    let mut o = n.options();
+    o.open_outboxes = OPEN;
+    let a = Acceptor::open(n.control.clone(), o).unwrap();
+    let (mut largest, mut before, mut folded) = (0, vec![0; ts.len()], 0);
+    for i in 0..60 {
+        for &t in &ts {
+            put(&a, t, &format!("{i}-{}", "x".repeat(400)), 1).unwrap();
+        }
+        // Visits every tenant in turn too, so the last ones stay open.
+        applied(&a);
+        let now = wals(&n, &ts);
+        largest = largest.max(*now[..ts.len() - OPEN].iter().max().unwrap());
+        folded += now.iter().zip(&before).filter(|(n, b)| n < b).count();
+        before = now;
+    }
+    assert_eq!(n.segments().len(), 1, "no rotation");
+    assert!(
+        largest <= 256 << 10,
+        "{largest} bytes beside a closed outbox"
+    );
+    assert!(folded >= ts.len(), "written enough to fold: {folded}");
+    a.close().unwrap();
+}
+
 /// Plan 3.2 point 8: records over many segments are replayed in position
 /// order, and their keys are taken.
 #[test]

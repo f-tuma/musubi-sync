@@ -79,7 +79,7 @@ pub(crate) fn live_tenants(c: &Connection) -> Result<Vec<TenantId>> {
 impl SqliteControl {
     /// Opens (creating if missing) and, if older, migrates the control database
     /// at `path`. A newer file is `SchemaTooNew` before any pragma or write
-    /// touches it.
+    /// touches it; a missing one whose `-wal` or `-shm` is there is `Corrupt`.
     pub fn open(path: &std::path::Path) -> Result<Self, StoreError> {
         let found = crate::schema::probe_version(path)?;
         let supported = crate::schema::CONTROL_MIGRATIONS.len() as u32;
