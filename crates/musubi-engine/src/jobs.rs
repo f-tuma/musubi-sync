@@ -1172,7 +1172,11 @@ impl<S: Storage + 'static> Engine<S> {
         .await?;
         exceptions.extend(listed);
         unchanged.extend(more);
-        // shortcut: a delta interrupted before its last page (provider error, expired cursor, crash) forgets the exceptions it collected; the orphans then stay until the next full read (stale only, nothing live is removed). Persist them with the cursor if that shows up.
+        // A delta that may go on where another one stopped has only its own
+        // exceptions; the store has those of the pages before.
+        if delta && last && listing.began.is_none() {
+            self.strays(tenant, cx, col, exceptions).await?;
+        }
         if delta && last && !exceptions.is_empty() {
             let orphans = self
                 .orphans(tenant, id, exceptions, listed_keys, &removals)
@@ -1208,6 +1212,49 @@ impl<S: Storage + 'static> Engine<S> {
             self.listing_ended(tenant, id);
         }
         Ok(seq)
+    }
+
+    /// Adds to the delta's `exceptions` those that the store knows of series
+    /// not live. One stored as not cancelled is read directly first, unless
+    /// this delta listed it: a deletion took it, or it stays without its
+    /// series (an invitation to one occurrence), and the store looks alike.
+    async fn strays(
+        &self,
+        tenant: TenantId,
+        cx: &Cx,
+        col: &CollectionState,
+        exceptions: &mut Vec<ingest::Exception>,
+    ) -> Result<(), EngineError> {
+        let id = col.id;
+        let listed: HashSet<RemoteKey> = exceptions
+            .iter()
+            .filter(|e| e.seen == ingest::Seen::Live)
+            .map(|e| e.key.clone())
+            .collect();
+        let unsure = self
+            .read(tenant, move |s| {
+                let views = s.stray_exceptions(id)?;
+                let live = ingest::stored_exceptions(&views)?;
+                let live = live.iter().filter(|e| e.seen == ingest::Seen::Live);
+                let live: Vec<_> = live.filter(|e| !listed.contains(&e.key)).collect();
+                let masters: Vec<_> = live.iter().map(|e| e.master.clone()).collect();
+                // Without a master there was no deletion to miss.
+                let masters = s.items_by_remote(id, &masters)?;
+                let gone: HashSet<_> = masters.iter().map(|m| &m.key).collect();
+                let keys = live.iter().filter(|e| gone.contains(&e.master));
+                let keys: Vec<_> = keys.map(|e| e.key.clone()).collect();
+                s.items_by_remote(id, &keys)
+            })
+            .await?;
+        self.verify(tenant, cx, col, unsure, None).await?;
+        let stored = self
+            .read(tenant, move |s| {
+                ingest::stored_exceptions(&s.stray_exceptions(id)?)
+            })
+            .await?;
+        let cancelled = |e: &ingest::Exception| e.seen == ingest::Seen::Cancelled;
+        exceptions.extend(stored.into_iter().filter(cancelled));
+        Ok(())
     }
 
     /// The delta's `exceptions` whose series is gone, from whether each

@@ -22,13 +22,17 @@
 //! [`dav`] is the in-process fake CalDAV/CardDAV server, [`radicale`] runs a
 //! local Radicale, and [`conformance`] holds the scenario format and the
 //! `Target` trait of the conformance runner (`tests/conformance.rs`).
+//! [`canonical`] generates random canonical documents for property tests
+//! and [`laws`] holds the laws a codec keeps for them.
 //! [`store`] turns tenant files back into earlier schemas for upgrade tests.
 //! [`lazyfs`] drives a LazyFS mount for the power-loss tests.
 
+pub mod canonical;
 pub mod conformance;
 pub mod dav;
 pub mod google;
 pub mod harness;
+pub mod laws;
 pub mod lazyfs;
 pub mod radicale;
 pub mod served;
@@ -51,6 +55,7 @@ use musubi_model::capability::{
     ClientIdCharset, ClientIdRule, ConditionalWrite, DeltaSupport, Fidelity, KindCapabilities,
     Limits, ProviderId, PushSupport, RecurrenceSupport, ZoneSupport,
 };
+use musubi_model::control::Alarm;
 use musubi_model::control::Credentials;
 use musubi_model::provider::ChannelId;
 use musubi_model::provider::Decoded;
@@ -1321,24 +1326,32 @@ impl Clock for FixedClock {
 
 /// A clock that moves only when told to. Cheap to clone; clones share the time.
 #[derive(Debug, Clone)]
-pub struct ManualClock(Arc<Mutex<Timestamp>>);
+pub struct ManualClock(tokio::sync::watch::Sender<Timestamp>);
 
 impl ManualClock {
     /// A clock standing at `t`.
     pub fn new(t: Timestamp) -> Self {
-        Self(Arc::new(Mutex::new(t)))
+        Self(tokio::sync::watch::Sender::new(t))
     }
 
-    /// Moves the clock forward by `d`.
+    /// Moves the clock by `d`; back if negative.
     pub fn advance(&self, d: SignedDuration) {
-        let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *t += d;
+        self.0.send_modify(|t| *t += d);
     }
 }
 
 impl Clock for ManualClock {
     fn now(&self) -> Timestamp {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *self.0.borrow()
+    }
+}
+
+#[async_trait]
+impl Alarm for ManualClock {
+    async fn reached(&self, at: Timestamp) -> std::io::Result<()> {
+        // The sender lives in `self`, so the wait ends only with the time.
+        let _ = self.0.subscribe().wait_for(|t| *t >= at).await;
+        Ok(())
     }
 }
 

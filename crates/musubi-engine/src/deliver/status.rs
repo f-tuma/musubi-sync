@@ -60,7 +60,7 @@ impl<S: Storage + 'static> Engine<S> {
             let pending = ov.lock().find(pos).map(|(entity, x)| MutationStatus {
                 entity,
                 kind: x.kind,
-                op: x.op,
+                op: x.change.op,
                 applied: false,
                 deliveries: Vec::new(),
             });

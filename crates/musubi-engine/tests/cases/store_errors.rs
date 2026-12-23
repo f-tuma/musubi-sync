@@ -85,6 +85,33 @@ async fn a_job_is_given_up_before_a_lease_that_cannot_be_extended_ends() {
     assert_eq!(h.live("cal1", &["a"]), ["a"]);
 }
 
+/// The lane that gave the job up sleeps until its lease ends, and no longer.
+#[tokio::test(start_paused = true)]
+async fn a_sleeping_lane_takes_a_given_up_job_over_as_its_lease_ends() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.fake.hold_full_reads();
+    h.engine.connect(ACCOUNT).await.unwrap();
+    let _running = h.engine.start();
+    until(|| h.fake.calls().full_reads == 1).await;
+
+    let control = h.refuse_lease_extensions();
+    let beat = h.config.lease_for / 3;
+    for _ in 0..2 {
+        h.advance(beat);
+        tokio::time::sleep(beat).await;
+    }
+    control.execute_batch("DROP TRIGGER no_extend").unwrap();
+    h.fake.release_full_reads();
+    h.advance(beat - Duration::from_secs(1));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.fake.calls().full_reads, 1, "given up, and the lease still runs");
+
+    h.advance(Duration::from_secs(2));
+    until(|| h.fake.calls().full_reads == 2).await;
+    assert_eq!(h.engine.late_wakes(), 0, "woken by the lease's end");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_job_is_given_up_before_its_lease_ends_while_an_extension_hangs() {
     let h = H::new();
