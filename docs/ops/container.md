@@ -114,7 +114,9 @@ Plan disk space for these files:
 Measured for the outboxes with 512 tenants and 64 open outboxes: at most 148 MB when all write in
 turn, and 357 MB when 64 of them write a lot. A higher `open_outboxes` allows about 4 MB for each busy
 tenant: about 2 GB with 512 busy ones all open. On a small disk keep it low. Measured for `main.db`
-with 512 tenants that write in turn: 135 MB.
+with 512 tenants that write in turn: 135 MB. For small tenants these files are bigger than their
+`main.db`. Plan up to about 0.3 MB for each closed tenant and 8 MB for each open one: about 3.3 GB
+with 10,000 tenants.
 
 ## Backup and restore
 
