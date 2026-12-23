@@ -140,8 +140,14 @@ async fn round(
     };
     ws.w.kill();
     let unwritten = synced.is_some_and(|i: usize| {
-        let states = ws.accepted().remove(&reqs[i].key).expect("accepted");
-        states.iter().any(|s| s == "sent")
+        ws.outbox_db()
+            .query_row(
+                "SELECT d.state = 'sent' FROM deliveries d JOIN mutations m ON m.pos = d.mutation
+                 WHERE m.idem_key = ?1",
+                [&reqs[i].key],
+                |r| r.get(0),
+            )
+            .expect("delivery")
     });
     ws.w.serve(&[]);
     let mut landed = Vec::new();
