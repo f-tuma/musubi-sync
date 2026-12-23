@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 /// write would pass for an idle flush.
 const IDLE_FLUSH: u64 = 34;
 
+/// Read connections the store pools per tenant (`IDLE_READERS` in its storage.rs).
+const IDLE_READERS: usize = 4;
+
 /// Syncs by the file they stored.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Syncs {
@@ -333,7 +336,7 @@ async fn a_write_costs_exactly_its_syncs() {
         "{outbox_wal:?}"
     );
     // The writer of the outbox and each pooled reader of `main.db`, once.
-    assert!(dirs <= 5, "{dirs} syncs of the directory");
+    assert!(dirs <= 1 + IDLE_READERS, "{dirs} syncs of the directory");
 
     let cal = n.w.fake.primary();
     for title in ["theirs", "theirs again"] {
