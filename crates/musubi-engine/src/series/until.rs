@@ -18,14 +18,11 @@ use jiff::{Span, Timestamp, ToSpan};
 use musubi_model::MutationError;
 use musubi_model::event::PatchObject;
 use musubi_model::patch::Map;
-use musubi_model::series::{SeriesMove, anchor};
+use musubi_model::series::{RULES, SeriesMove, anchor};
 use musubi_recurrence::{RecurrenceError, Series, expand, recurrence_id};
 use serde_json::Value;
 
 use super::{unsupported, zone};
-
-/// The members with rules.
-pub(crate) const RULES: [&str; 2] = ["recurrenceRules", "excludedRecurrenceRules"];
 
 /// `item` has a rule that ends at a moment.
 pub(crate) fn bounded(item: &Map) -> bool {
@@ -69,22 +66,6 @@ pub(super) fn moved(old: &Map, new: &Map) -> Result<PatchObject, MutationError> 
 pub(super) fn ends(rule: &str) -> bool {
     let mut parts = rule.split(';').filter_map(|p| p.split_once('='));
     until(rule).is_some() || parts.any(|p| p.0.eq_ignore_ascii_case("COUNT"))
-}
-
-/// The rules of `old` and `new` differ in more than where they end.
-pub(super) fn other_days(old: &Map, new: &Map) -> bool {
-    let days = |item: &Map| {
-        RULES.map(|k| {
-            let rules = item.get(k).and_then(Value::as_array).into_iter().flatten();
-            let endless = |r: &str| -> Vec<String> {
-                let parts = r.split(';').filter(|p| !ends(p));
-                parts.map(str::to_owned).collect()
-            };
-            let texts = rules.filter_map(Value::as_str);
-            texts.map(endless).collect::<Vec<_>>()
-        })
-    };
-    days(old) != days(new)
 }
 
 /// The value of the `UNTIL` of `rule`.

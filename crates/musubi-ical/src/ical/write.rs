@@ -41,12 +41,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use calcard::icalendar::{ICalendar, ICalendarEntry};
+use musubi_model::series::RULES;
 use musubi_model::write::{CodecWrite, EventPatch, TaskPatch, Unsupported};
 use serde::de::DeserializeOwned;
 
 use super::{
     CalendarEvent, CalendarTask, Cx, DateTime, Event, HashMap, ICalendarValue, IcalCodec, Item,
-    MediaType, NOT_PATCHED, PatchObject, Raw, Task, Value, Zone, fold, local_in, parts,
+    MediaType, NOT_PATCHED, Part, PatchObject, Raw, Task, Value, Zone, fold, local_in, parts,
 };
 use crate::patch::{
     self, Block, Doc, Map, PLine, Res, differing, members, naming, obj, params, raw_value, refuse,
@@ -57,6 +58,7 @@ use value::{changed, flag, is_utc, member, moment};
 mod create;
 mod custom_zone;
 mod members;
+mod occurrences;
 mod reframe;
 mod value;
 mod zone;
@@ -91,9 +93,6 @@ impl CodecWrite<Task> for IcalCodec {
 
 /// The member with the zone of an item's times.
 const ZONE: &str = "timeZone";
-
-/// The members with the rules of a series.
-const RULES: [&str; 2] = ["recurrenceRules", "excludedRecurrenceRules"];
 
 /// What [`encode`] needs beyond [`Item`].
 trait Writable: Item + DeserializeOwned {
@@ -140,27 +139,17 @@ impl Named<'_> {
             != musubi_model::patch::at(self.patched, pointer)
     }
 
-    /// The patched item excludes the occurrence at `pointer` itself, not only
-    /// with its whole series.
-    fn excludes(&self, pointer: &str) -> bool {
-        let o = musubi_model::patch::at(self.patched, pointer);
-        excluded(o.and_then(Value::as_object))
-    }
-
     fn alert_keys(&self) -> (Vec<String>, Vec<String>) {
-        let keys = |m: &Map| {
-            let mut keys: Vec<String> = m
-                .get("alerts")
-                .and_then(Value::as_object)
-                .map(|a| a.keys().cloned().collect())
-                .unwrap_or_default();
-            keys.sort_by(|a, b| {
-                super::project::alert_order(a).cmp(&super::project::alert_order(b))
-            });
-            keys
-        };
-        (keys(self.read), keys(self.patched))
+        (alert_keys(self.read), alert_keys(self.patched))
     }
+}
+
+/// The keys of the alerts of `item`, in the order `project` numbers them.
+fn alert_keys(item: &Map) -> Vec<String> {
+    let alerts = item.get("alerts").and_then(Value::as_object);
+    let mut keys: Vec<String> = alerts.into_iter().flat_map(Map::keys).cloned().collect();
+    keys.sort_by(|a, b| super::project::alert_order(a).cmp(&super::project::alert_order(b)));
+    keys
 }
 
 fn lift<T: Writable>(base: &T, current: &Raw) -> Res<PatchObject> {
@@ -314,18 +303,14 @@ fn edit<T: Writable>(
         alerts: None,
     };
     // The alerts of an exception by key: its override's, else the base's.
-    let alert_keys = |m: &Map, at: &str| -> Vec<String> {
-        let own = musubi_model::patch::at(m, &format!("recurrenceOverrides/{at}/alerts"));
-        let mut keys: Vec<String> = own
-            .or_else(|| m.get("alerts"))
-            .and_then(Value::as_object)
-            .map(|a| a.keys().cloned().collect())
-            .unwrap_or_default();
-        keys.sort_by(|a, b| super::project::alert_order(a).cmp(&super::project::alert_order(b)));
-        keys
+    let keys_at = |m: &Map, at: &str| -> Vec<String> {
+        match musubi_model::patch::at(m, &format!("recurrenceOverrides/{at}/alerts")) {
+            Some(own) => alert_keys(&Map::from_iter([("alerts".to_owned(), own.clone())])),
+            None => alert_keys(m),
+        }
     };
     let exception_form = |zone: &Option<Zone>, at: &str| Form {
-        alerts: Some((alert_keys(named.read, at), alert_keys(named.patched, at))),
+        alerts: Some((keys_at(named.read, at), keys_at(named.patched, at))),
         ..form(zone)
     };
     let base_form = Form {
@@ -370,6 +355,7 @@ fn edit<T: Writable>(
         .copied()
         .collect();
     let is_master = parts[base].1.rid.is_none();
+    let (was, whole) = (cancelled::<T>(old)?, cancelled::<T>(new)?);
     for at in keys {
         let (o, n) = (old_ov.get(&at), new_ov.get(&at));
         let field = format!("recurrenceOverrides/{}", key(at)?);
@@ -381,11 +367,11 @@ fn edit<T: Writable>(
                 let (ast, p) = &parts[j];
                 let c = comp(*ast)?;
                 let range = (doc.comps[c].begin, doc.comps[c].end + 1);
-                // A component goes only when the patch says so of its own
-                // override: it may hold lines no member carries.
-                let itself = named.excludes(&field);
+                // A component may hold lines no member carries: it goes only
+                // when the patch says so of its own override, and in a
+                // cancelled series only with its override.
                 let named = named.names(&field);
-                let goes = n.is_none() || (excluded(n) && !p.item.cancelled() && named && itself);
+                let goes = n.is_none() || (excluded(n) && !p.item.cancelled() && named && !whole);
                 if goes && !named {
                     return refuse_fields(
                         vec![field],
@@ -403,8 +389,8 @@ fn edit<T: Writable>(
                         undated(Dates::Added)?;
                         changes.push((range.0, range.1, Vec::new()));
                     }
-                    // The whole series is cancelled, and with it an
-                    // exception that says nothing of its own status.
+                    // The whole series is cancelled, and with it each
+                    // exception without a status of its own.
                     (Some(_), false) if excluded(n) && !goes => {
                         let mut b = doc.block(c);
                         b.put("STATUS", Some("CANCELLED"))?;
@@ -419,7 +405,7 @@ fn edit<T: Writable>(
                         undated(Dates::Excluded)?;
                         let mut b = doc.block(c);
                         b.put("STATUS", None)?;
-                        let mut oe = own(&p.item)?;
+                        let mut oe = own(p, &parts[base].1)?;
                         T::without_status(&mut oe)?;
                         let mut ne = effective(new, n, at)?;
                         if !patch.contains_key("sequence")
@@ -429,13 +415,10 @@ fn edit<T: Writable>(
                             ne.insert("sequence".into(), sequence.clone());
                             kept.push((key(at)?, sequence));
                         }
-                        edit_checked::<T>(
-                            &mut b,
-                            &exception_form(&p.zone, &key(at)?),
-                            &oe,
-                            &ne,
-                            &field,
-                        )?;
+                        // Its override said nothing of its alerts.
+                        let mut form = exception_form(&p.zone, &key(at)?);
+                        form.alerts = form.alerts.map(|(_, now)| (alert_keys(&oe), now));
+                        edit_checked::<T>(&mut b, &form, &oe, &ne, &field)?;
                         changes.push((range.0, range.1, b.lines));
                     }
                     (Some(_), false) => {
@@ -477,8 +460,16 @@ fn edit<T: Writable>(
                     // An added date with changes of its own is a period; its
                     // line stays next to the component that says more.
                     let stays = add_component && which == Dates::Added && !o.is_empty();
-                    let dated = stays
-                        || remove_date(&mut master, &mut cx, which, at, base_zone.as_ref(), new)?;
+                    let zone = base_zone.as_ref();
+                    let mut dated =
+                        stays || remove_date(&mut master, &mut cx, which, at, zone, new)?;
+                    // An added date of a cancelled series: only the status
+                    // excluded it, and its own line is there for it.
+                    if !dated && was && which == Dates::Excluded {
+                        dated = n.is_some()
+                            || remove_date(&mut master, &mut cx, Dates::Added, at, zone, new)?;
+                        add_rdate = false;
+                    }
                     if !dated {
                         return refuse_fields(vec![field], "no date line for the override");
                     }
@@ -618,6 +609,13 @@ fn overrides(item: &Map) -> Res<BTreeMap<DateTime, Map>> {
         .collect()
 }
 
+/// The whole of `item` is cancelled.
+fn cancelled<T: Writable>(item: &Map) -> Res<bool> {
+    let item: T = serde_json::from_value(Value::Object(item.clone()))
+        .map_err(|e| Unsupported::new(format!("patched item is invalid: {e}")))?;
+    Ok(item.cancelled())
+}
+
 /// The override of an added date without changes.
 fn added_date(o: Option<&Map>) -> bool {
     o.is_some_and(Map::is_empty)
@@ -627,9 +625,14 @@ fn excluded(o: Option<&Map>) -> bool {
     o.and_then(|m| m.get("excluded")) == Some(&Value::Bool(true))
 }
 
-/// The members of exception `item` an override can patch.
-fn own<T: Writable>(item: &T) -> Res<Map> {
-    let mut m = obj(item)?;
+/// The members of the exception `part` an override can patch, with its
+/// times in the zone of the series `base`, as a decode reads them.
+fn own<T: Writable>(part: &Part<T>, base: &Part<T>) -> Res<Map> {
+    let mut item: T = serde_json::from_value(Value::Object(obj(&part.item)?))
+        .map_err(|e| Unsupported::new(format!("{e}")))?;
+    item.rebase(part.zone.as_ref(), base.zone.as_ref(), &base.item)
+        .map_err(Unsupported::new)?;
+    let mut m = obj(&item)?;
     m.retain(|k, _| !NOT_PATCHED.contains(&k.as_str()));
     Ok(m)
 }

@@ -4,8 +4,8 @@
 //! Nextcloud, Thunderbird, RFC 5545 examples) and two bodies written here
 //! after the documented output of clients the corpus lacks (see [`SHAPES`]).
 //!
-//! One patch makes up to three edits (a member, a reply, an attendee added,
-//! renamed or removed, an alarm added, retimed or removed, an occurrence
+//! One patch makes up to four edits (a member, another day, zone or rule, a
+//! reply, an attendee added, renamed or removed, an alarm added, retimed or removed, an occurrence
 //! changed, excluded or dropped). An accepted edit must leave, byte for
 //! byte with its folding: every line outside the item (the calendar's own,
 //! a VTIMEZONE) unless the times change; every line of the item outside
@@ -13,13 +13,14 @@
 //! component of every alarm and of every exception the patch does not
 //! name. A named one keeps what the edit does not change: an attendee's
 //! other parameters, an alarm's other lines, an exception's own lines. A
-//! refusal names its fields.
+//! refusal names its fields. In a series the patch cancels every exception
+//! keeps its component, and the cancel can be undone.
 
 use musubi_ical::IcalCodec;
 use musubi_model::patch::{Map, at};
 use musubi_model::provider::{Codec, Decoded};
 use musubi_model::remote::MediaType;
-use musubi_model::write::{CodecWrite, EventPatch, TaskPatch};
+use musubi_model::write::{CodecWrite, EventPatch, TaskPatch, Unsupported};
 use musubi_model::{Event, Raw, Task};
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -33,7 +34,7 @@ use serde_json::{Value, json};
 ///   lines with `X-NUM-GUESTS` and `CUTYPE`, an `EMAIL` alarm with its own
 ///   `ATTENDEE` and an `X-` property, Apple's `ACTION:NONE` alarm before the
 ///   others, an exception with an attachment and its own alarm, an
-///   `EXDATE`, and `X-` properties in every component;
+///   `EXDATE`, an `RDATE`, and `X-` properties in every component;
 /// - Tasks.org / OpenTasks: a VTODO with `X-APPLE-SORT-ORDER`,
 ///   `RELATED-TO;RELTYPE=PARENT`, a relative and an absolute alarm with
 ///   `X-WR-ALARMUID`.
@@ -162,6 +163,12 @@ enum Edit {
     Enum(&'static str, &'static str),
     /// The item a day later.
     Move,
+    /// The same clock in another zone.
+    Zone,
+    /// A rule that has every occurrence of the old one.
+    Rule,
+    /// The whole item, with every occurrence.
+    Cancel,
     Reply(Index),
     Rename(Index),
     RemovePerson(Index),
@@ -188,6 +195,9 @@ fn edit() -> impl Strategy<Value = Edit> {
         2 => text.prop_map(Edit::Text),
         2 => value.prop_map(|(k, v)| Edit::Enum(k, v)),
         2 => Just(Edit::Move),
+        1 => Just(Edit::Zone),
+        1 => Just(Edit::Rule),
+        1 => Just(Edit::Cancel),
         2 => any::<Index>().prop_map(Edit::Reply),
         1 => any::<Index>().prop_map(Edit::Rename),
         1 => any::<Index>().prop_map(Edit::RemovePerson),
@@ -199,6 +209,18 @@ fn edit() -> impl Strategy<Value = Edit> {
         1 => any::<Index>().prop_map(Edit::Exclude),
         2 => any::<Index>().prop_map(Edit::Retitle),
     ]
+}
+
+/// The edits of one patch. Every other one cancels the item together with
+/// what writes its times anew, so that each default run meets every such
+/// pair on a series with exceptions many times.
+fn edits() -> impl Strategy<Value = Vec<Edit>> {
+    let times = proptest::sample::select(vec![Edit::Move, Edit::Zone, Edit::Rule]);
+    let cancelled = (times, prop::collection::vec(edit(), 0..3)).prop_map(|(t, more)| {
+        let both = [Edit::Cancel, t];
+        both.into_iter().chain(more).collect()
+    });
+    prop_oneof![1 => prop::collection::vec(edit(), 1..4), 1 => cancelled]
 }
 
 fn keys(d: &Map, member: &str) -> Vec<String> {
@@ -229,6 +251,19 @@ fn pointer(edit: &Edit, d: &Map, task: bool) -> Option<(String, Value)> {
             let at: jiff::civil::DateTime = d.get(member)?.as_str()?.parse().ok()?;
             let next = at.checked_add(jiff::Span::new().days(1)).ok()?;
             (member.to_owned(), json!(next))
+        }
+        Edit::Zone => {
+            d.get("timeZone")?.as_str()?;
+            ("timeZone".to_owned(), json!("America/New_York"))
+        }
+        Edit::Rule => {
+            d.get("recurrenceRules")?;
+            ("recurrenceRules".to_owned(), json!(["FREQ=DAILY"]))
+        }
+        Edit::Cancel => {
+            let member = if task { "progress" } else { "status" };
+            (d.get(member) != Some(&json!("cancelled")))
+                .then(|| (member.to_owned(), json!("cancelled")))?
         }
         Edit::Reply(i) => {
             let key = pick("participants", i)?;
@@ -302,6 +337,16 @@ fn targets(member: &str) -> &'static [&'static str] {
         "freeBusyStatus" => &["TRANSP"],
         "participants" => &["ATTENDEE", "ORGANIZER"],
         "recurrenceOverrides" => &["EXDATE", "RDATE"],
+        "recurrenceRules" => &["RRULE"],
+        "timeZone" => &[
+            "DTSTART",
+            "DTEND",
+            "DURATION",
+            "DUE",
+            "EXDATE",
+            "RDATE",
+            "RECURRENCE-ID",
+        ],
         "start" | "due" => &["DTSTART", "DTEND", "DURATION", "DUE"],
         _ => &[],
     }
@@ -361,8 +406,11 @@ fn check(before: &str, after: &str, d: &Map, patch: &Map, task: bool) -> Result<
         .map_err(|e| TestCaseError::fail(format!("{e}")))?;
     let patched = patched.as_object().cloned().unwrap_or_default();
     // The calendar's own lines stay, and every VTIMEZONE unless the item
-    // moves (it is then checked against the zone data, and kept or replaced).
-    let moved = members.contains(&"start") || members.contains(&"due");
+    // gets other occurrences (it is then checked against the zone data, and
+    // kept or replaced).
+    let moved = ["start", "due", "timeZone", "recurrenceRules"]
+        .iter()
+        .any(|m| members.contains(m));
     let outside = |all: Vec<String>| -> Vec<String> {
         let mut zone = false;
         all.into_iter()
@@ -468,34 +516,47 @@ fn check(before: &str, after: &str, d: &Map, patch: &Map, task: bool) -> Result<
     // every line (an occurrence takes the series' member where its override
     // has none, so the lines of a named member may follow); a named one that
     // stays keeps the lines of its own.
-    let touched = |c: &Comp| -> bool {
-        // Named when the body without it reads with another override changed.
-        patch.keys().any(|k| k.starts_with("recurrenceOverrides")) && {
-            let id = rid(c).unwrap_or_default();
-            let digits: String = unfolded(&id)
-                .rsplit(':')
-                .next()
-                .unwrap_or("")
-                .chars()
-                .filter(char::is_ascii_digit)
-                .collect();
-            patch
-                .keys()
-                .filter(|k| k.starts_with("recurrenceOverrides/"))
-                .any(|k| {
-                    let key: String = k
-                        .split('/')
-                        .nth(1)
-                        .unwrap_or("")
-                        .chars()
-                        .filter(char::is_ascii_digit)
-                        .collect();
-                    key.get(..8) == digits.get(..8)
-                })
+    let digits = |s: &str| -> String { s.chars().filter(char::is_ascii_digit).take(8).collect() };
+    let on = |c: &Comp| {
+        let id = unfolded(&rid(c).unwrap_or_default());
+        digits(id.rsplit(':').next().unwrap_or(""))
+    };
+    let edits_of = |c: &Comp| {
+        let day = on(c);
+        let all = patch.iter();
+        all.filter(move |(k, _)| {
+            let key = k.strip_prefix("recurrenceOverrides/");
+            key.is_some_and(|k| digits(k) == day)
+        })
+    };
+    let touched = |c: &Comp| edits_of(c).next().is_some();
+    // Its component goes with its override, or when an occurrence is
+    // excluded; in a cancelled series that one is cancelled like the others.
+    let cancelled = ["status", "progress"]
+        .iter()
+        .any(|m| patched.get(*m) == Some(&json!("cancelled")));
+    let goes = |c: &Comp| {
+        edits_of(c).any(|(_, v)| v.is_null() || !cancelled && v.get("excluded").is_some())
+    };
+    let stay = old.iter().filter(|c| rid(c).is_some() && !goes(c));
+    let stay: Vec<&Comp> = stay.collect();
+    let now: Vec<&Comp> = new.iter().filter(|c| rid(c).is_some()).collect();
+    // In another zone the RECURRENCE-ID is another: the order tells.
+    let zone = members.contains(&"timeZone");
+    let same = |c: &Comp| match zone {
+        true => {
+            let i = stay.iter().position(|s| *s == c)?;
+            now.get(i).copied()
         }
+        false => now.iter().find(|n| rid(n) == rid(c)).copied(),
     };
     for c in old.iter().filter(|c| rid(c).is_some()) {
-        let same = new.iter().find(|n| rid(n) == rid(c));
+        let same = same(c);
+        prop_assert!(
+            same.is_some() || !cancelled || goes(c),
+            "a cancelled series lost a component: {:?}\n{after}",
+            rid(c)
+        );
         if !touched(c) {
             let n = same.ok_or_else(|| {
                 TestCaseError::fail(format!(
@@ -541,6 +602,47 @@ fn check(before: &str, after: &str, d: &Map, patch: &Map, task: bool) -> Result<
     Ok(())
 }
 
+fn encode(body: &str, patch: &Map, task: bool) -> Result<Raw, Unsupported> {
+    let raw = Raw {
+        media_type: MediaType::Calendar,
+        body: body.as_bytes().to_vec(),
+    };
+    match task {
+        true => <IcalCodec as CodecWrite<Task>>::encode(Some(&raw), &TaskPatch(patch.clone())),
+        false => <IcalCodec as CodecWrite<Event>>::encode(Some(&raw), &EventPatch(patch.clone())),
+    }
+}
+
+/// A patch that cancels the item can be undone: with the status it had and
+/// the occurrences the entity still has, it reads with its old status again.
+fn undone(out: &str, d: &Map, patch: &Map, task: bool) -> Result<(), TestCaseError> {
+    let member = if task { "progress" } else { "status" };
+    if patch.get(member) != Some(&json!("cancelled")) {
+        return Ok(());
+    }
+    let mut entity = Value::Object(d.clone());
+    musubi_model::patch::apply(&mut entity, patch)
+        .map_err(|e| TestCaseError::fail(format!("{e}")))?;
+    let mut back = Map::new();
+    for (k, v) in [
+        (member, d.get(member)),
+        ("recurrenceOverrides", entity.get("recurrenceOverrides")),
+    ] {
+        back.insert(k.to_owned(), v.cloned().unwrap_or(Value::Null));
+    }
+    let again = encode(out, &back, task)
+        .map_err(|e| TestCaseError::fail(format!("cannot be undone: {e} {:?}\n{out}", e.fields)))?;
+    let again = String::from_utf8_lossy(&again.body).into_owned();
+    let now = decode(&again, task).unwrap_or_default();
+    prop_assert_eq!(
+        now.get(member),
+        d.get(member),
+        "the status is another\n{}",
+        again
+    );
+    Ok(())
+}
+
 fn run(body: &str, edits: &[Edit], task: bool) -> Result<bool, TestCaseError> {
     let Some(d) = decode(body, task) else {
         return Ok(false);
@@ -560,21 +662,15 @@ fn run(body: &str, edits: &[Edit], task: bool) -> Result<bool, TestCaseError> {
     if patch.is_empty() {
         return Ok(false);
     }
-    let raw = Raw {
-        media_type: MediaType::Calendar,
-        body: body.as_bytes().to_vec(),
-    };
-    let out = match task {
-        true => <IcalCodec as CodecWrite<Task>>::encode(Some(&raw), &TaskPatch(patch.clone())),
-        false => <IcalCodec as CodecWrite<Event>>::encode(Some(&raw), &EventPatch(patch.clone())),
-    };
-    match out {
+    match encode(body, &patch, task) {
         Err(e) => {
             prop_assert!(!e.fields.is_empty(), "a refusal names no field: {e}");
             Ok(false)
         }
         Ok(out) => {
-            check(body, &String::from_utf8_lossy(&out.body), &d, &patch, task)?;
+            let out = String::from_utf8_lossy(&out.body).into_owned();
+            check(body, &out, &d, &patch, task)?;
+            undone(&out, &d, &patch, task)?;
             Ok(true)
         }
     }
@@ -585,7 +681,7 @@ proptest! {
     fn an_edit_on_a_real_calendar_object_leaves_the_rest_alone(
         // The written shapes as often as the whole corpus.
         which in prop_oneof![1 => 0..SHAPES, 1 => any::<Index>().prop_map(|i| SHAPES + i.index(1000))],
-        edits in prop::collection::vec(edit(), 1..4),
+        edits in edits(),
     ) {
         let all = bodies();
         let body = &all[which.min(SHAPES + (which - SHAPES.min(which)) % (all.len() - SHAPES))];
@@ -615,6 +711,7 @@ fn edits_of_every_kind_are_accepted_somewhere() {
     let all_kinds = [
         "AddAlert",
         "AddPerson",
+        "Cancel",
         "DropOverride",
         "Enum",
         "Exclude",
@@ -624,8 +721,73 @@ fn edits_of_every_kind_are_accepted_somewhere() {
         "Rename",
         "Reply",
         "Retitle",
+        "Rule",
         "Text",
         "Trigger",
+        "Zone",
     ];
     assert_eq!(accepted.into_iter().collect::<Vec<_>>(), all_kinds);
+}
+
+/// Cancelled and confirmed again, a series has every line it had, also those
+/// of an exception that differs from the series in its zone, has no time of
+/// its own or other alarms.
+#[test]
+fn a_cancelled_series_that_is_confirmed_again_is_as_it_was() {
+    let alarm = |n: u8| {
+        format!("BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT{n}M\nDESCRIPTION:a\nEND:VALARM\n")
+    };
+    let of = |kind: &str, first: &str, own: &str| {
+        format!(
+            "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//x//EN\nBEGIN:{kind}\nUID:u\n\
+             DTSTAMP:20261101T000000Z\nSUMMARY:Walk\n{first}RRULE:FREQ=WEEKLY\nEND:{kind}\n\
+             BEGIN:{kind}\nUID:u\nDTSTAMP:20261101T000000Z\nSUMMARY:Run\nX-KEEP:1\n{own}\
+             END:{kind}\nEND:VCALENDAR\n"
+        )
+        .replace('\n', "\r\n")
+    };
+    let nine = "DTSTART:20261102T090000Z\nDTEND:20261102T100000Z\n";
+    let same = "RECURRENCE-ID:20261109T090000Z\nDTSTART:20261109T090000Z\nDTEND:20261109T100000Z\n";
+    let two = format!("{nine}{}{}", alarm(5), alarm(9));
+    let zoned = "RECURRENCE-ID:20261109T090000Z\nDTSTART;TZID=Europe/Prague:20261109T140000\n\
+                 DTEND;TZID=Europe/Prague:20261109T150000\n";
+    for (case, body, task) in [
+        (
+            "no time",
+            of(
+                "VTODO",
+                "DTSTART:20261102T090000Z\nDUE:20261102T100000Z\n",
+                "RECURRENCE-ID:20261109T090000Z\n",
+            ),
+            true,
+        ),
+        (
+            "other alarms",
+            of("VEVENT", &two, &format!("{same}{}", alarm(7))),
+            false,
+        ),
+        ("another zone", of("VEVENT", nine, zoned), false),
+    ] {
+        let d = decode(&body, task).expect("reads");
+        let member = if task { "progress" } else { "status" };
+        let status = |v: Value| Map::from_iter([(member.to_owned(), v)]);
+        let written = |body: &str, patch: &Map| {
+            let raw = encode(body, patch, task).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            String::from_utf8(raw.body).expect("utf-8")
+        };
+        let off = written(&body, &status(json!("cancelled")));
+        assert_eq!(off.matches("STATUS:CANCELLED").count(), 2, "{case}\n{off}");
+        let mut back = status(d.get(member).cloned().unwrap_or(Value::Null));
+        back.insert(
+            "recurrenceOverrides".into(),
+            d["recurrenceOverrides"].clone(),
+        );
+        let on = written(&off, &back);
+        let plain = |b: &str| -> Vec<String> {
+            let all = lines(b).into_iter();
+            all.filter(|l| name(l) != "STATUS").collect()
+        };
+        assert_eq!(plain(&on), plain(&body), "{case}");
+        assert!(!on.contains("CANCELLED"), "{case}\n{on}");
+    }
 }

@@ -16,8 +16,8 @@ use musubi_model::write::Unsupported;
 
 use super::value::{changed, flag, ical_duration, member, moment};
 use super::{
-    Cx, DateTime, Form, HashMap, Map, Named, Writable, Zone, create, effective, excluded, key,
-    overrides, own, zone,
+    Cx, DateTime, Form, HashMap, Map, Named, Writable, Zone, cancelled, create, effective,
+    excluded, key, occurrences, overrides, own, zone,
 };
 use crate::ical::{Duration, Moment, local_in, parts, shift};
 use crate::patch::{
@@ -143,6 +143,7 @@ pub(super) fn reframed<T: Writable>(
     let old_ov = overrides(old)?;
     let new_ov = overrides(new)?;
     let there = overrides(named.patched)?;
+    let whole = cancelled::<T>(new)?;
     let mut blocks = vec![(master_comp, master)];
     let mut changes = Vec::new();
     let exceptions = parts.iter().filter(|(_, p)| p.rid.is_some());
@@ -157,12 +158,15 @@ pub(super) fn reframed<T: Writable>(
             moved.rewrite(&mut cx, &mut b, i)?;
         }
         // A cancelled occurrence has the times of the series, one that is
-        // cancelled only with its series those of its own.
-        let n = [&new_ov, &there].into_iter().map(|ov| ov.get(&to));
-        let n = n.flatten().find(|o| !excluded(Some(o)));
+        // cancelled only with its series those of its own, also where the
+        // patch says it is excluded.
+        let own_now = [new_ov.get(&to), there.get(&to)];
+        let own_was = old_ov.get(&k).filter(|_| whole);
+        let n = own_now.into_iter().chain([own_was]).flatten();
+        let n = n.into_iter().find(|o| !excluded(Some(o)));
         let now = effective(new, n, to)?;
         let was = match p.item.cancelled() {
-            true => own(&p.item)?,
+            true => own(p, &parts[base].1)?,
             false => effective(old, old_ov.get(&k), k)?,
         };
         if anew || TIMES.iter().any(|m| changed(&was, &now, m)) {
@@ -240,7 +244,8 @@ fn unused_zones(
 }
 
 /// Where each occurrence of `keys` with an exception goes: the key of the
-/// patched item it is ([`SeriesMove::of_exceptions`]). Without a place in
+/// patched item it is by the rules of both ([`occurrences::partners`]) and
+/// its content ([`SeriesMove::of_exceptions`]). Without a place in
 /// the patched item it goes when the patch names it; else the edit would
 /// lose it, or leave it at a time the series no longer has, and is refused.
 fn targets(
@@ -262,15 +267,21 @@ fn targets(
     let by = SeriesMove::between(old, new);
     let daily = !several_a_day(new);
     let left = |k| daily && by.is_some_and(|by| by.same_day(k) != Some(k));
+    let partners = occurrences::partners(keys, old, new);
+    let partner = |k| partners.get(&k).copied().flatten();
     let mut to = match by {
-        Some(by) => by.of_exceptions(keys, &places, |k, at| content(k) == content_now(at)),
+        Some(by) => by.of_exceptions(keys, &places, partner, |k, at| {
+            content(k) == content_now(at)
+        }),
         None => keys.intersection(&places).map(|k| (*k, *k)).collect(),
     };
     // An exception the patch also changes is known by its order among those
-    // left with content of their own.
+    // left with content of their own. One the rules place goes where they
+    // say: without an exception there it is not one the patch has elsewhere.
     let own = |o: Option<&Map>| !excluded(o) && o.is_some_and(|o| !o.is_empty());
     let left_over = keys.iter().copied();
-    let left_over = left_over.filter(|k| !to.contains_key(k) && own(was.get(k)));
+    let left_over =
+        left_over.filter(|k| !to.contains_key(k) && partner(*k).is_none() && own(was.get(k)));
     let left_over: Vec<DateTime> = left_over.collect();
     let taken: BTreeSet<DateTime> = to.values().copied().collect();
     let free = places.difference(&taken).copied();

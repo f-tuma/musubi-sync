@@ -377,12 +377,14 @@ fn another_rule_keeps_each_exception() {
     }
 }
 
-/// Every component of `body` is cancelled in `out` with each line it had, but
-/// one with a status of its own, which stays as it is. The overrides of `out`
-/// that do not read as excluded.
+/// Every component of `body` is cancelled in `out` with each line it had but
+/// for its times and rules, or has a status of its own and stays as it is. The
+/// overrides of `out` that do not read as excluded.
 fn cancelled(body: &str, out: &str) -> Vec<Value> {
     let strip = |c: String| -> Vec<String> {
-        let lines = c.lines().filter(|l| !l.starts_with("STATUS"));
+        let lines = c
+            .lines()
+            .filter(|l| !["STATUS", "RRULE"].iter().any(|p| l.starts_with(p)));
         lines.map(str::to_owned).collect()
     };
     let (was, now) = (contents(body), contents(out));
@@ -435,6 +437,210 @@ fn a_cancelled_series_cancels_each_exception_in_its_component() {
     let title = format!("recurrenceOverrides/{at}/title");
     let out = encode(&body, json!({ "status": "cancelled", title: "Demo" }));
     assert!(cancelled(&body, &out.expect("written")).is_empty());
+}
+
+/// Weekly at 9:00 in Prague: 9 November at 14:00, 23 November renamed, and
+/// 30 November other only in lines no member carries.
+fn three_changed() -> String {
+    let zone = "TZID=Europe/Prague";
+    let changed = |day: &str, at: &str, title: &str| {
+        format!(
+            "BEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20261001T080000Z\r\n\
+             RECURRENCE-ID;{zone}:202611{day}T090000\r\nDTSTART;{zone}:202611{day}T{at}0000\r\n\
+             DTEND;{zone}:202611{day}T{at}3000\r\nSUMMARY:{title}\r\nX-KEEP:{day}\r\n\
+             ATTACH:https://example.com/{day}.pdf\r\nEND:VEVENT\r\n"
+        )
+    };
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example//EN\r\n\
+         BEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20261001T080000Z\r\nDTSTART;{zone}:20261102T090000\r\n\
+         DTEND;{zone}:20261102T093000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nSUMMARY:Standup\r\n\
+         END:VEVENT\r\n{}{}{}END:VCALENDAR\r\n",
+        changed("09", "14", "Standup"),
+        changed("23", "09", "Demo"),
+        changed("30", "09", "Standup"),
+    )
+}
+
+/// The patches that cancel the series of [`three_changed`] and move it, give
+/// it another zone or another rule, as the engine writes them.
+fn cancelled_and_moved(d: &Map) -> Vec<(&'static str, Value)> {
+    let hour = moved(d, Span::new().hours(1)).expect("moves");
+    let week = moved(d, Span::new().weeks(1)).expect("moves");
+    let mut day = moved(d, Span::new().days(1)).expect("moves");
+    let mut rule = day.clone();
+    day["recurrenceRules"] = json!(["FREQ=WEEKLY;BYDAY=TU"]);
+    rule["recurrenceRules"] = json!(["FREQ=WEEKLY;BYDAY=TU;WKST=SU"]);
+    rule.as_object_mut().expect("a patch").remove("start");
+    let zone = json!({
+        "timeZone": "America/New_York",
+        "recurrenceOverrides/2026-11-09T09:00:00/start": "2026-11-09T08:00:00",
+    });
+    let mut all = vec![
+        ("an hour", hour),
+        ("a day", day),
+        ("a week", week),
+        ("another zone", zone),
+        (
+            "only another zone",
+            json!({ "timeZone": "America/New_York" }),
+        ),
+        ("another rule", rule),
+    ];
+    for (_, p) in &mut all {
+        p["status"] = json!("cancelled");
+    }
+    all
+}
+
+/// Whatever else the patch does to a series it cancels: each exception stays
+/// a component with its lines, and comes back with them.
+#[test]
+fn a_series_cancelled_with_a_move_a_zone_or_a_rule_keeps_each_component() {
+    let body = three_changed();
+    let d = decode(&body).expect("reads");
+    for (name, patch) in cancelled_and_moved(&d) {
+        let out = encode(&body, patch.clone()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(cancelled(&body, &out).is_empty(), "{name}\n{out}");
+        assert!(!out.contains("EXDATE"), "{name}\n{out}");
+
+        // Confirmed again, with the exceptions the entity still has.
+        let mut back = Value::Object(d.clone());
+        apply(&mut back, patch.as_object().expect("a patch")).expect("applies");
+        let overrides = back["recurrenceOverrides"].clone();
+        let again = json!({ "status": "confirmed", "recurrenceOverrides": overrides });
+        let again = encode(&out, again).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let same = |body: &str| -> Vec<String> {
+            let lines = body
+                .lines()
+                .filter(|l| !l.starts_with("RRULE") && !l.starts_with("STATUS"));
+            contents(&lines.map(|l| format!("{l}\n")).collect::<String>())
+        };
+        assert_eq!(same(&body), same(&again), "{name}\n{again}");
+        assert_eq!(
+            again.matches("STATUS:CANCELLED").count(),
+            0,
+            "{name}\n{again}"
+        );
+        let now = decode(&again).expect("reads");
+        assert_eq!(now["recurrenceOverrides"], overrides, "{name}\n{again}");
+    }
+}
+
+/// An added date is cancelled and confirmed with its series: its line stays
+/// as it is, also when the patch names it, and goes with its override.
+#[test]
+fn an_added_date_is_cancelled_and_confirmed_with_its_series() {
+    let body = three_changed().replacen("RRULE:", "RDATE:20261125T080000Z\nRRULE:", 1);
+    let d = decode(&body).expect("reads");
+    let at = "recurrenceOverrides/2026-11-25T09:00:00";
+    assert_eq!(musubi_model::patch::at(&d, at), Some(&json!({})));
+    let off = encode(&body, json!({ "status": "cancelled" })).expect("cancels");
+    for (own, dates) in [
+        (json!({}), 1),
+        (json!({ "title": "Extra" }), 1),
+        (Value::Null, 0),
+    ] {
+        let mut overrides = d["recurrenceOverrides"].clone();
+        let all = overrides.as_object_mut().expect("overrides");
+        all.insert("2026-11-25T09:00:00".into(), own.clone());
+        all.retain(|_, v| !v.is_null());
+        let patch = json!({ "status": "confirmed", "recurrenceOverrides": overrides });
+        let on = encode(&off, patch).unwrap_or_else(|e| panic!("{own}: {e:?}"));
+        assert_eq!(on.matches("RDATE:20261125T080000Z").count(), dates, "{on}");
+        assert_eq!(on.matches("CANCELLED").count(), 0, "{on}");
+        let now = decode(&on).expect("reads");
+        assert_eq!(now["recurrenceOverrides"], overrides, "{on}");
+    }
+}
+
+/// An occurrence the patch itself excludes, in the series it cancels, is a
+/// component like the others and keeps its own time.
+#[test]
+fn an_occurrence_excluded_with_its_cancelled_series_keeps_its_component() {
+    let body = three_changed();
+    let d = decode(&body).expect("reads");
+    let mut patches = cancelled_and_moved(&d);
+    patches.push(("nothing else", json!({ "status": "cancelled" })));
+    for (name, mut patch) in patches {
+        let p = patch.as_object_mut().expect("a patch");
+        let named: Vec<String> = p
+            .iter()
+            .filter(|(k, v)| k.starts_with("recurrenceOverrides/") && v.is_object())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in named {
+            p[&k] = json!({ "excluded": true });
+        }
+        if !p.keys().any(|k| k.starts_with("recurrenceOverrides/")) {
+            let k = "recurrenceOverrides/2026-11-09T09:00:00".to_owned();
+            p.insert(k, json!({ "excluded": true }));
+        }
+        let out = encode(&body, patch).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert!(cancelled(&body, &out).is_empty(), "{name}\n{out}");
+        assert!(!out.contains("EXDATE"), "{name}\n{out}");
+        let own = out.split("BEGIN:VEVENT").nth(2).expect("9 November");
+        let hour = if name == "another zone" { "T08" } else { "T14" };
+        let start = own
+            .lines()
+            .find(|l| l.starts_with("DTSTART"))
+            .expect("a start");
+        assert!(start.contains(hour), "{name}: {start}");
+    }
+}
+
+/// Mondays and Wednesdays become Mondays and Thursdays while the patch drops
+/// one changed Wednesday: the rule says which exception the other one is, and
+/// one the patch adds elsewhere gets no line of the dropped one.
+#[test]
+fn the_rule_says_which_exception_is_which() {
+    let one = twice_a_week("MO,WE", "20261028");
+    let (_, second) = twice_a_week("MO,WE", "20261104")
+        .split_once("END:VEVENT\r\n")
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .expect("two components");
+    let second = second.replace("SUMMARY:Demo", "SUMMARY:Retro\r\nX-KEEP:second");
+    let base = one.replace("END:VCALENDAR\r\n", &second);
+    let base = base.replace("SUMMARY:Demo", "SUMMARY:Demo\r\nX-KEEP:first");
+    let at = |k: &str| format!("recurrenceOverrides/2026-{k}T07:00:00");
+    let d = decode(&base).expect("reads");
+    let mut review = d["recurrenceOverrides"]["2026-11-04T07:00:00"].clone();
+    review["title"] = json!("Review");
+    let patch = json!({
+        "recurrenceRules": ["FREQ=WEEKLY;BYDAY=MO,TH"],
+        at("10-07"): null,
+        at("10-08"): { "excluded": true },
+        at("10-28"): null,
+        at("11-04"): null,
+        at("11-05"): review,
+    });
+    let out = written(&base, patch.clone());
+    let renamed = contents(&base)[2].replace("SUMMARY:Retro", "SUMMARY:Review");
+    assert_eq!(
+        contents(&out)[1..],
+        std::slice::from_ref(&renamed)[..],
+        "{out}"
+    );
+
+    let mut patch = patch;
+    patch[at("12-03")] = json!({ "title": "Party" });
+    let out = written(&base, patch.clone());
+    assert_eq!(contents(&out)[1], renamed, "{out}");
+    assert!(!out.contains("X-KEEP:first"), "{out}");
+    assert_eq!(out.matches("X-KEEP").count(), 1, "{out}");
+
+    // Only the dropped one and the new one.
+    let p = patch.as_object_mut().expect("a patch");
+    p.remove(&at("11-04"));
+    p.remove(&at("11-05"));
+    let out = written(
+        &one.replace("SUMMARY:Demo", "SUMMARY:Demo\r\nX-KEEP:first"),
+        patch,
+    );
+    assert!(
+        out.contains("SUMMARY:Party") && !out.contains("X-KEEP"),
+        "{out}"
+    );
 }
 
 /// The law over every real series: cancelled, alone and with a move by a day.

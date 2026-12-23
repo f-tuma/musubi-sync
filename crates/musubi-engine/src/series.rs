@@ -25,7 +25,8 @@ mod until;
 
 use places::{Place, Places};
 
-pub(crate) use until::{RULES, bounded};
+pub(crate) use musubi_model::series::RULES;
+pub(crate) use until::bounded;
 
 /// The member the exceptions of a series are in.
 pub(crate) const OVERRIDES: &str = "recurrenceOverrides";

@@ -22,6 +22,33 @@ pub fn anchor(item: &Map) -> Option<DateTime> {
         .ok()
 }
 
+/// The members with the rules of a series.
+pub const RULES: [&str; 2] = ["recurrenceRules", "excludedRecurrenceRules"];
+
+/// `rule` without the parts that say where it ends (`UNTIL`, `COUNT`).
+pub fn endless(rule: &str) -> String {
+    let ends = |p: &str| {
+        let name = p.split('=').next().unwrap_or_default();
+        ["UNTIL", "COUNT"]
+            .iter()
+            .any(|e| name.eq_ignore_ascii_case(e))
+    };
+    let parts = rule.split(';').filter(|p| !ends(p));
+    parts.collect::<Vec<_>>().join(";")
+}
+
+/// The rules of `old` and `new` differ in more than where they end.
+pub fn other_days(old: &Map, new: &Map) -> bool {
+    let days = |item: &Map| {
+        RULES.map(|k| {
+            let rules = item.get(k).and_then(Value::as_array).into_iter().flatten();
+            let texts = rules.filter_map(Value::as_str);
+            texts.map(endless).collect::<Vec<_>>()
+        })
+    };
+    days(old) != days(new)
+}
+
 /// How the occurrences of a series move between two states of it.
 #[derive(Debug, Clone, Copy)]
 pub struct SeriesMove {
@@ -91,6 +118,24 @@ impl SeriesMove {
         out
     }
 
+    /// Each occurrence of `old` with the one as far from it as the series
+    /// moved, if those are all of `new`; both are known up to some moment.
+    /// `civil` is a time as the clock of `new` shows it.
+    pub fn whole(
+        &self,
+        old: &BTreeSet<DateTime>,
+        new: &BTreeSet<DateTime>,
+        civil: impl Fn(DateTime) -> DateTime,
+    ) -> Option<BTreeMap<DateTime, DateTime>> {
+        let there = |k: &DateTime| Some((*k, civil(self.key(*k)?)));
+        let pairs: BTreeMap<_, _> = old.iter().map(there).collect::<Option<_>>()?;
+        // Past the last of either is unknown.
+        let last = *new.last()?.min(pairs.values().max()?);
+        let all: BTreeSet<_> = pairs.values().filter(|t| **t <= last).collect();
+        let on: BTreeSet<_> = new.iter().filter(|t| **t <= last).collect();
+        (all == on).then_some(pairs)
+    }
+
     /// The pairs of `step` and, between them, those of the next steps.
     fn pair(
         &self,
@@ -136,25 +181,33 @@ impl SeriesMove {
     /// For each of the `new` keys of the exceptions of a series the one of
     /// `old` it was, where the rest of the series is not at hand: the pairs
     /// [`SeriesMove::pairs`] makes of whole series are among the nearest.
+    /// `partner` is the one a pair of the rules says, where they are known.
     /// `same` says whether the exception at the first time has the content
     /// of the one at the second: one step that leads every exception to such
-    /// a one tells them all; else such a pair goes first, and where only the
-    /// distance tells there is no other.
+    /// a one, or to all there are, tells them all; else such a pair goes
+    /// first, and where only the distance tells there is no other.
     pub fn of_exceptions(
         &self,
         old: &BTreeSet<DateTime>,
         new: &BTreeSet<DateTime>,
+        partner: impl Fn(DateTime) -> Option<DateTime>,
         same: impl Fn(DateTime, DateTime) -> bool,
     ) -> BTreeMap<DateTime, DateTime> {
         let mut out: BTreeMap<DateTime, DateTime> = BTreeMap::new();
         let mut free = new.clone();
-        let steps: [&dyn Fn(DateTime) -> Option<DateTime>; 3] =
-            [&Some, &|t| self.same_day(t), &|t| self.key(t)];
-        for to in steps {
-            let there = |k: &DateTime| to(*k).filter(|at| new.contains(at) && same(*k, *at));
-            let all = old.iter().map(|k| Some((*k, there(k)?)));
-            if let Some(all) = all.collect::<Option<BTreeMap<_, _>>>() {
-                return all;
+        let steps: [&dyn Fn(DateTime) -> Option<DateTime>; 4] =
+            [&partner, &Some, &|t| self.same_day(t), &|t| self.key(t)];
+        for alike in [true, false] {
+            for to in steps {
+                let there = |k: &DateTime| {
+                    to(*k).filter(|at| new.contains(at) && (!alike || same(*k, *at)))
+                };
+                let all = old.iter().map(|k| Some((*k, there(k)?)));
+                if let Some(all) = all.collect::<Option<BTreeMap<_, _>>>()
+                    && (alike || all.values().copied().collect::<BTreeSet<_>>() == *new)
+                {
+                    return all;
+                }
             }
         }
         for (alike, to) in [true, false].iter().flat_map(|a| steps.map(|s| (*a, s))) {

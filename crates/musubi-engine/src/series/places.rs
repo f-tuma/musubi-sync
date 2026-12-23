@@ -7,11 +7,11 @@ use jiff::tz::TimeZone;
 use jiff::{Span, Timestamp, ToSpan};
 use musubi_model::MutationError;
 use musubi_model::patch::Map;
-use musubi_model::series::{SeriesMove, anchor};
+use musubi_model::series::{RULES, SeriesMove, anchor, other_days};
 use musubi_recurrence::{Series, expand, recurrence_id};
 use serde_json::Value;
 
-use super::{OVERRIDES, RULES, unsupported, until, zone};
+use super::{OVERRIDES, unsupported, until, zone};
 
 /// Where an exception is after an edit of its series.
 pub(super) enum Place {
@@ -50,9 +50,9 @@ impl Places {
         let last = keys.flat_map(|k| [Some(k), shift.and_then(|s| s.key(k))]);
         let last = last.flatten().max();
         let (was, now) = (Occurrences::of(old, last)?, Occurrences::of(new, last)?);
-        let whole = shift.filter(|_| until::other_days(old, new));
+        let whole = shift.filter(|_| other_days(old, new));
         let pairs = whole
-            .and_then(|s| was.moved_to(&now, s))
+            .and_then(|s| s.whole(&was.on, &now.on, |t| now.civil(t)))
             .or_else(|| Some(shift?.pairs(&was.on, &now.on)))
             .unwrap_or_default();
         let own_day = |k: DateTime| shift.and_then(|s| s.same_day(k));
@@ -153,17 +153,6 @@ impl Occurrences {
         out.on = all.into_iter().map(|i| out.wall(i.recurrence_id)).collect();
         out.end = out.on.last().copied().filter(|_| ends);
         Ok(out)
-    }
-
-    /// Each occurrence with the one `by` leads to, if those are all of `to`.
-    fn moved_to(&self, to: &Self, by: SeriesMove) -> Option<BTreeMap<DateTime, DateTime>> {
-        let there = |k: &DateTime| Some((*k, to.civil(by.key(*k)?)));
-        let pairs: BTreeMap<_, _> = self.on.iter().map(there).collect::<Option<_>>()?;
-        // Both are cut off at one moment: past the last of either is unknown.
-        let last = *to.on.last()?.min(pairs.values().max()?);
-        let all: BTreeSet<_> = pairs.values().filter(|t| **t <= last).collect();
-        let on: BTreeSet<_> = to.on.iter().filter(|t| **t <= last).collect();
-        (all == on).then_some(pairs)
     }
 
     fn wall(&self, at: Timestamp) -> DateTime {

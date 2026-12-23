@@ -198,6 +198,40 @@ async fn a_series_moves_at(profile: Profile) {
     for kept in ["X-KEEP:1\r\n", "X-KEEP:2\r\n", "SUMMARY:Demo\r\n"] {
         assert!(ours.contains(kept), "{kept}\n{ours}");
     }
+
+    // Confirmed again, then cancelled in one patch with a move.
+    let mut e = e;
+    for (key, patch, cancelled) in [
+        ("confirm", json!({ "status": "confirmed" }), 0),
+        (
+            "both",
+            json!({ "status": "cancelled", "start": "2026-11-02T11:00:00" }),
+            3,
+        ),
+    ] {
+        let body = json!({
+            "op": "update", "kind": "event", "entity": id, "base_rev": e["rev"],
+            "patch": patch,
+        });
+        let (s, v) = post(&api, &admin, key, &body).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{key} {v}");
+        e = get(&api, &read, &path).await;
+        let bodies = d.bodies(&cal);
+        let ours = bodies.values().next().expect("the object");
+        let marked = ours.matches("STATUS:CANCELLED\r\n").count();
+        assert_eq!(marked, cancelled, "{key}\n{ours}");
+        for kept in ["X-KEEP:1\r\n", "X-KEEP:2\r\n", "SUMMARY:Demo\r\n"] {
+            assert!(ours.contains(kept), "{key} {kept}\n{ours}");
+        }
+        assert_eq!(ours.matches("EXDATE").count(), 1, "{key}\n{ours}");
+    }
+    let kept = json!({
+        "2026-11-09T11:00:00": { "start": "2026-11-09T14:00:00" },
+        "2026-11-11T11:00:00": {},
+        "2026-11-16T11:00:00": { "excluded": true },
+        "2026-11-23T11:00:00": { "title": "Demo" },
+    });
+    assert_eq!(e["canonical"]["recurrenceOverrides"], kept, "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
