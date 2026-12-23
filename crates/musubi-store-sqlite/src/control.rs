@@ -12,14 +12,14 @@
 //! the provider with the account's own tokens. `PushSource::verify` needs the
 //! plain value on every notification, without a vault round trip.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use jiff::Timestamp;
 use musubi_model::capability::ProviderId;
 use musubi_model::control::{
     AccountRecord, AccountState, ApiKeyHash, ApiKeyRecord, ControlStore, Job, JobId, JobKind,
-    JobSpec, Lane, LeaseId, OAuthPending, OAuthStateHash, SealedTokens,
+    JobSpec, JobWaker, Lane, LeaseId, OAuthPending, OAuthStateHash, SealedTokens,
 };
 use musubi_model::control::{ChannelRecord, ChannelState};
 use musubi_model::error::StoreError;
@@ -32,12 +32,14 @@ use rusqlite::{
 };
 use secrecy::{ExposeSecret, SecretString};
 
+use crate::wakers::Wakers;
 use crate::{Result, connect, connect_new, enum_text, opt_ts, parse_enum, ts, us};
 
 /// The instance's control plane (`control.db`).
 pub struct SqliteControl {
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
+    wakers: Arc<Wakers>,
 }
 
 fn lock(m: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
@@ -90,6 +92,7 @@ impl SqliteControl {
         Ok(Self {
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
+            wakers: Wakers::of(path).map_err(crate::Error::from)?,
         })
     }
 
@@ -98,7 +101,7 @@ impl SqliteControl {
     /// otherwise hold their jobs for the rest of `lease_for`. Jobs that share a
     /// dedup key merge into the oldest, keeping the earliest `due`.
     pub fn release_leases(&self) -> Result<usize, StoreError> {
-        self.write(|c| {
+        let released = self.write(|c| {
             c.execute(
                 "UPDATE jobs SET due = (SELECT min(due) FROM jobs k
                    WHERE k.tenant = jobs.tenant AND k.dedup = jobs.dedup)
@@ -114,7 +117,10 @@ impl SqliteControl {
                 "UPDATE jobs SET lease = NULL, lease_until = NULL WHERE lease IS NOT NULL",
                 [],
             )?)
-        })
+        })?;
+        self.wakers.wake(Lane::Sync);
+        self.wakers.wake(Lane::Background);
+        Ok(released)
     }
 
     /// Makes every job of `t` due at `now` at the latest, with no failed
@@ -126,7 +132,10 @@ impl SqliteControl {
                 params![t.to_bytes(), us(now)],
             )?;
             Ok(())
-        })
+        })?;
+        self.wakers.wake(Lane::Sync);
+        self.wakers.wake(Lane::Background);
+        Ok(())
     }
 
     /// Tenants deleted by `delete_tenant` whose tombstone is still there (plan 3.4).
@@ -648,24 +657,34 @@ impl ControlStore for SqliteControl {
     }
 
     fn enqueue(&self, job: &JobSpec) -> Result<JobId, StoreError> {
-        self.write(|c| {
+        let (id, lane) = self.write(|c| {
             let tenant = job.tenant.to_bytes();
             if let Some(key) = &job.dedup {
                 // An unleased job, else one whose lease expired (its holder gets
                 // `LeaseLost`). `enqueue` has no `now`, so expiry is by the wall clock.
-                let existing: Option<i64> = c
-                    .query_row(
-                        "UPDATE jobs SET due = min(due, ?3), lease = NULL, lease_until = NULL
-                         WHERE id = (SELECT id FROM jobs
-                           WHERE tenant = ?1 AND dedup = ?2 AND (lease IS NULL OR lease_until <= ?4)
-                           ORDER BY lease IS NOT NULL, id LIMIT 1)
-                         RETURNING id",
-                        params![tenant, key, us(job.due), us(Timestamp::now())],
-                        |r| r.get(0),
-                    )
+                let existing: Option<(i64, String, i64, bool)> = c
+                    .prepare_cached(
+                        "SELECT id, lane, due, lease IS NOT NULL FROM jobs
+                         WHERE tenant = ?1 AND dedup = ?2 AND (lease IS NULL OR lease_until <= ?3)
+                         ORDER BY lease IS NOT NULL, id LIMIT 1",
+                    )?
+                    .query_row(params![tenant, key, us(Timestamp::now())], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })
                     .optional()?;
-                if let Some(id) = existing {
-                    return Ok(JobId(id as u64));
+                if let Some((id, lane, due, leased)) = existing {
+                    // A job already queued no later stays as it is. Its row is
+                    // from a synced commit (only leases commit with NORMAL), and
+                    // a transaction that wrote nothing does no I/O.
+                    if leased || due > us(job.due) {
+                        c.prepare_cached(
+                            "UPDATE jobs SET due = min(due, ?2), lease = NULL, lease_until = NULL
+                             WHERE id = ?1",
+                        )?
+                        .execute(params![id, us(job.due)])?;
+                    }
+                    // The job keeps its lane, which may be another than asked for.
+                    return Ok((JobId(id as u64), parse_enum(lane)?));
                 }
             }
             c.execute(
@@ -681,8 +700,25 @@ impl ControlStore for SqliteControl {
                     job.dedup
                 ],
             )?;
-            Ok(JobId(c.last_insert_rowid() as u64))
+            Ok((JobId(c.last_insert_rowid() as u64), job.lane))
+        })?;
+        self.wakers.wake(lane);
+        Ok(id)
+    }
+
+    fn next_due(&self, lane: Lane) -> Result<Option<Timestamp>, StoreError> {
+        self.read(|c| {
+            let at: Option<i64> = c
+                .prepare_cached(
+                    "SELECT min(max(due, ifnull(lease_until, due))) FROM jobs WHERE lane = ?1",
+                )?
+                .query_row([enum_text(&lane)?], |r| r.get(0))?;
+            at.map(ts).transpose()
         })
+    }
+
+    fn on_earlier_job(&self, wake: Weak<JobWaker>) {
+        self.wakers.add(wake);
     }
 
     fn lease_due(
@@ -767,13 +803,27 @@ impl ControlStore for SqliteControl {
         lease_for: Duration,
     ) -> Result<Timestamp, StoreError> {
         let until = after(now, lease_for)?;
-        self.write(|c| {
-            held(c.execute(
-                "UPDATE jobs SET lease_until = ?3 WHERE id = ?1 AND lease = ?2",
-                params![id.0 as i64, lease.0 as i64, us(until)],
-            )?)?;
-            Ok(until)
-        })
+        let (lane, before) = self.write(|c| {
+            let (id, lease) = (id.0 as i64, lease.0 as i64);
+            let held: (String, i64) = c
+                .query_row(
+                    "SELECT lane, lease_until FROM jobs WHERE id = ?1 AND lease = ?2",
+                    params![id, lease],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(StoreError::LeaseLost)?;
+            c.execute(
+                "UPDATE jobs SET lease_until = ?2 WHERE id = ?1",
+                params![id, us(until)],
+            )?;
+            Ok((parse_enum(held.0)?, held.1))
+        })?;
+        // Earlier than before only after the clock was set back.
+        if us(until) < before {
+            self.wakers.wake(lane);
+        }
+        Ok(until)
     }
 
     fn complete(&self, id: JobId, lease: LeaseId) -> Result<(), StoreError> {
@@ -792,13 +842,13 @@ impl ControlStore for SqliteControl {
         due: Timestamp,
         count_attempt: bool,
     ) -> Result<(), StoreError> {
-        self.write(|c| {
+        let lane = self.write(|c| {
             let (id, lease) = (id.0 as i64, lease.0 as i64);
-            let (tenant, dedup): ([u8; 16], Option<String>) = c
+            let (tenant, dedup, lane): ([u8; 16], Option<String>, String) = c
                 .query_row(
-                    "SELECT tenant, dedup FROM jobs WHERE id = ?1 AND lease = ?2",
+                    "SELECT tenant, dedup, lane FROM jobs WHERE id = ?1 AND lease = ?2",
                     params![id, lease],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?
                 .ok_or(StoreError::LeaseLost)?;
@@ -821,8 +871,10 @@ impl ControlStore for SqliteControl {
                  WHERE id = ?1",
                 params![id, due, i64::from(count_attempt)],
             )?;
-            Ok(())
-        })
+            parse_enum(lane)
+        })?;
+        self.wakers.wake(lane);
+        Ok(())
     }
 
     fn put_channel(&self, ch: &ChannelRecord) -> Result<(), StoreError> {
@@ -946,5 +998,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(leased, 1, "the failed lease rolled back");
+    }
+
+    #[test]
+    fn run_now_wakes_both_lanes() {
+        let d = tempfile::tempdir().unwrap();
+        let c = SqliteControl::open(&d.path().join("control.db")).unwrap();
+        let tenant = TenantId::from_u128(1);
+        c.insert_tenant(tenant).unwrap();
+        let now = Timestamp::from_second(1_000).unwrap();
+        for lane in [Lane::Sync, Lane::Background] {
+            c.enqueue(&JobSpec {
+                tenant,
+                lane,
+                kind: JobKind::Maintain,
+                priority: 0,
+                due: now + jiff::SignedDuration::from_secs(60),
+                dedup: None,
+            })
+            .unwrap();
+        }
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let waker: Arc<JobWaker> = {
+            let woken = woken.clone();
+            Arc::new(move |lane| woken.lock().unwrap().push(lane))
+        };
+        c.on_earlier_job(Arc::downgrade(&waker));
+        c.run_now(tenant, now).unwrap();
+        assert_eq!(*woken.lock().unwrap(), [Lane::Sync, Lane::Background]);
+        for lane in [Lane::Sync, Lane::Background] {
+            assert_eq!(c.next_due(lane).unwrap(), Some(now));
+        }
     }
 }

@@ -341,7 +341,9 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
 changed between `R` and `C`, the older binary refuses the newer files (`SchemaTooNew`,
 `crates/musubi-store-sqlite/src/schema.rs`) and the task stops; then restore
 `/backup/pre-deploy-$C` (section 10.1) and deploy `R` on the restored volume. What clients see of the
-mutations accepted after that backup is in section 10.1 step 10.
+mutations accepted after that backup is in section 10.1 step 10. The column `mutations.edits` of
+`outbox.db` (`OUTBOX_V4`) is such a change: it only adds, but the first start of the newer node raises
+the file's version, so from then on going back needs that backup.
 
 ## 8. Tenant and accounts
 

@@ -496,7 +496,7 @@ async fn per_account_concurrency_limit_blocks_a_third_job() {
     .await;
     for _ in 0..10 {
         tick();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        idle_for(Duration::from_millis(100)).await;
     }
     assert_eq!(h.fake.calls().full_reads, 2, "a third job waits");
 

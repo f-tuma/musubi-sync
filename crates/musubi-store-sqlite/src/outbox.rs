@@ -140,10 +140,12 @@ fn accept(
         MutationOp::Update => ("update", None),
         MutationOp::Delete => ("delete", None),
     };
+    let edits = b.edits.as_ref().map(serde_json::to_string).transpose();
+    let edits = edits.map_err(corrupt)?;
     let n = tx.execute(
         "INSERT INTO mutations(pos, entity, kind, op, collection, base_rev, patch, idem_key,
-           request_hash, accepted_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+           request_hash, accepted_at, edits)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             p,
             b.entity.to_bytes(),
@@ -154,7 +156,8 @@ fn accept(
             b.patch.get().as_bytes(),
             idem_key,
             &request_hash[..],
-            us(b.at)
+            us(b.at),
+            edits
         ],
     );
     match n {
@@ -588,7 +591,7 @@ impl Outbox {
 
     fn mutations(&self, filter: &str, p: impl rusqlite::Params) -> Result<Vec<Mutation>> {
         let mut st = self.c.prepare_cached(&format!(
-            "SELECT pos, entity, kind, op, collection, base_rev, patch, accepted_at
+            "SELECT pos, entity, kind, op, collection, base_rev, patch, accepted_at, edits
              FROM mutations {filter}"
         ))?;
         let rows = st
@@ -602,30 +605,39 @@ impl Outbox {
                     r.get::<_, Option<i64>>(5)?,
                     r.get::<_, Vec<u8>>(6)?,
                     r.get::<_, i64>(7)?,
+                    r.get::<_, Option<String>>(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
-            .map(|(pos, entity, kind, op, collection, base_rev, patch, at)| {
-                let patch = String::from_utf8(patch).map_err(corrupt)?;
-                let op = match (op.as_str(), collection) {
-                    ("create", Some(c)) => MutationOp::Create {
-                        collection: CollectionId::from_bytes(c),
-                    },
-                    ("update", None) => MutationOp::Update,
-                    ("delete", None) => MutationOp::Delete,
-                    (op, c) => return Err(corrupt(format!("mutation {pos}: op {op} with {c:?}"))),
-                };
-                Ok(Mutation {
-                    pos: Pos(pos as u64),
-                    entity: EntityId::from_bytes(entity),
-                    kind: parse_enum(kind)?,
-                    op,
-                    base_rev: base_rev.map(|r| r as u64),
-                    patch: RawValue::from_string(patch).map_err(corrupt)?,
-                    accepted_at: crate::ts(at)?,
-                })
-            })
+            .map(
+                |(pos, entity, kind, op, collection, base_rev, patch, at, edits)| {
+                    let patch = String::from_utf8(patch).map_err(corrupt)?;
+                    let op = match (op.as_str(), collection) {
+                        ("create", Some(c)) => MutationOp::Create {
+                            collection: CollectionId::from_bytes(c),
+                        },
+                        ("update", None) => MutationOp::Update,
+                        ("delete", None) => MutationOp::Delete,
+                        (op, c) => {
+                            return Err(corrupt(format!("mutation {pos}: op {op} with {c:?}")));
+                        }
+                    };
+                    Ok(Mutation {
+                        pos: Pos(pos as u64),
+                        entity: EntityId::from_bytes(entity),
+                        kind: parse_enum(kind)?,
+                        op,
+                        base_rev: base_rev.map(|r| r as u64),
+                        patch: RawValue::from_string(patch).map_err(corrupt)?,
+                        edits: edits
+                            .map(|e| serde_json::from_str(&e))
+                            .transpose()
+                            .map_err(|e| corrupt(format!("mutation {pos}: edits: {e}")))?,
+                        accepted_at: crate::ts(at)?,
+                    })
+                },
+            )
             .collect()
     }
 
