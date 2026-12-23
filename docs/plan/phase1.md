@@ -509,7 +509,7 @@ Faktory malého měřítka (`smoke_factor` v `bench`). Naměřeno 23. 12. 2026 n
 
 Beze změny: B9 (0,10 s, mez 0,31 s je 3× naměřené), B6 (velikost WAL nezávisí na rychlosti stroje) a počty požadavků a vláken. Plné rozpočty se nemění, jen Z7 má navíc medián pod 15 ms.
 
-Malé měřítko zachytí zhoršení asi 3× až 7× (B3, B3t, B4 a Z2 zhruba 5–12×, B8 4×, Z7 a B9 3×), ne dvojnásobné; výjimkou jsou medián Z7 (1,4×) a B5 (1,2–2×). U B1 a B2 tvoří většinu času pevné čekání, takže vlastní práce uzlu může narůst i víc, a B7 v malém měří hlavně pevný růst uzlu. Dvojnásobné zhoršení hlídají plné rozpočty (`--nightly`), a to jen tam, kde je rezerva menší než 2×. B3, B3t, B4 a B5 berou i v malém 200 vzorků: p99 z méně než 100 je nejhorší vzorek a rozhodl by o něm jediný zásek stroje.
+Malé měřítko zachytí zhoršení asi 3× až 7× (B3, B3t, B4 a Z2 zhruba 5–12×, B8 4×, Z7 a B9 3×), ne dvojnásobné; výjimkou jsou medián Z7 (1,4×) a B5 (1,2–2,4×). U B1 a B2 tvoří většinu času pevné čekání, takže vlastní práce uzlu může narůst i víc, a B7 v malém měří hlavně pevný růst uzlu. Dvojnásobné zhoršení hlídají plné rozpočty (`--nightly`), a to jen tam, kde je rezerva menší než 2×. B3, B3t, B4 a B5 berou i v malém 200 vzorků: p99 z méně než 100 je nejhorší vzorek a rozhodl by o něm jediný zásek stroje.
 
 **Z7 soudí uzel, ne disk.** Zápis čeká na pět `fdatasync` za sebou (přijetí, promítnutí, `Sent`, stav poskytovatele, výsledek), takže jeho p99 je hlavně ocas disku. Z7 proto těsně před každým zápisem změří samotný disk: pět synchronizovaných přídavků po 4 KiB do souboru ve stejném souborovém systému, bez uzlu.
 
@@ -518,7 +518,9 @@ Malé měřítko zachytí zhoršení asi 3× až 7× (B3, B3t, B4 a Z2 zhruba 5�
 - Vzorků je 2 000, v malém 500, takže p99 je 21., v malém 6. nejpomalejší zápis a jeden či dva záseky o něm nerozhodnou.
 - Hlásí se i, kolik uzel přidává nad samotný disk v p50 a p99.
 
-B5 stejné pravidlo nemá. S p99 20,6 a 33,7 ms by v `--nightly` svůj rozpočet 20 ms na tomto disku nesplnilo.
+První plný běh (23. 12. 2026, `heavy --measure`) padl na pomalý disk: samotný disk p50 43,5 ms a p99 98,0 ms, Z7 p50 58,0 ms (nesplněno) a p99 127,1 ms (NOT VALID). Uzel přidal 14,4 ms v p50 a 29,1 ms v p99. Na takovém disku tedy i medián soudí hlavně disk.
+
+B5 stejné pravidlo nemá. Ve třech bězích mělo p99 20,6, 33,7 a 16,9 ms, takže v `--nightly` by svůj rozpočet 20 ms na tomto disku splnilo jen někdy.
 
 Přijetí zápisu (p99 pod 10 ms, během importu téhož tenanta pod 20 ms) se měří až ve fázi 3, se souborem outboxu. Odezvu Googlu změří K8.
 
