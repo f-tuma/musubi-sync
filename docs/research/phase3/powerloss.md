@@ -196,6 +196,8 @@ Při `kill -9` v `acceptlog-after-write` zůstane bez odpovědi jen dávka, kter
 
 V každém běhu H1 bylo jedno opakování a našlo svůj klíč v konci logu (`duplicate`). LazyFS, `run.sh <lazyfs> 30`, prošel také: úložiště 30 kol (11 `torn`, 10 `clear`, 5 `acks`, 3 `kill`, 1 `restore` přerušená, 0 `hung`; 1283 přijetí, 910 `Sent`, 463 `Outcome`), uzel 30 kol (9 `held`, 9 `acks`, 7 `seen`, 5 `lost`; 73 potvrzených).
 
+**Opakování s ořezem nul při zavření tenanta** (2026-12-23, commit `add3229`, totéž jádro): zase bez nálezu. LazyFS po 30 kolech úložiště i uzlu, `WAL=1` na všech třech FS po 80 commitech, výchozí varianta 770 bodů na ext4, 770 na XFS a 442 na btrfs, `H1=1` 320, 294 a 166.
+
 ### VM a prostředí
 
 - Hostitel: CachyOS, jádro `7.3.8-1-cachyos`, QEMU 11.1.4 s KVM.
