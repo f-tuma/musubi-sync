@@ -5,7 +5,7 @@ use musubi_engine::{EngineError, Proposal, RecordLog, Submitted};
 use musubi_model::MutationError;
 use musubi_model::placement::Delivery;
 use musubi_model::store::{
-    Cmd, CmdKind, DeliveryState, EntityView, Include, MutationOp, OutcomeBody, Pos, SentBody,
+    AcceptBody, Cmd, CmdKind, DeliveryState, EntityView, Include, MutationOp, OutcomeBody, Pos, SentBody,
 };
 
 /// The accept log of one tenant: records in position order.

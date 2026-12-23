@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use musubi_model::event::PatchObject;
+use musubi_model::event::{AlertTrigger, PatchObject};
 use musubi_model::patch::{self, Aligned};
 use musubi_model::store::{Mutation, MutationOp};
 use musubi_model::{EntityKind, StoreError};
@@ -22,26 +22,40 @@ use crate::merge;
 /// (in the order they were accepted) is still bringing them to the provider.
 /// Those are not its own to be refused for at accept, but if the other
 /// mutation fails, the entity gets them from this one, which must then not
-/// end synced without them.
+/// end synced without them. `None` if one of `pending` does not say whether
+/// it brings them ([`Change::unsure`]): then this one cannot say it either.
+/// `after` is asked for only if there is something to compare.
 pub(crate) fn recorded(
     kind: EntityKind,
-    after: &Value,
+    after: impl FnOnce() -> Result<Value, StoreError>,
     patch: &PatchObject,
     edits: &[String],
     pending: impl FnOnce() -> Result<Vec<Arc<Change>>, StoreError>,
 ) -> Result<Option<Vec<String>>, StoreError> {
     let mut all: BTreeSet<String> = edits.iter().cloned().collect();
-    if patch.keys().all(|k| all.contains(k)) && all.len() == patch.len() {
-        return Ok(None);
+    let own = |all: BTreeSet<String>| Ok(Some(all.into_iter().collect()));
+    if patch.keys().all(|k| all.contains(k)) {
+        return own(all);
     }
+    let pending = pending()?;
+    if pending.is_empty() {
+        return own(all);
+    }
+    let after = &after()?;
     // The last ones first: what they repeat needs no look at the earlier.
-    for c in pending()?.iter().rev() {
-        let known = |p: &String| all.iter().any(|a| within(p, a));
-        if c.edits.as_ref().is_some_and(|e| e.iter().all(known)) {
+    for c in pending.iter().rev() {
+        let known = |p: &String, all: &BTreeSet<String>| all.iter().any(|a| within(p, a));
+        if c.edits
+            .as_ref()
+            .is_some_and(|e| e.iter().all(|p| known(p, &all)))
+        {
             continue;
         }
         for p in c.held(kind, after) {
             for k in patch.keys().filter(|k| overlap(k, &p)) {
+                if c.unsure() && !known(k, &all) && !known(&p, &all) {
+                    return Ok(None);
+                }
                 // The narrower one: what both of them have.
                 all.insert(if k.len() > p.len() {
                     k.clone()
@@ -51,7 +65,7 @@ pub(crate) fn recorded(
             }
         }
     }
-    Ok(Some(all.into_iter().collect()))
+    own(all)
 }
 
 /// The last segment of the pointer to a list that lost an item.
@@ -59,7 +73,34 @@ pub(crate) const LEFT: &str = "-";
 
 /// The members that say which item of a list an object is, the first one
 /// that either of two objects has.
-const IDENTITY: &[&str] = &["address", "number", "uri", "kind", "name", "full", "street"];
+const IDENTITY: &[&str] = &[
+    ADDRESS, "address", "number", "uri", "kind", "name", "full", "street",
+];
+
+/// The members that say of an entry of a map what it is under any key.
+const ADDRESS: &str = "email";
+const TRIGGER: &str = "trigger";
+
+/// The entries are certainly two. Providers choose the key of an entry, the
+/// case of an address and drop the seconds of an alert, but do not turn one
+/// guest or alert into another.
+fn apart(a: &Value, b: &Value) -> bool {
+    let address = |e: &Value| Some(e.get(ADDRESS)?.as_str()?.to_lowercase());
+    if let (Some(a), Some(b)) = (address(a), address(b)) {
+        return a != b;
+    }
+    let offset = |e: &Value| match serde_json::from_value(e.get(TRIGGER)?.clone()) {
+        Ok(AlertTrigger::Offset {
+            offset,
+            relative_to,
+        }) => Some((offset, relative_to)),
+        _ => None,
+    };
+    let (Some((a, from)), Some((b, to))) = (offset(a), offset(b)) else {
+        return false;
+    };
+    from == to && a.as_secs().abs_diff(b.as_secs()) >= 60
+}
 
 /// A mutation as far as its change goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +131,21 @@ impl Change {
         }
     }
 
+    /// An update accepted before mutations recorded their edits, or one that
+    /// repeats values of such a one: which values of its patch it changed and
+    /// which it repeats nobody can say. A create changes all it has.
+    pub(crate) fn unsure(&self) -> bool {
+        self.edits.is_none() && self.op == MutationOp::Update
+    }
+
+    /// It may change the value at `p`.
+    pub(crate) fn may_bring(&self, p: &str) -> bool {
+        match &self.edits {
+            Some(edits) => edits.iter().any(|e| overlap(e, p)),
+            None => self.patch.keys().any(|k| overlap(k, p)),
+        }
+    }
+
     /// Every value of its patch that `doc` has, repeated ones too.
     pub(crate) fn carried(&self, kind: EntityKind, doc: &Value) -> Vec<String> {
         let keys: Vec<String> = self.patch.keys().cloned().collect();
@@ -101,14 +157,9 @@ impl Change {
             return Vec::new();
         }
         // The pointers are of the document after the patch: applied again,
-        // it gives the same values at them. A pointer whose parent is gone
-        // has nothing left.
-        let mut v = doc.clone();
-        for (k, value) in &self.patch {
-            let _gone = merge::set(&mut v, k, value);
-        }
+        // it gives the same values at them.
         // Not a document any more: judge everything it names.
-        let Some(again) = merge::normal(kind, v) else {
+        let Some(again) = self.again(kind, doc) else {
             return pointers.to_vec();
         };
         let mut out = Vec::new();
@@ -116,6 +167,24 @@ impl Change {
             find(&merge::segments(p), Some(&again), Some(doc), "", &mut out);
         }
         out
+    }
+
+    /// `doc` with the patch applied once more; a value whose parent is gone
+    /// has no place in it. `None` if that is no document of the kind.
+    fn again(&self, kind: EntityKind, doc: &Value) -> Option<Value> {
+        let mut v = doc.clone();
+        for (k, value) in &self.patch {
+            let _gone = merge::set(&mut v, k, value);
+        }
+        merge::normal(kind, v)
+    }
+
+    /// The values of its patch that `doc` has no more because they were
+    /// changed since, as pointers into the other document: `doc` with them.
+    pub(crate) fn replaced(&self, kind: EntityKind, doc: &Value) -> Option<(Value, Vec<String>)> {
+        let kept = self.carried(kind, doc);
+        let keys = self.patch.keys().filter(|k| !kept.contains(k)).cloned();
+        Some((self.again(kind, doc)?, keys.collect()))
     }
 }
 
@@ -315,6 +384,25 @@ impl<'a> Beside<'a> {
         keys.next().cloned()
     }
 
+    /// Those of [`Beside::gone`] that are the entry `was`, which `own` had.
+    pub(crate) fn removed(&self, own: &Value, was: &Value) -> Vec<String> {
+        let is = |k: &String| {
+            let e = self.theirs.and_then(|t| entry(t, k));
+            e.is_some_and(|e| e == was || alike(e, was))
+        };
+        self.gone(own).into_iter().filter(is).collect()
+    }
+
+    /// The provider certainly has no entry `e`, `k` of ours: not under that
+    /// key, and every one `own` has not is another ([`apart`]).
+    pub(crate) fn lacks(&self, own: &Value, k: &str, e: &Value) -> bool {
+        let other = |k: &String| {
+            let theirs = self.theirs.and_then(|t| entry(t, k));
+            theirs.is_some_and(|t| apart(t, e))
+        };
+        self.key(k).is_none() && self.gone(own).iter().all(other)
+    }
+
     /// The provider's entries `own` has not.
     pub(crate) fn gone(&self, own: &Value) -> Vec<String> {
         if let Some(list) = &self.list {
@@ -328,6 +416,31 @@ impl<'a> Beside<'a> {
         };
         t.iter().filter(gone).map(|(k, _)| k.clone()).collect()
     }
+}
+
+/// `pointers` into `doc` without `fields`: of a value that has one of them
+/// inside, the other parts.
+pub(crate) fn except(pointers: &[String], doc: &Value, fields: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut left = pointers.to_vec();
+    while let Some(p) = left.pop() {
+        if fields.iter().any(|f| within(&p, f)) {
+            continue;
+        }
+        if !fields.iter().any(|f| within(f, &p)) {
+            out.push(p);
+            continue;
+        }
+        let at = merge::segments(&p);
+        match at.iter().try_fold(doc, |v, k| entry(v, k)) {
+            Some(Value::Object(m)) => left.extend(m.keys().map(|k| join(&p, k))),
+            Some(Value::Array(l)) => {
+                left.extend((0..l.len()).map(|i| join(&p, &i.to_string())));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// `doc` with nothing in `members` (all of them if empty) that `state`, the
@@ -378,10 +491,14 @@ fn over(node: Option<&Tree>, doc: Option<&Value>, state: Option<&Value>) -> Opti
     match (own, state) {
         (Value::Object(o), Value::Object(s)) => {
             // An edit of an entry the provider may have under a key of its
-            // own: which one it is nobody can say.
+            // own: which one it is nobody can say, but by what it is, if
+            // that is not edited itself.
             let unknown = |(k, n): (&String, &Tree)| {
                 let new = o.contains_key(k) && matches!(n, Tree::Whole);
-                !new && beside.key(k).is_none()
+                let same = [ADDRESS, TRIGGER].iter().all(|id| n.child(id).is_none());
+                let of = o.get(k).filter(|_| same);
+                let lacks = of.is_some_and(|e| beside.lacks(own, k, e));
+                !new && beside.key(k).is_none() && !lacks
             };
             if !gone.is_empty() && touched.iter().any(unknown) {
                 return doc.cloned();
@@ -561,6 +678,32 @@ mod tests {
         assert!(own.contains(&"emails/1/pref".to_owned()), "{own:?}");
         assert!(!own.iter().any(|p| p == "emails/1" || p.ends_with("label")));
         assert!(held(json!([a])).is_empty());
+    }
+
+    #[test]
+    fn an_entry_is_lacked_only_if_every_one_beside_it_is_another() {
+        let lacks = |theirs: Value, e: Value| {
+            let own = json!({});
+            Beside::of(Some(&theirs), &own, &Tree::Whole).lacks(&own, "k", &e)
+        };
+        let guest = |who: &str| json!({ "email": who, "roles": { "attendee": true } });
+        assert!(lacks(json!({ "o": guest("o@x") }), guest("a@x")));
+        assert!(!lacks(json!({ "o": guest("A@x") }), guest("a@x")));
+        assert!(
+            !lacks(json!({ "k": guest("o@x") }), guest("a@x")),
+            "its key"
+        );
+        // Without an address it may be anyone.
+        assert!(!lacks(json!({ "o": { "name": "A" } }), guest("a@x")));
+        let alert = |by: &str, to: &str| {
+            let trigger = json!({ "@type": "OffsetTrigger", "offset": by, "relativeTo": to });
+            json!({ "trigger": trigger })
+        };
+        let ten = || alert("-PT10M", "start");
+        assert!(lacks(json!({ "1": alert("-PT30M", "start") }), ten()));
+        // The provider may round it, or count from the other end.
+        assert!(!lacks(json!({ "1": alert("-PT10M30S", "start") }), ten()));
+        assert!(!lacks(json!({ "1": alert("-PT30M", "end") }), ten()));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! 4.1 and 4.4): the base revision check under the tenant's accept lock,
 //! the overlay, projection on the applier's cue, and reads that wait for it.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use musubi_model::{
     TenantId, TenantStore, Validator,
 };
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::edits::Change;
 use crate::overlay::{Entry, State};
@@ -430,29 +432,45 @@ fn prepare<S: Storage>(
     }
     let mut recorded = None;
     if let Some(after) = &canonical {
-        let after = parsed(p.kind, after)?;
-        let before = b.doc.as_ref().map(|d| parsed(p.kind, d)).transpose()?;
-        let edits = match &before {
-            Some(before) => edits::between(before, &after),
+        let whole = |d: &CanonicalJson| parsed(p.kind, d);
+        let apart = b.doc.as_ref().map(|d| without_exceptions(p.kind, d, after));
+        let apart = apart.transpose()?.flatten();
+        let lean = apart.is_some();
+        let (before, state) = match apart {
+            Some((before, after)) => (Some(before), after),
+            None => (b.doc.as_ref().map(whole).transpose()?, whole(after)?),
+        };
+        let mut edits = match &before {
+            Some(before) => edits::between(before, &state),
             None => p.patch.keys().cloned().collect(),
+        };
+        let both = || {
+            let before = b.doc.as_ref().ok_or(StoreError::NotFound)?;
+            Ok((whole(before)?, whole(after)?))
         };
         let checked = Checked {
             kind: p.kind,
             before: before.as_ref(),
-            after: &after,
+            after: &state,
+            whole: lean.then_some(&both),
             edits: &edits,
             targets: &b.targets,
         };
-        storable::check(inner, store, &checked)?;
+        let idle = storable::check(inner, store, &checked)?;
         // Read after the overlay: one projected in between is in both, never
         // in none.
         let pending = || {
             let stored = store.outstanding(p.entity)?;
             let stored = stored.iter().map(|m| Change::of(m).map(Arc::new));
             let new = b.unprojected.iter().cloned().map(Ok);
-            stored.chain(new).collect()
+            stored.chain(new).collect::<Result<Vec<_>, StoreError>>()
         };
-        recorded = edits::recorded(p.kind, &after, &p.patch, &edits, pending)?;
+        // Unless one still on its way is bringing the provider the value.
+        if !idle.is_empty() {
+            let pending = pending()?;
+            edits.retain(|e| !idle.contains(e) || pending.iter().any(|c| c.may_bring(e)));
+        }
+        recorded = edits::recorded(p.kind, || whole(after), &p.patch, &edits, pending)?;
     }
     let patch =
         serde_json::value::to_raw_value(&p.patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
@@ -484,7 +502,55 @@ fn prepare<S: Storage>(
 
 /// The canonical document `doc`, defaults written out.
 fn parsed(kind: EntityKind, doc: &CanonicalJson) -> Result<Value, StoreError> {
-    let corrupt = |e: &str| StoreError::Corrupt(format!("the state of an entity: {e}"));
-    let v = serde_json::from_str(doc.get()).map_err(|e| corrupt(&e.to_string()))?;
+    normal(kind, serde_json::from_str(doc.get()).map_err(corrupt)?)
+}
+
+fn normal(kind: EntityKind, v: Value) -> Result<Value, StoreError> {
     merge::normal(kind, v).ok_or_else(|| corrupt("no document of its kind"))
+}
+
+fn corrupt(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Corrupt(format!("the state of an entity: {e}"))
+}
+
+/// The exceptions of a series and what their keys and times come from: a
+/// change of anything else concerns none of them.
+const SERIES: &[&str] = &[
+    EXCEPTIONS,
+    "recurrenceRules",
+    "excludedRecurrenceRules",
+    "start",
+    "due",
+    "duration",
+    "estimatedDuration",
+    "timeZone",
+    "timeZones",
+    "showWithoutTime",
+];
+const EXCEPTIONS: &str = "recurrenceOverrides";
+
+/// [`parsed`] of both states of a series without its exceptions, if it has
+/// some and the change from `before` to `after` does not concern them. There
+/// can be hundreds, so they are compared as text and not read.
+fn without_exceptions(
+    kind: EntityKind,
+    before: &CanonicalJson,
+    after: &CanonicalJson,
+) -> Result<Option<(Value, Value)>, StoreError> {
+    type Members<'a> = BTreeMap<String, &'a RawValue>;
+    let (b, a): (Members<'_>, Members<'_>) = (
+        serde_json::from_str(before.get()).map_err(corrupt)?,
+        serde_json::from_str(after.get()).map_err(corrupt)?,
+    );
+    let differs = |k: &&str| b.get(*k).map(|v| v.get()) != a.get(*k).map(|v| v.get());
+    if !b.contains_key(EXCEPTIONS) || SERIES.iter().any(differs) {
+        return Ok(None);
+    }
+    let read = |m: Members<'_>| {
+        let kept = m.into_iter().filter(|(k, _)| k != EXCEPTIONS);
+        let read = |(k, v): (String, &RawValue)| Ok((k, serde_json::from_str(v.get())?));
+        let doc: Result<_, serde_json::Error> = kept.map(read).collect();
+        normal(kind, Value::Object(doc.map_err(corrupt)?))
+    };
+    Ok(Some((read(b)?, read(a)?)))
 }

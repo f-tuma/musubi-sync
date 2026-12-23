@@ -167,6 +167,102 @@ async fn a_repeated_pending_value_fails_with_the_mutation_that_set_it() {
     assert_eq!((title(&v).as_str(), description(&v)), ("", None));
 }
 
+/// The mutation `m` in the log as one accepted before mutations recorded
+/// what they change.
+fn unrecorded(log: &Log, m: Pos) {
+    let mut l = log.0.lock().unwrap();
+    let (_, cmd) = l.iter_mut().find(|(p, _)| *p == m).unwrap();
+    let mut body = AcceptBody::decode(&cmd.body).unwrap();
+    body.edits = None;
+    cmd.body = body.encode().unwrap();
+}
+
+/// Of a whole document that waited for the upgrade nobody can say which
+/// values it only repeats: what the provider cannot store stays out, the
+/// rest goes. A later one that repeats the value is no wiser.
+#[tokio::test]
+async fn an_unrecorded_mutation_brings_what_can_be_stored() {
+    let (mut h, e, log) = lost_before().await;
+    let rev = stored(&h, e).rev;
+    let whole = |title: &str| json!({ "title": title, "description": "old" });
+    let accept = async |rev, doc| {
+        let p = edit(e, rev, doc);
+        h.engine.accept(TENANT, p, log.submit()).await.unwrap().pos
+    };
+    let one = accept(rev, whole("t2")).await;
+    unrecorded(&log, one);
+    log.apply(&h);
+    h.engine.project(TENANT).await.unwrap();
+    upgrade(&mut h, &log, no_description());
+    let two = projected(&h, &log, edit(e, rev + 1, whole("t3"))).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, one), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, two), vec![DeliveryState::Synced]);
+    let doc = remote(&h, "a");
+    assert_eq!((&doc["title"], doc.get("description")), (&json!("t3"), None));
+}
+
+/// One that would bring nothing but the value must not end synced.
+#[tokio::test]
+async fn an_unrecorded_mutation_of_an_unstorable_value_fails() {
+    let (mut h, e, rev, log) = delivering().await;
+    let p = edit(e, rev, json!({ "description": "lost" }));
+    let m = h.engine.accept(TENANT, p, log.submit()).await.unwrap().pos;
+    unrecorded(&log, m);
+    log.apply(&h);
+    h.engine.project(TENANT).await.unwrap();
+    upgrade(&mut h, &log, no_description());
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    assert_eq!(description(&stored(&h, e)), None);
+}
+
+/// A series can have hundreds of exceptions: a mutation that concerns none is
+/// checked without them, here by a codec that takes none.
+#[tokio::test]
+async fn a_change_of_the_series_alone_leaves_its_exceptions_unread() {
+    let mut h = H::new();
+    let series = ev(json!({
+        "uid": "a", "title": "t", "start": "2026-03-02T10:00:00", "duration": "PT1H",
+        "timeZone": "Etc/UTC", "recurrenceRules": ["FREQ=DAILY"],
+        "recurrenceOverrides": { "2026-03-03T10:00:00": { "title": "x" } },
+    }));
+    h.put("cal1", "a", "v1", &series, None);
+    h.connect_and_sync().await;
+    let (e, log) = (h.entity_of("cal1", "a"), Log::default());
+    let without = |raw: &Raw| {
+        let mut v: serde_json::Value = serde_json::from_slice(&raw.body).ok()?;
+        v.as_object_mut()?.remove("recurrenceOverrides");
+        Some(Raw { media_type: raw.media_type, body: serde_json::to_vec(&v).ok()? })
+    };
+    let codecs = |h: &mut H, master| {
+        let project = |v: &serde_json::Value| {
+            v.get("recurrenceOverrides").is_none().then(|| v.clone())
+        };
+        let codecs = Codecs {
+            event: Some(DecodeFn::of::<CanonicalCodec>()),
+            event_write: Some(WriteFn { encode: canonical().encode, project }),
+            master,
+            ..Codecs::default()
+        };
+        h.engine = h.engine_codecs(h.vault.clone(), codecs);
+        h.engine.record_log(records(&log, h));
+        stored(h, e).rev
+    };
+    // A codec that cannot tell them apart is given all of it.
+    let rev = codecs(&mut h, None);
+    let title = || json!({ "title": "t2" });
+    assert_eq!(refusal(&h, &log, edit(e, rev, title())).await, ["title"]);
+    codecs(&mut h, Some(without));
+    let one = json!({ "recurrenceOverrides/2026-03-03T10:00:00/title": "y" });
+    let named = refusal(&h, &log, edit(e, rev, one)).await;
+    assert_eq!(named, ["recurrenceOverrides/2026-03-03T10:00:00/title"]);
+    // Its keys follow the times of the series.
+    let moved = json!({ "start": "2026-03-02T11:00:00" });
+    refusal(&h, &log, edit(e, rev, moved)).await;
+    h.engine.accept(TENANT, edit(e, rev, title()), log.submit()).await.unwrap();
+}
+
 /// A codec that refuses a write without naming a field: the edits are named,
 /// not all that the patch repeats.
 #[tokio::test]
