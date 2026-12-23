@@ -64,8 +64,8 @@ ring = "0.17.14"
 # Bundled SQLite, built with LIBSQLITE3_FLAGS from .cargo/config.toml. The default
 # feature only adds a wasm backend.
 rusqlite = { version = "0.42.0", default-features = false, features = ["bundled", "backup", "cache"] }
-# Safe `timerfd` for the wall clock alarm of musubi-syncd (`unsafe` is forbidden
-# here). Already in the lockfile through tempfile.
+# Safe `timerfd` for the wall clock alarm of musubi-syncd and the thread's CPU time
+# for the benches (`unsafe` is forbidden here). Already in the lockfile through tempfile.
 rustix = { version = "1.1.6", default-features = false, features = ["std", "time"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 secrecy = "0.10.3"

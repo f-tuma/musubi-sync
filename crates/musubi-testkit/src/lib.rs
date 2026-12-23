@@ -26,9 +26,11 @@
 //! and [`laws`] holds the laws a codec keeps for them.
 //! [`store`] turns tenant files back into earlier schemas for upgrade tests.
 //! [`lazyfs`] drives a LazyFS mount for the power-loss tests.
+//! [`cpu`] measures the CPU time of the crate benches.
 
 pub mod canonical;
 pub mod conformance;
+pub mod cpu;
 pub mod dav;
 pub mod google;
 pub mod harness;

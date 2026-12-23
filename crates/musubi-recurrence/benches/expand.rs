@@ -1,16 +1,15 @@
 //! B9 (plan 6.5): 10 000 series expanded over 2026–2031, a regression guard
 //! (phase 0: 2.2–3.1 s on its own corpus; this set is synthetic: daily,
 //! weekly, monthly and yearly rules in three zones and floating, some with
-//! COUNT and EXDATE). `MUSUBI_BENCH_SMOKE=1` expands 1 000.
+//! COUNT and EXDATE), judged by its CPU time. `MUSUBI_BENCH_SMOKE=1` expands 1 000.
 //!
 //! Run: `cargo bench -p musubi-recurrence --bench expand --locked`.
-
-use std::time::Instant;
 
 use jiff::ToSpan;
 use jiff::civil::date;
 use jiff::tz::TimeZone;
 use musubi_recurrence::{Moment, Series, expand};
+use musubi_testkit::cpu::timed;
 
 const RULES: [&str; 8] = [
     "FREQ=DAILY",
@@ -53,17 +52,20 @@ fn main() {
         .collect();
     let window =
         "2026-01-01T00:00:00Z".parse().expect("ts").."2031-01-01T00:00:00Z".parse().expect("ts");
-    let t0 = Instant::now();
-    let mut occurrences = 0;
-    for s in &series {
-        occurrences += expand(s, window.clone(), 1_000_000).expect("expand").len();
-    }
-    let secs = t0.elapsed().as_secs_f64();
-    println!("B9 recurrence: {n} series over 2026–2031, {occurrences} occurrences, {secs:.2} s");
+    let (occurrences, took) = timed(|| -> usize {
+        series
+            .iter()
+            .map(|s| expand(s, window.clone(), 1_000_000).expect("expand").len())
+            .sum()
+    });
+    let [secs, wall] = [took.cpu, took.wall].map(|d| d.as_secs_f64());
+    println!(
+        "B9 recurrence: {n} series over 2026–2031, {occurrences} occurrences, {secs:.2} s of CPU ({wall:.2} s on the wall)"
+    );
     // Phase 0's upper bound, scaled to the series count.
     let budget = 3.1 * n as f64 / 10_000.0;
     assert!(
         secs < budget,
-        "B9 regression: {secs:.2} s, budget {budget:.2} s"
+        "B9 regression: {secs:.2} s of CPU, budget {budget:.2} s"
     );
 }
