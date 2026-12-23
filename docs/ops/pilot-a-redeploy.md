@@ -11,55 +11,64 @@ that changed here and what it could not show.
 
 | | Runs now | Goes out |
 | --- | --- | --- |
-| musubi-syncd | `ca516fe339a0b22fe6fe514a3352d9eadc037c81` | `C`: **open**, filled in once the next train is merged |
+| musubi-syncd | `ca516fe339a0b22fe6fe514a3352d9eadc037c81` | `C`: `028b7ddf8927b7e01c6db9bc6889bab5486a74d5` (#146, end of train 7) |
 | Image | `sha256:6832f477da19d248ecf6ab2eac1420a2a682dd2f588dd2b28e7389d07765e937` | built by Dokploy from `deploy/pilot-a`; its id goes into the pilot log |
-| Files | `control.db` 3, `main.db` 5, `outbox.db` 2 | `control.db` 3, `main.db` **6**, `outbox.db` **3** (as on `28a9952`); migrated at the first start |
+| Files | `control.db` 3, `main.db` 5, `outbox.db` 2 | `control.db` 3, `main.db` **6**, `outbox.db` **4**; migrated at the first start |
 | musubi-pilot | `d69a6a157e148ce327cff172f77588aae021e990` (#2) | `P`: `a10d3c14dc7e014d529ff00e84a8b18b5e7541d7`, which adds #3 (errors name the endpoint and phase, skipped hours listed), #4 (counts after every terminal state, a delete that was not carried out fails the day), #5 (its own CI script) |
 | Backup | none | none: an accepted risk, section 6 |
 | Monitor | no growth or WAL limits | `day1` baseline and the G8 limits (#122); `"backup": "none"` said explicitly |
 
-Filip decided on 2026-12-23 to deploy after the next train. Until then this sheet describes `28a9952`
-(`28a9952f7fe928e002b932aec8b9a239f90c18ea`, #127), the commit it was rehearsed with. 18 commits lie between
-it and the running node (`git log ca516fe..28a9952`): #112, #114 to #117, #122, #123, #125 to #133, #135 and
-#136. What the node does differently: a backup carries a completeness record and `restore`
-refuses one without it; a missing `outbox.db` is refused instead of replaced by an empty one; old changes, raw
-versions and ended mutations are pruned daily (30 days); a create whose answer was lost is searched for
-more carefully before it is sent again; a late listing no longer moves an item back to a version we
-replaced.
+Filip decided on 2026-12-23 to deploy after train 7, which is merged. 34 commits lie between `C` and the running
+node (`git log ca516fe..028b7dd`): #112, #114 to #117, #122 to #140, #142 to #151. The later pull
+requests (#152 and up) do not go into this pilot. What the node does differently:
 
-**When the train is merged**, fill in `C` (the full hash of the last train commit on `main`) here, in 3.1 and
-in 3.3. Until then the commands that use it stop with an error. It must contain the pull request of this sheet,
-because 3.3 takes the monitor from it. Then repeat, on exactly that commit:
+- **Writes.** A value the provider cannot store is refused at once (`422 unsupported_field`) instead of failing
+  later (#124). An edit leaves everything it does not name untouched at the provider (#134). A create whose
+  answer was lost is searched for more carefully before it is sent again (#135). Google contact writes go out one
+  after another per Google user (#150).
+- **Reads.** A late listing no longer moves an item back to a version we replaced (#127). Exceptions left behind by
+  an interrupted delta are removed (#142). At the first start the stored contacts of Google and the tasks of
+  iCloud are decoded again, from the files, without asking the provider (their `MAPPING_VERSION` is 2).
+- **Files.** A backup carries a completeness record and `restore` refuses one without it (#125). A missing
+  `outbox.db`, or a `-wal` without its database, is refused instead of replaced by an empty file (#125, #147). The outbox
+  closes without a checkpoint, so its `-wal` stays beside it after a clean stop and **belongs to it** in every
+  copy or move (#147). Old changes, raw versions and ended mutations are pruned daily after 30 days (#131).
+- **Process.** Passing store errors no longer end the heartbeat or a sign-in (#149). Only one process can have the data
+  directory open, until it is gone (#150). The node sleeps until its next job, and `stats` has a new field
+  `late_wakes` (#139).
 
-1. **The text above:** the commits, what the node does differently, and the file versions
-   (`git diff 28a9952 "$C" -- crates/musubi-store-sqlite/src/schema.rs`). Other versions also change the
-   checks of 4.2.
-2. **E1:** `scripts/ci.sh` with the benchmarks.
-3. **E2:** 200 LazyFS rounds of the store and of the whole node, **and a new dm-log-writes run** on ext4, XFS
-   and btrfs, with its H1 variant. #147 changes how the outbox is closed and synced, so the last run does not
-   cover it.
-4. **The restore drill** (E3) and sections 3, 4 and 7 on the made-up node with the image of `C`: the outbox
-   takes part in the copy, the migration and the way back.
+`config.json` needs no new key; only `sentry.release` changes (3.7).
 
-**What is known so far** (plan section 5), for `28a9952` only. The checks ran on 2026-12-23 on `ac27ab8`, which
-has the same tree, `e7064ea55a6e1faabc5e25b70bdb5d08c32c1a21`:
+`C` does not follow `main`; only Filip changes it. A newer `C` needs all of this again: this section with the file
+versions (`crates/musubi-store-sqlite/src/schema.rs`, they also stand in 4.2), E1, E2 with a new dm-log-writes run if
+the accept log or the outbox changed, the restore drill, and sections 3, 4 and 7 on the made-up node.
 
-- **E1: passed** on the development machine with `scripts/ci.sh`, benchmarks included. `deny`, `conformance`,
-  `conformance-dav` and `image` ran one commit earlier, on `a92817e`; only test files changed after it.
-- **E2: passed.** 200 LazyFS rounds of the store and 200 of the whole node, and dm-log-writes on ext4, XFS and
-  btrfs `nodatacow` with the H1 variant, no failure. The host's data volume is on ext4. Numbers:
-  `../research/phase3/powerloss.md`, sections 5 and 6.
-- **E3: passed on a made-up node**, not on the host (section 6).
+**What is known about `C`** (plan section 5), all from 2026-12-23. Its tree is
+`bd548fdcd91c3cc216972a13daf675eb240f5c50`, that of the train's last commit `e89d15f`:
+
+- **E1: passed** on `e89d15f`, on the development machine: `scripts/ci.sh` with conformance and benchmarks, 25 of 25
+  steps.
+- **E2: passed** on `e7fdabd`, which differs from `C` only in a test file
+  (`crates/musubi-testkit/tests/google_server/push.rs`): 200 LazyFS rounds of the store and 200 of the whole node,
+  and dm-log-writes on ext4, XFS and btrfs `nodatacow` with the H1 variant, no finding. The host's data volume is on
+  ext4. Numbers: `../research/phase3/powerloss.md`, sections 5 and 6.
+- **E3: passed on a made-up node** with the image of `C`, on data migrated from the running version; not on the host
+  (section 6).
 - **E4** does not apply to Pilot A (section 6).
+- **Sections 3, 4 and 7** ran with the image of `C` (section 10).
+- **G6: rehearsed on a made-up node**, still to be done on the host (section 7). 7.1 ended with `exit 0`; in 7.2 four
+  kills in two hours lost and doubled nothing, a Google contact whose answer was cut off was finished ten minutes after
+  its kill; 7.3 kept the acknowledged write.
 
 ## 2. Before the day
 
-- `C` is filled in and the four points of section 1 are done. After that it does not follow `main`; only Filip
-  changes it, and a newer `C` needs the four points again. dm-log-writes is among them whenever the accept log or
-  the outbox changed since its last run, not only the LazyFS rounds.
+- Filip has said yes to this sheet and to D (section 8).
 - **Day and hour (D).** A working day, start about 08:40 UTC, after the canary's run at 08:20. Away from
   05:00 (verifier), from 23:50 (Dokploy prunes unused images) and 00:30 (report).
   Start the stops of 3.6 and 3.7 outside minutes 04 to 06, when the monitor asks the node.
+- **The host** was looked at, read-only, on 2026-12-23 at 14:30 UTC: 88 GB of disk and 9 GB of memory free, the running
+  image is `$OLD`, the canary is on and clean, all files this sheet uses are there, nothing of an earlier attempt is
+  left. It has waited for a reboot for kernel updates for some time: not between 3.4 and the end of section 7.
 
 | UTC | Step |
 | --- | --- |
@@ -84,7 +93,7 @@ umask 077
 APP=musubi-pilot-a-bsvqr9
 API=http://127.0.0.1:18080
 R=ca516fe339a0b22fe6fe514a3352d9eadc037c81
-C=    # open, see section 1
+C=028b7ddf8927b7e01c6db9bc6889bab5486a74d5
 OLD=sha256:6832f477da19d248ecf6ab2eac1420a2a682dd2f588dd2b28e7389d07765e937
 T=$(python3 -c 'import json; print(json.load(open("/etc/musubi-pilot-a/monitor.json"))["tenant"])')
 KEEP=/var/lib/musubi-pilot/before-redeploy
@@ -99,6 +108,14 @@ import pathlib, sqlite3, sys
 for f in sorted(pathlib.Path(sys.argv[1]).rglob("*.db")):
     c = sqlite3.connect(f)
     print(f.name, c.execute("SELECT v FROM meta WHERE k = 'schema'").fetchone()[0], c.execute("PRAGMA integrity_check").fetchone()[0])
+EOF
+}
+# How many writes in a copy of the data have not reached their end.
+unfinished() { python3 - "$1" <<'EOF'
+import pathlib, sqlite3, sys
+files = list(pathlib.Path(sys.argv[1]).glob("tenants/*/outbox.db"))
+assert files, "no outbox.db"
+print(sum(sqlite3.connect(f).execute("SELECT count(*) FROM deliveries WHERE state IN ('pending', 'sent', 'uncertain')").fetchone()[0] for f in files))
 EOF
 }
 # Starts a canary run and returns at its next write, or with an error when the run ends without one.
@@ -126,7 +143,7 @@ From a computer with both checkouts: `SYNC` and `PILOT` are their paths, `HOST` 
 of the host.
 
 ```sh
-C=    # open, see section 1
+C=028b7ddf8927b7e01c6db9bc6889bab5486a74d5
 P=a10d3c14dc7e014d529ff00e84a8b18b5e7541d7
 : "${C:?}" && git -C "$SYNC" archive "$C" scripts/pilot-a/monitor.py |
   ssh "$HOST" 'umask 077 && mkdir /root/pilot-a && tar -x --strip-components=2 -C /root/pilot-a'
@@ -156,11 +173,12 @@ cp -a /var/lib/musubi-pilot/state "$KEEP/state"
 musubi-pilot canary cleanup
 ```
 
-Check: the list names **five** leftovers of old interrupted cycles and nothing else: `g-event`
-`20261215T08`, `20261218T16`, `20261221T06`, `i-contact` `20261214T21`, `i-event` `20261215T21`. The three
-Google ones appear twice (first their unfinished delete, then the object), so eight lines. The day's
-Google series may be there as well while its occurrence is still to be checked. Anything else: stop and
-look.
+Check: the list names the leftovers of old interrupted cycles. On 2026-12-23 at 14:30 UTC the ledger had **seven**:
+`g-event` `20261215T08`, `20261218T16`, `20261221T06`, `20261223T04`, `20261223T08`, `i-contact` `20261214T21`,
+`i-event` `20261215T21`. The five Google ones appear twice (first `would finish its delete (terminal)`, then the
+object), so twelve lines. Their delete ended in `conflict`: the running version takes a late listing for a change
+at Google (#127 fixes it), so until D there may be more `g-event` pairs of exactly this form. The day's Google
+series may be there as well while its occurrence is still to be checked. Anything else: stop and look.
 
 ```sh
 musubi-pilot canary cleanup --confirm
@@ -195,24 +213,28 @@ replaced, so a listing that lags behind them could still move an item back.
 cid=$(running); exit=
 docker service scale --detach "$APP=0" && exit=$(docker wait "$cid"); echo "exit $exit"
 [ "$exit" = 0 ] && stopped && [ ! -e "$KEEP/data" ] && cp -a "$vol" "$KEEP/data" && diff -r "$vol" "$KEEP/data" &&
-  touch "$KEEP/copied" && echo 'copy: same'
+  touch "$KEEP/same" && echo 'copy: same'
 docker service scale "$APP=1"
 code
 ```
 
 Check: `exit 0` (a clean stop; after any other nothing is copied), then `copy: same`, then `401` (up; the API
-wants a key). Without `copy: same` look into the node's log, delete `$KEEP/data` and `$KEEP/copied`, and
-repeat; without the copy there is no way back, and 3.7 stops. The copy holds personal data and sealed tokens;
+wants a key). Without `copy: same` look into the node's log. The copy holds personal data and sealed tokens;
 it stays in a directory only root can open.
 
 ```sh
-cp -a "$KEEP/data" "$KEEP/check"
-versions "$KEEP/check"
-rm -r "$KEEP/check"
+[ -e "$KEEP/same" ] && cp -a "$KEEP/data" "$KEEP/check" && versions "$KEEP/check" &&
+  n=$(unfinished "$KEEP/check") && echo "unfinished writes: $n" && [ "$n" = 0 ] && touch "$KEEP/copied"
+rm -r "$KEEP/check"; ls "$KEEP/copied"
 ```
 
-Check: `control.db 3 ok`, `main.db 5 ok`, `outbox.db 2 ok`. It opens a second copy, because opening a
-database may write to it.
+Check: `control.db 3 ok`, `main.db 5 ok`, `outbox.db 2 ok`, `unfinished writes: 0`, then the path of `copied`. It
+opens a second copy, because opening a database may write to it.
+
+**A copy with an unfinished write is no way back.** The new node would deliver that write, and the old one,
+put back to this copy, would deliver it again: in the rehearsal a waiting Google contact then existed twice.
+So without `copied`, 3.7 stops. After any failed check wait until the writes are finished (a Google contact takes up to
+twelve minutes), then `rm -rf "$KEEP/data" "$KEEP/same"` and repeat 3.6.
 
 ### 3.7 Deploy (second outage)
 
@@ -305,7 +327,7 @@ Check: every operation of the hour `synced` with the expected count.
 
 ## 4. The way back
 
-The old version refuses the migrated files (`accept log store: schema version 3 is newer than supported
+The old version refuses the migrated files (`accept log store: schema version 4 is newer than supported
 2`), so the old image alone is not enough: it gets the files of 3.6 back. Nothing changes at Google or
 Apple; the old node reads again whatever changed since.
 
@@ -343,7 +365,8 @@ versions "$KEEP/data-old"
 Check: the id is `$OLD`; `restored control.db and 1 tenants … (restore marker M)`; versions 3, 5, 2. The files
 go through the old version's own `restore`, not back by a plain copy: it moves the next position far above
 every one the new node gave out. After a plain copy both nodes use the same positions, and creates at Google
-fail with `remote_id_collision`. `restore` reads from a second copy because it cannot open the files read-only.
+fail with `remote_id_collision`. The old `restore` reads from a second, writable copy: this plain
+copy has databases in WAL mode, which it cannot open on a read-only mount.
 
 Then the switch, the third outage:
 
@@ -389,13 +412,14 @@ canary timer comes back with `cp "$KEEP/musubi-pilot-canary.timer" /etc/systemd/
 
 | Stop | Rehearsal | Expected on the host |
 | --- | --- | --- |
-| Copy (3.6) | 2.2 and 4.8 s | under 15 s: about 6 MB, plus the proxy |
-| Deploy (3.7) | 0.5 and 1.2 s | under 30 s: `main.db` is twelve times the rehearsal's and is migrated |
-| Way back (4.2) | 1.5 and 6.5 s | under 30 s |
-| `kill -9` (7.2, 7.3) | 5.3 to 5.9 s | about 6 s: Swarm waits 5 s before it starts a task again |
+| Copy (3.6) | 1.1 to 3.0 s | about 3 s, under 15 s: the proxy comes on top |
+| Deploy (3.7) | 0.3 to 0.9 s | about 2 s, under 30 s |
+| Way back (4.2) | 1.1 to 2.5 s | about 3 s, under 30 s |
+| `kill -9` (7.2, 7.3) | 5.3 to 6.1 s | about 6 s: Swarm waits 5 s before it starts a task again |
 
-The second number is the rehearsal of the shortened order, on a machine busy with other work. The host's column
-is an estimate. Above two minutes something is wrong: `docker service ps "$APP"`.
+The rehearsal is the image of `C` on a machine busy with other work, five times there and four times back. The
+size does not show: with 1216 items and a `main.db` of 10.8 MB (the host has 244 and 5.7 MB) it took 1.5, 0.3 and 1.3 s. The host's
+column is an estimate. Above two minutes something is wrong: `docker service ps "$APP"`.
 
 - **Google push.** Notifications sent while the node is down get `502` from the proxy and are lost; Google
   does not repeat them. The node does not rely on them: at start it asks for the changes of every
@@ -404,7 +428,9 @@ is an estimate. Above two minutes something is wrong: `docker service ps "$APP"`
   know the channels the new one opened and answers them `404` until they end; it opens its own.
 - **iCloud and collections without push** are read by the next poll, at most 5 minutes after the start.
 - **Waiting writes.** A write that was accepted is on disk before its answer, survives both a stop and a
-  kill, and goes on at the start. With the canary off there is none. New writes get a connection error or
+  kill, and goes on at the start, also when that start migrates the files: in the rehearsal three writes without an
+  answer and a waiting one were in the files when `C` took over, and each ended as one object. With the canary off
+  there should be none, and 3.6 checks it for the way back. New writes get a connection error or
   `502`; the canary sends the same write again with the same key. Musubi is not connected to this node.
 - **A write in flight at a kill** may have reached the provider without its answer coming back. The node
   then looks for it instead of sending it twice. For a **new Google contact** that takes **ten to twelve minutes**
@@ -512,7 +538,8 @@ contact of that name in Google in between, the delete `synced`. Any other last s
 
 1. Say yes to this sheet and to a day D; the node is away twice for less than a minute.
 2. In Dokploy, press the buttons of 3.7 (or let the agent do it).
-3. During the 14 days, change a pilot item in Google or iCloud about twice a week and answer one test invitation a week.
+3. After 3.7, save `/etc/musubi-pilot-a/config.json` in the password manager again: its `sentry.release` changed.
+4. During the 14 days, change a pilot item in Google or iCloud about twice a week and answer one test invitation a week.
 
 ## 9. Proposal for the new 14 days
 
@@ -575,16 +602,22 @@ copy's directory, in the pilot log. If the fix is no good, the previous image go
 is possible because a fix that changes their format starts the 14 days again. The copy is for files the fix
 damaged or migrated: the runbook restores it (section 7, "Rolling back a deploy").
 
+The runbook mounts this copy read-only (10.1 step 7), and that is right: `backup` writes its databases without a WAL, and
+`C` opens them read-only. It is the plain copy of 3.6 that the old version cannot read this way (4.2); `C` refuses a
+plain copy altogether, because it has no `backup-complete.json`.
+
 ## 10. What the rehearsal changed
 
-A node of `ca516fe` with made-up data on the fake providers was taken through section 3 to `ac27ab8`
-(the tree of `28a9952`), with the drills, and back through section 4, by running the blocks of this file.
-After the backup was taken out, sections 3, 4 and 9.1 were run again the same way on 2026-12-23; section 7 did not change and was not.
+A node of `ca516fe` with made-up data on the fake providers was taken through sections 3, 7 and 9.1 to `C` and back
+through section 4, by running the blocks of this file, on 2026-12-23. A second one was migrated with writes in
+flight, a third one was used for the restore drill, a fourth one had a `main.db` larger than the host's. The kills of 7.2 were
+followed to their end on a fifth one. Earlier rehearsals the same day went to `ac27ab8` (the tree of `28a9952`).
 
 | Found | Changed |
 | --- | --- |
 | After a plain copy back, the old node gave out positions the new one had used; a Google create failed with `remote_id_collision` | 4.2 uses the old version's `restore` |
 | `restore` failed on the read-only copy (`unable to open database file`), and by then the node was down and its volume empty | 4.2 restores from a second, writable copy into a new directory while the node still runs; the stop only swaps the files |
+| A write that waited in the copy of 3.6 was delivered by the new node and, after the way back, once more by the old one: two Google contacts | 3.6 counts the unfinished writes in the copy and gives no `copied` while there is one; with that, everything exists once after the way back |
 | Right after `docker wait`, `docker ps` still listed the stopped node once, so 3.6 made no copy | `stopped` asks for the node's own lock instead |
 | Without that copy, 4.2 restored nothing and still put an empty node in place | 4.2 needs a finished `restore`, 3.7 a finished copy |
 | `docker wait` succeeds whatever the exit code, so a copy after an unclean stop counted as good (found in review) | 3.6 copies only after `exit 0` |
@@ -600,7 +633,7 @@ After the backup was taken out, sections 3, 4 and 9.1 were run again the same wa
 
 **What it could not show:**
 
-- the hour before 3.6 was shortened, and the file sizes are a twelfth of the real ones;
+- the hour before 3.6 was shortened, and the data is made up;
 - Dokploy, systemd and Sentry were stand-ins: the build, the clicks, the timers and the monitor's report to
   Rustrak are first tried on the host. The monitor's own record had `problems: []`;
 - the fakes answer in milliseconds, so one or two kills an hour hit a write; Google and iCloud are slower and
