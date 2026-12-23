@@ -842,6 +842,15 @@ fn resolve(inner: &Inner, s: &State, path: &str) -> Option<Res> {
 // HTTP
 
 async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequest) -> Response {
+    let write = matches!(*req.method(), Method::PUT | Method::DELETE);
+    let resp = answer(Arc::clone(&inner), host, req).await;
+    if write && resp.status().is_success() {
+        inner.gate.answer().await;
+    }
+    resp
+}
+
+async fn answer(inner: Arc<Inner>, host: Host, req: AxRequest) -> Response {
     let (parts, body) = req.into_parts();
     let method = parts.method.as_str().to_owned();
     let path = pct_decode(parts.uri.path());
@@ -897,8 +906,8 @@ async fn handle(AxState((inner, host)): AxState<(Arc<Inner>, Host)>, req: AxRequ
         (latency, s.fault(&method, &path, report.as_deref()))
     };
     tokio::time::sleep(latency).await;
-    if method == "PUT" || method == "DELETE" {
-        inner.gate.pass().await;
+    if (method == "PUT" || method == "DELETE") && !inner.gate.pass().await {
+        return status(StatusCode::SERVICE_UNAVAILABLE);
     }
     let mut truncate = None;
     let mut before_multiget = None;

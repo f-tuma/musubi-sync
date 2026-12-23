@@ -480,6 +480,8 @@ struct Gate {
     dropping: std::sync::atomic::AtomicBool,
     /// Answers wait after their handler ran ([`FakeGoogle::hold_answers`]).
     answers: watch::Sender<bool>,
+    /// Handled writes whose answer waits for [`FakeGoogle::release_answers`].
+    answering: watch::Sender<usize>,
 }
 
 /// Counts one request in flight until dropped (a cancelled handler included).
@@ -496,19 +498,19 @@ impl<'a> InFlight<'a> {
     }
 }
 
-/// Counts one write waiting for the hold to end until dropped.
-struct Waiting<'a>(&'a Gate);
+/// Counts one write in `waiting` or `answering` until dropped.
+struct Waiting<'a>(&'a watch::Sender<usize>);
 
 impl<'a> Waiting<'a> {
-    fn enter(gate: &'a Gate) -> Self {
-        gate.waiting.send_modify(|n| *n += 1);
-        Waiting(gate)
+    fn enter(count: &'a watch::Sender<usize>) -> Self {
+        count.send_modify(|n| *n += 1);
+        Waiting(count)
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        self.0.waiting.send_modify(|n| *n -= 1);
+        self.0.send_modify(|n| *n -= 1);
     }
 }
 
@@ -614,6 +616,7 @@ impl FakeGoogle {
                 waiting: watch::Sender::new(0),
                 dropping: false.into(),
                 answers: watch::Sender::new(false),
+                answering: watch::Sender::new(0),
             },
             served: crate::served::Log::default(),
         });
@@ -851,6 +854,14 @@ impl FakeGoogle {
         self.inner.gate.answers.send_replace(false);
     }
 
+    /// Waits until `n` writes are done in the fake and their answers held by
+    /// [`FakeGoogle::hold_answers`].
+    pub async fn answering(&self, n: usize) {
+        let mut rx = self.inner.gate.answering.subscribe();
+        // The sender lives in `inner`, which `self` keeps alive.
+        rx.wait_for(|c| *c >= n).await.expect("gate alive");
+    }
+
     /// Waits until `n` requests are in flight (in the latency or held).
     pub async fn reached(&self, n: usize) {
         let mut rx = self.inner.gate.in_flight.subscribe();
@@ -1043,7 +1054,7 @@ impl Inner {
             if write {
                 let mut held = self.gate.held.subscribe();
                 if *held.borrow() {
-                    let _waiting = Waiting::enter(&self.gate);
+                    let _waiting = Waiting::enter(&self.gate.waiting);
                     // The sender lives in `self`.
                     held.wait_for(|h| !h).await.expect("gate alive");
                 }
@@ -1113,6 +1124,8 @@ async fn hold_answer(
 ) -> Response {
     let resp = next.run(req).await;
     let mut held = g.gate.answers.subscribe();
+    let write = resp.extensions().get::<write::Committed>().is_some();
+    let _answering = write.then(|| Waiting::enter(&g.gate.answering));
     // The sender lives in `g`.
     held.wait_for(|h| !h).await.expect("gate alive");
     resp
