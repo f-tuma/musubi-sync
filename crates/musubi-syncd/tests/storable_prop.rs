@@ -131,9 +131,9 @@ impl Run {
         self.t.decode(&o.raw)
     }
 
-    /// What the provider would have if `patch` were written without what it
-    /// does not store.
-    fn dropping(&self, key: &str, patch: &Members) -> Value {
+    /// What the provider would have if `patch` of `before` were written
+    /// without what it does not store, and what only it has left alone.
+    fn dropping(&self, key: &str, before: &Value, patch: &Members) -> Value {
         let key = RemoteKey(key.to_owned());
         let o = self.h.fake.object(&cal("col"), &key).unwrap();
         let c = self.t.silent::<false>();
@@ -142,7 +142,8 @@ impl Run {
             EntityKind::Task => c.task_write,
             _ => c.event_write,
         };
-        let raw = (wf.unwrap().encode)(Some(&o.raw), patch).unwrap();
+        let patch = beside(before, patch, &self.t.decode(&o.raw));
+        let raw = (wf.unwrap().encode)(Some(&o.raw), &patch).unwrap();
         self.t.decode(&raw)
     }
 
@@ -280,7 +281,7 @@ impl Run {
                 Err(EngineError::Mutation(MutationError::UnsupportedField { fields })) => {
                     self.seen.refused += 1;
                     // A write that drops them says which it would have lost.
-                    let then = self.dropping(&key, &sent);
+                    let then = self.dropping(&key, &before, &sent);
                     let lost = self.missing(&before, &after, &then, true, true);
                     let real = |f: &String| {
                         let member = f.split('/').next().unwrap();
@@ -556,6 +557,24 @@ fn cases_that_failed_once() {
             false,
             vec![guest("ann"), guest("bob")],
             vec![Edit::Drop("participants", 1)],
+            (1, 0),
+        ),
+        // A guest the provider has goes, beside the organizer only it has.
+        (
+            EVENT,
+            true,
+            false,
+            vec![guest("bob"), guest("cat")],
+            vec![Edit::Drop("participants", 1)],
+            (1, 0),
+        ),
+        // And the last one.
+        (
+            EVENT,
+            true,
+            false,
+            vec![guest("bob")],
+            vec![Edit::Drop("participants", 0)],
             (1, 0),
         ),
         // And an alert, beside the provider's own.

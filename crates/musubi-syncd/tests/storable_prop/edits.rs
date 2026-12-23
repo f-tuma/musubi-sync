@@ -157,8 +157,8 @@ fn event_edit() -> impl Strategy<Value = Edit> {
         Edit::Put("alerts", ["1", "2", "x"][i], alert)
     });
     prop_oneof![
-        3 => guest,
-        2 => any::<u8>().prop_map(|i| Edit::Drop("participants", i.into())),
+        6 => guest,
+        5 => any::<u8>().prop_map(|i| Edit::Drop("participants", i.into())),
         2 => (any::<u8>(), any::<bool>())
             .prop_map(|(i, v)| Edit::Within("participants", i.into(), "expectReply", json!(v))),
         2 => (any::<u8>(), option::of("[a-z]{1,6}"))
@@ -251,7 +251,13 @@ fn facts(doc: &Value) -> BTreeMap<String, String> {
             }
         };
         for e in entries {
-            add(format!("{k}/{}", name(e)), e);
+            let at = format!("{k}/{}", name(e));
+            // Absent they say the same (RFC 8984, 4.4.6).
+            if k == "participants" {
+                add(format!("{at}/expectReply"), &json!(false));
+                add(format!("{at}/participationStatus"), &json!("needs-action"));
+            }
+            add(at, e);
         }
     }
     let hour = |v: &mut String| *v = v.replace("PT60M", "PT1H");
@@ -326,4 +332,46 @@ fn order(list: &str, id: &str, a: &Value, b: &Value) -> Vec<String> {
     };
     let other = ids(b);
     ids(a).into_iter().filter(|x| other.contains(x)).collect()
+}
+
+/// `patch` of `before` for a provider that has `theirs`: the entries only it
+/// has stay in every list and map that the patch replaces.
+fn beside(before: &Value, patch: &Members, theirs: &Value) -> Members {
+    let mut out = patch.clone();
+    let id = |k: &str, e: &Value| match k {
+        "emails" => e["address"].clone(),
+        "phones" => e["number"].clone(),
+        "participants" => e["email"].clone(),
+        _ => e["trigger"]["offset"].clone(),
+    };
+    let has = |k: &str, v: Option<&Value>, e: &Value| match v {
+        Some(Value::Array(l)) => l.iter().any(|o| id(k, o) == id(k, e)),
+        Some(Value::Object(m)) => m.values().any(|o| id(k, o) == id(k, e)),
+        _ => false,
+    };
+    for k in ["emails", "phones", "participants", "alerts"] {
+        let (Some(new), Some(theirs)) = (patch.get(k), theirs.get(k)) else {
+            continue;
+        };
+        let own = |e: &&Value| !has(k, before.get(k), e) && !has(k, Some(new), e);
+        let all = match theirs {
+            Value::Array(l) => {
+                let new = new.as_array().into_iter().flatten();
+                Value::Array(new.chain(l.iter().filter(own)).cloned().collect())
+            }
+            theirs => {
+                let mut all = new.as_object().cloned().unwrap_or_default();
+                let theirs = theirs.as_object().into_iter().flatten();
+                for (key, e) in theirs.filter(|(_, e)| own(e)) {
+                    // Our entry can have the key of another one of theirs.
+                    let free = !all.contains_key(key);
+                    let key = if free { key.clone() } else { format!("{key}-theirs") };
+                    all.insert(key, e.clone());
+                }
+                Value::Object(all)
+            }
+        };
+        out.insert(k.to_owned(), all);
+    }
+    out
 }
