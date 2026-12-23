@@ -28,7 +28,7 @@ include!("../../../musubi-engine/tests/cases/warnings.rs");
 include!("../../../musubi-engine/tests/cases/log.rs");
 
 /// The codecs of the node for a provider (`musubi_syncd::App`).
-fn codecs(google: bool) -> Codecs {
+pub fn codecs(google: bool) -> Codecs {
     match google {
         true => Codecs {
             event: Some(DecodeFn::of::<GoogleCodec>()),
@@ -39,7 +39,7 @@ fn codecs(google: bool) -> Codecs {
             contact_write: Some(WriteFn::of::<Contact, PeopleCodec>()),
             exceptions: Some(musubi_google::exceptions),
             own_address: Some(musubi_google::own_address),
-            master: Some(musubi_google::master),
+            excerpt: Some(musubi_google::excerpt),
             ..Codecs::default()
         },
         false => Codecs {
@@ -49,7 +49,7 @@ fn codecs(google: bool) -> Codecs {
             event_write: Some(WriteFn::of::<Event, IcalCodec>()),
             task_write: Some(WriteFn::of::<Task, IcalCodec>()),
             contact_write: Some(WriteFn::of::<Contact, VCardCodec>()),
-            master: Some(musubi_ical::master),
+            excerpt: Some(musubi_ical::excerpt),
             ..Codecs::default()
         },
     }
@@ -78,6 +78,11 @@ const KEY: &str = "item";
 impl World {
     /// An account of the provider of `s`, with an empty collection for it.
     pub fn new(s: &Shape) -> World {
+        World::with(s, codecs(s.provider.starts_with("Google")))
+    }
+
+    /// [`World::new`] with codecs of its own.
+    pub fn with(s: &Shape, codecs: Codecs) -> World {
         let google = s.provider.starts_with("Google");
         let h = H::build(
             |_| {},
@@ -108,7 +113,7 @@ impl World {
             col,
             version: 0,
         };
-        w.h.engine = w.h.engine_codecs(w.h.vault.clone(), codecs(google));
+        w.h.engine = w.h.engine_codecs(w.h.vault.clone(), codecs);
         w.h.engine.record_log(records(&w.log, &w.h));
         w.rt.block_on(w.h.connect_and_sync());
         w
@@ -126,7 +131,7 @@ impl World {
     }
 
     /// Makes the provider have `s`, and the entity what it reads of it.
-    fn has(&mut self, s: &Shape) -> Result<EntityId, String> {
+    pub fn has(&mut self, s: &Shape) -> Result<EntityId, String> {
         if self.remote().as_ref() != Some(&s.raw) {
             self.version += 1;
             let object = RemoteObject::new(
@@ -152,10 +157,13 @@ impl World {
         }
     }
 
-    /// `edit` of `s` from accept to the provider: what it then has, or the
-    /// fields accept refuses the edit for. What accept takes and the provider
-    /// does not get is an error.
-    pub fn edit(&mut self, s: &Shape, edit: &Map) -> Result<Result<Written, Vec<String>>, String> {
+    /// Has `edit` of `s` accepted: the mutation, or the fields it is refused
+    /// for.
+    pub fn accept(
+        &mut self,
+        s: &Shape,
+        edit: &Map,
+    ) -> Result<Result<musubi_engine::Acceptance, Vec<String>>, String> {
         let entity = self.has(s)?;
         let p = Proposal {
             entity,
@@ -165,14 +173,25 @@ impl World {
             patch: edit.clone(),
         };
         let accept = self.h.engine.accept(TENANT, p, self.log.submit());
-        let accepted = match self.rt.block_on(accept) {
-            Ok(accepted) => accepted,
+        match self.rt.block_on(accept) {
+            Ok(accepted) => Ok(Ok(accepted)),
             Err(EngineError::Mutation(
                 MutationError::UnsupportedField { fields }
                 | MutationError::NotOwnAttendee { fields },
-            )) => return Ok(Err(fields)),
-            Err(e) => return Err(format!("not accepted: {e:?}")),
+            )) => Ok(Err(fields)),
+            Err(e) => Err(format!("not accepted: {e:?}")),
+        }
+    }
+
+    /// `edit` of `s` from accept to the provider: what it then has, or the
+    /// fields accept refuses the edit for. What accept takes and the provider
+    /// does not get is an error.
+    pub fn edit(&mut self, s: &Shape, edit: &Map) -> Result<Result<Written, Vec<String>>, String> {
+        let accepted = match self.accept(s, edit)? {
+            Ok(accepted) => accepted,
+            Err(fields) => return Ok(Err(fields)),
         };
+        let entity = self.h.entity_of(&self.col, KEY);
         self.log.apply(&self.h);
         let failed = |e: EngineError| format!("{e:?}");
         let project = self.h.engine.project(TENANT);

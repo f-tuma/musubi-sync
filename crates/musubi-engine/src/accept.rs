@@ -2,7 +2,7 @@
 //! 4.1 and 4.4): the base revision check under the tenant's accept lock,
 //! the overlay, projection on the applier's cue, and reads that wait for it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,13 +14,13 @@ use musubi_model::{
     CollectionId, EntityId, EntityKind, ItemId, MutationError, PlacementId, Storage, StoreError,
     TenantId, TenantStore, Validator,
 };
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 
 use crate::attendee::{self, Attendance};
 use crate::edits::Change;
 use crate::overlay::{Entry, State};
-use crate::storable::Checked;
+use crate::storable::{Checked, Lean};
 use crate::{Engine, EngineError, Inner, blocking, edits, merge, project, series, storable};
 
 /// A mutation a client asks for.
@@ -446,12 +446,11 @@ fn prepare<S: Storage>(
     let mut recorded = None;
     if let Some(after) = &canonical {
         let whole = |d: &CanonicalJson| parsed(p.kind, d);
-        let apart = b.doc.as_ref().map(|d| without_exceptions(p.kind, d, after));
+        let apart = b.doc.as_ref().map(|d| without_untouched(p.kind, d, after));
         let apart = apart.transpose()?.flatten();
-        let lean = apart.is_some();
-        let (before, state) = match apart {
-            Some((before, after)) => (Some(before), after),
-            None => (b.doc.as_ref().map(whole).transpose()?, whole(after)?),
+        let (before, state, kept) = match apart {
+            Some((before, after, kept)) => (Some(before), after, Some(kept)),
+            None => (b.doc.as_ref().map(whole).transpose()?, whole(after)?, None),
         };
         let mut edits = match &before {
             Some(before) => edits::between(before, &state),
@@ -465,7 +464,7 @@ fn prepare<S: Storage>(
             kind: p.kind,
             before: before.as_ref(),
             after: &state,
-            whole: lean.then_some(&both),
+            lean: kept.as_ref().map(|kept| Lean { kept, whole: &both }),
             edits: &edits,
             targets: &b.targets,
         };
@@ -601,10 +600,9 @@ fn corrupt(e: impl std::fmt::Display) -> StoreError {
     StoreError::Corrupt(format!("the state of an entity: {e}"))
 }
 
-/// The exceptions of a series and what their keys and times come from: a
-/// change of anything else concerns none of them.
+/// What the keys and times of the exceptions of a series come from: a change
+/// of anything else concerns only the exceptions it names.
 const SERIES: &[&str] = &[
-    EXCEPTIONS,
     "recurrenceRules",
     "excludedRecurrenceRules",
     "start",
@@ -617,28 +615,58 @@ const SERIES: &[&str] = &[
 ];
 const EXCEPTIONS: &str = "recurrenceOverrides";
 
-/// [`parsed`] of both states of a series without its exceptions, if it has
-/// some and the change from `before` to `after` does not concern them. There
-/// can be hundreds, so they are compared as text and not read.
-fn without_exceptions(
+/// [`parsed`] of both states of a series with only the exceptions `kept`
+/// between them: those that differ and with them one that does not, so that a
+/// map that is there stays there. `None` if the series has none, or all of
+/// them are concerned. There can be hundreds, so they are compared as text and
+/// not read.
+fn without_untouched(
     kind: EntityKind,
     before: &CanonicalJson,
     after: &CanonicalJson,
-) -> Result<Option<(Value, Value)>, StoreError> {
-    type Members<'a> = BTreeMap<String, &'a RawValue>;
-    let (b, a): (Members<'_>, Members<'_>) = (
-        serde_json::from_str(before.get()).map_err(corrupt)?,
-        serde_json::from_str(after.get()).map_err(corrupt)?,
-    );
+) -> Result<Option<(Value, Value, BTreeSet<String>)>, StoreError> {
+    let (b, a) = (members(before.get())?, members(after.get())?);
     let differs = |k: &&str| b.get(*k).map(|v| v.get()) != a.get(*k).map(|v| v.get());
     if !b.contains_key(EXCEPTIONS) || SERIES.iter().any(differs) {
         return Ok(None);
     }
-    let read = |m: Members<'_>| {
-        let kept = m.into_iter().filter(|(k, _)| k != EXCEPTIONS);
-        let read = |(k, v): (String, &RawValue)| Ok((k, serde_json::from_str(v.get())?));
-        let doc: Result<_, serde_json::Error> = kept.map(read).collect();
-        normal(kind, Value::Object(doc.map_err(corrupt)?))
+    let (was, now) = (exceptions(&b)?, exceptions(&a)?);
+    let same = |k: &&String| was.get(*k).map(|v| v.get()) == now.get(*k).map(|v| v.get());
+    let (equal, touched): (Vec<&String>, Vec<&String>) = was
+        .keys()
+        .chain(now.keys().filter(|k| !was.contains_key(*k)))
+        .partition(same);
+    let beside = equal.into_iter().take(usize::from(!touched.is_empty()));
+    let kept: BTreeSet<String> = touched.into_iter().chain(beside).cloned().collect();
+    let read = |m: Members<'_>, own: Members<'_>| {
+        let mut doc = values(m.into_iter().filter(|(k, _)| k != EXCEPTIONS))?;
+        let own = values(own.into_iter().filter(|(k, _)| kept.contains(k)))?;
+        if !own.is_empty() {
+            doc.insert(EXCEPTIONS.to_owned(), Value::Object(own));
+        }
+        normal(kind, Value::Object(doc))
     };
-    Ok(Some((read(b)?, read(a)?)))
+    let (before, after) = (read(b, was)?, read(a, now)?);
+    Ok(Some((before, after, kept)))
+}
+
+/// The exceptions of a series, unread.
+fn exceptions<'a>(series: &Members<'a>) -> Result<Members<'a>, StoreError> {
+    let own = series.get(EXCEPTIONS).map(|v| members(v.get()));
+    own.transpose().map(Option::unwrap_or_default)
+}
+
+/// The members of a JSON object, unread.
+type Members<'a> = BTreeMap<String, &'a RawValue>;
+
+fn members(object: &str) -> Result<Members<'_>, StoreError> {
+    serde_json::from_str(object).map_err(corrupt)
+}
+
+fn values<'a>(
+    members: impl Iterator<Item = (String, &'a RawValue)>,
+) -> Result<Map<String, Value>, StoreError> {
+    let read = |(k, v): (String, &RawValue)| Ok((k, serde_json::from_str(v.get())?));
+    let read: Result<_, serde_json::Error> = members.map(read).collect();
+    read.map_err(corrupt)
 }

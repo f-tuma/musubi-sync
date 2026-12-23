@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::civil::{DateTime, Time};
-use jiff::{SignedDuration, Span, Unit};
+use jiff::civil::{Date, DateTime, Time};
+use jiff::{SignedDuration, Span, ToSpan, Unit};
 use serde_json::Value;
 
 use crate::patch::Map;
@@ -24,6 +24,26 @@ pub fn anchor(item: &Map) -> Option<DateTime> {
 
 /// The members with the rules of a series.
 pub const RULES: [&str; 2] = ["recurrenceRules", "excludedRecurrenceRules"];
+
+/// The iCalendar date `value` (of a `RECURRENCE-ID`, `EXDATE` or `RDATE`) may
+/// be one of the occurrences `at`, which are in the zone of their series: two
+/// zones are less than two days apart. What is no date may be any.
+pub fn near(value: &str, at: &BTreeSet<DateTime>) -> bool {
+    let day = value.trim_ascii_start().get(..8);
+    let Some(day) = day.and_then(|d| Date::strptime("%Y%m%d", d).ok()) else {
+        return !at.is_empty();
+    };
+    let from = day.saturating_sub(2.days()).to_datetime(Time::MIN);
+    let to = day.saturating_add(2.days()).to_datetime(Time::MAX);
+    at.range(from..=to).next().is_some()
+}
+
+/// Those of the comma-separated `values` of an `EXDATE` or `RDATE` that are
+/// [`near`] one of `at`; `None` if none is.
+pub fn dates_near(values: &str, at: &BTreeSet<DateTime>) -> Option<String> {
+    let kept: Vec<&str> = values.split(',').filter(|v| near(v, at)).collect();
+    (!kept.is_empty()).then(|| kept.join(","))
+}
 
 /// `rule` without the parts that say where it ends (`UNTIL`, `COUNT`).
 pub fn endless(rule: &str) -> String {
