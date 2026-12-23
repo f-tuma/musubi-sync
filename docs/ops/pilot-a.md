@@ -437,9 +437,10 @@ its own archives.
 Needs one redeploy (step 3), the `/backup` and `/offsite` mounts. The image must be one whose
 backups have `backup-complete.json`.
 
-1. **On the owner's computer** (`age` 1.0 or newer): `(umask 077; age-keygen -o musubi-pilot-age.key)`.
-   Store the whole file in the password manager as its own item, note the `age1…` public key, and
-   delete the file (`shred -u`).
+1. **On the owner's computer** (`age` 1.0 or newer): `(umask 077; age-keygen -pq=false -o musubi-pilot-age.key)`.
+   Current versions make post-quantum keys (`age1pq…`) by default, which the `age` 1.0.0 of the host
+   refuses; a version that does not know `-pq` makes the right key without it. Store the whole file in
+   the password manager as its own item, note the `age1…` public key, and delete the file (`shred -u`).
 2. **On `$HOST`**, packages and volumes:
    ```sh
    apt-get install -y age rclone
