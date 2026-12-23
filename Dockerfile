@@ -20,6 +20,9 @@ RUN apt-get update \
     && useradd --system --uid 10001 --gid musubi --no-create-home --home-dir /nonexistent musubi \
     && install -d -o musubi -g musubi -m 0700 /data
 COPY --from=build /out/musubi-syncd /usr/local/bin/musubi-syncd
+# glibc returns a block of this size to the system as soon as it is free. That is
+# most of what SQLite holds for a tenant; by default the process would keep it.
+ENV MALLOC_MMAP_THRESHOLD_=32768
 USER musubi:musubi
 VOLUME ["/data"]
 EXPOSE 8080

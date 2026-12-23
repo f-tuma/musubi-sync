@@ -31,7 +31,9 @@ label, and the build fails without it.
   `/data` ownership; a bind-mounted directory and the config file must be owned
   by `10001:10001`.
 - **Environment** (optional): `MUSUBI_LOG` (`error` … `trace`, default `info`),
-  `SENTRY_DSN`, `SENTRY_ENVIRONMENT`.
+  `SENTRY_DSN`, `SENTRY_ENVIRONMENT`. The image sets `MALLOC_MMAP_THRESHOLD_=32768`
+  so that the memory of closed tenants goes back to the system; set it as well when
+  the node runs without the image.
 
 Minimal config for the container (see `config.rs` for the rest):
 
