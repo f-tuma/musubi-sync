@@ -67,6 +67,8 @@ struct Inner {
     /// What the checkpointer sleeps on.
     bell: Arc<Bell>,
     checkpoint_after: Duration,
+    /// Set by [`SqliteStorage::write_ahead_everywhere`].
+    ahead_everywhere: AtomicBool,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
     lost: LostOutboxes,
 }
@@ -114,6 +116,7 @@ impl SqliteStorage {
             open: Mutex::default(),
             bell: Arc::default(),
             checkpoint_after: after,
+            ahead_everywhere: AtomicBool::new(false),
             outbox_writer: Arc::default(),
             lost: LostOutboxes::default(),
         });
@@ -151,6 +154,12 @@ impl SqliteStorage {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(w);
     }
+
+    /// Tenants opened from now on write their WAL ahead on every file system,
+    /// not only where it saves a flush: for the tests of it, which run on any.
+    pub fn write_ahead_everywhere(&self) {
+        self.inner.ahead_everywhere.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for SqliteStorage {
@@ -185,6 +194,7 @@ impl Inner {
                     &self.dir(t),
                     self.bell.clone(),
                     self.checkpoint_after,
+                    self.ahead_everywhere.load(Ordering::Relaxed),
                 )?);
                 o = self.open_mut();
                 // A concurrent open of the same tenant may have won; keep one writer.
@@ -569,7 +579,12 @@ pub(crate) struct Stats {
 impl Shared {
     /// Opens and, if older, migrates a tenant file. A newer file is
     /// `SchemaTooNew` before any pragma or write touches it.
-    fn open(dir: &Path, bell: Arc<Bell>, checkpoint_after: Duration) -> Result<Self> {
+    fn open(
+        dir: &Path,
+        bell: Arc<Bell>,
+        checkpoint_after: Duration,
+        ahead_everywhere: bool,
+    ) -> Result<Self> {
         let main = dir.join("main.db");
         if !main.exists() {
             return Err(StoreError::NotFound.into());
@@ -589,7 +604,7 @@ impl Shared {
         migrate(&mut conn, MAIN_MIGRATIONS)?;
         let wal_path = dir.join("main.db-wal");
         let size = wal_end(&conn)?;
-        let ahead = gains_from_ahead(dir)?;
+        let ahead = ahead_everywhere || gains_from_ahead(dir)?;
         Ok(Self {
             dir: dir.to_owned(),
             main,
