@@ -164,3 +164,61 @@ async fn an_exception_changed_during_its_hand_over_keeps_the_newer_state() {
     assert_eq!(h.item("cal1", "a_x").validator.0, "x2");
     assert_eq!(handed_state(&h, e), (true, None));
 }
+
+fn daily(e: EntityId, rev: u64, p: serde_json::Value) -> Proposal {
+    Proposal {
+        entity: e,
+        kind: EntityKind::Event,
+        op: MutationOp::Update,
+        base_rev: Some(rev),
+        patch: patch(p),
+    }
+}
+
+/// The fields a refused edit names; nothing of it is accepted.
+async fn refused(h: &H, log: &Log, p: Proposal) -> Vec<String> {
+    match h.engine.accept(TENANT, p, log.submit()).await {
+        Err(EngineError::Mutation(MutationError::UnsupportedField { fields })) => fields,
+        r => panic!("{r:?}"),
+    }
+}
+
+/// Where the provider holds changed occurrences as objects of their own, a
+/// move of the series is refused, before their hand-over and after it: what
+/// the provider makes of them is not known. Other edits stay accepted.
+#[tokio::test]
+async fn a_series_with_exceptions_of_their_own_does_not_move() {
+    let (h, log, _, e, x) = handing().await;
+    let fields = ["start", "recurrenceOverrides"];
+    let later = || json!({ "start": "2030-01-01T10:00:00" });
+    let rev = stored(&h, e).rev;
+    assert_eq!(refused(&h, &log, daily(e, rev, later())).await, fields);
+
+    h.put("cal1", "a_x", "x1", &ev(x), Some("a"));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(handed_state(&h, e), (true, None));
+    let rev = stored(&h, e).rev;
+    assert_eq!(refused(&h, &log, daily(e, rev, later())).await, fields);
+    let rename = daily(e, rev, json!({ "title": "still ours" }));
+    projected(&h, &log, rename).await;
+}
+
+/// Excluded dates are in the series itself: they move with it.
+#[tokio::test]
+async fn a_series_with_excluded_dates_only_moves_with_them() {
+    let (mut h, e, rev, log) = delivering().await;
+    h.engine = h.engine_codecs(h.vault.clone(), handing_codecs());
+    h.engine.record_log(records(&log, &h));
+    let day = |d: i8, h: i8| format!("2030-01-{:02}T{:02}:00:00", 7 + d, 9 + h);
+    let series = json!({
+        "start": day(0, 0),
+        "recurrenceRules": ["FREQ=DAILY;COUNT=3"],
+        "recurrenceOverrides": { day(1, 0): { "excluded": true } },
+    });
+    projected(&h, &log, daily(e, rev, series)).await;
+    let rev = stored(&h, e).rev;
+    projected(&h, &log, daily(e, rev, json!({ "start": day(0, 1) }))).await;
+    let doc: serde_json::Value =
+        serde_json::from_str(stored(&h, e).canonical.unwrap().get()).unwrap();
+    assert_eq!(doc["recurrenceOverrides"], json!({ day(1, 1): { "excluded": true } }));
+}

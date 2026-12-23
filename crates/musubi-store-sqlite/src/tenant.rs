@@ -252,6 +252,17 @@ fn read_state(c: &Connection, col: [u8; 16]) -> Result<ReadState> {
         .ok_or_else(|| StoreError::NotFound.into())
 }
 
+/// The stored row an [`ItemWrite`] replaces.
+struct Existing {
+    id: [u8; 16],
+    entity: [u8; 16],
+    validator: String,
+    raw_hash: [u8; 32],
+    schema_version: u32,
+    mapping_version: u32,
+    tombstone: bool,
+}
+
 fn upsert(
     c: &Connection,
     j: &mut Journal,
@@ -259,15 +270,6 @@ fn upsert(
     w: &ItemWrite,
     mark: Option<i64>,
 ) -> Result<()> {
-    struct Existing {
-        id: [u8; 16],
-        entity: [u8; 16],
-        validator: String,
-        raw_hash: [u8; 32],
-        schema_version: u32,
-        mapping_version: u32,
-        tombstone: bool,
-    }
     let existing = c
         .prepare_cached(
             "SELECT id, entity, validator, raw_hash, schema_version, mapping_version, tombstone
@@ -305,110 +307,9 @@ fn upsert(
             enum_text(&w.raw.media_type)?,
             w.raw.body
         ])?;
-    let observed = w.canonical.as_deref().map(RawValue::get);
-    let (uid, rid) = match &w.correlation {
-        Some(k) => (Some(k.uid.as_str()), k.recurrence_id.map(us)),
-        None => (None, None),
-    };
-    let kind = w.kind.as_str();
     let (item, entity) = match existing {
-        Some(e) => {
-            c.prepare_cached(
-                "UPDATE items SET kind = ?2, validator = ?3, raw_hash = ?4, schema_version = ?5,
-                   mapping_version = ?6, observed = ?7, uid = ?8, recurrence_id = ?9,
-                   tombstone = 0, deleted_at = NULL, seen = coalesce(?10, seen), provisional = 0
-                 WHERE id = ?1",
-            )?
-            .execute(params![
-                e.id,
-                kind,
-                w.validator.0,
-                w.raw_hash.0,
-                w.schema_version,
-                w.mapping_version,
-                observed,
-                uid,
-                rid,
-                mark
-            ])?;
-            let op = if e.tombstone {
-                ChangeOp::Created
-            } else {
-                ChangeOp::Updated
-            };
-            let seq = j.record(ChangeTarget::Entity(EntityId::from_bytes(e.entity)), op);
-            c.prepare_cached(
-                "UPDATE entities SET kind = ?2, rev = rev + 1, seq = ?3, tombstone = 0, deleted_at = NULL
-                 WHERE id = ?1",
-            )?
-            .execute(params![e.entity, kind, seq as i64])?;
-            if e.tombstone {
-                let p: [u8; 16] = c
-                    .prepare_cached(
-                        "UPDATE placements SET tombstone = 0, deleted_at = NULL WHERE item = ?1
-                         RETURNING id",
-                    )?
-                    .query_row([e.id], |r| r.get(0))?;
-                j.record(
-                    ChangeTarget::Placement(PlacementId::from_bytes(p)),
-                    ChangeOp::Created,
-                );
-            }
-            c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
-                .execute([e.entity])?;
-            (e.id, e.entity)
-        }
-        None => {
-            let (item, entity, placement) = (random_id(c)?, random_id(c)?, random_id(c)?);
-            let seq = j.record(
-                ChangeTarget::Entity(EntityId::from_bytes(entity)),
-                ChangeOp::Created,
-            );
-            c.prepare_cached("INSERT INTO entities(id, kind, rev, seq) VALUES (?1, ?2, 1, ?3)")?
-                .execute(params![entity, kind, seq as i64])?;
-            c.prepare_cached(
-                "INSERT INTO items(id, collection, key, entity, kind, validator, raw_hash,
-                   schema_version, mapping_version, observed, uid, recurrence_id, seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )?
-            .execute(params![
-                item,
-                col,
-                w.key.0,
-                entity,
-                kind,
-                w.validator.0,
-                w.raw_hash.0,
-                w.schema_version,
-                w.mapping_version,
-                observed,
-                uid,
-                rid,
-                mark
-            ])?;
-            // Phase 1: every placement is the primary, synced, both-way, full one.
-            c.prepare_cached(
-                "INSERT INTO placements(id, entity, item, collection, role, direction, projection,
-                   origin, delivery)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )?
-            .execute(params![
-                placement,
-                entity,
-                item,
-                col,
-                enum_text(&Role::Primary)?,
-                enum_text(&Direction::Both)?,
-                enum_text(&Projection::Full)?,
-                enum_text(&Origin::Manual)?,
-                enum_text(&Delivery::Synced)?
-            ])?;
-            j.record(
-                ChangeTarget::Placement(PlacementId::from_bytes(placement)),
-                ChangeOp::Created,
-            );
-            (item, entity)
-        }
+        Some(e) => (e.id, update_item(c, j, &e, w, mark)?),
+        None => insert_item(c, j, col, w, mark)?,
     };
     let s = w.occurrences.series;
     c.prepare_cached(
@@ -421,6 +322,133 @@ fn upsert(
         s.map(|s| us(s.indexed_until))
     ])?;
     insert_occurrences(c, entity, item, col, &w.occurrences.rows)
+}
+
+/// The correlation columns `uid` and `recurrence_id` of `w`.
+fn correlation(w: &ItemWrite) -> (Option<&str>, Option<i64>) {
+    match &w.correlation {
+        Some(k) => (Some(k.uid.as_str()), k.recurrence_id.map(us)),
+        None => (None, None),
+    }
+}
+
+/// Writes `w` over the stored item `e`, reviving it when it was deleted, and
+/// drops its occurrences. Returns its entity.
+fn update_item(
+    c: &Connection,
+    j: &mut Journal,
+    e: &Existing,
+    w: &ItemWrite,
+    mark: Option<i64>,
+) -> Result<[u8; 16]> {
+    let (uid, rid) = correlation(w);
+    let (kind, observed) = (w.kind.as_str(), w.canonical.as_deref().map(RawValue::get));
+    c.prepare_cached(
+        "UPDATE items SET kind = ?2, validator = ?3, raw_hash = ?4, schema_version = ?5,
+           mapping_version = ?6, observed = ?7, uid = ?8, recurrence_id = ?9,
+           tombstone = 0, deleted_at = NULL, seen = coalesce(?10, seen), provisional = 0
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        e.id,
+        kind,
+        w.validator.0,
+        w.raw_hash.0,
+        w.schema_version,
+        w.mapping_version,
+        observed,
+        uid,
+        rid,
+        mark
+    ])?;
+    let op = if e.tombstone {
+        ChangeOp::Created
+    } else {
+        ChangeOp::Updated
+    };
+    let seq = j.record(ChangeTarget::Entity(EntityId::from_bytes(e.entity)), op);
+    c.prepare_cached(
+        "UPDATE entities SET kind = ?2, rev = rev + 1, seq = ?3, tombstone = 0, deleted_at = NULL
+         WHERE id = ?1",
+    )?
+    .execute(params![e.entity, kind, seq as i64])?;
+    if e.tombstone {
+        let p: [u8; 16] = c
+            .prepare_cached(
+                "UPDATE placements SET tombstone = 0, deleted_at = NULL WHERE item = ?1
+                 RETURNING id",
+            )?
+            .query_row([e.id], |r| r.get(0))?;
+        j.record(
+            ChangeTarget::Placement(PlacementId::from_bytes(p)),
+            ChangeOp::Created,
+        );
+    }
+    c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
+        .execute([e.entity])?;
+    Ok(e.entity)
+}
+
+/// Stores `w` as a new item with its entity and its placement. Returns the
+/// item and the entity.
+fn insert_item(
+    c: &Connection,
+    j: &mut Journal,
+    col: [u8; 16],
+    w: &ItemWrite,
+    mark: Option<i64>,
+) -> Result<([u8; 16], [u8; 16])> {
+    let (uid, rid) = correlation(w);
+    let (kind, observed) = (w.kind.as_str(), w.canonical.as_deref().map(RawValue::get));
+    let (item, entity, placement) = (random_id(c)?, random_id(c)?, random_id(c)?);
+    let seq = j.record(
+        ChangeTarget::Entity(EntityId::from_bytes(entity)),
+        ChangeOp::Created,
+    );
+    c.prepare_cached("INSERT INTO entities(id, kind, rev, seq) VALUES (?1, ?2, 1, ?3)")?
+        .execute(params![entity, kind, seq as i64])?;
+    c.prepare_cached(
+        "INSERT INTO items(id, collection, key, entity, kind, validator, raw_hash,
+           schema_version, mapping_version, observed, uid, recurrence_id, seen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?
+    .execute(params![
+        item,
+        col,
+        w.key.0,
+        entity,
+        kind,
+        w.validator.0,
+        w.raw_hash.0,
+        w.schema_version,
+        w.mapping_version,
+        observed,
+        uid,
+        rid,
+        mark
+    ])?;
+    // Phase 1: every placement is the primary, synced, both-way, full one.
+    c.prepare_cached(
+        "INSERT INTO placements(id, entity, item, collection, role, direction, projection,
+           origin, delivery)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        placement,
+        entity,
+        item,
+        col,
+        enum_text(&Role::Primary)?,
+        enum_text(&Direction::Both)?,
+        enum_text(&Projection::Full)?,
+        enum_text(&Origin::Manual)?,
+        enum_text(&Delivery::Synced)?
+    ])?;
+    j.record(
+        ChangeTarget::Placement(PlacementId::from_bytes(placement)),
+        ChangeOp::Created,
+    );
+    Ok((item, entity))
 }
 
 fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
@@ -751,47 +779,7 @@ fn range(c: &Connection, q: &RangeQuery) -> Result<RangePage> {
         });
     }
     let (ws, we) = (us(q.window.start()), us(q.window.end()));
-    let cols: Vec<[u8; 16]> = q
-        .collections
-        .iter()
-        .flatten()
-        .map(|c| c.to_bytes())
-        .collect();
-    // Kinds are literals of `EntityKind::as_str`, never caller text. Sorted
-    // and deduplicated, so one kind set is one cached statement.
-    let mut kinds: Vec<&str> = q.kinds.iter().map(|k| k.as_str()).collect();
-    kinds.sort_unstable();
-    kinds.dedup();
-    let kinds = kinds
-        .iter()
-        .map(|k| format!("'{k}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let kind_filter = |alias: &str| format!("AND {alias}.kind IN ({kinds})");
-    // Every kind with occurrences needs no filter: the merge walks
-    // `occurrences_time` and `occurrences_long` in page order. Fewer kinds walk
-    // their kind-first twins, which hold no row of another kind (risk R1).
-    let every = OCCURRENCE_KINDS.iter().all(|k| q.kinds.contains(k));
-    let (short, long, occ_kinds) = if every {
-        ("", "occurrences_long", String::new())
-    } else {
-        (
-            "INDEXED BY occurrences_kind_time",
-            "occurrences_kind_long",
-            kind_filter("o"),
-        )
-    };
-    // Collections bind as ?first, ?first+1, … (numbered: the range query uses them twice).
-    let col_filter = |alias: &str, first: usize| match &q.collections {
-        None => String::new(),
-        Some(_) => format!(
-            "AND {alias}.collection IN ({})",
-            (first..first + cols.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-    };
+    let filters = Filters::new(q);
     let after = q.after.map(|a| {
         (
             us(a.start),
@@ -804,48 +792,14 @@ fn range(c: &Connection, q: &RangeQuery) -> Result<RangePage> {
         ws.saturating_sub(FLOAT_WIDEN),
         we.saturating_add(FLOAT_WIDEN),
     );
-    // Candidates by index (widened for floating rows), exact overlap below. Short
-    // occurrences by start, which an overlap bounds to [lo - LONG_SPAN, hi); long
-    // ones by end through their partial index (forced: for the merge's order the
-    // planner would rather walk the time index from ?3). Both halves share the
-    // arguments.
-    let rest = format!(
-        "{keyset} {occ_kinds} {done} {cols}
-           AND NOT (o.rid <> {NO_RID} AND i.uid IS NOT NULL AND EXISTS (
-             SELECT 1 FROM items x WHERE x.collection = i.collection AND x.uid = i.uid
-               AND x.recurrence_id = o.rid AND x.tombstone = 0 AND x.id <> i.id))",
-        keyset = if after.is_some() {
-            "AND (o.start, o.entity, o.rid) > (?4, ?5, ?6)"
-        } else {
-            ""
-        },
-        done = match q.done {
-            None => "",
-            Some(true) => "AND o.done = 1",
-            Some(false) => "AND o.done = 0",
-        },
-        cols = col_filter("o", 7),
-    );
-    let sql = format!(
-        "SELECT o.start, o.end, o.entity, o.rid, o.floating, {doc}, o.kind, o.done
-         FROM occurrences o {short} JOIN items i ON i.id = o.item
-         WHERE o.start >= max(?1 - {LONG_SPAN}, ?3) AND o.start < ?2 AND o.end >= ?1
-           AND o.end - o.start <= {LONG_SPAN} {rest}
-         UNION ALL
-         SELECT o.start, o.end, o.entity, o.rid, o.floating, {doc}, o.kind, o.done
-         FROM occurrences o INDEXED BY {long} JOIN items i ON i.id = o.item
-         WHERE o.end - o.start > {LONG_SPAN} AND o.end >= ?1 AND o.start < ?2 AND o.start >= ?3
-           {rest}
-         ORDER BY 1, 3, 4",
-        doc = if q.ids_only { "NULL" } else { "i.observed" },
-    );
+    let sql = candidates_sql(q, &filters);
     let mut args: Vec<rusqlite::types::Value> = vec![lo.into(), hi.into(), floor.into()];
     // ?4..?6 are the keyset; unused (and NULL) on the first page.
     match after {
         Some((s, e, r)) => args.extend([s.into(), e.to_vec().into(), r.into()]),
         None => args.extend(std::iter::repeat_n(rusqlite::types::Value::Null, 3)),
     }
-    args.extend(cols.iter().map(|c| c.to_vec().into()));
+    args.extend(filters.args());
     let limit = q.limit.max(1) as usize;
     let mut st = c.prepare_cached(&sql)?;
     // Without collections the statement ends at the last parameter it uses.
@@ -888,39 +842,142 @@ fn range(c: &Connection, q: &RangeQuery) -> Result<RangePage> {
             recurrence_id: l.recurrence_id,
         }
     });
-    let mut unindexed = Vec::new();
-    if q.after.is_none() {
-        // Widened like the occurrences: the caller expands from `indexed_until` on.
-        let sql = format!(
-            // Driven by `entities_horizon`; a join from `items` would scan the collection.
-            "SELECT e.id, e.indexed_until FROM entities e
-             WHERE e.indexed_until IS NOT NULL AND e.tombstone = 0 AND e.indexed_until < ?1
-               AND e.series_first < ?1 AND (e.series_last IS NULL OR e.series_last >= ?2)
-               AND (e.series_last IS NULL OR e.series_last > e.indexed_until)
-               AND EXISTS (SELECT 1 FROM items i WHERE i.entity = e.id {} {})
-             ORDER BY e.indexed_until, e.id LIMIT {UNINDEXED_MAX}",
-            kind_filter("i"),
-            col_filter("i", 3)
-        );
-        let mut args: Vec<rusqlite::types::Value> = vec![
-            we.saturating_add(FLOAT_WIDEN).into(),
-            ws.saturating_sub(FLOAT_WIDEN).into(),
-        ];
-        args.extend(cols.iter().map(|c| c.to_vec().into()));
-        let mut st = c.prepare_cached(&sql)?;
-        let mut rows = st.query(params_from_iter(&args))?;
-        while let Some(r) = rows.next()? {
-            unindexed.push(SeriesRef {
-                entity: EntityId::from_bytes(r.get(0)?),
-                indexed_until: ts(r.get(1)?)?,
-            });
-        }
-    }
+    let unindexed = match q.after {
+        None => unindexed(c, &filters, lo, hi)?,
+        Some(_) => Vec::new(),
+    };
     Ok(RangePage {
         occurrences,
         next,
         unindexed,
     })
+}
+
+/// The kind and collection filters of one [`RangeQuery`].
+struct Filters {
+    /// The kinds as an SQL list.
+    kinds: String,
+    /// `None`: every collection.
+    cols: Option<Vec<[u8; 16]>>,
+}
+
+impl Filters {
+    fn new(q: &RangeQuery) -> Self {
+        // Kinds are literals of `EntityKind::as_str`, never caller text. Sorted
+        // and deduplicated, so one kind set is one cached statement.
+        let mut kinds: Vec<&str> = q.kinds.iter().map(|k| k.as_str()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        let kinds: Vec<_> = kinds.iter().map(|k| format!("'{k}'")).collect();
+        Self {
+            kinds: kinds.join(","),
+            cols: q
+                .collections
+                .as_ref()
+                .map(|v| v.iter().map(|c| c.to_bytes()).collect()),
+        }
+    }
+
+    fn kind(&self, alias: &str) -> String {
+        format!("AND {alias}.kind IN ({})", self.kinds)
+    }
+
+    /// Collections bind as ?first, ?first+1, … (numbered: the range query uses them twice).
+    fn col(&self, alias: &str, first: usize) -> String {
+        let Some(cols) = &self.cols else {
+            return String::new();
+        };
+        let binds: Vec<_> = (first..first + cols.len())
+            .map(|i| format!("?{i}"))
+            .collect();
+        format!("AND {alias}.collection IN ({})", binds.join(","))
+    }
+
+    /// The arguments of [`Filters::col`].
+    fn args(&self) -> impl Iterator<Item = rusqlite::types::Value> {
+        self.cols.iter().flatten().map(|c| c.to_vec().into())
+    }
+}
+
+/// The statement of [`range`]: candidates by index (widened for floating
+/// rows), the exact overlap is the caller's. Binds ?1 and ?2 the widened
+/// window, ?3 the least start, ?4 to ?6 the keyset, from ?7 the collections.
+fn candidates_sql(q: &RangeQuery, filters: &Filters) -> String {
+    // Every kind with occurrences needs no filter: the merge walks
+    // `occurrences_time` and `occurrences_long` in page order. Fewer kinds walk
+    // their kind-first twins, which hold no row of another kind (risk R1).
+    let every = OCCURRENCE_KINDS.iter().all(|k| q.kinds.contains(k));
+    let (short, long, occ_kinds) = if every {
+        ("", "occurrences_long", String::new())
+    } else {
+        (
+            "INDEXED BY occurrences_kind_time",
+            "occurrences_kind_long",
+            filters.kind("o"),
+        )
+    };
+    // Short occurrences by start, which an overlap bounds to [lo - LONG_SPAN, hi);
+    // long ones by end through their partial index (forced: for the merge's order
+    // the planner would rather walk the time index from ?3). Both halves share the
+    // arguments.
+    let rest = format!(
+        "{keyset} {occ_kinds} {done} {cols}
+           AND NOT (o.rid <> {NO_RID} AND i.uid IS NOT NULL AND EXISTS (
+             SELECT 1 FROM items x WHERE x.collection = i.collection AND x.uid = i.uid
+               AND x.recurrence_id = o.rid AND x.tombstone = 0 AND x.id <> i.id))",
+        keyset = if q.after.is_some() {
+            "AND (o.start, o.entity, o.rid) > (?4, ?5, ?6)"
+        } else {
+            ""
+        },
+        done = match q.done {
+            None => "",
+            Some(true) => "AND o.done = 1",
+            Some(false) => "AND o.done = 0",
+        },
+        cols = filters.col("o", 7),
+    );
+    format!(
+        "SELECT o.start, o.end, o.entity, o.rid, o.floating, {doc}, o.kind, o.done
+         FROM occurrences o {short} JOIN items i ON i.id = o.item
+         WHERE o.start >= max(?1 - {LONG_SPAN}, ?3) AND o.start < ?2 AND o.end >= ?1
+           AND o.end - o.start <= {LONG_SPAN} {rest}
+         UNION ALL
+         SELECT o.start, o.end, o.entity, o.rid, o.floating, {doc}, o.kind, o.done
+         FROM occurrences o INDEXED BY {long} JOIN items i ON i.id = o.item
+         WHERE o.end - o.start > {LONG_SPAN} AND o.end >= ?1 AND o.start < ?2 AND o.start >= ?3
+           {rest}
+         ORDER BY 1, 3, 4",
+        doc = if q.ids_only { "NULL" } else { "i.observed" },
+    )
+}
+
+/// Series with occurrences in `[lo, hi)`, widened like the occurrences, that
+/// are not indexed up to `hi`: the caller expands from `indexed_until` on.
+fn unindexed(c: &Connection, filters: &Filters, lo: i64, hi: i64) -> Result<Vec<SeriesRef>> {
+    // Driven by `entities_horizon`; a join from `items` would scan the collection.
+    let sql = format!(
+        "SELECT e.id, e.indexed_until FROM entities e
+         WHERE e.indexed_until IS NOT NULL AND e.tombstone = 0 AND e.indexed_until < ?1
+           AND e.series_first < ?1 AND (e.series_last IS NULL OR e.series_last >= ?2)
+           AND (e.series_last IS NULL OR e.series_last > e.indexed_until)
+           AND EXISTS (SELECT 1 FROM items i WHERE i.entity = e.id {} {})
+         ORDER BY e.indexed_until, e.id LIMIT {UNINDEXED_MAX}",
+        filters.kind("i"),
+        filters.col("i", 3)
+    );
+    let mut args: Vec<rusqlite::types::Value> = vec![hi.into(), lo.into()];
+    args.extend(filters.args());
+    let mut st = c.prepare_cached(&sql)?;
+    let mut rows = st.query(params_from_iter(&args))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(SeriesRef {
+            entity: EntityId::from_bytes(r.get(0)?),
+            indexed_until: ts(r.get(1)?)?,
+        });
+    }
+    Ok(out)
 }
 
 /// Most series in `RangePage::unindexed`.
@@ -1134,6 +1191,28 @@ impl TenantStore for SqliteTenant {
                 }
             }
             Ok(out)
+        })?)
+    }
+
+    fn stray_exceptions(&self, col: CollectionId) -> Result<Vec<ItemView>, StoreError> {
+        Ok(self.shared.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT e.id FROM items e
+                 WHERE e.collection = ?1 AND e.uid IS NOT NULL AND e.uid <> e.key
+                   AND e.tombstone = 0 AND e.provisional = 0
+                   AND NOT EXISTS (SELECT 1 FROM items m
+                                   WHERE m.collection = ?1 AND m.key = e.uid AND m.tombstone = 0)
+                 ORDER BY e.key",
+            )?;
+            let ids = st
+                .query_map([col.to_bytes()], |r| r.get::<_, [u8; 16]>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids.into_iter()
+                .map(|id| {
+                    item(c, ItemId::from_bytes(id), Include::default())?
+                        .ok_or_else(|| corrupt("listed item vanished"))
+                })
+                .collect()
         })?)
     }
 
@@ -1555,10 +1634,9 @@ impl TenantStore for SqliteTenant {
                     .query_row([entity], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .optional()?;
                 // Re-indexed meanwhile (or gone): the rows were computed from a stale horizon.
-                let Some((until, item, col)) = found.filter(|f| f.0 == us(ext.from)) else {
+                let Some((_, item, col)) = found.filter(|f| f.0 == us(ext.from)) else {
                     continue;
                 };
-                let _ = until;
                 insert_occurrences(c, entity, item, col, &ext.rows)?;
                 c.prepare_cached("UPDATE entities SET indexed_until = ?2 WHERE id = ?1")?
                     .execute(params![entity, us(ext.indexed_until)])?;

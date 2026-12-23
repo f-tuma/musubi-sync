@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use super::{FakeDav, split_object};
+use super::FakeDav;
+use super::state::split_object;
 
 /// Holds `PUT` and `DELETE` until [`FakeDav::release`] and counts the ones
 /// waiting.

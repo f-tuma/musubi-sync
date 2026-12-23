@@ -1,0 +1,298 @@
+{
+  "resourceName": "people/c2",
+  "etag": "%EgUBAgMuNz0=",
+  "metadata": {
+    "sources": [
+      {
+        "type": "CONTACT",
+        "id": "c2",
+        "etag": "#x"
+      }
+    ],
+    "objectType": "PERSON"
+  },
+  "names": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c0"
+        }
+      },
+      "givenName": "Petr",
+      "familyName": "Dvořák",
+      "displayName": "Petr Dvořák"
+    }
+  ],
+  "addresses": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c1"
+        }
+      },
+      "type": "home",
+      "formattedType": "Home",
+      "poBox": "12",
+      "streetAddress": "Dlouha 1",
+      "extendedAddress": "Apt 3",
+      "city": "Praha",
+      "postalCode": "110 00",
+      "country": "CZ",
+      "countryCode": "CZ",
+      "formattedValue": "12\nDlouha 1\nApt 3\nPraha 110 00\nCZ"
+    },
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c2"
+        }
+      },
+      "type": "work",
+      "formattedType": "Work",
+      "streetAddress": "Kratka 2",
+      "city": "Brno",
+      "country": "CZ",
+      "countryCode": "CZ"
+    },
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c3"
+        }
+      },
+      "type": "other",
+      "formattedType": "Other",
+      "city": "Ostrava"
+    }
+  ],
+  "phoneNumbers": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c4"
+        }
+      },
+      "value": "+420 111",
+      "canonicalForm": "+420111",
+      "type": "googleVoice",
+      "formattedType": "Google Voice"
+    },
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c5"
+        }
+      },
+      "value": "+420 222",
+      "canonicalForm": "+420222",
+      "type": "main",
+      "formattedType": "Main"
+    },
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c6"
+        }
+      },
+      "value": "+420 333",
+      "type": "workMobile",
+      "formattedType": "Work Mobile"
+    }
+  ],
+  "emailAddresses": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c7"
+        }
+      },
+      "value": "petr@example.cz",
+      "type": "other",
+      "formattedType": "Other",
+      "displayName": "Petr D."
+    },
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c8"
+        }
+      },
+      "value": "pd@example.com",
+      "type": "work",
+      "formattedType": "Work"
+    }
+  ],
+  "organizations": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c9"
+        }
+      },
+      "name": "Acme",
+      "department": "R&D",
+      "title": "Engineer",
+      "jobDescription": "Builds",
+      "startDate": {
+        "year": 2020,
+        "month": 1,
+        "day": 1
+      },
+      "current": true,
+      "type": "work"
+    },
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c10"
+        }
+      },
+      "name": "Globex",
+      "title": "Advisor",
+      "endDate": {
+        "year": 2019,
+        "month": 12,
+        "day": 31
+      }
+    }
+  ],
+  "urls": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c11"
+        }
+      },
+      "value": "https://example.cz",
+      "type": "homePage",
+      "formattedType": "Home Page"
+    },
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c12"
+        }
+      },
+      "value": "https://blog.example.cz",
+      "type": "blog",
+      "formattedType": "Blog"
+    }
+  ],
+  "nicknames": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c13"
+        }
+      },
+      "value": "Péťa",
+      "type": "DEFAULT"
+    }
+  ],
+  "biographies": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c14"
+        }
+      },
+      "value": "Poznámka",
+      "contentType": "TEXT_PLAIN"
+    }
+  ],
+  "birthdays": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c15"
+        }
+      },
+      "date": {
+        "year": 1980,
+        "month": 2,
+        "day": 3
+      },
+      "text": "3. 2. 1980"
+    }
+  ],
+  "events": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c16"
+        }
+      },
+      "date": {
+        "month": 6,
+        "day": 1
+      },
+      "type": "anniversary"
+    }
+  ],
+  "imClients": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c17"
+        }
+      },
+      "username": "petr",
+      "protocol": "jabber"
+    }
+  ],
+  "relations": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c18"
+        }
+      },
+      "person": "Jana",
+      "type": "spouse"
+    }
+  ],
+  "userDefined": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c19"
+        }
+      },
+      "key": "k",
+      "value": "v"
+    }
+  ],
+  "memberships": [
+    {
+      "metadata": {
+        "source": {
+          "type": "CONTACT",
+          "id": "c20"
+        }
+      },
+      "contactGroupMembership": {
+        "contactGroupId": "myContacts"
+      }
+    }
+  ]
+}

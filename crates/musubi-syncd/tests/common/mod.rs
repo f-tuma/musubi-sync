@@ -39,18 +39,20 @@ pub async fn within<T>(limit: Duration, what: &str, f: impl Future<Output = T>) 
         .unwrap_or_else(|_| panic!("timed out after {limit:?} waiting for {what}"))
 }
 
+/// Polls `f` until it gives a value; without a deadline of its own.
+pub async fn poll<T>(mut f: impl AsyncFnMut() -> Option<T>) -> T {
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Polls `f` until it gives a value. The deadline also ends a call of `f`
 /// that does not return.
-pub async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
-    within(PATIENCE, what, async {
-        loop {
-            if let Some(v) = f().await {
-                return v;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
+pub async fn until<T>(what: &str, f: impl AsyncFnMut() -> Option<T>) -> T {
+    within(PATIENCE, what, poll(f)).await
 }
 
 /// Runs the due jobs until none is left. Only for an engine whose polls are

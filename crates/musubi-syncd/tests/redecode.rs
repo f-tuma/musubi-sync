@@ -12,13 +12,13 @@ use std::time::Duration;
 use common::{run_jobs, tasks};
 use jiff::{SignedDuration, Timestamp};
 use musubi_engine::{Codecs, Config, DecodeFn, Engine, Providers};
-use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider};
+use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec};
 use musubi_model::capability::ProviderId;
 use musubi_model::control::{AccountRecord, AccountState, AccountTokens, Credentials};
 use musubi_model::store::RangeQuery;
 use musubi_model::{
-    AccountId, CalendarEvent, Codec, ControlStore, Decoded, EntityKind, Event, Raw, Storage,
-    TenantId, TenantStore, TimeWindow, TokenVault,
+    AccountId, CalendarEvent, Codec, Contact, ContactCard, ControlStore, Decoded, EntityKind,
+    Event, Raw, Storage, TenantId, TenantStore, TimeWindow, TokenVault,
 };
 use musubi_store_sqlite::{SqliteControl, SqliteStorage};
 use musubi_testkit::dav::{Config as DavConfig, FakeDav, Kind};
@@ -26,7 +26,7 @@ use musubi_testkit::google::FakeGoogle;
 use musubi_testkit::harness::{self, Api, Daemon, Sse};
 use musubi_testkit::{ManualClock, MemoryVault};
 use secrecy::SecretString;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const TENANT: TenantId = TenantId::from_u128(0x5e);
 const ACCOUNT: AccountId = AccountId::from_u128(0xacc);
@@ -39,6 +39,93 @@ impl Codec<Event> for OlderGoogle {
 
     fn decode(raw: &Raw) -> Decoded<CalendarEvent> {
         GoogleCodec::decode(raw)
+    }
+}
+
+/// One tenant with one Google account of the fake server, its store kept
+/// from one engine to the next.
+struct Rig<'a> {
+    g: &'a FakeGoogle,
+    storage: Arc<SqliteStorage>,
+    control: Arc<SqliteControl>,
+    vault: Arc<MemoryVault>,
+    clock: ManualClock,
+    _dir: tempfile::TempDir,
+}
+
+impl<'a> Rig<'a> {
+    fn new(g: &'a FakeGoogle) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage =
+            Arc::new(SqliteStorage::new(&dir.path().join("tenants"), 4).expect("storage"));
+        storage.create_tenant(TENANT).expect("tenant");
+        let control =
+            Arc::new(SqliteControl::open(&dir.path().join("control.db")).expect("control"));
+        control.insert_tenant(TENANT).expect("tenant");
+        control
+            .upsert_account(&AccountRecord {
+                id: ACCOUNT,
+                tenant: TENANT,
+                provider: ProviderId("google".into()),
+                subject: "fake".into(),
+                state: AccountState::Connecting,
+            })
+            .expect("account");
+        let vault = Arc::new(MemoryVault::default());
+        vault
+            .store(
+                ACCOUNT,
+                &Credentials::OAuth(AccountTokens {
+                    refresh: SecretString::from(g.refresh_token()),
+                    access: SecretString::from(g.access_token()),
+                    access_until: Timestamp::now() + SignedDuration::from_hours(24 * 365),
+                }),
+            )
+            .expect("tokens");
+        Self {
+            g,
+            storage,
+            control,
+            vault,
+            clock: ManualClock::new(Timestamp::now()),
+            _dir: dir,
+        }
+    }
+
+    /// An engine with `codecs`; it finds contacts when it has a codec for them.
+    fn engine(&self, codecs: Codecs) -> Engine<SqliteStorage> {
+        let g = self.g;
+        let provider = GoogleProvider::new(
+            GoogleConfig {
+                client_id: "musubi-test.apps.example".into(),
+                client_secret: SecretString::from("test-secret"),
+                api_base: g.calendar_api().parse().expect("url"),
+                token_url: g.token_url().parse().expect("url"),
+                tasks_base: g.tasks_api().parse().expect("url"),
+                people_base: g.people_api().parse().expect("url"),
+                discover_tasks_people: codecs.contact.is_some(),
+                requests_per_minute: Some(600),
+            },
+            Arc::new(self.clock.clone()),
+            |a| Ok(a.to_string()),
+        )
+        .expect("provider");
+        Engine::new(
+            self.storage.clone(),
+            Providers::new().with(Arc::new(provider), codecs),
+            self.control.clone(),
+            self.vault.clone(),
+            Arc::new(self.clock.clone()),
+            Arc::new(|_, _| {}),
+            Config {
+                callback: Some(
+                    "http://127.0.0.1:9/v1/webhooks/google"
+                        .parse()
+                        .expect("uri"),
+                ),
+                ..Config::default()
+            },
+        )
     }
 }
 
@@ -63,75 +150,18 @@ async fn google_items_redecode_canonically_identical_with_nothing_journaled() {
         json!({ "summary": "Holiday", "start": { "date": "2027-01-06" }, "end": { "date": "2027-01-07" } }),
     );
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let storage = Arc::new(SqliteStorage::new(&dir.path().join("tenants"), 4).expect("storage"));
-    storage.create_tenant(TENANT).expect("tenant");
-    let control = Arc::new(SqliteControl::open(&dir.path().join("control.db")).expect("control"));
-    control.insert_tenant(TENANT).expect("tenant");
-    control
-        .upsert_account(&AccountRecord {
-            id: ACCOUNT,
-            tenant: TENANT,
-            provider: ProviderId("google".into()),
-            subject: "fake".into(),
-            state: AccountState::Connecting,
+    let rig = Rig::new(&g);
+    let engine = |event| {
+        rig.engine(Codecs {
+            event: Some(event),
+            ..Codecs::default()
         })
-        .expect("account");
-    let vault = Arc::new(MemoryVault::default());
-    vault
-        .store(
-            ACCOUNT,
-            &Credentials::OAuth(AccountTokens {
-                refresh: SecretString::from(g.refresh_token()),
-                access: SecretString::from(g.access_token()),
-                access_until: Timestamp::now() + SignedDuration::from_hours(24 * 365),
-            }),
-        )
-        .expect("tokens");
-    let clock = ManualClock::new(Timestamp::now());
-    let engine = |event: DecodeFn<Event>| {
-        let provider = GoogleProvider::new(
-            GoogleConfig {
-                client_id: "musubi-test.apps.example".into(),
-                client_secret: SecretString::from("test-secret"),
-                api_base: g.calendar_api().parse().expect("url"),
-                token_url: g.token_url().parse().expect("url"),
-                tasks_base: g.tasks_api().parse().expect("url"),
-                people_base: g.people_api().parse().expect("url"),
-                discover_tasks_people: false,
-                requests_per_minute: Some(600),
-            },
-            Arc::new(clock.clone()),
-        )
-        .expect("provider");
-        Engine::new(
-            storage.clone(),
-            Providers::new().with(
-                Arc::new(provider),
-                Codecs {
-                    event: Some(event),
-                    ..Codecs::default()
-                },
-            ),
-            control.clone(),
-            vault.clone(),
-            Arc::new(clock.clone()),
-            Arc::new(|_, _| {}),
-            Config {
-                callback: Some(
-                    "http://127.0.0.1:9/v1/webhooks/google"
-                        .parse()
-                        .expect("uri"),
-                ),
-                ..Config::default()
-            },
-        )
     };
 
     let old = engine(DecodeFn::of::<OlderGoogle>());
     old.connect(ACCOUNT).await.expect("connect");
     run_jobs(&old).await;
-    let store = storage.open(TENANT).expect("open");
+    let store = rig.storage.open(TENANT).expect("open");
     let range = || {
         store
             .range(&RangeQuery {
@@ -165,6 +195,81 @@ async fn google_items_redecode_canonically_identical_with_nothing_journaled() {
     assert_eq!(store.head().expect("head"), head, "nothing journaled");
     assert_eq!(store.changes(head, 10).expect("changes").changes, []);
     assert_eq!(range(), before);
+    assert_eq!(new.redecode(TENANT).await.expect("again"), 0);
+}
+
+/// [`PeopleCodec`] one mapping version before: the name, the notes and the
+/// birthdays of every source of a person.
+struct OlderPeople;
+
+impl Codec<Contact> for OlderPeople {
+    const MAPPING_VERSION: u32 = PeopleCodec::MAPPING_VERSION - 1;
+
+    fn decode(raw: &Raw) -> Decoded<ContactCard> {
+        let Decoded::Canonical(mut card) = PeopleCodec::decode(raw) else {
+            panic!("not a contact");
+        };
+        let person: Value = serde_json::from_slice(&raw.body).expect("JSON");
+        let first = |field: &str| person[field][0].clone();
+        if let (Some(name), Some(full)) = (&mut card.name, first("names")["displayName"].as_str()) {
+            name.full = Some(full.to_owned());
+        }
+        if let Some(note) = first("biographies")["value"].as_str() {
+            card.notes.insert(0, note.to_owned());
+        }
+        Decoded::Canonical(card)
+    }
+}
+
+/// A person with a name, a note and a birthday of two sources reads
+/// differently in the new mapping. The stored contact is re-decoded
+/// offline and shows the contact's own values; nothing is written to
+/// Google, then or in a later sync, because nobody edited it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_people_mapping_writes_nothing_to_google() {
+    let g = FakeGoogle::start(Default::default()).await.expect("fake");
+    let of = |source: &str| json!({ "source": { "type": source, "id": "1" }, "primary": source == "PROFILE" });
+    let day = |d: u8| json!({ "month": 5, "day": d });
+    g.put_contact(json!({
+        "names": [{ "metadata": of("PROFILE"), "displayName": "Jana N." },
+            { "metadata": of("CONTACT"), "displayName": "Jana Nová" }],
+        "biographies": [{ "metadata": of("PROFILE"), "value": "From the profile" },
+            { "metadata": of("CONTACT"), "value": "Met in Brno" }],
+        "birthdays": [{ "metadata": of("PROFILE"), "date": day(6) },
+            { "metadata": of("CONTACT"), "date": day(7) }],
+    }));
+    let stored = g.contacts();
+    let rig = Rig::new(&g);
+    let engine = |contact| {
+        rig.engine(Codecs {
+            contact: Some(contact),
+            ..Codecs::default()
+        })
+    };
+    let old = engine(DecodeFn::of::<OlderPeople>());
+    old.connect(ACCOUNT).await.expect("connect");
+    run_jobs(&old).await;
+    let store = rig.storage.open(TENANT).expect("open");
+    let head = store.head().expect("head");
+    let requests = g.requests().len();
+
+    let new = engine(DecodeFn::of::<PeopleCodec>());
+    assert_eq!(new.redecode(TENANT).await.expect("redecode"), 1);
+    assert_eq!(g.requests().len(), requests, "no network call");
+    let changes = store.changes(head, 10).expect("changes").changes;
+    assert_eq!(changes.len(), 1, "the contact reads anew: {changes:?}");
+
+    rig.clock.advance(SignedDuration::from_hours(24));
+    new.touch(TENANT).await.expect("touch");
+    run_jobs(&new).await;
+    let writes: Vec<_> = g.requests().split_off(requests);
+    assert!(!writes.is_empty(), "the later sync asked Google");
+    let writes: Vec<_> = writes
+        .into_iter()
+        .filter(|r| r.contains("Contact") || r.starts_with("PATCH"))
+        .collect();
+    assert_eq!(writes, Vec::<String>::new());
+    assert_eq!(g.contacts(), stored);
     assert_eq!(new.redecode(TENANT).await.expect("again"), 0);
 }
 
