@@ -41,6 +41,7 @@ mod jobs;
 mod merge;
 mod overlay;
 mod project;
+mod reapply;
 mod redecode;
 mod task_index;
 mod writer;
@@ -226,14 +227,18 @@ impl<S: Storage> Inner<S> {
         kind: EntityKind,
         client_key: &RemoteKey,
     ) -> Result<Option<RemoteKey>, StoreError> {
+        Ok(self
+            .codecs(col)?
+            .and_then(|c| c.created_key)
+            .and_then(|f| f(&col.remote.remote, kind, client_key)))
+    }
+
+    /// The codecs of the provider of `col`; `None` without its account.
+    fn codecs(&self, col: &CollectionState) -> Result<Option<Codecs>, StoreError> {
         let Some(rec) = self.control.account(col.account)? else {
             return Ok(None);
         };
-        Ok(self
-            .providers
-            .get(&rec.provider)
-            .and_then(|(_, c)| c.created_key)
-            .and_then(|f| f(&col.remote.remote, kind, client_key)))
+        Ok(self.providers.get(&rec.provider).map(|(_, c)| *c))
     }
 
     /// What the account may write of participants in `cols` (plan 5.5):
@@ -938,7 +943,7 @@ impl<S: Storage + 'static> Engine<S> {
             let mut s = storage.open(tenant)?;
             let head = s.head()?;
             let keys = |c: &_, k, key: &_| inner.created_key(c, k, key);
-            project::project(&mut s, tenant, &ov, index, &keys)?;
+            project::project(&mut s, tenant, &ov, index, &keys, &|c| inner.codecs(c))?;
             // Replayed: deliveries cut short by a restart resume now.
             delivery.wake(tenant);
             Ok((s, head))
