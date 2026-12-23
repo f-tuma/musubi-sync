@@ -65,6 +65,11 @@ Předtím čtyři lokální běhy po 200 kolech před rebase (první bez `restor
 - Úložiště: 9 `torn`, 8 `clear`, 8 `kill`, 3 `acks`, 2 `restore`, 0 `hung`; 909 přijetí, 546 `Sent`, 259 `Outcome`, H1 zopakoval 10 přijetí.
 - Celý uzel (kapitola 5a): 10 `held`, 8 `acks`, 5 `lost`, 5 `seen`, 2 `done`; 83 potvrzených vytvoření, 6 bez odpovědi, všech 5 ztracených odesláno znovu.
 
+**Opakování pro zápis do rezervy z nul** (#167, 2026-12-23, jádro 7.3.9, `run.sh <lazyfs> 30`): **30 kol úložiště i 30 kol celého uzlu bez nálezu.** Log běžel s rezervou 1 MiB (plán 3.1).
+
+- Úložiště: 12 `kill`, 8 `torn`, 5 `clear`, 5 `acks`, 0 `hung`; 1309 přijetí, 887 `Sent`, 445 `Outcome`, H1 zopakoval 8 přijetí. Žádné kolo `restore`. Nové body `acceptlog-room-written` a `acceptlog-segment-replace` nastaly po jednom.
+- Celý uzel (kapitola 5a): 9 `held`, 6 `lost`, 6 `seen`, 5 `done`, 4 `acks`; 48 potvrzených vytvoření, 3 bez odpovědi, všech 6 ztracených odesláno znovu.
+
 Tabulka níže je z původního běhu.
 
 ### Stavy podle řádků tabulky 3.2
@@ -169,6 +174,14 @@ Výslovně podle K2: **potvrzená dávka se neodřízla** (každý bod viděl v�
 | XFS | výchozí | 912 | 152 | 783 | 40 | 83 | 4 | 2 | 192 s |
 | btrfs | `nodatacow` | 484 | 177 | 386 | 25 | 73 | 0 | 0 | 124 s |
 
+**Opakování pro #167** (2026-12-23, jádro 7.3.9, výchozí `KILL_AT=60` a `END_AT=200`): **na všech třech FS bez nálezu** v žádném z 2501 bodů. Body jsou FUA zápisy a značky `a<pozice>`. Stav konce v posledním stavu byl na všech FS `NoCommit`.
+
+| FS | mount | FUA bodů | značek potvrzení | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | `TornAfterBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 776 | 158 | 650 | 38 | 243 | 2 | 1 | 121 s |
+| XFS | výchozí | 776 | 134 | 744 | 37 | 126 | 3 | 0 | 190 s |
+| btrfs | `nodatacow` | 500 | 157 | 409 | 20 | 228 | 0 | 0 | 100 s |
+
 ### Varianta H1
 
 `H1=1 scripts/powerloss/dm-log-writes.sh …` pustí místo dvou potomků variantu „kill, restart, opakování, výpadek" z kapitoly 9 plánu, stejně jako kolo `kill` v `acceptlog-after-write` u LazyFS (kapitola 5). První potomek jen přijímá (`MUSUBI_PL_ACCEPTS_ONLY`, žádné `Sent` ani `Outcome`, viz Opravy skriptu 4) do `acceptlog-after-write:$KILL_AT` (po `write`, před `fdatasync`) a dostane `kill -9`. Druhý potomek, `h1::powerloss_repeat_child`, nastartuje nad konec logu v page cache, z výstupu prvního vezme každý klíč, který má `try` a nemá `acked`, a zopakuje ho se stejným klíčem jako klient. Každou odpověď vypíše jako `acked` a řádkem `repeat … new|duplicate` řekne, zda start klíč našel v konci logu. Pak dostane `kill -9` a skript zapíše značku `h1`. Výpadek je poslední FUA bod před `h1`: stav bez všeho, co po posledním flushi nebylo trvalé. V tom bodě `powerloss_step` kromě obvyklých kontrol vyžaduje každé dosud potvrzené přijetí, opakovaná včetně. Skript selže, když žádné opakování nebylo `duplicate` (pak H1 neproběhla) nebo před `h1` není žádný FUA bod. Přehrání ostatních bodů a kontrola posledního stavu zůstaly beze změny.
@@ -200,6 +213,14 @@ Při `kill -9` v `acceptlog-after-write` zůstane bez odpovědi jen dávka, kter
 | ext4 | výchozí | 320 | 64 | 1 (1) | 3701, `NoBatch` | 232 | 47 | 39 | 2 | 73 s |
 | XFS | výchozí | 308 | 71 | 2 (1) | 1573, `NoCommit` | 235 | 38 | 35 | 0 | 64 s |
 | btrfs | `nodatacow` | 164 | 62 | 1 (1) | 4260, `NoBatch` | 122 | 22 | 20 | 0 | 26 s |
+
+**Opakování pro #167** (2026-12-23, jádro 7.3.9, `H1=1`, výchozí `KILL_AT=60`): **na všech třech FS bez nálezu** v žádném z 1011 bodů.
+
+| FS | mount | FUA bodů | značek potvrzení | z toho opakovaných (`duplicate`) | bod výpadku (záznam, stav konce) | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 312 | 61 | 4 (4) | 3809, `NoBatch` | 201 | 47 | 124 | 1 | 47 s |
+| XFS | výchozí | 322 | 68 | 4 (2) | 1707, `NoCommit` | 149 | 37 | 203 | 1 | 65 s |
+| btrfs | `nodatacow` | 183 | 65 | 4 (4) | 4481, `NoBatch` | 170 | 21 | 57 | 0 | 29 s |
 
 ### VM a prostředí
 
