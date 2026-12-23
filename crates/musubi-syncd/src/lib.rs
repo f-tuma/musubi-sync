@@ -40,6 +40,7 @@ mod admin;
 pub mod config;
 pub mod crypto;
 mod dav;
+mod descriptors;
 mod oauth;
 mod push;
 mod read;

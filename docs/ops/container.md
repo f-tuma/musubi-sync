@@ -88,6 +88,16 @@ docker run -d --name musubi-syncd \
 `docker stop` sends SIGTERM; the node stops taking requests, waits up to 5 s
 for open ones and exits 0.
 
+## Many tenants
+
+The node keeps the outboxes of the last tenants that wrote open, about 6 file descriptors each. How
+many follows from the soft limit of open files: 64 with 1024 files, 1024 (the most) from about 7,700.
+Start a container for more than 64 tenants with `--ulimit nofile=65536:65536`, or set `open_outboxes`
+in `config.json`. Tenants beyond the number work too; their outbox is opened for each write.
+
+A closed outbox keeps its `outbox.db-wal` of up to about 4 MB. It holds changes `outbox.db` does not
+have yet: copy or move the two together, also with the node stopped.
+
 ## Backup and restore
 
 `backup` runs next to a running node, so it goes through `docker exec`

@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use musubi_model::error::StoreError;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -129,8 +130,10 @@ fn configure(c: Connection, synchronous: &str, autocheckpoint: u32) -> Result<Co
 /// Moves the whole WAL into the database file, synced, and closes `c`.
 /// Commits under `synchronous=NORMAL` do not sync the WAL, and `close` does
 /// not report a checkpoint that failed, so a checkpoint another connection
-/// blocks is [`StoreError::Busy`].
+/// blocks is [`StoreError::Busy`]. The file is complete without its `-wal`,
+/// which is removed.
 fn checkpoint_close(c: Connection) -> Result<()> {
+    c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
     if busy != 0 {
         return Err(Error(StoreError::Busy));
@@ -171,6 +174,8 @@ fn parse_enum<T: DeserializeOwned>(s: String) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
+    use musubi_model::store::Pos;
+
     use super::*;
 
     /// Only `connect_new` makes a file.
@@ -182,6 +187,30 @@ mod tests {
         assert!(!path.exists());
         drop(connect_new(&path, "NORMAL", 1000).unwrap());
         connect(&path, "NORMAL", 1000).unwrap();
+    }
+
+    /// An outbox closes without writing its file, the next one to open it finds
+    /// the commit in the `-wal`, and `checkpoint_close` still leaves one file.
+    #[test]
+    fn a_closed_outbox_keeps_its_wal() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("outbox.db");
+        let wal = path.with_extension("db-wal");
+        outbox::Outbox::create(&path).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        let mut o = outbox::Outbox::open(&path).unwrap();
+        o.durability_barrier(0).unwrap();
+        o.durability_barrier(7).unwrap();
+        drop(o);
+        assert_eq!(std::fs::read(&path).unwrap(), file, "no checkpoint");
+        assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+
+        let mut o = outbox::Outbox::open(&path).unwrap();
+        assert_eq!(o.durability_barrier(7).unwrap(), 7);
+        drop(o);
+        outbox::Outbox::mark_restored(&path, Pos(9), &[], Pos(1), Timestamp::UNIX_EPOCH).unwrap();
+        assert!(!wal.exists());
+        assert_eq!(outbox::Outbox::read_meta(&path).unwrap().applied, 9);
     }
 
     /// A reader holding the file blocks the checkpoint: the caller gets
