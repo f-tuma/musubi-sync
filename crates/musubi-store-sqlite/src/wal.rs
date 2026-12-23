@@ -342,6 +342,49 @@ mod tests {
         assert_eq!(rows, 4);
     }
 
+    thread_local! {
+        /// The connection with a write to commit while the cut waits for it.
+        static OTHER: std::cell::Cell<Option<Connection>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// A commit between the read of the end and the write lock keeps its
+    /// frames: the end read before it is not used.
+    #[test]
+    fn a_commit_the_cut_waited_for_is_not_cut() {
+        let d = tempfile::tempdir().unwrap();
+        let (db, wal) = (d.path().join("t.db"), d.path().join("t.db-wal"));
+        let mut c = crate::connect_new(&db, "FULL", 0).unwrap();
+        c.execute_batch("CREATE TABLE t (b)").unwrap();
+        let other = crate::connect(&db, "FULL", 0).unwrap();
+        other
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1)")
+            .unwrap();
+        OTHER.set(Some(other));
+        c.busy_handler(Some(|_| {
+            let Some(other) = OTHER.take() else {
+                return false;
+            };
+            other.execute_batch("COMMIT").unwrap();
+            // Open still, as closing the connection could take a lock too.
+            OTHER.set(Some(other));
+            true
+        }))
+        .unwrap();
+        cut_to_frames(&c, &wal).unwrap();
+        let len = std::fs::metadata(&wal).unwrap().len();
+        assert_eq!(len, wal_end(&c).unwrap());
+
+        let copy = tempfile::tempdir().unwrap();
+        for f in ["t.db", "t.db-wal"] {
+            std::fs::copy(d.path().join(f), copy.path().join(f)).unwrap();
+        }
+        let c = crate::connect(&copy.path().join("t.db"), "FULL", 0).unwrap();
+        let rows: u32 = c
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
     #[derive(Debug, Clone, Copy)]
     enum Step {
         Commit(u64),

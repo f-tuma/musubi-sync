@@ -25,6 +25,9 @@ label, and the build fails without it.
 - **`data_dir` = `/data`**, a volume. The accept log defaults to
   `/data/accept-log`, so one volume holds the whole node state. Run a single
   container per volume: `musubi.lock` refuses a second node.
+  Do not leave it in the container's own layer: besides being lost with the
+  container, on overlayfs a commit waits for two disk flushes where on a volume
+  on ext4 or XFS it mostly waits for one.
 - **`listen` = `0.0.0.0:8080`**, the exposed port. There is no health route;
   any HTTP answer (e.g. `401` from `GET /v1/collections`) shows the node is up.
 - **User** `musubi`, uid and gid `10001`. A named volume takes the image's
