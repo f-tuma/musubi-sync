@@ -189,6 +189,8 @@ impl Applier {
             return;
         }
         let largest = self.unfolded.iter().map(|u| u.wal).fold(wal, u64::max);
+        // Only `apply` folds after its record; pruning, the barrier and replay do
+        // not, so this check alone keeps at most `WAITING_OUTBOXES` waiting.
         let waiting = self.unfolded.len();
         if waiting < UNFOLDED || (waiting == UNFOLDED && fold_due(largest, self.since_fold)) {
             self.unfolded.push(Unfolded {
