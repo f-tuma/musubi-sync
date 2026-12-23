@@ -125,9 +125,9 @@ impl H {
             musubi_store_sqlite::outbox::Outbox::open(&outbox).unwrap(),
         ));
         let writer = outbox.clone();
-        storage.set_outbox_writer(Arc::new(move |t, recomputed, d, stale| {
+        storage.set_outbox_writer(Arc::new(move |t, step| {
             assert_eq!(t, TENANT);
-            writer.lock().unwrap().insert_deliveries(recomputed, d, stale)
+            writer.lock().unwrap().step(step)
         }));
         let control = Arc::new(SqliteControl::open(&dir.0.join("control.db")).unwrap());
         control.insert_tenant(TENANT).unwrap();

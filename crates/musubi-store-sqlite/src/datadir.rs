@@ -13,11 +13,11 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use musubi_model::store::Pos;
 use musubi_model::{StoreError, TenantId};
-use rusqlite::OptionalExtension;
 
 use crate::acceptlog::{
     AcceptLogError, Restore, RestoreMarker, list_segments, log_head, restore_log,
 };
+use crate::backup::{self, BackupError, Complete};
 use crate::outbox::Outbox;
 use crate::{SqliteControl, sync_dir};
 
@@ -150,22 +150,9 @@ pub enum RestoreError {
         /// The cause.
         source: StoreError,
     },
-    /// The backup's `control.db` could not be read.
-    #[error("{}: {source}", path.display())]
-    Backup {
-        /// The backup's `control.db`.
-        path: PathBuf,
-        /// The cause.
-        source: rusqlite::Error,
-    },
-    /// `meta.backup_log_head` of the backup is negative.
-    #[error("{}: backup_log_head {head}", path.display())]
-    BackupLogHead {
-        /// The backup's `control.db`.
-        path: PathBuf,
-        /// What it holds.
-        head: i64,
-    },
+    /// The backup is not a complete one; nothing was touched.
+    #[error(transparent)]
+    Backup(#[from] BackupError),
     /// The accept log refused the restore (plan 3.5).
     #[error("{}: {source}", path.display())]
     Log {
@@ -194,6 +181,9 @@ pub struct Restored {
 
 /// Fills `data` from the backup in `from` (plan 3.5). The caller holds the
 /// directory's lock, the file `lock`.
+///
+/// A backup that is not complete ([`crate::backup`]) is refused before
+/// anything is written or deleted.
 ///
 /// `data` may hold, besides `lock`: the accept log `log_dir`, logs set aside
 /// by an earlier `discard_log` (`<log>.discarded-*`, kept) and, with
@@ -225,6 +215,7 @@ pub fn restore(
     discard_log: bool,
     now: Timestamp,
 ) -> Result<Restored, RestoreError> {
+    let backup = backup::read(from)?;
     let flag = data.join(RESTORE_IN_PROGRESS);
     let interrupted = fs::exists(&flag).map_err(io_at(&flag))?;
     let discarded = log_dir.file_name().map(|n| {
@@ -282,7 +273,7 @@ pub fn restore(
     sync_dir(data).map_err(io_at(data))?;
     #[cfg(feature = "crash-points")]
     crate::crash::point("restore-flagged", true);
-    let marker = match mark(from, log_dir, discard_log, now) {
+    let marker = match mark(from, &backup, log_dir, discard_log, now) {
         Ok(m) => m,
         // The flag of a rerun stays: the partial output is gone, but the
         // directory still says the restore did not finish.
@@ -305,10 +296,13 @@ pub fn restore(
     #[cfg(feature = "crash-points")]
     crate::crash::point("restore-marked", true);
     write_flag(data, &flag, &marker)?;
-    let tenants = fill(data, from, &marker, now)?;
+    fill(data, from, &backup, &marker, now)?;
     fs::remove_file(&flag).map_err(io_at(&flag))?;
     sync_dir(data).map_err(io_at(data))?;
-    Ok(Restored { marker, tenants })
+    Ok(Restored {
+        marker,
+        tenants: backup.tenants.len(),
+    })
 }
 
 /// `R` and the log id from the flag; `None` while it is empty.
@@ -360,40 +354,21 @@ const RESTORE_OUTPUT: [&str; 8] = [
 /// The restore marker for the backup in `from` against the log in `log_dir`.
 fn mark(
     from: &Path,
+    backup: &Complete,
     log_dir: &Path,
     discard_log: bool,
     now: Timestamp,
 ) -> Result<RestoreMarker, RestoreError> {
-    let control = from.join("control.db");
-    let backup = |source| RestoreError::Backup {
-        path: control.clone(),
-        source,
-    };
-    // A phase-2 backup has no `backup_log_head`.
-    let head: i64 =
-        rusqlite::Connection::open_with_flags(&control, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .and_then(|c| {
-                c.query_row("SELECT v FROM meta WHERE k = 'backup_log_head'", [], |r| {
-                    r.get(0)
-                })
-                .optional()
-            })
-            .map_err(backup)?
-            .unwrap_or(0);
-    let backup_log_head = u64::try_from(head).map_err(|_| RestoreError::BackupLogHead {
-        path: control.clone(),
-        head,
-    })?;
     let from_tenants = from.join("tenants");
     let mut applied = Vec::new();
-    for t in tenant_dirs(&from_tenants).map_err(io_at(&from_tenants))? {
+    for &t in &backup.tenants {
         let p = from_tenants.join(t.to_string()).join("outbox.db");
         let m = Outbox::read_meta(&p).map_err(|source| RestoreError::Store { path: p, source })?;
         applied.push((t, m.applied));
     }
     restore_log(&Restore {
         dir: log_dir.to_owned(),
-        backup_log_head,
+        backup_log_head: backup.backup_log_head,
         applied,
         discard_log,
         now,
@@ -407,9 +382,10 @@ fn mark(
 fn fill(
     data: &Path,
     from: &Path,
+    backup: &Complete,
     marker: &RestoreMarker,
     now: Timestamp,
-) -> Result<usize, RestoreError> {
+) -> Result<(), RestoreError> {
     let store = |path: &Path| {
         let path = path.to_owned();
         move |source| RestoreError::Store { path, source }
@@ -417,22 +393,19 @@ fn fill(
     let tenants = data.join("tenants");
     private_dir(&tenants).map_err(io_at(&tenants))?;
     let from_tenants = from.join("tenants");
-    let ids = tenant_dirs(&from_tenants).map_err(io_at(&from_tenants))?;
-    for t in &ids {
+    for t in &backup.tenants {
         // Storage start-up removes a `.new` left by a crash.
         let tmp = tenants.join(format!(".{t}.restore.new"));
         private_dir(&tmp).map_err(io_at(&tmp))?;
         let src = from_tenants.join(t.to_string());
-        for f in fs::read_dir(&src).map_err(io_at(&src))? {
-            let f = f.map_err(io_at(&src))?;
-            copy_synced(&f.path(), &tmp.join(f.file_name()))?;
+        for f in ["main.db", "outbox.db"] {
+            copy_synced(&src.join(f), &tmp.join(f))?;
         }
-        // Creates the outbox of a phase-2 backup; synced inside.
+        // Synced inside.
         let outbox = tmp.join("outbox.db");
         let lost = marker.lost.get(t).map_or(&[][..], Vec::as_slice);
         Outbox::mark_restored(&outbox, marker.r, lost, marker.known_from, now)
             .map_err(store(&outbox))?;
-        set_mode(&outbox, 0o600).map_err(io_at(&outbox))?;
         sync_dir(&tmp).map_err(io_at(&tmp))?;
         let dst = tenants.join(t.to_string());
         fs::rename(&tmp, &dst).map_err(io_at(&dst))?;
@@ -454,7 +427,7 @@ fn fill(
     sync_dir(data).map_err(io_at(data))?;
     #[cfg(feature = "crash-points")]
     crate::crash::point("restore-control", true);
-    Ok(ids.len())
+    Ok(())
 }
 
 /// Copies `src` to the new file `dst` (mode `0600`) and flushes it to disk.
@@ -523,25 +496,25 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use musubi_model::ControlStore;
+    use musubi_model::{ControlStore, Storage as _};
 
     use super::*;
 
     const T: TenantId = TenantId::from_u128(0xA);
 
-    /// A backup of one tenant (phase 2: no outbox) whose `backup_log_head` is `head`.
-    fn backup(dir: &Path, head: i64) -> PathBuf {
-        let b = dir.join("backup");
-        fs::create_dir_all(b.join("tenants").join(T.to_string())).unwrap();
-        SqliteControl::open(&b.join("control.db"))
+    /// A backup of one tenant taken at log head `head`.
+    fn backup(dir: &Path, head: u64) -> PathBuf {
+        let node = dir.join("node");
+        let storage = crate::SqliteStorage::new(&node, 1).unwrap();
+        storage.create_tenant(T).unwrap();
+        SqliteControl::open(&node.join("control.db"))
             .unwrap()
             .insert_tenant(T)
             .unwrap();
-        rusqlite::Connection::open(b.join("control.db"))
-            .unwrap()
-            .execute("INSERT INTO meta VALUES ('backup_log_head', ?1)", [head])
-            .unwrap();
-        b
+        let to = dir.join("backup");
+        let copied = crate::backup::copy(&node, &storage, &to).unwrap();
+        assert_eq!(copied.finish(head).unwrap(), 1);
+        to
     }
 
     fn run(data: &Path, from: &Path) -> Result<Restored, RestoreError> {
@@ -665,7 +638,7 @@ mod tests {
         ));
     }
 
-    /// A first restore whose backup cannot be read, on a file system that
+    /// A first restore whose log is behind the backup, on a file system that
     /// then refuses `unlink` (as after a remount read-only), keeps the flag
     /// and reports both errors.
     #[cfg(all(
@@ -679,8 +652,10 @@ mod tests {
         let d = tempfile::TempDir::new().unwrap();
         let data = d.path().join("data");
         let log = data.join("accept-log");
-        fs::create_dir(&data).unwrap();
-        let missing = d.path().join("no-backup");
+        let from = backup(d.path(), 5);
+        let (l, _) =
+            crate::acceptlog::AcceptLog::open(crate::acceptlog::Options::new(&log, 7)).unwrap();
+        l.close().unwrap();
         let mut rules = std::collections::BTreeMap::new();
         #[cfg(target_arch = "x86_64")]
         rules.insert(libc::SYS_unlink, Vec::new());
@@ -697,7 +672,7 @@ mod tests {
         let e = std::thread::scope(|s| {
             s.spawn(|| {
                 seccompiler::apply_filter(&bpf).unwrap();
-                run(&data, &missing)
+                run(&data, &from)
             })
             .join()
             .unwrap()
@@ -706,7 +681,7 @@ mod tests {
         let RestoreError::FlagKept { source, flag } = &e else {
             panic!("{e}");
         };
-        assert!(matches!(**source, RestoreError::Backup { .. }), "{e}");
+        assert!(matches!(**source, RestoreError::Log { .. }), "{e}");
         assert!(
             matches!(&**flag, RestoreError::Io { path, source }
                 if *path == data.join(RESTORE_IN_PROGRESS)

@@ -1,4 +1,4 @@
-"""The monitor's resource bounds (G8): `python3 -m unittest discover -s scripts/pilot-a`."""
+"""The monitor's resource bounds (G8) and backup check: `python3 -m unittest discover -s scripts/pilot-a`."""
 
 import datetime
 import json
@@ -132,16 +132,44 @@ class Growth(unittest.TestCase):
             monitor.growth(stats(1.2, 238), day("2026-12-16"))
 
 
+class Backup(unittest.TestCase):
+    def problems(self, at: str, verified: str | None) -> list[str]:
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = f"{d.name}/backup-verified"
+        if verified is not None:
+            with open(path, "w") as f:
+                f.write(verified)
+        out: list[str] = []
+        with mock.patch.object(monitor, "BACKUP_VERIFIED", path):
+            monitor.backup(datetime.datetime.fromisoformat(at), {}, out)
+        return out
+
+    def test_the_days_backup_is_due_from_six(self):
+        self.assertEqual(self.problems("2026-12-17T05:59:00+00:00", "2026-12-16\n"), [])
+        self.assertEqual(self.problems("2026-12-17T06:05:00+00:00", "2026-12-17\n"), [])
+        self.assertEqual(self.problems("2026-12-17T06:05:00+00:00", "2026-12-16\n"),
+                         ["backup: none in S3 since 2026-12-16"])
+
+    def test_no_or_an_unreadable_record_is_a_problem(self):
+        self.assertEqual(self.problems("2026-12-17T01:05:00+00:00", None),
+                         ["backup: FileNotFoundError"])
+        self.assertEqual(self.problems("2026-12-17T01:05:00+00:00", ""), ["backup: ValueError"])
+
+
 class Main(unittest.TestCase):
-    """The whole run with the node, docker, systemctl and Rustrak replaced."""
+    """The whole run with the node, docker, the disk, systemctl and Rustrak replaced."""
 
     def run_main(self, now_stats: dict | None, watch: dict,
-                 day1_line: str = line("2026-12-14T23:05:00+00:00", DAY1)
+                 day1_line: str = line("2026-12-14T23:05:00+00:00", DAY1),
+                 verified: str = "2026-12-17", disk_used: int = 50
                  ) -> tuple[int, dict, str]:
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         with open(f"{d.name}/2026-12-14.jsonl", "w") as f:
             f.write(day1_line)
+        with open(f"{d.name}/backup-verified", "w") as f:
+            f.write(verified)
 
         def node(rec, problems):
             if now_stats is None:
@@ -155,9 +183,12 @@ class Main(unittest.TestCase):
 
         status = []
         with (mock.patch.object(monitor, "OUT", d.name),
+              mock.patch.object(monitor, "BACKUP_VERIFIED", f"{d.name}/backup-verified"),
               mock.patch.object(monitor, "read", lambda name: json.dumps(watch)),
               mock.patch.object(monitor, "node", node),
               mock.patch.object(monitor, "run", lambda args: d.name if args[0] == "docker" else ""),
+              mock.patch.object(monitor.shutil, "disk_usage",
+                                lambda _: mock.Mock(used=disk_used, total=100)),
               mock.patch.object(monitor, "check_in", status.append),
               mock.patch.object(monitor.datetime, "datetime", Clock),
               mock.patch("builtins.print")):
@@ -174,6 +205,12 @@ class Main(unittest.TestCase):
     def test_growth_under_the_threshold_checks_in_ok(self):
         code, rec, status = self.run_main(stats(2.26, 239), WATCH)
         self.assertEqual((code, status, rec["problems"]), (0, "ok", []))
+
+    def test_a_disk_over_the_threshold_is_an_error_check_in(self):
+        _, rec, _ = self.run_main(stats(2.26, 239), WATCH, disk_used=80)
+        self.assertEqual(rec["problems"], [])
+        code, rec, status = self.run_main(stats(2.26, 239), WATCH, disk_used=81)
+        self.assertEqual((code, status, rec["problems"]), (1, "error", ["disk"]))
 
     def test_stats_without_a_field_do_not_pass_as_no_growth(self):
         broken = stats(2.26, 239)
@@ -193,6 +230,11 @@ class Main(unittest.TestCase):
         code, rec, status = self.run_main(stats(50.0, 242), dict(WATCH, day1="2027-12-14"))
         self.assertEqual((code, status), (1, "error"))
         self.assertEqual(rec["problems"], ["growth: day1 2027-12-14 is after today"])
+
+    def test_a_day_without_a_backup_is_an_error_check_in(self):
+        code, rec, status = self.run_main(stats(2.26, 239), WATCH, verified="2026-12-16")
+        self.assertEqual((code, status, rec["problems"]),
+                         (1, "error", ["backup: none in S3 since 2026-12-16"]))
 
     def test_an_unreachable_node_is_reported_once(self):
         code, rec, status = self.run_main(None, WATCH)

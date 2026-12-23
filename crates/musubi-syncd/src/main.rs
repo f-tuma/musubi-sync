@@ -4,6 +4,7 @@
 //! musubi-syncd serve   --config <file>
 //! musubi-syncd backup  --config <file> --to <dir>     (node running)
 //! musubi-syncd restore --config <file> --from <dir> [--discard-log]   (node stopped)
+//! musubi-syncd accept-outbox-loss --config <file> --tenant <id>       (node stopped)
 //! ```
 //!
 //! `MUSUBI_LOG` sets the log level (`error` … `trace`, default `info`).
@@ -21,7 +22,8 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 const USAGE: &str = "usage: musubi-syncd serve --config <file>
        musubi-syncd backup --config <file> --to <dir>
-       musubi-syncd restore --config <file> --from <dir> [--discard-log]";
+       musubi-syncd restore --config <file> --from <dir> [--discard-log]
+       musubi-syncd accept-outbox-loss --config <file> --tenant <id>";
 
 /// How long a stop signal waits for open requests and running work.
 const GRACE: Duration = Duration::from_secs(5);
@@ -39,7 +41,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().ok_or(USAGE)?;
-    let (mut config, mut dir, mut discard_log) = (None, None, false);
+    let (mut config, mut dir, mut tenant, mut discard_log) = (None, None, None, false);
     while let Some(flag) = args.next() {
         if (cmd.as_str(), flag.as_str()) == ("restore", "--discard-log") {
             discard_log = true;
@@ -49,6 +51,9 @@ fn run() -> Result<(), String> {
         match (cmd.as_str(), flag.as_str()) {
             (_, "--config") => config = Some(PathBuf::from(v)),
             ("backup", "--to") | ("restore", "--from") => dir = Some(PathBuf::from(v)),
+            ("accept-outbox-loss", "--tenant") => {
+                tenant = Some(v.parse().map_err(|e| format!("--tenant {v}: {e}"))?);
+            }
             _ => return Err(USAGE.into()),
         }
     }
@@ -72,16 +77,17 @@ fn run() -> Result<(), String> {
             .build()
             .map_err(|e| e.to_string())
     };
-    match (cmd.as_str(), dir) {
-        ("serve", None) => {
+    match (cmd.as_str(), dir, tenant) {
+        ("serve", None, None) => {
             let rt = rt()?;
             let r = rt.block_on(serve(config));
             // Work still running (a blocking store call) does not hold the exit.
             rt.shutdown_timeout(GRACE);
             r
         }
-        ("backup", Some(to)) => rt()?.block_on(musubi_syncd::backup(&config, &to)),
-        ("restore", Some(from)) => musubi_syncd::restore(&config, &from, discard_log),
+        ("backup", Some(to), None) => rt()?.block_on(musubi_syncd::backup(&config, &to)),
+        ("restore", Some(from), None) => musubi_syncd::restore(&config, &from, discard_log),
+        ("accept-outbox-loss", None, Some(t)) => musubi_syncd::accept_outbox_loss(&config, t),
         _ => Err(USAGE.into()),
     }
 }
@@ -89,6 +95,8 @@ fn run() -> Result<(), String> {
 async fn serve(c: Config) -> Result<(), String> {
     let app = App::open(&c)?;
     app.engine().catch_up().await.map_err(|e| e.to_string())?;
+    let queued = app.engine().queue_maintain(app.tenants()?).await;
+    queued.map_err(|e| e.to_string())?;
     // The scheduler runs until this handle drops at shutdown.
     let _engine = app.engine().start();
     // Stored items decoded by an older codec or schema; runs once, in the background.

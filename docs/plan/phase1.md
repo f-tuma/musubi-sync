@@ -140,8 +140,10 @@ pub trait TenantStore: Send {
     fn set_collection_state(&mut self, col: CollectionId, s: &CollectionStatus)
         -> Result<(), StoreError>;                                                   // 20 stav, chyba, pokrytí
     fn extend_occurrences(&mut self, w: &OccurrenceWrite) -> Result<(), StoreError>; // 21
-    fn prune(&mut self, older_than: Timestamp) -> Result<PruneInfo, StoreError>;     // 22 náhrobky; osiřelá raw bez ohledu na stáří
-    fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError>; // 23
+    fn prune_clock(&mut self, now: Timestamp, older_than: Timestamp)
+        -> Result<PruneClock, StoreError>;                                           // 22 pojistka hodin: podezřelý skok vynechá jeden běh
+    fn prune(&mut self, older_than: Timestamp, step: PruneStep)
+        -> Result<PruneInfo, StoreError>;                                            // 22 jeden omezený krok; osiřelá raw bez ohledu na stáří
 
     // Fáze 3 (soubor outboxu), zde jen pro tvar:
     // fn accept(&self, m: &MutationWrite) -> Result<Accepted, AcceptError>;        // outbox.db, FULL
@@ -515,7 +517,7 @@ Výsledek je v [`docs/research/phase1/live-google.md`](../research/phase1/live-g
 
 ## 7. CI
 
-GitHub Actions, workflow `.github/workflows/ci.yml`, akce připnuté na SHA, cache `Swatinem/rust-cache`. Každý job s `--locked`.
+Platný seznam kontrol je v `scripts/ci/steps.toml`. Spouští je `scripts/ci.sh` na vývojovém stroji (viz `CONTRIBUTING.md`); workflow `.github/workflows/ci.yml` volá tentýž skript a na GitHubu je zatím vypnutý. Tabulka níže je původní plán fáze 1.
 
 | Job | Příkaz | Kdy |
 | --- | --- | --- |

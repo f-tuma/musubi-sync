@@ -223,6 +223,7 @@ fn hot_backup_restores_the_snapshot() {
     let dst = main_db(restored_dir.path(), TENANT);
     std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
     std::fs::copy(&info.files[0], &dst).unwrap();
+    std::fs::copy(&info.files[1], dst.with_file_name("outbox.db")).unwrap();
     let r = SqliteStorage::new(restored_dir.path(), 2).unwrap();
     let restored = r.open(TENANT).unwrap();
     assert_eq!(restored.stats().unwrap().head, info.head);
@@ -517,4 +518,25 @@ fn tables(path: &Path) -> Vec<Table> {
             (t.to_string(), cols, rows)
         })
         .collect()
+}
+
+/// A deletion that failed after the rename is finished by the next call: the
+/// files are gone when it returns `Ok`.
+#[test]
+fn delete_tenant_removes_what_an_earlier_call_left() {
+    let d = tempfile::tempdir().unwrap();
+    let s = SqliteStorage::new(d.path(), 4).unwrap();
+    let t = TenantId::from_u128(1);
+    let other = TenantId::from_u128(2);
+    for t in [t, other] {
+        s.create_tenant(t).unwrap();
+    }
+    let tenants = d.path().join("tenants");
+    let left = tenants.join(format!(".{t}.1.new"));
+    std::fs::rename(tenants.join(t.to_string()), &left).unwrap();
+
+    s.delete_tenant(t).unwrap();
+    assert!(!left.exists());
+    assert!(tenants.join(other.to_string()).exists());
+    assert!(matches!(s.delete_tenant(t), Err(StoreError::NotFound)));
 }

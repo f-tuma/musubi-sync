@@ -2,8 +2,8 @@
 
 The `Dockerfile` at the repository root builds `musubi-syncd` in release mode
 with the Rust of `rust-toolchain.toml` and copies it into a Debian slim image.
-CI (`image` job in `.github/workflows/ci.yml`) builds it on every pull request
-and on `main`; it does not push it anywhere.
+CI (step `image` of `scripts/ci.sh`) builds it for every commit it checks; it
+does not push it anywhere.
 
 ## Build
 
@@ -47,6 +47,33 @@ Minimal config for the container (see `config.rs` for the rest):
 }
 ```
 
+## Retention
+
+Once a day, the first time when it starts, the node removes for each tenant what
+is older than `sync.retention_days` (1 to 3650, default 30; the node refuses to
+start with another value): deleted items, change journal entries, resolved
+conflicts, and writes that ended in a conflict or failed for good. Provider
+bodies replaced by newer ones go whatever their age:
+
+```json
+"sync": { "retention_days": 30 }
+```
+
+- A client whose cursor is older gets `410 cursor_too_old` and reads everything
+  again. Set the retention longer than clients stay offline.
+- A deleted item with an unfinished write to the provider stays until the write
+  is settled. So does a write that failed until the account signs in again.
+- A write counts from when it ended at the provider, not from when it was made.
+- A conflict nobody resolved is never removed.
+- A run is skipped once, with the warning `pruning skipped once`, when the clock
+  is behind the newest entry or more than the retention ahead of the last run.
+  A node that was off that long prunes at its next run, a day later. A clock
+  that is still wrong then is believed: fix it when the warning appears.
+- `main.db` does not shrink; the freed space is reused. Each run logs
+  `tenant pruned` with the counts at `info`.
+- Backups keep what they held when they were made. A node restored from one
+  prunes it at the next run.
+
 ## Run
 
 ```sh
@@ -70,6 +97,26 @@ for open ones and exits 0.
 docker exec musubi-syncd musubi-syncd backup --config /etc/musubi-syncd/config.json --to /backup/<name>
 ```
 
+The node writes `/backup/<name>.partial`, syncs it, writes `backup-complete.json` as its last file
+and renames the directory to `<name>`, so `<name>` is always a complete backup. A failed or killed
+backup leaves `<name>.partial`, and the next backup to the same name replaces it. Never delete it
+yourself while the node runs: killing `docker exec` does not stop the backup inside the node. While
+one runs, a second backup and the deletion of a tenant wait, and the creation of a tenant is
+refused (`409 backup_running`).
+
 `restore` needs the node stopped: stop the container, then run a one-off
 container on the same volumes with
-`restore --config /etc/musubi-syncd/config.json --from /backup/<name>`.
+`restore --config /etc/musubi-syncd/config.json --from /backup/<name>`. It
+refuses an incomplete backup before writing anything: one without `backup-complete.json` (also
+every backup made before that file existed), with a file missing or not the one written (size and
+SHA-256), with a tenant
+of `control.db` without data, or with a tenant directory `control.db` does not name.
+
+Restoring into a new volume, copy the old volume's `accept-log` directory into it first. Without it a
+retry with the `Idempotency-Key` of a change accepted after the backup is a new change, and a create
+that was already delivered is made twice (`docs/ops/pilot-a.md` section 10.1, steps 7 and 10).
+
+A tenant whose `outbox.db` is missing is refused (`500 tenant_damaged`) while the others run on. If the
+file cannot be put back, either restore, or give up the tenant's undelivered changes with a one-off
+container and the node stopped: `accept-outbox-loss --config /etc/musubi-syncd/config.json --tenant
+<id>` (`docs/ops/pilot-a.md` section 9.4).

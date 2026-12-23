@@ -27,6 +27,8 @@
 
 #![cfg(feature = "crash-points")]
 
+#[path = "powerloss/prune.rs"]
+mod prune;
 #[path = "powerloss/verify.rs"]
 mod verify;
 
@@ -45,11 +47,15 @@ use musubi_model::store::{
 use musubi_model::{
     ControlStore, EntityId, EntityKind, PlacementId, Storage, TenantId, TenantStore,
 };
-use musubi_store_sqlite::acceptlog::{AcceptLogError, Accepted, Acceptor, AcceptorOptions, Event};
+use musubi_store_sqlite::acceptlog::{
+    AcceptLogError, Accepted, Acceptor, AcceptorOptions, Event, log_head,
+};
+use musubi_store_sqlite::backup;
 use musubi_store_sqlite::datadir::{self, StartRefused};
 use musubi_store_sqlite::{SqliteControl, SqliteStorage, SqliteTenant};
 
 use musubi_testkit::lazyfs::Lazy;
+use prune::check_pruned_key;
 use verify::{check_markers, verify};
 
 const TENANTS: u128 = 16;
@@ -90,6 +96,11 @@ fn options(dir: &Path) -> AcceptorOptions {
     // Idle flushes happen between bursts: standalone `C` records on disk.
     o.log.commit_idle = Duration::from_millis(1);
     o.clock = Arc::new(|| NOW.parse().unwrap());
+    // Every other round fewer than the tenants: outboxes are closed and opened
+    // all the time. Closing syncs, so in the rest every outbox stays open and
+    // only the barrier makes its commits durable.
+    let odd = std::env::var("MUSUBI_PL_ROUND").is_ok_and(|r| r.parse::<u64>().unwrap() % 2 == 1);
+    o.open_outboxes = if odd { TENANTS as usize } else { 4 };
     o
 }
 
@@ -130,7 +141,7 @@ fn put(a: &Acceptor, t: TenantId, key: &str) -> Result<(Pos, bool), AcceptLogErr
 
 /// Submits a `Sent` or `Outcome` and waits until it is durable.
 fn submit(a: &Acceptor, tenant: TenantId, kind: CmdKind, body: Vec<u8>) {
-    let t = a.log().unwrap().submit(Cmd { tenant, kind, body }).unwrap();
+    let t = a.record(Cmd { tenant, kind, body }).unwrap();
     t.wait().unwrap();
 }
 
@@ -365,11 +376,12 @@ fn powerloss_child() {
     });
 }
 
-/// `musubi-syncd restore` of a backup equal to the node (plan 3.5), a no-op
-/// unless `MUSUBI_PL_RESTORE` is set. The first run moves the node aside to
-/// `backup` (the backup), keeping its log in the node. Then
+/// `musubi-syncd backup` and `restore` (plan 3.5), a no-op unless
+/// `MUSUBI_PL_RESTORE` is set. The first run backs the node up to `backup`
+/// and moves it aside to `old`, keeping its log in the node. Then
 /// [`datadir::restore`], the restore of `musubi-syncd`, fills the node from
-/// the backup; a run after an interrupted one is the operator's rerun.
+/// the backup; a run after an interrupted one is the operator's rerun. The
+/// power loss in between leaves of the backup only what it synced.
 /// Prints `restored R` once it returns.
 #[test]
 #[ignore = "the child of powerloss"]
@@ -381,22 +393,28 @@ fn powerloss_restore_child() {
     let backup = node.with_file_name("backup");
     let log = node.join("accept-log");
     let sync = |d: &Path| std::fs::File::open(d).unwrap().sync_all().unwrap();
+    let old = node.with_file_name("old");
     if !backup.exists() {
-        // Closed by the last start: a WAL left over would not be copied.
-        assert!(
-            !node.join("control.db-wal").exists(),
-            "control.db has a WAL"
-        );
-        std::fs::rename(node, &backup).unwrap();
+        let partial = node.with_file_name("backup.partial");
+        if partial.exists() {
+            std::fs::remove_dir_all(&partial).unwrap();
+        }
+        let storage = SqliteStorage::new(node, TENANTS as usize).unwrap();
+        let copied = backup::copy(node, &storage, &backup).unwrap();
+        let (_, head) = log_head(&log).unwrap().expect("the node's log");
+        assert_eq!(copied.finish(head.0).unwrap(), TENANTS as usize);
+    }
+    if !old.exists() {
+        std::fs::rename(node, &old).unwrap();
         sync(node.parent().unwrap());
     }
     if !node.exists() {
         std::fs::create_dir(node).unwrap();
         sync(node.parent().unwrap());
     }
-    if backup.join("accept-log").exists() {
-        std::fs::rename(backup.join("accept-log"), &log).unwrap();
-        sync(&backup);
+    if old.join("accept-log").exists() {
+        std::fs::rename(old.join("accept-log"), &log).unwrap();
+        sync(&old);
         sync(node);
     }
     let done = datadir::restore(
@@ -501,10 +519,13 @@ fn powerloss() {
     let mut lazy = Lazy::new(bin, work.clone());
     // The node is set up on the backing directory: durable before any fault.
     setup(&lazy.root().join("node"));
+    setup(&lazy.root().join("prune"));
     lazy.mount("");
     let node = lazy.mnt().join("node");
 
     let exe = std::env::current_exe().unwrap();
+    let pruned = lazy.mnt().join("prune");
+    check_pruned_key(&exe, &mut lazy, &pruned);
     let mut acked = Acked::default();
     let mut head = 0u64;
     let mut modes: BTreeMap<&str, u64> = BTreeMap::new();
@@ -767,7 +788,9 @@ fn powerloss() {
         let (h, tail, repeated) = verify(&node, &what, &new, &retry, &acked);
         if let Mode::Restore(_) = mode {
             // Gone for good before the next restore looks for it.
-            std::fs::remove_dir_all(node.with_file_name("backup")).unwrap();
+            for d in ["backup", "old"] {
+                std::fs::remove_dir_all(node.with_file_name(d)).unwrap();
+            }
             std::fs::File::open(lazy.mnt()).unwrap().sync_all().unwrap();
         }
         head = h;

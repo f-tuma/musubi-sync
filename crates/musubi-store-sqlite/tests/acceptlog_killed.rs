@@ -241,11 +241,12 @@ mod killed {
     #[test]
     fn projection_crash() {
         let d = TempDir::new().unwrap();
-        let n = Node::new(d.path(), &[A]);
+        let n = Node::new(d.path(), &[]);
         SqliteStorage::new(d.path(), 1)
             .unwrap()
             .create_tenant(A)
             .unwrap();
+        n.control.insert_tenant(A).unwrap();
         let exe = std::env::current_exe().unwrap();
         let points = ["insert-deliveries", "project", "project-committed"];
         for round in 0..9u64 {

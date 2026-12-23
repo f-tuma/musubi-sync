@@ -208,6 +208,7 @@ pub(crate) async fn callback(
             if deleting.contains(&pending.tenant) {
                 return Err(StoreError::NotFound.into());
             }
+            a.usable(pending.tenant)?;
             a.storage.open(pending.tenant)?;
             let found = match pending.account {
                 Some(id) => {

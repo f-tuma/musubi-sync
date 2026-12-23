@@ -55,8 +55,14 @@ pub mod status;
 mod unlisted;
 
 use crate::jobs::Cx;
-use crate::{Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, ingest, merge, project};
+use crate::{
+    Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, merge, project,
+};
 use candidates::Since;
+
+/// Reason of a delivery refused because its account needs a sign-in; one of
+/// `musubi_model::store::REVIVABLE`.
+const REAUTH_REQUIRED: &str = "reauth_required";
 
 /// Appends a `Sent` or `Outcome` record to the accept log and returns once it
 /// is durable (`Ticket::wait` of `musubi-store-sqlite`). Blocking.
@@ -449,7 +455,8 @@ impl<S: Storage + 'static> Engine<S> {
                     let reason = json!({ "reason": "merge_rounds" });
                     self.settle(tenant, p, &t.rows, DeliveryState::Conflict, Some(reason))
                         .await?;
-                    self.mark(tenant, p, Delivery::Conflict).await?;
+                    // Settled, it may be pruned by now.
+                    gone_ok(self.mark(tenant, p, Delivery::Conflict).await)?;
                     return Ok(false);
                 }
                 Step::Again => conflicts += 1,
@@ -573,6 +580,17 @@ impl<S: Storage + 'static> Engine<S> {
         let Some(rec) = self.account(col.account).await? else {
             return self.fail(tenant, p, t, "collection_gone", None).await;
         };
+        // Nothing goes out before a new sign-in, so what surely was not sent
+        // ends now, as if the credentials had failed it; the sign-in revives it.
+        if rec.state == AccountState::ReauthRequired {
+            let mut refused = t.rows.clone();
+            refused.retain(|r| r.state != DeliveryState::Failed && !self.unsure(tenant, p, r));
+            if refused.is_empty() {
+                return Ok(Step::Wait);
+            }
+            let sub = t.with(refused);
+            return self.fail(tenant, p, &sub, REAUTH_REQUIRED, None).await;
+        }
         let failed = t.rows.iter().any(|r| r.state == DeliveryState::Failed);
         let missing_scope = col
             .status
@@ -1310,8 +1328,8 @@ impl<S: Storage + 'static> Engine<S> {
         let step = self.fail(tenant, p, t, reason, msg).await?;
         if t.entity.placements.len() == 1 {
             let settled: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
-            self.compensate_settled(tenant, t.entity.id, settled)
-                .await?;
+            // Settled, an entity the provider deleted may be pruned by now.
+            gone_ok(self.compensate_settled(tenant, t.entity.id, settled).await)?;
         }
         Ok(step)
     }
@@ -1479,7 +1497,8 @@ impl<S: Storage + 'static> Engine<S> {
         self.settle(tenant, p, &t.rows, DeliveryState::Failed, Some(o))
             .await?;
         if t.item.is_some() {
-            self.mark(tenant, p, Delivery::Failed).await?;
+            // Settled, it may be pruned by now.
+            gone_ok(self.mark(tenant, p, Delivery::Failed).await)?;
         }
         Ok(Step::GivenUp)
     }
@@ -1511,7 +1530,7 @@ impl<S: Storage + 'static> Engine<S> {
             }
             EngineError::Sync(SyncError::Unauthorized | SyncError::ReauthRequired { .. }) => {
                 self.require_reauth(rec, rev, &e).await?;
-                fail("reauth_required").await
+                fail(REAUTH_REQUIRED).await
             }
             EngineError::Sync(SyncError::MissingScope { .. }) => {
                 if let Some(c) = &t.col {

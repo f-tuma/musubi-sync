@@ -8,7 +8,7 @@ mod common;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use common::{TENANT, TempDir, collection, event, page, storage, t};
+use common::{TENANT, TempDir, all, collection, event, page, prune, storage, t};
 use musubi_model::placement::Delivery;
 use musubi_model::store::{
     AcceptBody, Cmd, CmdKind, ConflictRow, DeliveryState, DeliveryWrite, EntityProjection, Include,
@@ -16,7 +16,7 @@ use musubi_model::store::{
     SentBody, StoredObject,
 };
 use musubi_model::{EntityId, EntityKind, ItemId, PlacementId, ReadId, RemoteKey, TenantStore};
-use musubi_store_sqlite::outbox::Outbox;
+use musubi_store_sqlite::outbox::{Outbox, OutboxStep};
 use musubi_store_sqlite::{SqliteStorage, SqliteTenant};
 
 const P1: PlacementId = PlacementId::from_u128(1);
@@ -110,9 +110,9 @@ fn attach(s: SqliteStorage, dir: &TempDir) -> (SqliteStorage, SqliteTenant, Appl
         .join("outbox.db");
     let a = Applier(Arc::new(Mutex::new(Outbox::open(&path).unwrap())), path);
     let w = a.0.clone();
-    s.set_outbox_writer(Arc::new(move |tenant, recomputed, d, stale| {
+    s.set_outbox_writer(Arc::new(move |tenant, step| {
         assert_eq!(tenant, TENANT);
-        w.lock().unwrap().insert_deliveries(recomputed, d, stale)
+        w.lock().unwrap().step(step)
     }));
     let tenant = s.open(TENANT).unwrap();
     (s, tenant, a)
@@ -493,6 +493,40 @@ fn live(tenant: &SqliteTenant, e: EntityId) -> bool {
     !v.tombstone
 }
 
+/// A tombstoned entity stays while its live item refers to it (a delete the
+/// provider has not confirmed), however old it is.
+#[test]
+fn prune_keeps_a_tombstone_a_live_item_refers_to() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, _o) = open(&dir);
+    let (col, entity) = project_create(&mut tenant);
+    tenant
+        .project(&ProjectionWrite {
+            through: Some(Pos(2)),
+            entities: vec![EntityProjection {
+                entity,
+                kind: EntityKind::Event,
+                rev: 2,
+                canonical: None,
+                occurrences: Occurrences::default(),
+                created: None,
+            }],
+            conflicts: Vec::new(),
+            placements: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(prune(&mut tenant, all()).tombstones, 0);
+    assert!(!live(&tenant, entity));
+
+    // The provider confirms: placement, item and entity go together.
+    let mut p = page(col, Vec::new());
+    p.removals = vec![RemoteKey("new".into())];
+    tenant.apply_page(&p).unwrap();
+    assert_eq!(prune(&mut tenant, all()).tombstones, 3);
+    let gone = tenant.entity(entity, Default::default()).unwrap();
+    assert!(gone.is_none());
+}
+
 /// A full read that never saw the projected create (the provider has not
 /// echoed it yet) does not tombstone it.
 #[test]
@@ -629,28 +663,27 @@ fn a_conflict_placement_is_journalled() {
     assert!(tenant.conflict(id + 1).unwrap().is_none());
 }
 
-/// The applier, the accept lookup and the tenant's reader all open an outbox
-/// on first use: concurrent first opens of a missing file all succeed (a new
-/// file switched to WAL by one of them used to fail the other with `Busy`)
-/// and leave nothing but the outbox behind.
+/// The storage and the applier may both create the first outbox of a tenant
+/// from before phase 3: both succeed (a new file switched to WAL in place would
+/// fail the other with `Busy`) and leave nothing but the outbox behind.
 #[test]
-fn concurrent_first_opens_of_a_missing_outbox() {
+fn concurrent_creations_of_an_outbox() {
     let d = TempDir::new();
     for i in 0..200 {
         let dir = d.path().join(i.to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("outbox.db");
         let go = Arc::new(std::sync::Barrier::new(2));
-        let opens: Vec<_> = (0..2)
+        let creations: Vec<_> = (0..2)
             .map(|_| {
                 let (path, go) = (path.clone(), go.clone());
                 std::thread::spawn(move || {
                     go.wait();
-                    Outbox::open(&path).map(drop)
+                    Outbox::create(&path).map(drop)
                 })
             })
             .collect();
-        for o in opens {
+        for o in creations {
             o.join().unwrap().unwrap();
         }
         let left: Vec<_> = std::fs::read_dir(&dir)
@@ -857,5 +890,299 @@ fn conflict(entity: EntityId, field: &str, mutations: Vec<Pos>) -> ConflictRow {
         base: None,
         at: t(1),
         mutations,
+    }
+}
+
+/// A final outcome with its reason.
+fn failed(mutation: Pos, placement: PlacementId, reason: &str) -> Cmd {
+    let o = serde_json::json!({ "reason": reason });
+    let body = OutcomeBody {
+        mutation,
+        placement,
+        state: DeliveryState::Failed,
+        outcome: Some(serde_json::value::to_raw_value(&o).unwrap()),
+    };
+    Cmd {
+        tenant: TENANT,
+        kind: CmdKind::Outcome,
+        body: body.encode().unwrap(),
+    }
+}
+
+/// A revival that fails for good without a send is no longer revivable.
+#[test]
+fn a_later_failure_gives_the_reason() {
+    let dir = TempDir::new();
+    let (_s, _tenant, o) = open(&dir);
+    o.apply(&[
+        (Pos(1), &accept("a", vec![P1])),
+        (Pos(2), &failed(Pos(1), P1, "reauth_required")),
+    ])
+    .unwrap();
+    let revivable = || o.0.lock().unwrap().revivable().unwrap().len();
+    assert_eq!(revivable(), 1);
+    o.apply(&[(Pos(3), &failed(Pos(1), P1, "placement_gone"))])
+        .unwrap();
+    assert_eq!(revivable(), 0);
+    assert_eq!(o.state(Pos(1), P1), DeliveryState::Failed);
+}
+
+/// Mutations that ended in a conflict or a final failure go after the
+/// retention, counted from the last end however old the write is, unless one of
+/// their deliveries may still be sent. Those that ended well are the accept
+/// log's.
+#[test]
+fn prune_removes_mutations_that_ended_badly() {
+    use DeliveryState::*;
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    let both = || vec![P1, P2];
+    let cases: Vec<(&str, Vec<PlacementId>, Vec<Cmd>, bool)> = vec![
+        (
+            "conflict",
+            vec![P1],
+            vec![outcome(Pos(1), P1, Conflict)],
+            true,
+        ),
+        (
+            "final",
+            vec![P1],
+            vec![failed(Pos(2), P1, "rejected")],
+            true,
+        ),
+        (
+            "no reason",
+            vec![P1],
+            vec![outcome(Pos(3), P1, Failed)],
+            true,
+        ),
+        (
+            "sign-in",
+            vec![P1],
+            vec![failed(Pos(4), P1, "reauth_required")],
+            false,
+        ),
+        (
+            "consent",
+            vec![P1],
+            vec![failed(Pos(5), P1, "missing_scope")],
+            false,
+        ),
+        ("synced", vec![P1], vec![outcome(Pos(6), P1, Synced)], false),
+        (
+            "uncertain",
+            vec![P1],
+            vec![outcome(Pos(7), P1, Uncertain)],
+            false,
+        ),
+        ("half", both(), vec![outcome(Pos(8), P1, Conflict)], false),
+        (
+            "half revivable",
+            both(),
+            vec![
+                outcome(Pos(9), P1, Conflict),
+                failed(Pos(9), P2, "missing_scope"),
+            ],
+            false,
+        ),
+        (
+            "half synced",
+            both(),
+            vec![
+                outcome(Pos(10), P1, Synced),
+                failed(Pos(10), P2, "rejected"),
+            ],
+            true,
+        ),
+    ];
+    let start = jiff::Timestamp::now();
+    let mut next = cases.len() as u64;
+    for (i, (key, placements, ..)) in cases.iter().enumerate() {
+        o.apply(&[(Pos(i as u64 + 1), &accept(key, placements.clone()))])
+            .unwrap();
+    }
+    for (i, (_, placements, ends, _)) in cases.iter().enumerate() {
+        let m = Pos(i as u64 + 1);
+        for (p, end) in placements.iter().zip(ends) {
+            for c in [&sent(m, *p), end] {
+                next += 1;
+                o.apply(&[(Pos(next), c)]).unwrap();
+            }
+        }
+    }
+    let left = |o: &Applier| -> Vec<&str> {
+        let w = o.0.lock().unwrap();
+        let has = |k: &&str| w.idem_lookup(k).unwrap().is_some();
+        cases.iter().map(|c| c.0).filter(has).collect()
+    };
+    // Accepted and sent long before the cut, ended after it.
+    assert_eq!(prune(&mut tenant, start).mutations, 0);
+    assert_eq!(left(&o).len(), cases.len());
+
+    let gone = cases.iter().filter(|c| c.3).count() as u64;
+    assert_eq!(prune(&mut tenant, all()).mutations, gone);
+    let kept: Vec<&str> = cases.iter().filter(|c| !c.3).map(|c| c.0).collect();
+    assert_eq!(left(&o), kept);
+    assert_eq!(prune(&mut tenant, all()).mutations, 0);
+}
+
+/// A write that never reached the provider and was lost or cancelled by a
+/// merge ends then: it stays for the retention from there.
+#[test]
+fn prune_counts_from_the_end_a_merge_gave() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    o.apply(&[
+        (Pos(1), &accept("lost", vec![P1, P2])),
+        (Pos(2), &accept("half", vec![P1, P2])),
+        (Pos(3), &sent(Pos(2), P1)),
+        (Pos(4), &outcome(Pos(2), P1, DeliveryState::Conflict)),
+    ])
+    .unwrap();
+    let start = jiff::Timestamp::now();
+    o.0.lock()
+        .unwrap()
+        .step(OutboxStep::Deliveries {
+            recomputed: vec![Pos(2)],
+            deliveries: vec![],
+            stale: vec![Pos(1)],
+        })
+        .unwrap();
+    assert_eq!(o.state(Pos(1), P1), DeliveryState::Conflict);
+    assert_eq!(o.state(Pos(2), P2), DeliveryState::Cancelled);
+    assert_eq!(prune(&mut tenant, start).mutations, 0);
+    assert_eq!(prune(&mut tenant, all()).mutations, 2);
+}
+
+/// A resolved conflict goes with its links after the retention once its
+/// mutations are settled; an open one stays, also without its entity.
+#[test]
+fn prune_removes_resolved_conflicts() {
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    let (col, entity) = project_create(&mut tenant);
+    for m in [1, 2, 3] {
+        o.apply(&[(Pos(m), &accept(&format!("k{m}"), vec![P1]))])
+            .unwrap();
+    }
+    let lost = |at: u64, m: Pos| {
+        let end = outcome(m, P1, DeliveryState::Conflict);
+        o.apply(&[(Pos(at), &sent(m, P1)), (Pos(at + 1), &end)])
+            .unwrap();
+    };
+    lost(4, Pos(1));
+    let conflicts = [("settled", 1), ("waiting", 2), ("open", 1)];
+    tenant
+        .project(&ProjectionWrite {
+            through: Some(Pos(3)),
+            entities: Vec::new(),
+            conflicts: conflicts
+                .iter()
+                .map(|(f, m)| conflict(entity, f, vec![Pos(*m)]))
+                .collect(),
+            placements: Vec::new(),
+        })
+        .unwrap();
+    let ids: Vec<u64> = tenant
+        .conflicts(entity)
+        .unwrap()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    let before = jiff::Timestamp::now();
+    assert!(tenant.resolve_conflict(ids[0]).unwrap());
+    assert!(tenant.resolve_conflict(ids[1]).unwrap());
+    let mut p = page(col, Vec::new());
+    p.removals = vec![RemoteKey("new".into())];
+    tenant.apply_page(&p).unwrap();
+    let left = |tenant: &SqliteTenant| -> Vec<&str> {
+        let has = |i: &usize| tenant.conflict(ids[*i]).unwrap().is_some();
+        (0..3).filter(has).map(|i| conflicts[i].0).collect()
+    };
+
+    assert_eq!(prune(&mut tenant, before).conflicts, 0, "resolved since");
+    assert_eq!(prune(&mut tenant, all()).conflicts, 1);
+    assert_eq!(left(&tenant), ["waiting", "open"]);
+    assert_eq!(tenant.conflicted(&[Pos(2)]).unwrap(), [Pos(2)]);
+
+    lost(6, Pos(2));
+    assert_eq!(prune(&mut tenant, all()).conflicts, 1);
+    assert_eq!(left(&tenant), ["open"]);
+    assert_eq!(tenant.conflicted(&[Pos(1), Pos(2)]).unwrap(), [Pos(1)]);
+    // `accept` is of entity 1: nothing holds this one.
+    assert!(tenant.entity(entity, Include::default()).unwrap().is_none());
+    assert_eq!(tenant.conflicts(entity).unwrap().len(), 1);
+}
+
+/// How long one prune step holds the tenant's writer: 100k items written
+/// twice, half of them deleted, 20k resolved conflicts of 20k ended mutations.
+/// Prints the longest step of each stage; set `TMPDIR` to a real disk.
+#[test]
+#[ignore = "benchmark: run on demand in release, prints the times"]
+fn prune_hold_of_100k_items() {
+    const ITEMS: usize = 100_000;
+    const LOST: u64 = 20_000;
+    let dir = TempDir::new();
+    let (_s, mut tenant, o) = open(&dir);
+    let (col, entity) = project_create(&mut tenant);
+    let names: Vec<String> = (0..ITEMS).map(|i| format!("k{i}")).collect();
+    for v in ["1", "2"] {
+        for c in names.chunks(1000) {
+            let items = c.iter().map(|k| event(k, v, 0)).collect();
+            tenant.apply_page(&page(col, items)).unwrap();
+        }
+    }
+    for c in names[..ITEMS / 2].chunks(1000) {
+        let mut p = page(col, Vec::new());
+        p.removals = c.iter().map(|k| RemoteKey(k.clone())).collect();
+        tenant.apply_page(&p).unwrap();
+    }
+    let mut records = Vec::new();
+    for m in 1..=LOST {
+        records.push((Pos(m), accept(&format!("m{m}"), vec![P1])));
+    }
+    for m in 1..=LOST {
+        let at = LOST + 2 * m;
+        records.push((Pos(at - 1), sent(Pos(m), P1)));
+        records.push((Pos(at), outcome(Pos(m), P1, DeliveryState::Conflict)));
+    }
+    let records: Vec<(Pos, &Cmd)> = records.iter().map(|(p, c)| (*p, c)).collect();
+    for c in records.chunks(1000) {
+        o.apply(c).unwrap();
+    }
+    let rows = (1..=LOST).map(|m| conflict(entity, "title", vec![Pos(m)]));
+    tenant
+        .project(&ProjectionWrite {
+            through: Some(Pos(LOST)),
+            entities: Vec::new(),
+            conflicts: rows.collect(),
+            placements: Vec::new(),
+        })
+        .unwrap();
+    rusqlite::Connection::open(dir.path().join(format!("tenants/{TENANT}/main.db")))
+        .unwrap()
+        .execute("UPDATE conflicts SET resolved = at", [])
+        .unwrap();
+
+    for run in ["full", "no-op"] {
+        let mut stages: Vec<(_, u32, std::time::Duration)> = Vec::new();
+        let mut total = musubi_model::store::PruneInfo::default();
+        let mut next = Some(musubi_model::store::PruneStep::default());
+        let cut = all();
+        while let Some(step) = next {
+            let t0 = std::time::Instant::now();
+            let info = tenant.prune(cut, step).unwrap();
+            let took = t0.elapsed();
+            match stages.last_mut().filter(|s| s.0 == step.stage) {
+                Some(s) => (s.1, s.2) = (s.1 + 1, s.2.max(took)),
+                None => stages.push((step.stage, 1, took)),
+            }
+            total = total.and(info);
+            next = info.next;
+        }
+        println!("{run}: {total:?}");
+        for (stage, steps, longest) in stages {
+            println!("  {stage:?}: {steps} steps, longest {longest:.1?}");
+        }
     }
 }

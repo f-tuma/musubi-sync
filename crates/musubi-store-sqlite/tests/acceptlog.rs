@@ -5,7 +5,12 @@
 
 include!("acceptlog/node.rs");
 
-use musubi_store_sqlite::acceptlog::{RESTORE_GAP, Restore, restore_log};
+use std::collections::{HashMap, HashSet};
+
+use musubi_model::error::StoreError;
+use musubi_model::store::{Cmd, CmdKind};
+use musubi_store_sqlite::acceptlog::{AcceptLog, RESTORE_GAP, Restore, restore_log};
+use musubi_store_sqlite::outbox::OutboxStep;
 
 const C: TenantId = TenantId::from_u128(0xC);
 
@@ -154,6 +159,200 @@ fn acceptlog_tombstone() {
     n.control.insert_tenant(B).unwrap();
 }
 
+/// Plan 3.4: after `release` nothing of the acceptor touches the deleted
+/// tenant's files, a late command or step 1 of it is refused without stopping
+/// the log, and its tombstone goes with its last segment.
+#[test]
+fn acceptlog_released_tenant() {
+    let d = TempDir::new().unwrap();
+    let n = Node::new(d.path(), &[A, B]);
+    let a = n.open().unwrap();
+    let (b1, _) = put(&a, B, "b1", 1).unwrap();
+    applied(&a);
+    // Opens B's reader.
+    assert_eq!(put(&a, B, "b1", 1).unwrap(), (b1, false));
+    assert!(n.open_outboxes().contains(&n.outbox(B)));
+    n.control.delete_tenant(B).unwrap();
+    a.release(B);
+    assert!(!n.open_outboxes().contains(&n.outbox(B)));
+    std::fs::remove_dir_all(n.tenant_dir(B)).unwrap();
+
+    let head = a.log().unwrap().acked();
+    let unknown = |e| matches!(e, AcceptLogError::UnknownTenant { tenant: B, pos: 0 });
+    assert!(unknown(put(&a, B, "b1", 1).unwrap_err()));
+    let sent = Cmd {
+        tenant: B,
+        kind: CmdKind::Sent,
+        body: vec![],
+    };
+    assert!(unknown(a.record(sent).err().unwrap()));
+    let step = OutboxStep::Deliveries {
+        recomputed: vec![b1],
+        deliveries: vec![],
+        stale: vec![],
+    };
+    assert!(matches!(
+        a.outbox_writer()(B, step),
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(a.log().unwrap().acked(), head);
+    a.release(B);
+    assert!(!n.tenant_dir(B).exists());
+
+    // The first rotation sees the tombstone and the head; the next one drops
+    // it if everything up to that head was applied before.
+    for k in ["a1", "a2"] {
+        put(&a, A, k, 1).unwrap();
+        applied(&a);
+    }
+    assert!(n.control.tombstones().unwrap().is_empty());
+    a.close().unwrap();
+}
+
+/// A deletion stopped between the tombstone and the files: the tombstone
+/// stays with the files, and the next start removes both.
+#[test]
+fn acceptlog_interrupted_delete() {
+    let d = TempDir::new().unwrap();
+    let n = Node::new(d.path(), &[A, B]);
+    let a = n.open().unwrap();
+    put(&a, B, "b1", 1).unwrap();
+    applied(&a);
+    n.control.delete_tenant(B).unwrap();
+    for k in ["a1", "a2", "a3"] {
+        put(&a, A, k, 1).unwrap();
+    }
+    applied(&a);
+    assert_eq!(n.segments().len(), 1, "no segment has a record of B");
+    assert_eq!(n.control.tombstones().unwrap(), [B]);
+    a.close().unwrap();
+
+    n.open().unwrap().close().unwrap();
+    assert!(!n.tenant_dir(B).exists());
+    assert!(n.control.tombstones().unwrap().is_empty());
+    assert!(n.tenant_dir(A).exists());
+}
+
+/// Plan 3.3: with many more tenants than `open_outboxes` only that many
+/// writers and readers are open, and a tenant whose outbox was closed keeps
+/// its records, its deduplication and its pruning.
+#[test]
+fn acceptlog_open_outboxes() {
+    let ts: Vec<TenantId> = (1..=24).map(TenantId::from_u128).collect();
+    let d = TempDir::new().unwrap();
+    let n = Node::new(d.path(), &ts);
+    let mut o = n.options();
+    o.open_outboxes = 2;
+    let a = Acceptor::open(n.control.clone(), o).unwrap();
+    // Every thread on every tenant: closing an outbox meets opening it.
+    let first: Vec<HashMap<TenantId, Pos>> = std::thread::scope(|s| {
+        let th: Vec<_> = (0..4)
+            .map(|i| {
+                let (a, ts) = (&a, &ts);
+                s.spawn(move || {
+                    let one = |&t: &TenantId| {
+                        let (pos, new) = put(a, t, &format!("k{i}"), 1).unwrap();
+                        assert!(new);
+                        (t, pos)
+                    };
+                    ts.iter().map(one).collect()
+                })
+            })
+            .collect();
+        th.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    applied(&a);
+    for (i, pos) in first.iter().enumerate() {
+        for &t in &ts {
+            assert_eq!(put(&a, t, &format!("k{i}"), 1).unwrap(), (pos[&t], false));
+        }
+    }
+    let open = n.open_outboxes().len();
+    assert!((1..=4).contains(&open), "{open} outboxes open");
+    for &t in &ts {
+        n.settle(t, first[0][&t]);
+    }
+    n.advance(SignedDuration::from_hours(25));
+    assert_eq!(applied(&a), ts.len(), "pruned in closed outboxes too");
+    a.close().unwrap();
+}
+
+/// Plan 3.2 point 8: records over many segments are replayed in position
+/// order, and their keys are taken.
+#[test]
+fn acceptlog_replays_segment_by_segment() {
+    let d = TempDir::new().unwrap();
+    let n = Node::new(d.path(), &[A, B]);
+    n.open().unwrap().close().unwrap();
+    let keys = ["k1", "k2", "k3", "k4"];
+    let cmds: Vec<_> = keys.iter().flat_map(|&k| [(A, k), (B, k)]).collect();
+    let pos = n.log_only(&cmds);
+    assert!(n.segments().len() >= cmds.len(), "one record per segment");
+    let a = n.open().unwrap();
+    for (i, t) in [A, B].into_iter().enumerate() {
+        let got: Vec<Pos> = Outbox::open_reader(&n.outbox(t))
+            .unwrap()
+            .unprojected(Pos(0), 100)
+            .unwrap()
+            .iter()
+            .map(|m| m.pos)
+            .collect();
+        let want: Vec<Pos> = pos.iter().copied().skip(i).step_by(2).collect();
+        assert_eq!(got, want);
+    }
+    for (&(t, k), &p) in cmds.iter().zip(&pos) {
+        assert_eq!(put(&a, t, k, 1).unwrap(), (p, false));
+    }
+    a.close().unwrap();
+}
+
+/// Plan 3.2 point 8: a key taken twice, by two records in different segments
+/// or by a record and the outbox, and a record of an unknown tenant behind
+/// good segments stop the start, which writes nothing.
+#[test]
+fn acceptlog_replay_checks_before_it_writes() {
+    let refused = |n: &Node| {
+        let before = n.log_files();
+        let e = n.open().err().expect("the start stops");
+        assert!(n.log_files() == before, "{e}: the log is not touched");
+        assert_eq!(n.meta(B).applied, 0, "{e}: nothing is replayed");
+        e
+    };
+    let node = |d: &TempDir| {
+        let n = Node::new(d.path(), &[A, B]);
+        let a = n.open().unwrap();
+        let (k, _) = put(&a, A, "K", 1).unwrap();
+        a.close().unwrap();
+        (n, k)
+    };
+
+    let d = TempDir::new().unwrap();
+    let (n, _) = node(&d);
+    let p = n.log_only(&[(B, "x"), (A, "y"), (B, "x")]);
+    assert!(matches!(
+        refused(&n),
+        AcceptLogError::DuplicateIdemKey { tenant: B, first, second, .. }
+            if first == p[0].0 && second == p[2].0
+    ));
+
+    let d = TempDir::new().unwrap();
+    let (n, k) = node(&d);
+    let p = n.log_only(&[(B, "x"), (A, "K")]);
+    assert!(matches!(
+        refused(&n),
+        AcceptLogError::DuplicateIdemKey { tenant: A, first, second, .. }
+            if first == k.0 && second == p[1].0
+    ));
+
+    let d = TempDir::new().unwrap();
+    let (n, _) = node(&d);
+    let p = n.log_only(&[(B, "x"), (C, "c")]);
+    assert!(matches!(
+        refused(&n),
+        AcceptLogError::UnknownTenant { tenant: C, pos } if pos == p[1].0
+    ));
+}
+
 /// Plan 3.5: a log with accepts of A, B and (after the backup) C, outbox A
 /// back at the backup. Without the marker the start stops; with it, records
 /// up to `R` are neither checked nor replayed, segments below `R` go although
@@ -237,13 +436,54 @@ fn acceptlog_restore() {
     }
 }
 
+/// Plan 3.5: the restore says whether the kept log has every key lost since
+/// the backup. A node started since then deleted the segments before: a key
+/// that went with them is new again, those still in the log are lost.
+#[test]
+fn acceptlog_restore_knows_the_keys_still_in_the_log() {
+    for restarted in [false, true] {
+        let d = TempDir::new().unwrap();
+        let mut live = Node::new(&d.path().join("live"), &[A]);
+        live.segment_bytes = u64::MAX;
+        let mut a = live.open().unwrap();
+        put(&a, A, "a1", 1).unwrap();
+        applied(&a);
+        let head = a.log().unwrap().acked().0;
+        let backup = d.path().join("backup");
+        copy_dir(&live.tenant_dir(A), &backup.join(A.to_string()));
+        let (a2, _) = put(&a, A, "a2", 1).unwrap();
+        if restarted {
+            a.close().unwrap();
+            a = live.open().unwrap();
+        }
+        let (a3, _) = put(&a, A, "a3", 1).unwrap();
+        a.close().unwrap();
+
+        let to = d.path().join("restored");
+        let r = restore_into(&to, &backup, &live.log, head, false, true).unwrap();
+        assert_eq!(r.keys_complete, !restarted);
+        let acc = r.node.open().unwrap();
+        assert!(matches!(
+            put(&acc, A, "a3", 1),
+            Err(AcceptLogError::LostInRestore { pos }) if pos == a3
+        ));
+        match put(&acc, A, "a2", 1) {
+            Err(AcceptLogError::LostInRestore { pos }) => assert!(!restarted && pos == a2),
+            other => assert!(restarted && other.unwrap().1, "accepted again"),
+        }
+        acc.close().unwrap();
+        let outbox = Outbox::open_reader(&r.node.outbox(A)).unwrap();
+        assert!(outbox.lost_in_restore(a2).unwrap(), "its id either way");
+    }
+}
+
 /// Plan 3.5 without a log: `R` = max(backup_log_head, applied) + 2^40 and the
-/// first accept is `R + 1`; a phase-2 backup (no outbox) gets an empty marked one.
+/// first accept is `R + 1`.
 #[test]
 fn acceptlog_restore_without_a_log() {
     let d = TempDir::new().unwrap();
     let backup = d.path().join("backup");
-    std::fs::create_dir_all(backup.join(A.to_string())).unwrap();
+    empty_backup(&backup);
     let r = restore_into(
         &d.path().join("restored"),
         &backup,
@@ -254,6 +494,7 @@ fn acceptlog_restore_without_a_log() {
     )
     .unwrap();
     assert_eq!(r.r, RESTORE_GAP);
+    assert!(!r.keys_complete, "no key of a lost change is known");
     let m = r.node.meta(A);
     assert_eq!(
         (m.restored_from, m.applied, m.restored_at_pos),
@@ -280,7 +521,7 @@ fn acceptlog_restore_log_behind_backup() {
     let head = a.log().unwrap().acked().0;
     a.close().unwrap();
     let backup = d.path().join("backup");
-    std::fs::create_dir_all(backup.join(A.to_string())).unwrap();
+    empty_backup(&backup);
     let before = old.log_files();
     let target = d.path().join("restored");
     assert!(matches!(
@@ -320,7 +561,7 @@ fn acceptlog_restore_damaged_log() {
     b[12] ^= 0xFF;
     std::fs::write(&first, b).unwrap();
     let backup = d.path().join("backup");
-    std::fs::create_dir_all(backup.join(A.to_string())).unwrap();
+    empty_backup(&backup);
     let before = old.log_files();
     let target = d.path().join("restored");
     let e = restore_into(&target, &backup, &old.log, 0, false, false).err();
@@ -353,7 +594,7 @@ fn acceptlog_restore_torn_only_header() {
         .set_len(5)
         .unwrap();
     let backup = d.path().join("backup");
-    std::fs::create_dir_all(backup.join(A.to_string())).unwrap();
+    empty_backup(&backup);
     let target = d.path().join("restored");
     let r = restore_into(&target, &backup, &old.log, 0, false, false).unwrap();
     assert_eq!(r.r, p.0);
@@ -362,9 +603,52 @@ fn acceptlog_restore_torn_only_header() {
     acc.close().unwrap();
 }
 
+impl Node {
+    fn tenant_dir(&self, t: TenantId) -> PathBuf {
+        self.dir.join("tenants").join(t.to_string())
+    }
+
+    /// Outboxes of this node some connection of this process has open.
+    fn open_outboxes(&self) -> HashSet<PathBuf> {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            // A descriptor may close meanwhile.
+            .filter_map(|e| std::fs::read_link(e.unwrap().path()).ok())
+            .filter(|p| p.starts_with(&self.dir) && p.ends_with("outbox.db"))
+            .collect()
+    }
+
+    /// Accepts that reach the log and no outbox, one per segment, as a crash
+    /// before their apply leaves them.
+    fn log_only(&self, cmds: &[(TenantId, &str)]) -> Vec<Pos> {
+        let mut o = self.options().log;
+        o.log_id = self.control.accept_log().unwrap().0.unwrap();
+        let (log, _) = AcceptLog::open(o).unwrap();
+        let submit = |&(tenant, key): &(TenantId, &str)| {
+            let kind = CmdKind::Accept {
+                idem_key: key.into(),
+                request_hash: [1; 32],
+            };
+            let body = body(key);
+            log.submit(Cmd { tenant, kind, body }).unwrap().wait()
+        };
+        let pos = cmds.iter().map(|c| submit(c).unwrap()).collect();
+        log.close().unwrap();
+        pos
+    }
+}
+
+/// The files a backup has of tenant A before its first accept.
+fn empty_backup(backup: &Path) {
+    let dir = backup.join(A.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    Outbox::create(&dir.join("outbox.db")).unwrap();
+}
+
 struct Restored {
     node: Node,
     r: u64,
+    keys_complete: bool,
 }
 
 /// What `musubi-syncd restore` does (admin.rs): the marker from the log, then
@@ -429,130 +713,16 @@ fn restore_into(
         log: log_dir.to_owned(),
         ..node
     };
-    Ok(Restored { node, r: m.r.0 })
+    Ok(Restored {
+        node,
+        r: m.r.0,
+        keys_complete: m.keys_complete,
+    })
 }
 
 #[cfg(feature = "crash-points")]
-mod held {
-    use std::sync::mpsc;
-
-    use musubi_store_sqlite::acceptlog::{Hold, HoldAt};
-
-    use super::*;
-
-    /// Plan 3.3: the applier held between outbox commit and dropping the key
-    /// from the pending set, and before the commit. The repeat always gets the
-    /// original position, also on a node that crashed at that moment.
-    /// An unsettled key is taken after 25 h; settled and pruned it is new,
-    /// and the next start passes.
-    #[test]
-    fn acceptlog_idem_handoff() {
-        for at in [HoldAt::BeforeCommit, HoldAt::AfterCommit] {
-            let d = TempDir::new().unwrap();
-            let n = Node::new(d.path(), &[A]);
-            let (reached_tx, reached) = mpsc::channel();
-            let (release, release_rx) = mpsc::channel();
-            let mut o = n.options();
-            o.hold = Some(Hold {
-                at,
-                reached: reached_tx,
-                release: release_rx,
-            });
-            let a = Acceptor::open(n.control.clone(), o).unwrap();
-            let (k, _) = put(&a, A, "K", 1).unwrap();
-            assert_eq!(reached.recv().unwrap(), k, "{at:?}");
-            assert_eq!(put(&a, A, "K", 1).unwrap(), (k, false), "{at:?}: pending");
-            assert!(
-                matches!(put(&a, A, "K", 2), Err(AcceptLogError::IdemKeyReused { pos }) if pos == k)
-            );
-
-            let crashed = TempDir::new().unwrap();
-            copy_dir(d.path(), crashed.path());
-            release.send(()).unwrap();
-            applied(&a);
-            assert_eq!(put(&a, A, "K", 1).unwrap(), (k, false), "{at:?}: outbox");
-            n.advance(SignedDuration::from_hours(25));
-            applied(&a);
-            assert_eq!(
-                put(&a, A, "K", 1).unwrap(),
-                (k, false),
-                "{at:?}: unsettled after 25 h"
-            );
-            n.settle(A, k);
-            assert_eq!(applied(&a), 1);
-            let (k2, new) = put(&a, A, "K", 1).unwrap();
-            assert!(new && k2 > k, "{at:?}: settled and pruned, K is new");
-            a.close().unwrap();
-            n.open().unwrap().close().unwrap();
-
-            // The node that crashed while the applier was held.
-            let c = Node::new(crashed.path(), &[]);
-            let a = c.open().unwrap();
-            assert_eq!(
-                put(&a, A, "K", 1).unwrap(),
-                (k, false),
-                "{at:?}: after the crash"
-            );
-            a.close().unwrap();
-        }
-    }
-
-    /// Plan 3.3: a tenant whose barrier fails, with records only in the
-    /// oldest segment, holds back deletion of that segment and every newer
-    /// one (no gap); a tombstoned tenant there neither counts nor loses its
-    /// tombstone while the segment stays.
-    #[test]
-    fn acceptlog_segments_lagging_tenant_holds_back_deletion() {
-        let d = TempDir::new().unwrap();
-        let n = Node::new(d.path(), &[A, B, C]);
-        let mut o = n.options();
-        o.fail_barrier = Some(A);
-        let a = Acceptor::open(n.control.clone(), o).unwrap();
-        let (p1, _) = put(&a, A, "a", 1).unwrap();
-        put(&a, C, "c", 1).unwrap();
-        n.control.delete_tenant(C).unwrap();
-        put(&a, B, "b1", 1).unwrap();
-        let (p4, _) = put(&a, B, "b2", 1).unwrap();
-        applied(&a);
-        assert_eq!(n.segments(), [p1.0, p1.0 + 1, p1.0 + 2, p4.0]);
-        assert_eq!(n.control.tombstones().unwrap(), [C]);
-        a.close().unwrap();
-        // Without the failure everything but the newest segment goes, and C's tombstone with it.
-        let a = n.open().unwrap();
-        assert_eq!(n.segments(), [p4.0 + 1]);
-        assert!(n.control.tombstones().unwrap().is_empty());
-        a.close().unwrap();
-    }
-
-    /// A round with a failed barrier deletes no segment, also the ones
-    /// without records of the failing tenant: its `applied` must pass every
-    /// deleted segment or the next start finds it behind the log.
-    #[test]
-    fn acceptlog_segments_failed_barrier_deletes_nothing() {
-        let d = TempDir::new().unwrap();
-        let n = Node::new(d.path(), &[A, B]);
-        let a = n.open().unwrap();
-        put(&a, A, "a", 1).unwrap();
-        a.close().unwrap();
-        // A's segment goes: no segment holds a record of A.
-        n.open().unwrap().close().unwrap();
-        assert_eq!(n.segments().len(), 1);
-        let mut o = n.options();
-        o.fail_barrier = Some(A);
-        let a = Acceptor::open(n.control.clone(), o).unwrap();
-        let start = n.segments();
-        put(&a, B, "b1", 1).unwrap();
-        put(&a, B, "b2", 1).unwrap();
-        let (p3, _) = put(&a, B, "b3", 1).unwrap();
-        applied(&a);
-        assert_eq!(n.segments().len(), start.len() + 2);
-        assert!(n.segments().starts_with(&start));
-        a.close().unwrap();
-        let a = n.open().unwrap();
-        assert_eq!(n.segments(), [p3.0 + 1]);
-        a.close().unwrap();
-    }
-}
+#[path = "acceptlog/held.rs"]
+mod held;
 
 /// An applier that stops on an error says why to everyone who feeds it next.
 #[test]
@@ -560,12 +730,15 @@ fn acceptlog_applier_stop_names_its_cause() {
     let d = TempDir::new().unwrap();
     let n = Node::new(d.path(), &[A]);
     let a = n.open().unwrap();
-    // The tenant's directory vanishes without a tombstone: its outbox cannot be created.
-    std::fs::remove_dir(n.dir.join("tenants").join(A.to_string())).unwrap();
+    // Damaged where only the applier writes: the accept does not see it.
+    rusqlite::Connection::open(n.outbox(A))
+        .unwrap()
+        .execute_batch("DROP TABLE deliveries")
+        .unwrap();
     put(&a, A, "K", 1).unwrap();
     let e = a.prune().unwrap_err().to_string();
     assert!(
-        e.contains("the applier stopped: ") && e.contains("unable to open"),
+        e.contains("the applier stopped: ") && e.contains("no such table"),
         "{e}"
     );
     assert!(a.close().is_err());
