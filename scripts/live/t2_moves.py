@@ -714,10 +714,11 @@ def dav_cleanup(run: Run, d: Dav) -> None:
 # --- entry ----------------------------------------------------------------------------------
 
 
-def main() -> int:
-    p = argparse.ArgumentParser(description="Live test T2 (docs/plan/phase4.md, chapter 8).")
+def main(title: str, steps: dict[str, Callable[..., None]]) -> int:
+    """Runs `steps`, one function per provider, on a listed test account and cleans up after them."""
+    p = argparse.ArgumentParser(description=title)
     p.add_argument("command", choices=["run", "cleanup"])
-    p.add_argument("provider", choices=["google", "dav"])
+    p.add_argument("provider", choices=sorted(steps))
     p.add_argument("--account", required=True)
     p.add_argument("--config", required=True)
     p.add_argument("--out", required=True)
@@ -760,10 +761,10 @@ def main() -> int:
     try:
         if args.provider == "google":
             g = Google(run, cfg)
-            who, work, clean = g.identity(), lambda: google_run(run, g, args), lambda: google_cleanup(run, g)
+            who, work, clean = g.identity(), lambda: steps["google"](run, g, args), lambda: google_cleanup(run, g)
         else:
             d = Dav(run, cfg)
-            who, work, clean = d.identity(), lambda: dav_run(run, d, args), lambda: dav_cleanup(run, d)
+            who, work, clean = d.identity(), lambda: steps["dav"](run, d, args), lambda: dav_cleanup(run, d)
         if who.strip().lower() != account:
             run.note("refused", "the credentials belong to another account")
             return refuse("the provider says these credentials belong to another account; nothing was written")
@@ -771,7 +772,7 @@ def main() -> int:
         run.note("refused", str(e))
         return refuse(f"{e}; nothing was written")
     run.journal(verified=True)
-    print(f"T2 {args.command} for {args.provider}: account confirmed by the provider, run {run.state['run']}.")
+    print(f"{args.command} for {args.provider}: account confirmed by the provider, run {run.state['run']}.")
 
     if args.command == "run":
         try:
@@ -793,4 +794,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main("Live test T2 (docs/plan/phase4.md, chapter 8).", {"google": google_run, "dav": dav_run}))

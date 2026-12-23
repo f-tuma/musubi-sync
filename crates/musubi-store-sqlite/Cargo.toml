@@ -39,6 +39,11 @@ name = "restore_crash"
 required-features = ["crash-points"]
 
 [[test]]
+name = "checkpoint_crash"
+# kill -9 at the crash points of the background checkpointer.
+required-features = ["crash-points"]
+
+[[test]]
 name = "prune_crash"
 # kill -9 of a prune before its commit.
 required-features = ["crash-points"]

@@ -7,13 +7,20 @@
 //! | `name` | `FN` (`full`) and `N` (components) |
 //! | `nicknames` | the one `NICKNAME` line |
 //! | `titles`, `notes`, `organizations` | one `TITLE`, `NOTE`, `ORG` line per item |
-//! | `emails`, `phones`, `links` | one `EMAIL`, `TEL`, `URL` line per item: a changed address, number or URI is a value edit; new items are appended with their types |
-//! | `addresses` | one `ADR` line per item (street, locality, region, postcode, country) |
+//! | `emails`, `phones`, `links` | one `EMAIL`, `TEL`, `URL` line per item: a changed address, number or URI is a value edit |
+//! | `addresses` | one `ADR` line per item (street, locality, region, postcode, country; the label as `LABEL`) |
+//! | `onlineServices`, `photos` (addresses) | one `IMPP`, `PHOTO` line per item |
+//! | `anniversaries` | `BDAY`, `ANNIVERSARY`, `DEATHDATE` |
+//! | `kind` | `KIND` (4.0), else `X-ADDRESSBOOKSERVER-KIND` |
 //! | `updated` | `REV` |
 //!
 //! A removed item removes its line and the lines of its Apple group
-//! (`itemN.X-ABLabel`). Changed types, preferences, labels and the other
-//! members are [`Unsupported`].
+//! (`itemN.X-ABLabel`). A changed item's line is edited in place and keeps
+//! what no member carries (parameters of another client, Apple's
+//! `itemN.X-ABADR`); a new item gets a line of its own (with its group for
+//! a label); the other items' lines stay as they are. What a card does
+//! not store of a contact ([`super::project`]) is [`Unsupported`] when a
+//! patch sets it.
 
 use calcard::vcard::{VCard, VCardEntry};
 use musubi_model::contact::NameComponentKind;
@@ -21,41 +28,39 @@ use musubi_model::event::PatchObject;
 use musubi_model::write::{CodecWrite, ContactPatch, Unsupported};
 use serde_json::Value;
 
-use super::{Contact, ContactCard, MediaType, Raw, VCardCodec, card, non_empty, texts};
+use super::{Contact, ContactCard, MediaType, Raw, VCardCodec, card};
 use crate::patch::{
     self, Block, Doc, Map, Res, differing, escape, members, naming, obj, raw_value, refuse,
     refuse_fields, str_of,
 };
+
+mod lists;
+
+use lists::{Groups, Lines, items};
 
 impl CodecWrite<Contact> for VCardCodec {
     fn encode(base: Option<&Raw>, patch: &ContactPatch) -> Result<Raw, Unsupported> {
         encode(base, &patch.0).map_err(|e| naming(e, || members(&patch.0)))
     }
 
-    /// `N` keeps components by kind, not in order: they are put in the
-    /// order they decode in (stable, so repeated kinds keep theirs).
     fn project(canonical: &ContactCard) -> ContactCard {
-        let mut c = canonical.clone();
-        if let Some(n) = &mut c.name {
-            n.components.sort_by_key(|p| {
-                super::N_ORDER
-                    .iter()
-                    .position(|k| *k == p.kind)
-                    .unwrap_or(super::N_ORDER.len())
-            });
-        }
-        c
+        super::project::contact(canonical).0
     }
 
     fn lift(base: &ContactCard, current: &Raw) -> Result<ContactPatch, Unsupported> {
         let current = super::parse(current)
             .and_then(|c| card(&c))
             .map_err(Unsupported::new)?;
-        Ok(ContactPatch(patch::diff(&obj(base)?, &obj(&current)?)))
+        let (base, current) = (
+            super::project::contact(base).0,
+            super::project::contact(&current).0,
+        );
+        Ok(ContactPatch(patch::diff(&obj(&base)?, &obj(&current)?)))
     }
 }
 
 const FIELDS: &[&str] = &[
+    "kind",
     "name",
     "nicknames",
     "organizations",
@@ -63,8 +68,11 @@ const FIELDS: &[&str] = &[
     "emails",
     "phones",
     "addresses",
+    "onlineServices",
     "links",
     "notes",
+    "anniversaries",
+    "photos",
     "updated",
 ];
 
@@ -76,12 +84,21 @@ fn encode(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     };
     let doc = Doc::<VCard>::parse(&body)?;
     let old = card(&doc.ast).map_err(Unsupported::new)?;
-    let old_json = obj(&old)?;
-    let mut new_json = Value::Object(old_json.clone());
-    patch::apply(&mut new_json, patch)?;
-    let expected: ContactCard = serde_json::from_value(new_json)
+    let read = obj(&old)?;
+    let mut patched = Value::Object(read.clone());
+    patch::apply(&mut patched, patch)?;
+    let expected: ContactCard = serde_json::from_value(patched)
         .map_err(|e| Unsupported::new(format!("patched card is invalid: {e}")))?;
-    let new_json = obj(&<VCardCodec as CodecWrite<Contact>>::project(&expected))?;
+    let patched = obj(&expected)?;
+    // What the card does not store may stay as it is, never be set or changed.
+    let (old, before) = super::project::contact(&old);
+    let (expected, lost) = super::project::contact(&expected);
+    let lost = lost.refused(&before, &read, &patched);
+    if !lost.is_empty() {
+        return refuse_fields(lost, "not stored in a vCard");
+    }
+    let old_json = obj(&old)?;
+    let new_json = obj(&expected)?;
     let raw = |body: Vec<u8>| Raw {
         media_type: MediaType::VCard,
         body,
@@ -114,7 +131,7 @@ fn encode(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let got = super::parse(&out)
         .and_then(|c| card(&c))
         .map_err(|e| naming(Unsupported::new(e), changed))?;
-    let wrong = differing(&obj(&got)?, &new_json);
+    let wrong = differing(&obj(&super::project::contact(&got).0)?, &new_json);
     if !wrong.is_empty() {
         return refuse_fields(
             wrong,
@@ -122,12 +139,6 @@ fn encode(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
         );
     }
     Ok(out)
-}
-
-fn items<'a>(m: &'a Map, k: &str) -> &'a [Value] {
-    m.get(k)
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
 }
 
 fn edit(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new: &Map) -> Res<()> {
@@ -150,55 +161,48 @@ fn edit(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new: &Map) -> Res<()> {
             (!all.is_empty()).then(|| all.join(",")).as_deref(),
         )?;
     }
-    let text = |v: &Value| Ok(escape(v.as_str().unwrap_or("")));
-    if changed("titles") {
-        let to_line = |v: &Value| Ok(Some(format!("TITLE:{}", escape(v.as_str().unwrap_or("")))));
-        list(b, ("titles", "TITLE", ""), old, new, &text, &to_line)?;
+    let mut groups = Groups::of(b);
+    for (member, props, primary) in [
+        ("titles", &["TITLE"][..], ""),
+        ("notes", &["NOTE"][..], ""),
+        ("organizations", &["ORG"][..], ""),
+        ("emails", &["EMAIL"][..], "address"),
+        ("phones", &["TEL"][..], "number"),
+        ("links", &["URL"][..], "uri"),
+        ("addresses", &["ADR"][..], "*"),
+        (
+            "onlineServices",
+            &["IMPP", "SOCIALPROFILE", "X-SOCIALPROFILE"][..],
+            "uri",
+        ),
+        ("photos", &["PHOTO"][..], "uri"),
+    ] {
+        if changed(member) {
+            let lines = Lines {
+                member,
+                props,
+                primary,
+            };
+            lines.write(b, v4, old, new, &mut groups)?;
+        }
     }
-    if changed("notes") {
-        let to_line = |v: &Value| Ok(Some(format!("NOTE:{}", escape(v.as_str().unwrap_or("")))));
-        list(b, ("notes", "NOTE", ""), old, new, &text, &to_line)?;
+    if changed("anniversaries") {
+        lists::anniversaries(b, v4, old, new)?;
     }
-    if changed("organizations") {
-        let org = |v: &Value| {
-            let mut parts = vec![escape(str_of(v.get("name")))];
-            parts.extend(
-                v.get("units")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(escape),
-            );
-            Ok(parts.join(";"))
-        };
-        let to_line = |v: &Value| Ok(Some(format!("ORG:{}", org(v)?)));
-        list(b, ("organizations", "ORG", ""), old, new, &org, &to_line)?;
-    }
-    if changed("emails") {
-        let value = |v: &Value| Ok(escape(str_of(v.get("address"))));
-        let to_line = |v: &Value| typed(v4, "EMAIL", v, &value(v)?);
-        list(
-            b,
-            ("emails", "EMAIL", "address"),
-            old,
-            new,
-            &value,
-            &to_line,
-        )?;
-    }
-    if changed("phones") {
-        let value = |v: &Value| Ok(escape(str_of(v.get("number"))));
-        let to_line = |v: &Value| typed(v4, "TEL", v, &value(v)?);
-        list(b, ("phones", "TEL", "number"), old, new, &value, &to_line)?;
-    }
-    if changed("links") {
-        let value = |v: &Value| Ok(str_of(v.get("uri")).to_owned());
-        let to_line = |v: &Value| typed(v4, "URL", v, &value(v)?);
-        list(b, ("links", "URL", "uri"), old, new, &value, &to_line)?;
-    }
-    if changed("addresses") {
-        addresses(b, v4, old, new)?;
+    if changed("kind") {
+        let kind = str_of(new.get("kind"));
+        let kind = (kind != "individual" && !kind.is_empty()).then_some(kind);
+        let prop = ["KIND", "X-ADDRESSBOOKSERVER-KIND"]
+            .into_iter()
+            .find(|p| b.first(p).is_some())
+            .unwrap_or(if v4 {
+                "KIND"
+            } else {
+                "X-ADDRESSBOOKSERVER-KIND"
+            });
+        for other in ["KIND", "X-ADDRESSBOOKSERVER-KIND"] {
+            b.put(other, kind.filter(|_| other == prop))?;
+        }
     }
     if changed("updated") {
         let t: Option<jiff::Timestamp> = match new.get("updated") {
@@ -256,220 +260,6 @@ fn name(b: &mut Block<VCardEntry>, old: Option<&Value>, new: Option<&Value>) -> 
         b.put("N", Some(&value.join(";")))?;
     }
     Ok(())
-}
-
-/// Lines `prop` that decode to the items of member `k`: those with a
-/// non-empty first value, in order.
-fn item_lines(b: &Block<VCardEntry>, prop: &str) -> Vec<usize> {
-    b.all(prop)
-        .into_iter()
-        .filter(|&i| {
-            b.lines[i]
-                .entry
-                .as_ref()
-                .is_some_and(|e| texts(e).iter().any(|t| non_empty(t).is_some()))
-        })
-        .collect()
-}
-
-/// Edits the lines `prop` of list member `k`, one line per item: a changed
-/// item whose members other than `primary` (all of it when empty) are equal
-/// gets its value replaced, a removed one loses its line, a new one is appended by `to_line`.
-fn list(
-    b: &mut Block<VCardEntry>,
-    (k, prop, primary): (&str, &str, &str),
-    old: &Map,
-    new: &Map,
-    value: &dyn Fn(&Value) -> Res<String>,
-    to_line: &dyn Fn(&Value) -> Res<Option<String>>,
-) -> Res<()> {
-    let (o, n) = (items(old, k), items(new, k));
-    let lines = item_lines(b, prop);
-    if lines.len() != o.len() {
-        return refuse_fields(vec![k.into()], "lines do not match the items");
-    }
-    // An empty `primary`: the value is the whole item.
-    let rest = |v: &Value| {
-        let mut v = v.clone();
-        match v.as_object_mut() {
-            _ if primary.is_empty() => return Value::Null,
-            Some(m) => {
-                m.remove(primary);
-            }
-            None => {}
-        }
-        v
-    };
-    for i in 0..o.len().max(n.len()) {
-        let field = || vec![format!("{k}/{i}")];
-        match (lines.get(i).zip(o.get(i)), n.get(i)) {
-            (Some((&l, ov)), Some(nv)) if ov != nv => {
-                if rest(ov) != rest(nv) {
-                    return refuse_fields(field(), "only the value of an existing item is written");
-                }
-                b.set_value(l, &value(nv)?)?;
-            }
-            (Some((&l, _)), None) => remove_grouped(b, l),
-            (None, Some(nv)) => {
-                let Some(line) = to_line(nv)? else {
-                    return refuse_fields(field(), "new items are not written");
-                };
-                match b.all(prop).last() {
-                    Some(&l) => b.insert_after(l, line),
-                    None => b.insert(line),
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Removes line `i` and the other lines of its group (`itemN.`).
-fn remove_grouped(b: &mut Block<VCardEntry>, i: usize) {
-    let group = |t: &str| {
-        let name = t.split([':', ';']).next().unwrap_or("");
-        name.rsplit_once('.').map(|(g, _)| g.to_ascii_uppercase())
-    };
-    if let Some(g) = group(b.text(i)) {
-        for k in 0..b.lines.len() {
-            if b.lines[k].own && group(&b.lines[k].text).as_deref() == Some(g.as_str()) {
-                b.remove(k);
-            }
-        }
-    }
-    b.remove(i);
-}
-
-/// A new `EMAIL`, `TEL` or `URL` line with its contexts, features and
-/// preference as `TYPE`/`PREF`.
-fn typed(v4: bool, prop: &str, v: &Value, value: &str) -> Res<Option<String>> {
-    if v.get("label").is_some() {
-        // shortcut: a label needs an Apple group (`itemN.X-ABLabel`); upgrade if labels are written.
-        return Ok(None);
-    }
-    let words = |k: &str| -> Vec<String> {
-        v.get(k)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(|t| {
-                if t == "private" {
-                    "home".to_owned()
-                } else {
-                    t.to_owned()
-                }
-            })
-            .collect()
-    };
-    let mut types = words("features");
-    types.extend(words("contexts"));
-    let pref = v.get("pref").and_then(Value::as_u64);
-    let mut line = prop.to_owned();
-    if v4 {
-        if !types.is_empty() {
-            line.push_str(&format!(";TYPE={}", types.join(",")));
-        }
-        if let Some(p) = pref {
-            line.push_str(&format!(";PREF={p}"));
-        }
-    } else {
-        if prop == "EMAIL" {
-            line.push_str(";TYPE=INTERNET");
-        }
-        for t in &types {
-            line.push_str(&format!(";TYPE={}", t.to_ascii_uppercase()));
-        }
-        match pref {
-            None => {}
-            Some(1) => line.push_str(";TYPE=pref"),
-            Some(_) => return Ok(None),
-        }
-    }
-    Ok(Some(format!("{line}:{value}")))
-}
-
-/// `ADR` lines: the street keeps its raw PO box and extended parts while
-/// unchanged.
-fn addresses(b: &mut Block<VCardEntry>, v4: bool, old: &Map, new: &Map) -> Res<()> {
-    const PARTS: [&str; 4] = ["locality", "region", "postcode", "country"];
-    let value = |raw: Option<&str>, o: Option<&Value>, v: &Value| -> String {
-        let kept: Vec<String> = match (raw, o) {
-            (Some(raw), Some(o)) if str_of(o.get("street")) == str_of(v.get("street")) => {
-                split_unescaped(raw).into_iter().take(3).collect()
-            }
-            _ => vec![
-                String::new(),
-                String::new(),
-                escape(str_of(v.get("street"))),
-            ],
-        };
-        let mut parts = kept;
-        parts.resize(3, String::new());
-        parts.extend(PARTS.iter().map(|p| escape(str_of(v.get(p)))));
-        parts.join(";")
-    };
-    let (o, n) = (items(old, "addresses"), items(new, "addresses"));
-    let lines = item_lines(b, "ADR");
-    if lines.len() != o.len() {
-        return refuse_fields(vec!["addresses".into()], "lines do not match the items");
-    }
-    let rest = |v: &Value| {
-        let mut v = v.clone();
-        if let Some(m) = v.as_object_mut() {
-            for k in PARTS.iter().chain(&["street"]) {
-                m.remove(*k);
-            }
-        }
-        v
-    };
-    for i in 0..o.len().max(n.len()) {
-        let field = || vec![format!("addresses/{i}")];
-        match (lines.get(i).zip(o.get(i)), n.get(i)) {
-            (Some((&l, ov)), Some(nv)) if ov != nv => {
-                if rest(ov) != rest(nv) {
-                    return refuse_fields(
-                        field(),
-                        "only the parts of an existing address are written",
-                    );
-                }
-                let v = value(Some(raw_value(b.text(l))), Some(ov), nv);
-                b.set_value(l, &v)?;
-            }
-            (Some((&l, _)), None) => remove_grouped(b, l),
-            (None, Some(nv)) => {
-                if nv.get("full").is_some() {
-                    return refuse_fields(field(), "an address label is not written");
-                }
-                let Some(line) = typed(v4, "ADR", nv, &value(None, None, nv))? else {
-                    return refuse_fields(field(), "new items are not written");
-                };
-                match b.all("ADR").last() {
-                    Some(&l) => b.insert_after(l, line),
-                    None => b.insert(line),
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// The parts of a structured value, split at unescaped `;`, kept escaped.
-fn split_unescaped(raw: &str) -> Vec<String> {
-    let (mut out, mut cur, mut esc) = (Vec::new(), String::new(), false);
-    for c in raw.chars() {
-        match c {
-            ';' if !esc => out.push(std::mem::take(&mut cur)),
-            c => {
-                esc = c == '\\' && !esc;
-                cur.push(c);
-            }
-        }
-    }
-    out.push(cur);
-    out
 }
 
 /// The body of a create: a vCard 3.0 (the version every CardDAV server

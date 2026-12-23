@@ -37,6 +37,7 @@
 //! extractors and unknown routes, are `{"error", "message"}` JSON.
 
 mod admin;
+mod clock;
 pub mod config;
 pub mod crypto;
 mod dav;
@@ -68,7 +69,6 @@ use musubi_engine::{Codecs, DecodeFn, Engine, Providers, WriteFn};
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::control::{ApiKeyHash, Scope};
-use musubi_model::provider::Clock;
 use musubi_model::{Contact, Event, Task};
 use musubi_model::{ControlStore, Seq, Storage, StoreError, TenantId};
 use musubi_store_sqlite::acceptlog::Acceptor;
@@ -152,7 +152,7 @@ impl App {
         let storage = Arc::new(SqliteStorage::new(&c.data_dir, OPEN_TENANTS).map_err(err)?);
         let url = |name: &str, v: &str| Url::parse(v).map_err(|e| format!("{name}: {e}"));
         let g = &c.google;
-        let clock = Arc::new(SystemClock);
+        let clock = Arc::new(clock::SystemClock);
         let google = Arc::new(
             GoogleProvider::new(
                 GoogleConfig {
@@ -201,6 +201,7 @@ impl App {
                         created_key: Some(musubi_google::created_key),
                         exceptions: Some(musubi_google::exceptions),
                         own_address: Some(musubi_google::own_address),
+                        master: Some(musubi_google::master),
                     },
                 )
                 .with(dav.clone(), dav_codecs())
@@ -399,6 +400,7 @@ fn dav_codecs() -> Codecs {
         // discovered, so no CalDAV reply is written yet; store it per account
         // when CalDAV RSVP is verified live (T14).
         own_address: None,
+        master: Some(musubi_ical::master),
     }
 }
 
@@ -426,14 +428,6 @@ pub(crate) fn lock_data_dir(dir: &Path) -> Result<LockFile, String> {
         ),
         TryLockError::Error(e) => format!("{}: {e}", path.display()),
     })
-}
-
-struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::now()
-    }
 }
 
 /// In-memory notification of committed journal positions: the seam between
