@@ -170,7 +170,7 @@ fn adding_an_anniversary_leaves_the_birthday_alone() {
 }
 
 /// An item is its line: one removed or changed does not move another's
-/// parameters, and a line that holds more than the item is not written anew.
+/// parameters, and a line that holds more than the item keeps it.
 #[test]
 fn a_list_edit_touches_the_lines_of_the_items_it_names() {
     let base = card(
@@ -194,17 +194,68 @@ fn a_list_edit_touches_the_lines_of_the_items_it_names() {
         "{out}"
     );
     assert!(out.contains("EMAIL;X-C=3:c@example.com\r\n"), "{out}");
-    // A new value keeps the line; anything else of a line with a parameter
-    // of another client's is refused.
+    // A changed item keeps the parameter of another client's.
     let out = patched(&base, json!({"emails/2/address": "d@example.com"})).expect("written");
     assert!(out.contains("EMAIL;X-C=3:d@example.com\r\n"), "{out}");
-    assert_eq!(
-        patched(&base, json!({"emails/2/pref": 1})),
-        Err(vec!["emails/2".to_owned()])
-    );
+    let out = patched(&base, json!({"emails/2/pref": 1})).expect("written");
+    assert!(out.contains("X-C=3:c@example.com\r\n"), "{out}");
+    // Not as the property it is read from: a profile has no preference.
     assert_eq!(
         patched(&base, json!({"onlineServices/0/pref": 1})),
         Err(vec!["onlineServices/0".to_owned()])
+    );
+}
+
+/// Another type of an address keeps the country Apple lays it out
+/// for, and an address that goes takes it along.
+#[test]
+fn an_apple_address_changes_its_type() {
+    let base = card(
+        "item1.ADR;type=HOME;X-A=1:PO Box 5;;Long 1;Prague;;110 00;CZ\r\nitem1.X-ABADR:cz\r\n\
+         item2.ADR;TYPE=WORK:;;Short 2;Brno;;602 00;CZ\r\nitem2.X-ABADR:cz\r\n\
+         item2.X-ABLabel:Shop\r\n",
+    );
+    let out = patched(&base, json!({"addresses/0/contexts": ["work"]})).expect("written");
+    assert!(
+        out.contains(
+            "item1.ADR;TYPE=work;X-A=1:PO Box 5;;Long 1;Prague;;110 00;CZ\r\nitem1.X-ABADR:cz\r\n\
+             item2.ADR;TYPE=WORK:;;Short 2"
+        ),
+        "{out}"
+    );
+    // Both go for two others: which became which is not told.
+    let new = json!({"street": "New 3", "locality": "Olomouc", "contexts": ["private"]});
+    let other = json!({"street": "New 4", "locality": "Opava", "contexts": ["private"]});
+    let plain = base.replace(";X-A=1", "");
+    let out = patched(&plain, json!({ "addresses": [new, other] })).expect("written");
+    assert!(
+        out.contains("ADR;TYPE=home:;;New 3;Olomouc;;;\r\nADR;TYPE=home:;;New 4;Opava;;;\r\n")
+            && !out.contains("item"),
+        "{out}"
+    );
+}
+
+/// A label comes, changes and goes in the group the line already has.
+#[test]
+fn a_label_changes_in_the_group_of_its_line() {
+    let base = card(
+        "item1.TEL;TYPE=CELL;X-A=1:+420 111\r\nitem1.X-B:kept\r\n\
+         item2.TEL;TYPE=WORK:+420 222\r\nitem2.X-ABLabel:Shop\r\n",
+    );
+    let out = patched(&base, json!({"phones/0/label": "Cottage"})).expect("written");
+    assert!(
+        out.contains("X-A=1:+420 111\r\nitem1.X-B:kept\r\nitem1.X-ABLabel:Cottage\r\nitem2.TEL"),
+        "{out}"
+    );
+    let out = patched(&base, json!({"phones/1/label": "Office"})).expect("written");
+    assert!(
+        out.contains(":+420 222\r\nitem2.X-ABLabel:Office\r\n") && !out.contains("Shop"),
+        "{out}"
+    );
+    let out = patched(&base, json!({"phones/1/label": null})).expect("written");
+    assert!(
+        out.contains(":+420 222\r\n") && !out.contains("ABLabel"),
+        "{out}"
     );
 }
 

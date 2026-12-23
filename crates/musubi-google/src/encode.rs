@@ -297,7 +297,7 @@ fn done(bad: Vec<String>, what: &str) -> Res<()> {
     if bad.is_empty() {
         Ok(())
     } else {
-        refuse(bad, &format!("not written to {what}"))
+        refuse(bad, &format!("{what} has no value for it"))
     }
 }
 

@@ -2,9 +2,9 @@
 //! Apple group for a label), matched to the items by what they are
 //! ([`musubi_model::patch::align`]), never by where they stand. An item
 //! the patch does not name keeps its line byte for byte; a changed one is
-//! edited in place where only its value changes, written anew where its
-//! line holds nothing but what the item carries, and refused where the
-//! line has parameters or group lines of another client's.
+//! edited in place: parameters and group lines no item carries stay (an
+//! address keeps Apple's `X-ABADR`). Where the line of an item that went or
+//! changed is not told, only one that holds nothing else is dropped.
 
 use calcard::vcard::{VCardEntry, VCardValue};
 use musubi_model::patch::{Aligned, align};
@@ -26,12 +26,20 @@ fn group(text: &str) -> Option<String> {
     name.rsplit_once('.').map(|(g, _)| g.to_ascii_uppercase())
 }
 
+/// The line `i` and the other lines of its group, in the order of the card.
+fn grouped(b: &Block<VCardEntry>, i: usize) -> Vec<String> {
+    let Some(g) = group(b.text(i)) else {
+        return vec![b.text(i).to_owned()];
+    };
+    let lines = b
+        .lines
+        .iter()
+        .filter(|x| group(&x.text).as_ref() == Some(&g));
+    lines.map(|x| x.text.clone()).collect()
+}
+
 /// Removes line `i` and the other lines of its group (`itemN.`).
 pub(super) fn remove_grouped(b: &mut Block<VCardEntry>, i: usize) {
-    let group = |t: &str| {
-        let name = t.split([':', ';']).next().unwrap_or("");
-        name.rsplit_once('.').map(|(g, _)| g.to_ascii_uppercase())
-    };
     if let Some(g) = group(b.text(i)) {
         for k in 0..b.lines.len() {
             if b.lines[k].own && group(&b.lines[k].text).as_deref() == Some(g.as_str()) {
@@ -204,6 +212,15 @@ pub(super) struct Lines<'a> {
 
 const PARTS: [&str; 5] = ["street", "locality", "region", "postcode", "country"];
 
+/// The parameters [`item_lines`] writes.
+const PARAMS: [&str; 5] = ["TYPE", "PREF", "VALUE", "LABEL", "X-SERVICE-TYPE"];
+
+/// `part` of a line's head is one of [`PARAMS`].
+fn known(part: &str) -> bool {
+    let name = part.split('=').next().unwrap_or("").trim();
+    PARAMS.iter().any(|p| name.eq_ignore_ascii_case(p))
+}
+
 impl Lines<'_> {
     /// The lines that decode to the member's items, in order.
     fn of(&self, b: &Block<VCardEntry>) -> Vec<usize> {
@@ -270,28 +287,81 @@ impl Lines<'_> {
 
     /// Line `i` holds nothing but what an item carries: the property a new
     /// item is written as, the parameters of [`item_lines`], and in its
-    /// group at most a label.
+    /// group at most a label and the country Apple lays the address out for.
     fn plain(&self, b: &Block<VCardEntry>, i: usize) -> bool {
         let text = b.text(i);
-        let known = ["TYPE", "PREF", "VALUE", "LABEL", "X-SERVICE-TYPE"];
-        let params = head_parts(head(text)).into_iter().skip(1).all(|p| {
-            let name = p
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
-            known.contains(&name.as_str())
-        });
+        let params = head_parts(head(text)).into_iter().skip(1).all(known);
         let alone = group(text).is_none_or(|g| {
             b.lines.iter().enumerate().all(|(k, l)| {
                 k == i
                     || l.text.is_empty()
                     || group(&l.text).as_ref() != Some(&g)
-                    || l.name() == "X-ABLABEL"
+                    || ["X-ABLABEL", "X-ABADR"].contains(&l.name().as_str())
             })
         });
         b.lines[i].name() == self.props[0] && params && alone
+    }
+
+    /// Line `l` of item `o` edited to hold `n`: its types, preference,
+    /// service and label. The line of a label it has only now is returned,
+    /// to follow the line.
+    fn edit(
+        &self,
+        b: &mut Block<VCardEntry>,
+        v4: bool,
+        l: usize,
+        (o, n): (&Value, &Value),
+        groups: &mut Groups,
+    ) -> Res<Option<String>> {
+        let mut bare = n.clone();
+        if let Some(m) = bare.as_object_mut() {
+            m.remove("label");
+        }
+        let fresh = item_lines(v4, self.member, &bare, groups)?.concat();
+        let text = b.text(l).to_owned();
+        let value = raw_value(&text);
+        let value = match self.same_value(o, n) {
+            true => value.to_owned(),
+            false => self.value(value, o, n),
+        };
+        let mut parts = head_parts(head(&text));
+        let name = parts.remove(0);
+        parts.retain(|p| !known(p));
+        let line = |name: &str| {
+            let params = head_parts(head(&fresh)).into_iter().skip(1);
+            let parts: Vec<&str> = [name].into_iter().chain(params).chain(parts).collect();
+            format!("{}:{value}", parts.join(";"))
+        };
+        let label = |v: &Value| v.get("label").and_then(Value::as_str).map(escape);
+        let (was, now) = (label(o), label(n));
+        if was == now {
+            b.lines[l].text = line(name);
+            return Ok(None);
+        }
+        let Some(g) = name.rsplit_once('.').map(|(g, _)| g.to_owned()) else {
+            let g = groups.next();
+            b.lines[l].text = line(&format!("{g}.{name}"));
+            return Ok(now.map(|t| format!("{g}.X-ABLabel:{t}")));
+        };
+        b.lines[l].text = line(name);
+        let of_label = |x: &PLine<VCardEntry>| {
+            x.name() == "X-ABLABEL" && group(&x.text) == Some(g.to_ascii_uppercase())
+        };
+        match (b.lines.iter().position(of_label), now) {
+            (Some(i), Some(t)) => b.set_value(i, &t)?,
+            (Some(i), None) => b.remove(i),
+            (None, t) => return Ok(t.map(|t| format!("{g}.X-ABLabel:{t}"))),
+        }
+        Ok(None)
+    }
+
+    /// The value of the line is the same for both items.
+    fn same_value(&self, o: &Value, n: &Value) -> bool {
+        match self.primary {
+            "" => o == n,
+            "*" => PARTS.iter().all(|k| o.get(*k) == n.get(*k)),
+            k => o.get(k) == n.get(k),
+        }
     }
 
     /// Brings the member's lines from `old` to `new`.
@@ -346,19 +416,7 @@ impl Lines<'_> {
             musubi_model::patch::one_member_apart,
         );
         // An item that moved takes its lines along as they are.
-        let whole: Vec<Vec<String>> = lines
-            .iter()
-            .map(|&l| match group(b.text(l)) {
-                None => vec![b.text(l).to_owned()],
-                Some(g) => {
-                    let of_group = b
-                        .lines
-                        .iter()
-                        .filter(|x| group(&x.text).as_ref() == Some(&g));
-                    of_group.map(|x| x.text.clone()).collect()
-                }
-            })
-            .collect();
+        let whole: Vec<Vec<String>> = lines.iter().map(|&l| grouped(b, l)).collect();
         let ends: Vec<usize> = lines.iter().map(|&l| end(b, l)).collect();
         // New lines, each after the line index it follows (`None`: before
         // the member's first line), in the order of the items.
@@ -393,28 +451,27 @@ impl Lines<'_> {
                     ) && ops[at + 1..].iter().all(
                         |op| !matches!(op, Aligned::Kept(x, _) | Aligned::Changed(x, _) if *x < i),
                     );
-                    if self.rest(&o[i]) == self.rest(&n[j]) {
+                    let label = if self.rest(&o[i]) == self.rest(&n[j]) {
                         let value = self.value(raw_value(b.text(l)), &o[i], &n[j]);
                         b.set_value(l, &value)?;
-                        if !stays {
-                            let texts: Vec<String> =
-                                (l..=ends[i]).map(|x| b.text(x).to_owned()).collect();
-                            inserts.push((last, texts));
-                            remove_grouped(b, l);
-                            continue;
-                        }
-                    } else if self.plain(b, l) {
-                        let place = if stays { Some(ends[i]) } else { last };
-                        inserts.push((place, self.fresh(v4, &n[j], groups)?));
-                        remove_grouped(b, l);
-                        if !stays {
-                            continue;
-                        }
+                        None
+                    } else if b.lines[l].name() == self.props[0] {
+                        self.edit(b, v4, l, (&o[i], &n[j]), groups)?
                     } else {
                         return refuse_fields(
                             vec![format!("{k}/{j}")],
-                            "the line holds more than the item: it is not written anew",
+                            "the line is of another property than a new item is written as",
                         );
+                    };
+                    if !stays {
+                        let mut texts = grouped(b, l);
+                        texts.extend(label);
+                        inserts.push((last, texts));
+                        remove_grouped(b, l);
+                        continue;
+                    }
+                    if let Some(label) = label {
+                        inserts.push((Some(ends[i]), vec![label]));
                     }
                     last = Some(ends[i]);
                 }

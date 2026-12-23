@@ -15,9 +15,10 @@
 //! | `updated` | `REV` |
 //!
 //! A removed item removes its line and the lines of its Apple group
-//! (`itemN.X-ABLabel`). An item whose types, preference or label change,
-//! and a new item, get a line of their own written anew (with its group
-//! for a label); the other items' lines stay as they are. What a card does
+//! (`itemN.X-ABLabel`). A changed item's line is edited in place and keeps
+//! what no member carries (parameters of another client, Apple's
+//! `itemN.X-ABADR`); a new item gets a line of its own (with its group for
+//! a label); the other items' lines stay as they are. What a card does
 //! not store of a contact ([`super::project`]) is [`Unsupported`] when a
 //! patch sets it.
 
