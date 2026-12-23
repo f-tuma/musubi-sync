@@ -33,9 +33,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("musubi-testkit", &["musubi-model"]),
 ];
 
-/// Internal crates a workspace crate must not use even in `[dev-dependencies]`.
-/// The engine knows only traits and canonical types: no adapter or codec, not
-/// even in tests.
+/// Internal crates a workspace crate must not use even in `[dev-dependencies]`,
+/// directly or through the dependencies of a dev-dependency. The engine knows
+/// only traits and canonical types: no adapter or codec, not even in tests.
 const DEV_FORBIDDEN: &[(&str, &str)] = &[
     ("musubi-engine", "musubi-google"),
     ("musubi-engine", "musubi-dav"),
@@ -60,11 +60,14 @@ fn violations(members: &[(String, Vec<Dep>)]) -> Vec<String> {
         for d in deps.iter().filter(|d| internal(&d.name)) {
             match d.kind.as_deref() {
                 Some("dev") => {
-                    if DEV_FORBIDDEN.contains(&(pkg.as_str(), d.name.as_str())) {
-                        out.push(format!(
-                            "{pkg} -> {} (dev): forbidden even in tests",
-                            d.name
-                        ));
+                    for path in built_with(members, &d.name) {
+                        let end = path.last().expect("a path has its start");
+                        if DEV_FORBIDDEN.contains(&(pkg.as_str(), end)) {
+                            out.push(format!(
+                                "{pkg} -> {} (dev): forbidden even in tests",
+                                path.join(" -> ")
+                            ));
+                        }
                     }
                 }
                 kind => {
@@ -80,6 +83,31 @@ fn violations(members: &[(String, Vec<Dep>)]) -> Vec<String> {
         }
     }
     out
+}
+
+/// The workspace crates built when `start` is a dependency: `start` and what
+/// its normal and build dependencies reach, each with one shortest path from
+/// `start`. The dev-dependencies of a dependency are not built.
+fn built_with<'a>(members: &'a [(String, Vec<Dep>)], start: &'a str) -> Vec<Vec<&'a str>> {
+    let mut paths = vec![vec![start]];
+    let mut next = 0;
+    while let Some(path) = paths.get(next).cloned() {
+        next += 1;
+        let deps = members
+            .iter()
+            .filter(|(name, _)| Some(&name.as_str()) == path.last())
+            .flat_map(|(_, deps)| deps)
+            .filter(|d| d.kind.as_deref() != Some("dev"));
+        for d in deps {
+            let known = paths.iter().any(|p| p.last() == Some(&d.name.as_str()));
+            if !known && members.iter().any(|(name, _)| *name == d.name) {
+                let mut longer = path.clone();
+                longer.push(&d.name);
+                paths.push(longer);
+            }
+        }
+    }
+    paths
 }
 
 fn workspace_members() -> Vec<(String, Vec<Dep>)> {
@@ -178,6 +206,47 @@ fn injected_violations_are_detected() {
             "musubi-model -> musubi-testkit (build): not allowed",
             "musubi-ical -> musubi-dav (normal): not allowed",
             "musubi-new: workspace member missing from ALLOWED",
+        ]
+    );
+}
+
+#[test]
+fn a_dev_dependency_is_followed_to_the_crates_it_builds() {
+    let dep = |name: &str, kind: Option<&str>| Dep {
+        name: name.into(),
+        kind: kind.map(Into::into),
+    };
+    let members = vec![
+        (
+            "musubi-engine".to_owned(),
+            vec![
+                dep("musubi-testkit", Some("dev")),
+                dep("musubi-syncd", Some("dev")),
+            ],
+        ),
+        (
+            "musubi-syncd".to_owned(),
+            vec![
+                dep("musubi-engine", None),
+                dep("musubi-google", None),
+                dep("musubi-dav", Some("build")),
+            ],
+        ),
+        ("musubi-google".to_owned(), vec![]),
+        ("musubi-dav".to_owned(), vec![dep("musubi-ical", None)]),
+        ("musubi-ical".to_owned(), vec![]),
+        // Its own tests may use an adapter: that is not built for the engine.
+        (
+            "musubi-testkit".to_owned(),
+            vec![dep("musubi-google", Some("dev"))],
+        ),
+    ];
+    assert_eq!(
+        violations(&members),
+        [
+            "musubi-engine -> musubi-syncd -> musubi-google (dev): forbidden even in tests",
+            "musubi-engine -> musubi-syncd -> musubi-dav (dev): forbidden even in tests",
+            "musubi-engine -> musubi-syncd -> musubi-dav -> musubi-ical (dev): forbidden even in tests",
         ]
     );
 }
