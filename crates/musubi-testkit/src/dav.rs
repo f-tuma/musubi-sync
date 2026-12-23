@@ -913,52 +913,10 @@ async fn answer(inner: Arc<Inner>, host: Host, req: AxRequest) -> Response {
     if (method == "PUT" || method == "DELETE") && !inner.gate.pass().await {
         return status(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let mut truncate = None;
-    let mut before_multiget = None;
-    let mut lost = false;
-    let mut stale = None;
-    let mut rewrite = None;
-    match fault {
-        Some(Fault::Status {
-            status: code,
-            retry_after,
-        }) => {
-            let mut r = status(code_of(code));
-            if let Some(s) = retry_after {
-                r.headers_mut().insert(header::RETRY_AFTER, s.into());
-            }
-            if code == 401 {
-                r.headers_mut()
-                    .insert(header::WWW_AUTHENTICATE, BASIC.parse().expect("valid"));
-            }
-            return r;
-        }
-        Some(Fault::InvalidSyncToken { status: code }) => {
-            return dav_error(code_of(code), "valid-sync-token");
-        }
-        Some(Fault::Redirect { status: code, to }) => {
-            let mut r = status(code_of(code));
-            let location = format!("{}{path_q}", inner.bases[&to]);
-            r.headers_mut()
-                .insert(header::LOCATION, location.parse().expect("valid"));
-            return r;
-        }
-        Some(Fault::Garbage) => {
-            return xml(
-                StatusCode::MULTI_STATUS,
-                "<D:multistatus xmlns:D=\"DAV:\"><D:resp".into(),
-            );
-        }
-        Some(Fault::Delay(d)) => tokio::time::sleep(d).await,
-        Some(Fault::Truncate(n)) => truncate = Some(n),
-        Some(f @ (Fault::ChangeBeforeMultiget | Fault::DeleteBeforeMultiget)) => {
-            before_multiget = Some(f)
-        }
-        Some(Fault::TimeoutAfterCommit) => lost = true,
-        Some(Fault::StaleValidator { property, value }) => stale = Some((property, value)),
-        Some(Fault::Rewrite { property, value }) => rewrite = Some((property, value)),
-        None => {}
-    }
+    let later = match strike(&inner, &path_q, fault).await {
+        Ok(later) => later,
+        Err(r) => return r,
+    };
     if host == Host::Outside {
         return status(StatusCode::NOT_FOUND);
     }
@@ -981,23 +939,7 @@ async fn answer(inner: Arc<Inner>, host: Host, req: AxRequest) -> Response {
     };
     match parts.method {
         Method::GET | Method::HEAD => get(&cx, &s, &path, parts.method == Method::HEAD),
-        Method::OPTIONS => {
-            let mut r = status(StatusCode::OK);
-            let h = r.headers_mut();
-            h.insert(
-                "dav",
-                "1, 2, 3, calendar-access, addressbook"
-                    .parse()
-                    .expect("valid"),
-            );
-            h.insert(
-                header::ALLOW,
-                "OPTIONS, GET, HEAD, PROPFIND, REPORT, PUT, DELETE"
-                    .parse()
-                    .expect("valid"),
-            );
-            r
-        }
+        Method::OPTIONS => options(),
         _ if method == "PROPFIND" => {
             let depth = headers
                 .get("depth")
@@ -1008,12 +950,20 @@ async fn answer(inner: Arc<Inner>, host: Host, req: AxRequest) -> Response {
         _ if method == "REPORT" => match doc {
             Some(d) => {
                 let depth = headers.get("depth").and_then(|v| v.to_str().ok());
-                report_(&cx, &mut s, &path, depth, &d, truncate, before_multiget)
+                report_(
+                    &cx,
+                    &mut s,
+                    &path,
+                    depth,
+                    &d,
+                    later.truncate,
+                    later.before_multiget,
+                )
             }
             None => (StatusCode::BAD_REQUEST, "REPORT needs a body").into_response(),
         },
         Method::PUT | Method::DELETE => {
-            if let Some((p, v)) = stale {
+            if let Some((p, v)) = later.stale {
                 s.edit(&path, &p, &v);
             }
             let r = if parts.method == Method::PUT {
@@ -1021,17 +971,94 @@ async fn answer(inner: Arc<Inner>, host: Host, req: AxRequest) -> Response {
             } else {
                 delete(&cx, &mut s, &path, &headers)
             };
-            if let Some((p, v)) = rewrite.filter(|_| r.status().is_success()) {
+            if let Some((p, v)) = later.rewrite.filter(|_| r.status().is_success()) {
                 s.edit(&path, &p, &v);
             }
             drop(s);
-            if lost {
+            if later.lost {
                 crate::served::lose_answer();
             }
             r
         }
         _ => status(StatusCode::METHOD_NOT_ALLOWED),
     }
+}
+
+/// What a fault does to a request that is answered after all.
+#[derive(Default)]
+struct Later {
+    truncate: Option<usize>,
+    before_multiget: Option<Fault>,
+    lost: bool,
+    stale: Option<(String, String)>,
+    rewrite: Option<(String, String)>,
+}
+
+/// Applies the scripted fault: the answer it gives itself (`Err`), or what it
+/// leaves to the handler.
+async fn strike(inner: &Inner, path_q: &str, fault: Option<Fault>) -> Result<Later, Response> {
+    let mut later = Later::default();
+    match fault {
+        Some(Fault::Status {
+            status: code,
+            retry_after,
+        }) => {
+            let mut r = status(code_of(code));
+            if let Some(s) = retry_after {
+                r.headers_mut().insert(header::RETRY_AFTER, s.into());
+            }
+            if code == 401 {
+                r.headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, BASIC.parse().expect("valid"));
+            }
+            return Err(r);
+        }
+        Some(Fault::InvalidSyncToken { status: code }) => {
+            return Err(dav_error(code_of(code), "valid-sync-token"));
+        }
+        Some(Fault::Redirect { status: code, to }) => {
+            let mut r = status(code_of(code));
+            let location = format!("{}{path_q}", inner.bases[&to]);
+            r.headers_mut()
+                .insert(header::LOCATION, location.parse().expect("valid"));
+            return Err(r);
+        }
+        Some(Fault::Garbage) => {
+            return Err(xml(
+                StatusCode::MULTI_STATUS,
+                "<D:multistatus xmlns:D=\"DAV:\"><D:resp".into(),
+            ));
+        }
+        Some(Fault::Delay(d)) => tokio::time::sleep(d).await,
+        Some(Fault::Truncate(n)) => later.truncate = Some(n),
+        Some(f @ (Fault::ChangeBeforeMultiget | Fault::DeleteBeforeMultiget)) => {
+            later.before_multiget = Some(f)
+        }
+        Some(Fault::TimeoutAfterCommit) => later.lost = true,
+        Some(Fault::StaleValidator { property, value }) => later.stale = Some((property, value)),
+        Some(Fault::Rewrite { property, value }) => later.rewrite = Some((property, value)),
+        None => {}
+    }
+    Ok(later)
+}
+
+/// The answer to `OPTIONS`.
+fn options() -> Response {
+    let mut r = status(StatusCode::OK);
+    let h = r.headers_mut();
+    h.insert(
+        "dav",
+        "1, 2, 3, calendar-access, addressbook"
+            .parse()
+            .expect("valid"),
+    );
+    h.insert(
+        header::ALLOW,
+        "OPTIONS, GET, HEAD, PROPFIND, REPORT, PUT, DELETE"
+            .parse()
+            .expect("valid"),
+    );
+    r
 }
 
 fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
@@ -1407,19 +1434,7 @@ fn prop(cx: &Cx<'_>, s: &State, res: &Res, ns: &str, name: &str) -> Option<Strin
     };
     let v = match (ns, name) {
         (NS_DAV, "resourcetype") => {
-            let inside = match res {
-                Res::Root | Res::Home(_) => "<D:collection/>",
-                Res::Principal => "<D:collection/><D:principal/>",
-                Res::Object(..) => "",
-                Res::Collection(_) => match col?.kind {
-                    Kind::Calendar(_) => "<D:collection/><C:calendar/>",
-                    Kind::AddressBook => "<D:collection/><CR:addressbook/>",
-                    Kind::ScheduleInbox => "<D:collection/><C:schedule-inbox/>",
-                    Kind::ScheduleOutbox => "<D:collection/><C:schedule-outbox/>",
-                    Kind::Notifications => "<D:collection/><CS:notification/>",
-                    Kind::Subscribed => "<D:collection/><CS:subscribed/>",
-                },
-            };
+            let inside = resource_type(res, col)?;
             format!("<D:resourcetype>{inside}</D:resourcetype>")
         }
         (NS_DAV, "displayname") => match res {
@@ -1459,25 +1474,7 @@ fn prop(cx: &Cx<'_>, s: &State, res: &Res, ns: &str, name: &str) -> Option<Strin
             }
             _ => return None,
         },
-        (NS_DAV, "supported-report-set") if obj.is_none() => {
-            let c = col?;
-            let mut reports: Vec<(&str, &str)> = match c.kind {
-                Kind::Calendar(_) => vec![("C", "calendar-query"), ("C", "calendar-multiget")],
-                Kind::AddressBook => vec![("CR", "addressbook-multiget")],
-                _ => return None,
-            };
-            if c.syncs() {
-                reports.push(("D", "sync-collection"));
-            }
-            let mut v = String::from("<D:supported-report-set>");
-            for (p, r) in reports {
-                let _ = write!(
-                    v,
-                    "<D:supported-report><D:report><{p}:{r}/></D:report></D:supported-report>"
-                );
-            }
-            v + "</D:supported-report-set>"
-        }
+        (NS_DAV, "supported-report-set") if obj.is_none() => report_set(col?)?,
         (NS_CS, "getctag") if obj.is_none() => {
             let c = col.filter(|c| matches!(c.kind, Kind::Calendar(_) | Kind::AddressBook))?;
             if c.has(Quirk::NoCtag) {
@@ -1495,49 +1492,7 @@ fn prop(cx: &Cx<'_>, s: &State, res: &Res, ns: &str, name: &str) -> Option<Strin
                 s.version
             )
         }
-        (NS_DAV, "current-user-privilege-set") if obj.is_none() => {
-            let c = col?;
-            let privs: &[&str] = if c.has(Quirk::ReadOnly) {
-                &["read", "read-current-user-privilege-set"]
-            } else if icloud {
-                // T11's sets.
-                match c.kind {
-                    Kind::AddressBook => &[
-                        "read",
-                        "write",
-                        "bind",
-                        "read-acl",
-                        "read-current-user-privilege-set",
-                    ],
-                    Kind::Notifications => &["read", "unbind", "read-current-user-privilege-set"],
-                    _ => &[
-                        "read",
-                        "write",
-                        "write-content",
-                        "write-properties",
-                        "bind",
-                        "unbind",
-                        "read-free-busy",
-                        "read-current-user-privilege-set",
-                    ],
-                }
-            } else {
-                &[
-                    "read",
-                    "write",
-                    "write-properties",
-                    "write-content",
-                    "bind",
-                    "unbind",
-                    "read-current-user-privilege-set",
-                ]
-            };
-            let mut v = String::from("<D:current-user-privilege-set>");
-            for p in privs {
-                let _ = write!(v, "<D:privilege><D:{p}/></D:privilege>");
-            }
-            v + "</D:current-user-privilege-set>"
-        }
+        (NS_DAV, "current-user-privilege-set") if obj.is_none() => privilege_set(col?, icloud),
         // T11: iCloud answers 404 for it.
         (NS_CARDDAV, "supported-address-data")
             if !icloud && obj.is_none() && col?.kind == Kind::AddressBook =>
@@ -1571,6 +1526,85 @@ fn prop(cx: &Cx<'_>, s: &State, res: &Res, ns: &str, name: &str) -> Option<Strin
         _ => return None,
     };
     Some(v)
+}
+
+/// The children of `resourcetype`.
+fn resource_type(res: &Res, col: Option<&Collection>) -> Option<&'static str> {
+    Some(match res {
+        Res::Root | Res::Home(_) => "<D:collection/>",
+        Res::Principal => "<D:collection/><D:principal/>",
+        Res::Object(..) => "",
+        Res::Collection(_) => match col?.kind {
+            Kind::Calendar(_) => "<D:collection/><C:calendar/>",
+            Kind::AddressBook => "<D:collection/><CR:addressbook/>",
+            Kind::ScheduleInbox => "<D:collection/><C:schedule-inbox/>",
+            Kind::ScheduleOutbox => "<D:collection/><C:schedule-outbox/>",
+            Kind::Notifications => "<D:collection/><CS:notification/>",
+            Kind::Subscribed => "<D:collection/><CS:subscribed/>",
+        },
+    })
+}
+
+fn report_set(c: &Collection) -> Option<String> {
+    let mut reports: Vec<(&str, &str)> = match c.kind {
+        Kind::Calendar(_) => vec![("C", "calendar-query"), ("C", "calendar-multiget")],
+        Kind::AddressBook => vec![("CR", "addressbook-multiget")],
+        _ => return None,
+    };
+    if c.syncs() {
+        reports.push(("D", "sync-collection"));
+    }
+    let mut v = String::from("<D:supported-report-set>");
+    for (p, r) in reports {
+        let _ = write!(
+            v,
+            "<D:supported-report><D:report><{p}:{r}/></D:report></D:supported-report>"
+        );
+    }
+    Some(v + "</D:supported-report-set>")
+}
+
+fn privilege_set(c: &Collection, icloud: bool) -> String {
+    let privs: &[&str] = if c.has(Quirk::ReadOnly) {
+        &["read", "read-current-user-privilege-set"]
+    } else if icloud {
+        // T11's sets.
+        match c.kind {
+            Kind::AddressBook => &[
+                "read",
+                "write",
+                "bind",
+                "read-acl",
+                "read-current-user-privilege-set",
+            ],
+            Kind::Notifications => &["read", "unbind", "read-current-user-privilege-set"],
+            _ => &[
+                "read",
+                "write",
+                "write-content",
+                "write-properties",
+                "bind",
+                "unbind",
+                "read-free-busy",
+                "read-current-user-privilege-set",
+            ],
+        }
+    } else {
+        &[
+            "read",
+            "write",
+            "write-properties",
+            "write-content",
+            "bind",
+            "unbind",
+            "read-current-user-privilege-set",
+        ]
+    };
+    let mut v = String::from("<D:current-user-privilege-set>");
+    for p in privs {
+        let _ = write!(v, "<D:privilege><D:{p}/></D:privilege>");
+    }
+    v + "</D:current-user-privilege-set>"
 }
 
 fn multistatus_open() -> String {

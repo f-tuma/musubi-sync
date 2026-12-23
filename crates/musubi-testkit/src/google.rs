@@ -1798,29 +1798,14 @@ async fn events_list(
     events_list_inner(&g, &cal, q).unwrap_or_else(|r| r)
 }
 
-fn events_list_inner(g: &Inner, cal: &str, q: Vec<(String, String)>) -> Result<Response, Response> {
-    let p = params(
-        q,
-        &[
-            "maxResults",
-            "pageToken",
-            "syncToken",
-            "timeMin",
-            "timeMax",
-            "showDeleted",
-            "singleEvents",
-        ],
-    )?;
-    if flag(&p, "singleEvents")? {
-        return Err(bad_request(
-            "singleEvents=true is not supported by the fake",
-        ));
-    }
-    let size = max_results(&p, DEFAULT_EVENTS_PAGE, MAX_EVENTS_PAGE)?
-        .min(g.config.max_page_size.max(1) as usize);
-    let s = g.lock();
-    let cal_id = s.resolve(cal);
-    let c = s.calendar(&cal_id).ok_or_else(not_found)?;
+/// Where a read starts: the page token's place, the changes since the sync
+/// token, or a full read.
+fn read_position(
+    p: &BTreeMap<String, String>,
+    cal_id: &str,
+    c: &Calendar,
+    version: u64,
+) -> Result<PageToken, Response> {
     let time = |k: &str| -> Result<Option<Timestamp>, Response> {
         p.get(k)
             .map(|v| v.parse().map_err(|_| bad_request(&format!("Invalid {k}"))))
@@ -1834,7 +1819,7 @@ fn events_list_inner(g: &Inner, cal: &str, q: Vec<(String, String)>) -> Result<R
             "Sync token is no longer valid, a full sync is required.",
         )
     };
-    let pos = match (p.get("pageToken"), p.get("syncToken")) {
+    Ok(match (p.get("pageToken"), p.get("syncToken")) {
         // Continuation: the token carries the query; other parameters are ignored.
         (Some(t), _) => {
             let pos: PageToken = decode(t)
@@ -1859,9 +1844,9 @@ fn events_list_inner(g: &Inner, cal: &str, q: Vec<(String, String)>) -> Result<R
                 .filter(|_| !c.quirks.contains(&Quirk::ExpireEverySyncToken))
                 .ok_or_else(gone)?;
             PageToken {
-                cal: cal_id.clone(),
-                delta: Some((tok.v, s.version)),
-                snapshot: s.version,
+                cal: cal_id.to_owned(),
+                delta: Some((tok.v, version)),
+                snapshot: version,
                 after: None,
                 time_min: None,
                 time_max: None,
@@ -1883,18 +1868,44 @@ fn events_list_inner(g: &Inner, cal: &str, q: Vec<(String, String)>) -> Result<R
                 ));
             }
             PageToken {
-                cal: cal_id.clone(),
+                cal: cal_id.to_owned(),
                 delta: None,
-                snapshot: s.version,
+                snapshot: version,
                 after: None,
                 time_min,
                 time_max,
-                show_deleted: flag(&p, "showDeleted")?,
+                show_deleted: flag(p, "showDeleted")?,
                 served: 0,
                 empty: false,
             }
         }
-    };
+    })
+}
+
+fn events_list_inner(g: &Inner, cal: &str, q: Vec<(String, String)>) -> Result<Response, Response> {
+    let p = params(
+        q,
+        &[
+            "maxResults",
+            "pageToken",
+            "syncToken",
+            "timeMin",
+            "timeMax",
+            "showDeleted",
+            "singleEvents",
+        ],
+    )?;
+    if flag(&p, "singleEvents")? {
+        return Err(bad_request(
+            "singleEvents=true is not supported by the fake",
+        ));
+    }
+    let size = max_results(&p, DEFAULT_EVENTS_PAGE, MAX_EVENTS_PAGE)?
+        .min(g.config.max_page_size.max(1) as usize);
+    let s = g.lock();
+    let cal_id = s.resolve(cal);
+    let c = s.calendar(&cal_id).ok_or_else(not_found)?;
+    let pos = read_position(&p, &cal_id, c, s.version)?;
     let mut body = json!({
         "kind": "calendar#events",
         "etag": etag(c.changed),
