@@ -195,9 +195,16 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
         ]
         .into_iter()
         .find(|r| p.roles.contains_key(r));
-        // Each of the others says `attendee` too.
-        let said = |r: &&ParticipantRole| **r != ParticipantRole::Attendee;
-        let mut exact = p.roles.keys().filter(said).count() <= 1;
+        // `CHAIR` and `OPT-PARTICIPANT` say `attendee` too, `NON-PARTICIPANT`
+        // says the opposite (RFC 5545, 3.2.16).
+        let attends = matches!(
+            role,
+            Some(ParticipantRole::Chair | ParticipantRole::Optional)
+        );
+        let said = |r: &ParticipantRole| {
+            Some(r) == role.as_ref() || attends && *r == ParticipantRole::Attendee
+        };
+        let mut exact = p.roles.keys().all(said);
         p.roles = role.into_iter().map(|r| (r, true)).collect();
         if owns && !owner {
             owner = true;

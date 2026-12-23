@@ -268,6 +268,7 @@ impl Run {
             }
             let rev = if edits.is_empty() { rev } else { self.doc(e).0 };
             let p = self.update(e, rev, sent.clone());
+            let had = self.remote(&key);
             let what = json!({ "before": before, "patch": sent });
             let acc = match self.h.engine.accept(TENANT, p, self.log.submit()).await {
                 Ok(acc) => acc,
@@ -276,7 +277,7 @@ impl Run {
                     // A write that drops them says which it would have lost.
                     let then = self.dropping(&key, &before, &sent);
                     let mut lost = self.missing(&before, &after, &then, true);
-                    lost.extend(displaced(&self.remote(&key), &after, &then));
+                    lost.extend(displaced(&had, &after, &then));
                     let real = |f: &String| {
                         let member = f.split('/').next().unwrap();
                         // Google has either alerts or the default ones: of
@@ -289,8 +290,7 @@ impl Run {
                     };
                     if fields.is_empty() || !fields.iter().all(real) {
                         return Err(TestCaseError::fail(format!(
-                            "refused {fields:?}, lost {lost:?}: {what}, had {}",
-                            self.remote(&key)
+                            "refused {fields:?}, lost {lost:?}: {what}, had {had}"
                         )));
                     }
                     continue;
@@ -305,7 +305,11 @@ impl Run {
                 )));
             }
             let then = self.remote(&key);
-            let lost = self.missing(&before, &after, &then, false);
+            let mut lost = self.missing(&before, &after, &then, false);
+            // Members of the event follow an edit of another one (a day has no
+            // time of day), the roles of a guest do not.
+            let gone = displaced(&had, &after, &then).into_iter();
+            lost.extend(gone.filter(|l| l.starts_with("participants/")));
             if !lost.is_empty() {
                 return Err(TestCaseError::fail(format!(
                     "lost {lost:?}: {what}, got {then}"
@@ -446,6 +450,11 @@ fn cases_that_failed_once() {
         let guest = json!({ "email": format!("{who}@x.test"), "roles": { "attendee": true } });
         Edit::Put("participants", who, guest)
     };
+    let as_role = |role: &str| {
+        let roles = json!({ "attendee": true, role: true });
+        let guest = json!({ "email": "ann@x.test", "roles": roles });
+        Edit::Put("participants", "ann", guest)
+    };
     let alert = json!({ "trigger": { "@type": "OffsetTrigger", "offset": "-PT10M", "relativeTo": "start" }, "action": "display" });
     let lost = json!({ "address": "a@x.test", "label": "boat", "pref": 1 });
     let cases = [
@@ -564,6 +573,16 @@ fn cases_that_failed_once() {
                 json!({ "attendee": true, "optional": true }),
             )],
             (1, 0),
+        ),
+        // Who is only informed is no attendee any more, though the provider
+        // said so by `optional` alone and the edit repeats it.
+        (
+            EVENT,
+            false,
+            false,
+            vec![as_role("optional")],
+            vec![Edit::Drop("participants", 0), as_role("informational")],
+            (0, 1),
         ),
         // The own reply.
         (

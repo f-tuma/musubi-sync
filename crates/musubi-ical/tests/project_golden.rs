@@ -2,6 +2,8 @@
 //! `encode` did not write: each case was a counterexample of
 //! `project_proptest.rs`.
 
+use std::collections::BTreeSet;
+
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::patch::{Map, diff};
 use musubi_model::write::{CodecWrite, ContactPatch, EventPatch, KindWrite};
@@ -148,6 +150,53 @@ fn participants_are_one_line_each_under_their_address() {
         body.contains("ATTENDEE;CN=Room;ROLE=NON-PARTICIPANT:urn:uuid:1"),
         "{body}"
     );
+}
+
+/// Every combination of roles is stored whole or refused. [`created`] checks
+/// that the projection is what the codec reads back.
+#[test]
+fn roles_are_refused_exactly_when_the_body_loses_one() {
+    const ROLES: [&str; 5] = ["attendee", "optional", "chair", "informational", "owner"];
+    // `OPT-PARTICIPANT` and `CHAIR` take part, `NON-PARTICIPANT` does not
+    // (RFC 5545, 3.2.16).
+    let told = |roles: &[&str]| -> BTreeSet<String> {
+        let attends = roles.iter().any(|r| ["optional", "chair"].contains(r));
+        let implied = attends.then_some("attendee");
+        let all = roles.iter().copied().chain(implied);
+        all.map(str::to_owned).collect()
+    };
+    let mut stored = Vec::new();
+    for set in 1..1u32 << ROLES.len() {
+        let has = |(i, r): (usize, &&'static str)| (set >> i & 1 == 1).then_some(*r);
+        let roles: Vec<&str> = ROLES.iter().enumerate().filter_map(has).collect();
+        let guest = person(json!("ann@x.test"), "Ann", &roles);
+        let doc = timed(json!({ "participants": { "ann@x.test": guest } }));
+        let p = project::<Event>(doc.clone());
+        let read = p["participants"]["ann@x.test"]["roles"].as_object();
+        let read: Vec<&str> = read.expect("roles").keys().map(String::as_str).collect();
+        created::<Event>(p.clone());
+        let whole = told(&read) == told(&roles);
+        let expected: &[&str] = match whole {
+            true => &[],
+            false => &["participants/ann@x.test/roles"],
+        };
+        assert_eq!(refused(doc), expected, "{roles:?} reads back as {read:?}");
+        if whole {
+            stored.push(roles.join(" "));
+        }
+    }
+    let guests = [
+        "attendee",
+        "optional",
+        "attendee optional",
+        "chair",
+        "attendee chair",
+        "informational",
+    ];
+    let mut expected: Vec<String> = guests.map(str::to_owned).into();
+    expected.push("owner".to_owned());
+    expected.extend(guests.map(|g| format!("{g} owner")));
+    assert_eq!(stored, expected);
 }
 
 #[test]

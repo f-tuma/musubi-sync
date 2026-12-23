@@ -143,9 +143,9 @@ fn contact_edit() -> impl Strategy<Value = Edit> {
 }
 
 fn event_edit() -> impl Strategy<Value = Edit> {
-    let guest = (0..4usize, any::<bool>(), 0..4usize).prop_map(|(who, reply, role)| {
+    let guest = (0..4usize, any::<bool>(), 0..5usize).prop_map(|(who, reply, role)| {
         let who = ["ann", "bob", "cat", "dan"][who];
-        let role = ["attendee", "optional", "chair", "owner"][role];
+        let role = ["attendee", "optional", "chair", "owner", "informational"][role];
         let mut p =
             json!({ "email": format!("{who}@x.test"), "roles": { "attendee": true, role: true } });
         if reply {
@@ -267,8 +267,8 @@ fn facts(doc: &Value) -> BTreeMap<String, String> {
     out
 }
 
-/// [`facts`], as far as a provider can tell them apart: `optional` and
-/// `chair` say `attendee` too, a provider has one role for both.
+/// [`facts`] with what they imply: who is `optional` or `chair` is an
+/// `attendee` too, a provider has one role for both.
 fn told(doc: &Value) -> BTreeMap<String, String> {
     let mut out = facts(doc);
     let implied: Vec<String> = out
@@ -277,7 +277,7 @@ fn told(doc: &Value) -> BTreeMap<String, String> {
         .filter_map(|(k, _)| k.strip_suffix("/optional").or(k.strip_suffix("/chair")))
         .map(|k| format!("{k}/attendee"))
         .collect();
-    out.retain(|k, _| !implied.contains(k));
+    out.extend(implied.into_iter().map(|k| (k, "true".to_owned())));
     out
 }
 
