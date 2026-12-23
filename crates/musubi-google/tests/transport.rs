@@ -46,7 +46,7 @@ async fn env(config: Config) -> Env {
     let mut google = GoogleConfig::new("client", SecretString::from("secret"));
     google.api_base = g.calendar_api().parse().unwrap();
     google.token_url = g.token_url().parse().unwrap();
-    let p = GoogleProvider::new(google, Arc::new(WallClock)).unwrap();
+    let p = GoogleProvider::new(google, Arc::new(WallClock), |a| Ok(a.to_string())).unwrap();
     let mut cx = account_cx(AccountId::from_u128(1), Timestamp::now());
     cx.credential = Credential::Bearer(g.access_token().into());
     cx.clock = Arc::new(WallClock);
@@ -545,7 +545,7 @@ async fn a_watch_answer_that_is_not_json_is_an_error_with_its_cause() {
     let (server, _calls) = webhook().await;
     let mut google = GoogleConfig::new("client", SecretString::from("secret"));
     google.api_base = server.to_string().parse().unwrap();
-    let p = GoogleProvider::new(google, Arc::new(WallClock)).unwrap();
+    let p = GoogleProvider::new(google, Arc::new(WallClock), |a| Ok(a.to_string())).unwrap();
     let hook = "https://musubi.example.test/push".parse().unwrap();
     let err = p
         .subscribe(&e.cx, &e.cal, &hook, &ChannelId("chan-a".into()))

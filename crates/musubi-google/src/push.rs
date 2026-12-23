@@ -157,7 +157,10 @@ mod tests {
 
     fn provider(now: &str) -> GoogleProvider {
         let config = GoogleConfig::new("client", SecretString::from("secret"));
-        GoogleProvider::new(config, Arc::new(Fixed(now.parse().unwrap()))).unwrap()
+        GoogleProvider::new(config, Arc::new(Fixed(now.parse().unwrap())), |a| {
+            Ok(a.to_string())
+        })
+        .unwrap()
     }
 
     fn sub(channel: &str, token: &str) -> Subscription {

@@ -107,6 +107,7 @@ impl<'a> Rig<'a> {
                 requests_per_minute: Some(600),
             },
             Arc::new(self.clock.clone()),
+            |a| Ok(a.to_string()),
         )
         .expect("provider");
         Engine::new(

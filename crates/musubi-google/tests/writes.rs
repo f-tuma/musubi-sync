@@ -14,7 +14,8 @@ use musubi_model::write::{
 };
 use musubi_model::{
     AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId, Provider,
-    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SyncError, WriteOp, WriteRequest,
+    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, StoreError, SyncError, WriteOp,
+    WriteRequest,
 };
 use musubi_testkit::account_cx;
 use musubi_testkit::google::{Config, Endpoint, FakeGoogle, Fault};
@@ -37,6 +38,16 @@ struct Env {
     cx: AccountCx,
 }
 
+/// Accounts 1 and 2 are two tenants' accounts of one Google user, 3 is
+/// another user's; the store cannot read 4.
+fn user_of(a: AccountId) -> Result<String, StoreError> {
+    match a.as_u128() {
+        1 | 2 => Ok("ada".into()),
+        3 => Ok("bea".into()),
+        _ => Err(StoreError::NotFound),
+    }
+}
+
 async fn env() -> Env {
     let g = FakeGoogle::start(Config::default()).await.unwrap();
     let mut google = GoogleConfig::new("client", SecretString::from("secret"));
@@ -45,7 +56,7 @@ async fn env() -> Env {
     google.people_base = g.people_api().parse().unwrap();
     google.token_url = g.token_url().parse().unwrap();
     google.discover_tasks_people = true;
-    let p = GoogleProvider::new(google, Arc::new(WallClock)).unwrap();
+    let p = GoogleProvider::new(google, Arc::new(WallClock), user_of).unwrap();
     let mut cx = account_cx(AccountId::from_u128(1), Timestamp::now());
     cx.credential = Credential::Bearer(g.access_token().into());
     cx.clock = Arc::new(WallClock);
@@ -170,6 +181,17 @@ fn writes(g: &FakeGoogle, method: &str) -> Vec<String> {
 }
 
 impl Env {
+    /// `call` in the turn of `cx`'s account, as the engine delivers.
+    async fn in_turn<T>(
+        &self,
+        cx: &AccountCx,
+        kind: EntityKind,
+        call: impl Future<Output = T>,
+    ) -> T {
+        let _turn = self.p.turn(cx.account, kind).await.unwrap();
+        call.await
+    }
+
     async fn apply(&self, req: &WriteRequest) -> ApplyOutcome {
         self.p.apply(&self.cx, req).await.unwrap()
     }
@@ -723,6 +745,63 @@ async fn a_single_value_is_sent_without_the_profiles() {
     assert_eq!(c.anniversaries[0].date.day, Some(8));
 }
 
+/// Google counts by user (O8): two tenants may have connected the same one.
+#[tokio::test]
+async fn people_writes_of_two_accounts_of_one_user_run_one_at_a_time() {
+    let e = env().await;
+    let cx = |id| {
+        let mut cx = account_cx(AccountId::from_u128(id), Timestamp::now());
+        cx.credential = Credential::Bearer(e.g.access_token().into());
+        cx
+    };
+    let (ada, ada2, bea) = (cx(1), cx(2), cx(3));
+    let contact = EntityKind::Contact;
+    let a = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
+    let b = create(EntityKind::Contact, contacts(), "b", new_contact("Bea"));
+    // The latency gives a second request room to overlap the first.
+    e.g.set_latency(Duration::from_millis(100));
+    let (x, y) = tokio::join!(
+        e.in_turn(&ada, contact, e.p.apply(&ada, &a)),
+        e.in_turn(&ada2, contact, e.p.apply(&ada2, &b)),
+    );
+    applied(x.unwrap());
+    applied(y.unwrap());
+    assert_eq!(e.g.max_in_flight(), 1);
+    // Another user does not wait.
+    e.g.set_latency(Duration::ZERO);
+    e.g.hold();
+    let c = create(EntityKind::Contact, contacts(), "c", new_contact("Cyd"));
+    let d = create(EntityKind::Contact, contacts(), "d", new_contact("Dee"));
+    let both = async {
+        tokio::time::timeout(Duration::from_secs(30), e.g.reached(2))
+            .await
+            .expect("two users were serialised");
+        e.g.release();
+    };
+    let (x, y, ()) = tokio::join!(
+        e.in_turn(&ada, contact, e.p.apply(&ada, &c)),
+        e.in_turn(&bea, contact, e.p.apply(&bea, &d)),
+        both,
+    );
+    applied(x.unwrap());
+    applied(y.unwrap());
+}
+
+#[tokio::test]
+async fn an_unknown_user_gets_no_turn_for_a_contact() {
+    let e = env().await;
+    let unknown = AccountId::from_u128(4);
+    let err = e.p.turn(unknown, EntityKind::Contact).await.unwrap_err();
+    assert!(matches!(err, SyncError::Transient(_)), "{err:?}");
+    // The other kinds have no order.
+    assert!(
+        e.p.turn(unknown, EntityKind::Event)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn people_lost_create_and_visibility_delay() {
     let e = env().await;
@@ -754,16 +833,17 @@ async fn people_writes_run_one_at_a_time_per_account() {
     let (a, b) = (contact("a"), contact("b"));
     let update = update(EntityKind::Contact, &changed, contacts(), next);
     let delete = delete(EntityKind::Contact, &deleted, contacts());
+    let kind = EntityKind::Contact;
     // The latency gives a second request room to overlap the first.
     e.g.set_latency(Duration::from_millis(100));
     let (w, x, y, z, lc, lu, ld) = tokio::join!(
-        e.p.apply(&e.cx, &a),
-        e.p.apply(&e.cx, &b),
-        e.p.apply(&e.cx, &update),
-        e.p.apply(&e.cx, &delete),
-        e.p.locate(&e.cx, &a),
-        e.p.locate(&e.cx, &update),
-        e.p.locate(&e.cx, &delete),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &a)),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &b)),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &update)),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &delete)),
+        e.in_turn(&e.cx, kind, e.p.locate(&e.cx, &a)),
+        e.in_turn(&e.cx, kind, e.p.locate(&e.cx, &update)),
+        e.in_turn(&e.cx, kind, e.p.locate(&e.cx, &delete)),
     );
     for out in [w, x, y] {
         applied(out.unwrap());
@@ -785,7 +865,11 @@ async fn people_writes_run_one_at_a_time_per_account() {
             .expect("calendar writes were serialised");
         e.g.release();
     };
-    let (x, y, ()) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b), both);
+    let (x, y, ()) = tokio::join!(
+        e.in_turn(&e.cx, EntityKind::Event, e.p.apply(&e.cx, &a)),
+        e.in_turn(&e.cx, EntityKind::Event, e.p.apply(&e.cx, &b)),
+        both,
+    );
     applied(x.unwrap());
     applied(y.unwrap());
     assert_eq!(e.g.max_in_flight(), 2);
@@ -986,6 +1070,7 @@ fn capabilities_after_t13() {
     let p = GoogleProvider::new(
         GoogleConfig::new("client", SecretString::from("secret")),
         Arc::new(WallClock),
+        user_of,
     )
     .unwrap();
     assert!(p.writer().is_some());

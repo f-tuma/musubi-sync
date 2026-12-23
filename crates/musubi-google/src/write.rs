@@ -16,8 +16,9 @@
 //!   from `sent_at` on.
 //! - **People:** `createContact` with the client key in `clientData`,
 //!   `updateContact` with the etag in the body and `updatePersonFields`,
-//!   `deleteContact` (no etag: compared by a `get` first). One People write
-//!   or `locate` at a time per account.
+//!   `deleteContact` (no etag: compared by a `get` first). One contact is
+//!   delivered at a time per Google user, whichever accounts are theirs: the
+//!   caller takes [`GoogleProvider::turn`] before it records a write as sent.
 //!
 //! An update sends only the top-level fields that differ from the base, and
 //! `null` for a removed one: Google keeps everything else as stored. The
@@ -38,21 +39,23 @@
 //! and the write is [`Rejection::RemoteIdCollision`], never an overwrite.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, Weak};
 
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::provider::Provider;
 use musubi_model::remote::RemoteRef;
 use musubi_model::{
     AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId,
-    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, SyncError, Validator,
-    WriteOp, WriteRequest,
+    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, StoreError, SyncError,
+    Validator, WriteOp, WriteRequest,
 };
 use reqwest::header::{IF_MATCH, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::encode::{INSTANCES, event_view, same_task};
 use crate::people::{PERSON_FIELDS, written};
@@ -85,15 +88,70 @@ const UPDATABLE: &[&str] = &[
     "urls",
 ];
 
-/// One lock per account for People writes.
-// shortcut: per process and per AccountId, so two daemons or two tenants on one Google user can still write at once; upgrade to a lock keyed by the Google user across processes if O8's limit shows up as People errors.
-#[derive(Debug, Default)]
-pub(crate) struct PeopleLocks(Mutex<HashMap<AccountId, Arc<futures_util::lock::Mutex<()>>>>);
+/// The Google user (`sub`) an account belongs to.
+/// It reads a store, so it runs on the blocking pool.
+pub(crate) type UserOf = Arc<dyn Fn(AccountId) -> Result<String, StoreError> + Send + Sync>;
+
+/// The locks that are held or waited for.
+type Locks<K> = Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>;
+
+/// Who delivers a contact: Google asks for one mutate request at a time per
+/// user (O8), and two tenants may connect the same one. The node is the only
+/// process on its accounts (`musubi-syncd` holds the data directory's lock),
+/// so the order lives in memory. The accounts of a user take turns, each with
+/// the first of its own queue: a tenant that writes a thousand contacts does
+/// not make another wait for them.
+pub(crate) struct PeopleLocks {
+    user_of: UserOf,
+    accounts: Locks<AccountId>,
+    users: Locks<String>,
+}
+
+/// The turn to deliver one contact, until dropped ([`GoogleProvider::turn`]).
+#[derive(Debug)]
+pub struct PeopleTurn {
+    _user: OwnedMutexGuard<()>,
+    _account: OwnedMutexGuard<()>,
+}
+
+/// The lock of `key`; waiters get it in the order of asking.
+async fn acquire<K: Eq + Hash>(locks: &Locks<K>, key: K) -> OwnedMutexGuard<()> {
+    let lock = {
+        let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, l| l.strong_count() > 0);
+        let known = map.get(&key).and_then(Weak::upgrade);
+        known.unwrap_or_else(|| {
+            let new = Arc::default();
+            map.insert(key, Arc::downgrade(&new));
+            new
+        })
+    };
+    lock.lock_owned().await
+}
 
 impl PeopleLocks {
-    fn of(&self, account: AccountId) -> Arc<futures_util::lock::Mutex<()>> {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(account).or_default().clone()
+    pub(crate) fn new(user_of: UserOf) -> Self {
+        Self {
+            user_of,
+            accounts: Mutex::default(),
+            users: Mutex::default(),
+        }
+    }
+
+    /// Waits for the account's turn. An unknown user is an error, not a write
+    /// out of turn.
+    async fn turn(&self, account: AccountId) -> Result<PeopleTurn, SyncError> {
+        let of_account = acquire(&self.accounts, account).await;
+        let user_of = self.user_of.clone();
+        let user = match tokio::task::spawn_blocking(move || user_of(account)).await {
+            Ok(user) => user.map_err(|e| SyncError::Transient(e.into()))?,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => return Err(SyncError::Transient(e.into())),
+        };
+        Ok(PeopleTurn {
+            _user: acquire(&self.users, user).await,
+            _account: of_account,
+        })
     }
 }
 
@@ -403,11 +461,7 @@ impl ProviderWrite for GoogleProvider {
         match o.target {
             Target::Calendar => self.apply_event(cx, req, o.collection).await,
             Target::Tasks(list) => self.apply_task(cx, req, list).await,
-            Target::People => {
-                let lock = self.people_locks.of(cx.account);
-                let _held = lock.lock().await;
-                self.apply_person(cx, req).await
-            }
+            Target::People => self.apply_person(cx, req).await,
         }
     }
 
@@ -415,11 +469,6 @@ impl ProviderWrite for GoogleProvider {
         let o = op(req)?;
         let found = |obj: Option<RemoteObject>| obj.map_or(Located::Absent, Located::found);
         match (&req.op, o.target) {
-            (WriteOp::Update { target, .. } | WriteOp::Delete { target, .. }, Target::People) => {
-                let lock = self.people_locks.of(cx.account);
-                let _held = lock.lock().await;
-                Ok(found(self.current(cx, target.clone()).await?))
-            }
             // shortcut: a series update with instances is located by the series alone, so a lost answer is resent and the resend finds its instances ours (`patch_instances`); locate the instances too if a resend ever costs more than one read each.
             (WriteOp::Update { target, .. } | WriteOp::Delete { target, .. }, _) => {
                 Ok(found(self.current(cx, target.clone()).await?))
@@ -444,8 +493,6 @@ impl ProviderWrite for GoogleProvider {
                     .await
             }
             (WriteOp::Create { client_key, .. }, Target::People) => {
-                let lock = self.people_locks.of(cx.account);
-                let _held = lock.lock().await;
                 self.locate_person(cx, client_key, req.sent_at).await
             }
             _ => Err(permanent("unknown write operation")),
@@ -454,6 +501,22 @@ impl ProviderWrite for GoogleProvider {
 }
 
 impl GoogleProvider {
+    /// Waits for the account's turn to deliver an entity of `kind`: one
+    /// contact at a time per Google user, `None` for the other kinds. Held
+    /// from before a write is recorded as sent until its answer, `locate`
+    /// included: `locate` takes a lost create for absent some minutes after
+    /// `sent_at`, so the time in the queue must not count.
+    pub async fn turn(
+        &self,
+        account: AccountId,
+        kind: EntityKind,
+    ) -> Result<Option<PeopleTurn>, SyncError> {
+        match kind {
+            EntityKind::Contact => self.people_locks.turn(account).await.map(Some),
+            _ => Ok(None),
+        }
+    }
+
     async fn apply_event(
         &self,
         cx: &AccountCx,
@@ -980,7 +1043,51 @@ fn person_id(key: &RemoteKey) -> Result<&str, SyncError> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
+
     use super::*;
+
+    /// One tenant has a queue of writes: the user's other tenant goes after
+    /// the one that is out, not after the queue.
+    #[test]
+    fn a_waiting_tenant_gets_its_turn_while_the_other_keeps_writing() {
+        // With one thread, a lookup is done when a task given after it is.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(turns_alternate());
+    }
+
+    async fn turns_alternate() {
+        let locks = PeopleLocks::new(Arc::new(|_| Ok("ada".into())));
+        let (busy, other) = (AccountId::from_u128(1), AccountId::from_u128(2));
+
+        let first = locks.turn(busy).await.unwrap();
+        let mut second = Box::pin(locks.turn(busy));
+        let mut waiting = Box::pin(locks.turn(other));
+        // Each is as far as it gets before the next one asks.
+        for turn in [&mut second, &mut waiting] {
+            assert!(turn.as_mut().now_or_never().is_none());
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(turn.as_mut().now_or_never().is_none());
+        }
+
+        drop(first);
+        let turn = tokio::select! {
+            biased;
+            _ = &mut second => panic!("jumped the queue"),
+            t = &mut waiting => t.unwrap(),
+        };
+        assert!(second.as_mut().now_or_never().is_none(), "two at once");
+        drop(turn);
+        drop(second.await.unwrap());
+
+        // Only the locks in use are kept.
+        let _third = locks.turn(other).await.unwrap();
+        assert_eq!(locks.accounts.lock().unwrap().len(), 1);
+        assert_eq!(locks.users.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn event_id_is_the_reserved_key_and_nothing_else() {
