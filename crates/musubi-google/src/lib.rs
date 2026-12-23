@@ -13,7 +13,7 @@ mod push;
 mod tasks;
 mod write;
 
-pub use codec::GoogleCodec;
+pub use codec::{GoogleCodec, master};
 pub use people::PeopleCodec;
 pub use provider::{GoogleConfig, GoogleProvider};
 pub use tasks::TasksCodec;

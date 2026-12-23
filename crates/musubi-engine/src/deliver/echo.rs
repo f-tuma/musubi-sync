@@ -28,9 +28,10 @@ use musubi_model::{
 use serde_json::json;
 
 use super::candidates::names_objects;
-use super::{Ready, Seen, Sent, Step, Target, Worker, lock, projected, unstamped};
+use super::{Ready, Seen, Sent, Step, Target, Worker, lock};
 use crate::asof::AsOf;
 use crate::jobs::Cx;
+use crate::storable::{projection, unstamped};
 use crate::{Engine, EngineError, ingest, overlay};
 
 /// Stands for the version our create made when only a later one was seen;
@@ -151,8 +152,8 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(false);
         }
         // `None` for a provisional item: nothing at the provider to hide.
-        let Some(content) = ingest::provider_state(r.item, &r.codecs, self.index())
-            .and_then(|doc| projected(&r.wf, &doc))
+        let Some(content) = ingest::provider_state(r.item, &r.codecs)
+            .and_then(|doc| projection(&r.wf, &doc))
             .map(unstamped)
         else {
             return Ok(false);

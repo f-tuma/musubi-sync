@@ -37,12 +37,14 @@ mod accept;
 mod asof;
 mod attendee;
 mod deliver;
+mod edits;
 mod ingest;
 mod jobs;
 mod merge;
 mod overlay;
 mod project;
 mod redecode;
+mod storable;
 mod task_index;
 mod writer;
 
@@ -171,7 +173,14 @@ pub struct Codecs {
     /// collection: its own attendee there may change its reply (plan 5.5,
     /// K8). `None`, or a collection it gives none for: no reply is written.
     pub own_address: Option<OwnAddressFn>,
+    /// The content of a series without its exceptions, so that a mutation
+    /// that concerns none is checked without reading them. `None`, or an
+    /// object it gives none for: the whole content is read.
+    pub master: Option<MasterFn>,
 }
+
+/// [`Codecs::master`].
+pub type MasterFn = fn(&Raw) -> Option<Raw>;
 
 /// [`Codecs::exceptions`].
 pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String)>;

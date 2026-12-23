@@ -1,25 +1,8 @@
 // Delivery, conflicts and uncertainty (docs/plan/phase3.md ch. 5, K7). Uses
-// the accept log of `k3.rs`; the worker's `Sent` and outcome records reach
+// the accept log of `log.rs`; the worker's `Sent` and outcome records reach
 // `outbox.db` as soon as they are written (the applier never lags here).
 
-use musubi_engine::RecordLog;
 use musubi_model::write::{ApplyOutcome, Rejection};
-
-/// A record log appending to `log` and applying each record at once.
-fn records(log: &Log, h: &H) -> RecordLog {
-    let (log, outbox) = (log.0.clone(), h.outbox.clone());
-    Arc::new(move |cmd: Cmd| {
-        let mut l = log.lock().unwrap();
-        let pos = Pos(l.len() as u64 + 1);
-        outbox
-            .lock()
-            .unwrap()
-            .apply(TENANT, &[(pos, &cmd)])
-            .map_err(EngineError::Store)?;
-        l.push((pos, cmd));
-        Ok(pos)
-    })
-}
 
 /// A synced event `a` whose engine delivers through `log`.
 async fn delivering() -> (H, EntityId, u64, Log) {
@@ -47,14 +30,6 @@ fn change_remote(h: &H, key: &str, v: &str, f: impl FnOnce(&mut serde_json::Valu
     let mut doc = remote(h, key);
     f(&mut doc);
     h.put("cal1", key, v, &ev(doc), None);
-}
-
-fn states(h: &H, m: Pos) -> Vec<DeliveryState> {
-    h.store().deliveries_of(m).unwrap().into_iter().map(|d| d.state).collect()
-}
-
-fn delivery(h: &H, e: EntityId) -> Delivery {
-    stored(h, e).placements[0].delivery
 }
 
 #[tokio::test]
@@ -293,19 +268,6 @@ async fn a_crash_between_a_synthetic_sent_and_its_outcome() {
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
 }
 
-/// The `reason` of the last outcome recorded for `m`.
-fn reason(log: &Log, m: Pos) -> Option<String> {
-    let l = log.0.lock().unwrap();
-    let o = l
-        .iter()
-        .rev()
-        .filter(|(_, c)| c.kind == CmdKind::Outcome)
-        .map(|(_, c)| OutcomeBody::decode(&c.body).unwrap())
-        .find(|o| o.mutation == m)?;
-    let v: serde_json::Value = serde_json::from_str(o.outcome?.get()).unwrap();
-    v["reason"].as_str().map(str::to_owned)
-}
-
 fn sents(log: &Log) -> usize {
     log.0.lock().unwrap().iter().filter(|(_, c)| c.kind == CmdKind::Sent).count()
 }
@@ -357,6 +319,58 @@ async fn a_write_too_large_to_record_fails_unsupported() {
     assert_eq!(reason(&log, m).as_deref(), Some("unsupported"));
     assert_eq!(sents(&log), 0, "nothing recorded");
     assert_eq!(h.fake.calls().apply, 0, "nothing sent");
+}
+
+/// A field the codec's projection drops is refused before anything is
+/// logged. If a mutation accepted earlier (by a codec that kept the field)
+/// meets it only at delivery, the mutation fails visibly and the entity goes
+/// back to the provider's state: it never ends synced without the field.
+#[tokio::test]
+async fn a_field_the_projection_drops_is_refused_and_never_synced() {
+    let (mut h, e, rev, log) = delivering().await;
+    let described = |rev| Proposal {
+        entity: e,
+        kind: EntityKind::Event,
+        op: MutationOp::Update,
+        base_rev: Some(rev),
+        patch: patch(json!({ "description": "lost", "title": "kept" })),
+    };
+    let m = projected(&h, &log, described(rev)).await;
+    let canonical = musubi_engine::WriteFn::of::<Event, CanonicalCodec>();
+    let codecs = Codecs {
+        event: Some(DecodeFn::of::<CanonicalCodec>()),
+        event_write: Some(musubi_engine::WriteFn {
+            encode: canonical.encode,
+            project: |v| {
+                let mut v = v.clone();
+                v.as_object_mut()?.remove("description");
+                Some(v)
+            },
+        }),
+        ..Codecs::default()
+    };
+    h.engine = h.engine_codecs(h.vault.clone(), codecs);
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    assert_eq!(reason(&log, m).as_deref(), Some("unsupported"));
+    assert_eq!(h.fake.calls().apply, 0, "nothing sent");
+    let v = stored(&h, e);
+    assert_eq!(title(&v), "", "back to the provider's state");
+
+    let r = h
+        .engine
+        .accept(TENANT, described(v.rev), |body| -> Result<musubi_engine::Submitted<EngineError>, EngineError> {
+            body()?;
+            panic!("a body to log")
+        })
+        .await;
+    match r {
+        Err(EngineError::Mutation(MutationError::UnsupportedField { fields })) => {
+            assert_eq!(fields, ["description"]);
+        }
+        r => panic!("{r:?}"),
+    }
 }
 
 #[tokio::test]
