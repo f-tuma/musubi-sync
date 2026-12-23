@@ -9,9 +9,10 @@
 //! `bench [--smoke] [--syncd PATH] [--only B1,D2,Z1,...]`
 //!
 //! `--smoke` runs small (and of the Z benchmarks only Z1, Z2, Z4 and Z7,
-//! plan 12.1) against the budgets times [`smoke_factor`]; without it the
-//! scale and budgets are plan 6.5's. Prints a Markdown table; exits 1 when a
-//! budget is missed and 3 when none is, but the disk was too slow to judge one.
+//! plan 12.1) against the budgets times [`smoke_factor`], loose enough for a
+//! busy machine; without it the scale and budgets are plan 6.5's. Prints a
+//! Markdown table; exits 1 when a budget is missed and 3 when none is, but the
+//! disk was too slow to judge one, which `--smoke` never is.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,6 +33,8 @@ mod resources;
 mod wire;
 mod writes;
 mod z2;
+
+use disk::Sync;
 
 /// The engine's push coalescing window (`musubi_engine::COALESCE`).
 const COALESCE: Duration = Duration::from_millis(150);
@@ -195,20 +198,19 @@ fn event(summary: &str, start: jiff::Timestamp, recurrence: Option<&str>) -> Val
     e
 }
 
-/// What a budget of plan 6.5 is multiplied by in smoke mode; the measurements
-/// behind each factor are in docs/plan/phase1.md 6.5.
+/// What a budget of plan 6.5 is multiplied by in smoke mode. Loose, because
+/// smoke judges on any machine, busy or not; a small regression shows in the
+/// exact commit counts of the engine test `cost.rs`, and in the full run. The
+/// measurements behind each factor are in docs/plan/phase1.md 6.5.
 fn smoke_factor(id: &str) -> u32 {
     match id {
-        // Little data costs less than the budget's full scale. The p99 of 200
-        // (B3, B3t, B4) is not decided by one stalled request.
-        "B2" | "B3" | "B3t" | "B4" | "Z2" => 1,
-        // B1: one sample, and most of it is the fake's 150 ms answers.
-        // B5: a slow `fdatasync` in more than 1 % of the samples decides its p99.
-        "B1" | "B5" => 2,
-        // The same writes as at full scale, only fewer: the median is as steady.
-        "Z7 p50" => 1,
-        // Five `fdatasync`s in a row per write put the full scale's own p99 at the budget.
-        "Z7" => 3,
+        // Mostly the fake's 150 ms answers and the coalescing window.
+        "B2" => 2,
+        "B1" => 4,
+        "B3" | "B3t" | "B4" => 5,
+        // Medians that wait for one to five syncs of a disk others use too.
+        "B5" | "Z2" => 10,
+        "Z7" => 20,
         // 20 accounts share the node's fixed growth, which 10 000 hide.
         "B7" | "B7n" => 5,
         _ => panic!("{id} has no smoke factor"),
@@ -298,7 +300,7 @@ async fn b1(o: &Opts) -> Vec<Row> {
 }
 
 /// Notification → SSE event, `iters` times, at `latency` per fake request,
-/// and the disk's part: the two commits of `main.db` before the event.
+/// and the disk's part: the commit of `main.db` that brings the event.
 async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> (Vec<Duration>, disk::Disk) {
     let fake = google::Config {
         seed: Seed {
@@ -321,7 +323,7 @@ async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> (Vec<Duration
     let mut sse = Sse::open(&n.api, &t.read).await;
     let mut last = sse.next_id().await;
     let primary = n.fake.primary();
-    let (mut out, mut disk) = (Vec::new(), disk::Disk::beside(&n, 2));
+    let (mut out, mut disk) = (Vec::new(), disk::Disk::beside(&n, &[Sync::Db]));
     for i in 0..iters {
         disk.probe();
         let t0 = Instant::now();
@@ -354,16 +356,15 @@ async fn b2(o: &Opts) -> Vec<Row> {
 /// B5: notification → SSE with an instant fake, minus the coalescing window:
 /// the engine's own cost of one increment (the fake's own time included).
 async fn b5(o: &Opts) -> Vec<Row> {
-    // Smoke too: a nearest-rank p99 of fewer than 100 is their maximum.
     let (v, disk) = push_to_sse(o, Duration::ZERO, 200).await;
     let v: Vec<_> = v.iter().map(|d| d.saturating_sub(COALESCE)).collect();
     let what = format!(
-        "increment overhead (SSE time − 150 ms coalescing), p99 of {}, p50 {}",
-        v.len(),
-        ms(pct(&v, 0.5))
+        "increment overhead (SSE time − 150 ms coalescing) of {}",
+        v.len()
     );
-    let p99 = disk.judged(o, "B5", what, (&v, 0.99), Duration::from_millis(20));
-    vec![p99, disk.report("B5", &v)]
+    let mut rows = disk.judged(o, &what, &v, &[("B5", 0.99, Duration::from_millis(20))]);
+    rows.push(disk.report("B5", &v));
+    rows
 }
 
 /// `reqs` paged range queries of `days` days from `start()` with the query

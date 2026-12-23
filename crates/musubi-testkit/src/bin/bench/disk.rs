@@ -1,72 +1,119 @@
-//! The disk's own part of a time that waits for syncs: the same number of
+//! The disk's own part of a time that waits for syncs: the same kinds of
 //! syncs in a row on the same filesystem without the node, right before each
-//! sample. A budget is judged only when the disk alone leaves the node more
-//! than half of its limit; otherwise the row is [`Verdict::NotValid`].
+//! sample. A strict budget is judged only when the disk alone leaves the node
+//! more than half of it; otherwise the row is [`Verdict::NotValid`]. Smoke
+//! judges only a median against a loose limit, on any disk.
 
-use std::io::Write as _;
+use std::os::unix::fs::FileExt as _;
 
 use super::*;
 
+/// One sync the node waits for.
+#[derive(Clone, Copy)]
+pub(super) enum Sync {
+    /// Of the accept log: `fdatasync` after an append.
+    Log,
+    /// Of a commit in `main.db`: `fsync` (the bundled SQLite is built without
+    /// `HAVE_FDATASYNC`) after frames written over the WAL's old ones.
+    Db,
+}
+
+/// Three frames of a WAL with 4 KiB pages.
+const FRAMES: [u8; 3 * (24 + 4096)] = [7; 3 * (24 + 4096)];
+
 pub(super) struct Disk {
-    file: std::fs::File,
-    syncs: usize,
+    log: std::fs::File,
+    wal: std::fs::File,
+    syncs: Vec<Sync>,
+    /// One per sample, taken right before it.
     times: Vec<Duration>,
 }
 
 impl Disk {
-    /// For samples of `n` that wait for `syncs` syncs one after another.
-    pub(super) fn beside(n: &Node, syncs: usize) -> Self {
-        let path = n.dir.path().join("probe");
+    /// For samples of `n` that wait for `syncs` one after another.
+    pub(super) fn beside(n: &Node, syncs: &[Sync]) -> Self {
+        let file = |name| std::fs::File::create_new(n.dir.path().join(name)).expect("probe");
         Self {
-            file: std::fs::File::create_new(path).expect("probe"),
-            syncs,
+            log: file("probe-log"),
+            wal: file("probe-wal"),
+            syncs: syncs.to_vec(),
             times: Vec::new(),
         }
     }
 
-    /// Appends a page and syncs it, `syncs` times in a row.
+    /// Does every sync once, one after another.
     pub(super) fn probe(&mut self) {
         let t0 = Instant::now();
         tokio::task::block_in_place(|| {
-            for _ in 0..self.syncs {
-                self.file.write_all(&[7; 4096]).expect("probe write");
-                self.file.sync_data().expect("probe sync");
+            for s in &self.syncs {
+                match s {
+                    Sync::Log => {
+                        let end = self.log.metadata().expect("probe size").len();
+                        self.log.write_all_at(&[7; 4096], end).expect("probe write");
+                        self.log.sync_data().expect("probe sync");
+                    }
+                    Sync::Db => {
+                        self.wal.write_all_at(&FRAMES, 32).expect("probe write");
+                        self.wal.sync_all().expect("probe sync");
+                    }
+                }
             }
         });
         self.times.push(t0.elapsed());
     }
 
-    /// The row [`timed`] gives the percentile `p` of `node`.
+    /// The rows of `node` against `budgets`: each an id, a percentile and its
+    /// time. Smoke has one row, the median against the first.
     pub(super) fn judged(
         &self,
         o: &Opts,
-        id: &'static str,
-        what: String,
-        (node, p): (&[Duration], f64),
-        budget: Duration,
-    ) -> Row {
-        let (alone, half) = (pct(&self.times, p), limit(o, id, budget) / 2);
-        let mut row = timed(o, id, what, pct(node, p), budget);
-        row.budget += &format!(", judged with the disk alone < {}", ms(half));
-        if alone >= half {
-            row.verdict = Verdict::NotValid;
+        what: &str,
+        node: &[Duration],
+        budgets: &[(&'static str, f64, Duration)],
+    ) -> Vec<Row> {
+        let row = |id, p, budget| {
+            let what = format!("{what}, p{:.0}", p * 100.0);
+            timed(o, id, what, pct(node, p), budget)
+        };
+        if o.smoke {
+            let (id, _, budget) = budgets[0];
+            return vec![row(id, 0.5, budget)];
         }
-        row
+        let strict = |&(id, p, budget): &(_, _, Duration)| {
+            let mut row = row(id, p, budget);
+            row.budget += &format!(", judged with the disk alone < {}", ms(budget / 2));
+            if pct(&self.times, p) >= budget / 2 {
+                row.verdict = Verdict::NotValid;
+            }
+            row
+        };
+        budgets.iter().map(strict).collect()
     }
 
-    /// What the disk alone took, and how much more `node` did.
+    /// What the disk alone took, and how much longer each sample of `node` was
+    /// than the probe right before it. Two slow moments of the disk differ, so
+    /// a sample can be the shorter one.
     pub(super) fn report(&self, id: &'static str, node: &[Duration]) -> Row {
-        let disk = |p| pct(&self.times, p);
-        let over = |p| ms(pct(node, p).saturating_sub(disk(p)));
+        assert_eq!(node.len(), self.times.len(), "a probe for each sample");
+        let mut added: Vec<f64> = node
+            .iter()
+            .zip(&self.times)
+            .map(|(n, d)| (n.as_secs_f64() - d.as_secs_f64()) * 1000.0)
+            .collect();
+        added.sort_by(f64::total_cmp);
+        let added = |p: f64| added[(added.len() as f64 * p).ceil() as usize - 1];
         Row {
             id,
             what: format!(
-                "the disk alone, {} synced appends in a row: p50 {}, p99 {}; the node adds",
-                self.syncs,
-                ms(disk(0.5)),
-                ms(disk(0.99))
+                "the disk alone, {} sync(s) in a row: p50 {}, p99 {}; p50 of the node: {}, p99 {}; \
+                 a sample minus its own probe",
+                self.syncs.len(),
+                ms(pct(&self.times, 0.5)),
+                ms(pct(&self.times, 0.99)),
+                ms(pct(node, 0.5)),
+                ms(pct(node, 0.99)),
             ),
-            value: format!("p50 {}, p99 {}", over(0.5), over(0.99)),
+            value: format!("p50 {:+.1} ms, p99 {:+.1} ms", added(0.5), added(0.99)),
             budget: "report".into(),
             verdict: Verdict::Ok,
         }

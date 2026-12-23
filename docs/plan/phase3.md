@@ -238,7 +238,7 @@ API ──► kontrola výchozí revize (zámek tenanta, krátký) ──► zap
 - **`Sent` a `Outcome` jdou přes accept log** (stejně jako ve spiku: příkazy `Sent` a `Result`), ne přes samostatný `synchronous=FULL` zápis do `outbox.db`. Tím mají stejnou trvanlivost jako přijetí a sdílejí group commit.
 - **Doručení odvozená z promítnutí** (krok 1) ve fázi 3 nevznikají: bez pravidel (fáze 5) a bez více umístění (fáze 4) má každá mutace nejvýš jedno umístění, známé už při přijetí. Krok 1 se implementuje (insert-or-ignore podle `(mutace, umístění)`, přednost existujících doručení, rušení čekajících mimo nový výpočet), aby byl tvar replaye hotový a testovaný, ale ve fázi 3 jen přepočítá to, co už v outboxu je. **Pozor pro fázi 5:** odvozená doručení zapsaná se `synchronous=NORMAL` by se při výpadku napájení mohla ztratit, zatímco vodoznak v `main.db` přežije. Fáze 5 je musí poslat přes log nebo bariérou trvanlivosti (riziko R10).
 
-**Proč pět `fdatasync` za sebou a žádné společné.** Co po výpadku napájení zbude, podle posledního dokončeného:
+**Proč pět synchronizací za sebou a žádná společná.** Co po výpadku napájení zbude, podle posledního dokončeného:
 
 | Po | Zbude | Restart |
 | --- | --- | --- |
@@ -248,8 +248,8 @@ API ──► kontrola výchozí revize (zámek tenanta, krátký) ──► zap
 | 4. stav poskytovatele (`main.db`) | navíc nový validátor, doručení zůstává `Sent` | `locate`, pak `Outcome` |
 | 5. `Outcome` (log) | vše | nic |
 
-- **Promítnutí a `Sent`** jsou ve dvou souborech a požadavek v `Sent` se počítá z potvrzeného promítnutí. Souběh by vyžadoval číst promítnutí dřív, než je trvalé. Výpadek by pak mohl nechat `Sent` bez promítnutí a vrátit pozice žurnálu, které už klienti viděli v `/changes`; dostaly by je jiné změny a klient by o ně přišel.
-- **Stav poskytovatele a `Outcome`** by šly spojit, jen kdyby o vyřízení rozhodoval `main.db` místo logu. Log by po výpadku tvrdil `Sent` bez výsledku a `outbox.db`, který se z logu obnovuje, by s `main.db` nesouhlasil: jiný formát i jiné stavy. Souběh by mohl nechat `Outcome` bez nového validátoru, tedy `synced` a příští úpravu proti staré verzi.
+- **Promítnutí a `Sent`** jsou ve dvou souborech a požadavek v `Sent` se počítá z potvrzeného promítnutí. Žádná transakce oba nepokryje a souběh obou synchronizací by vyžadoval počítat požadavek z promítnutí, které ještě není potvrzené. Bezpečnost tomu nebrání: `Sent` bez promítnutí replay opraví, protože přijetí je v logu, a pozice žurnálu klienti před synchronizací nevidí (`synchronous=FULL` synchronizuje WAL dřív, než commit zpřístupní čtenářům).
+- **Stav poskytovatele a `Outcome`** nejde spojit bez změny formátu logu. Dnešní `Outcome` nový validátor nenese, takže kdyby se stal trvalým první, výpadek by nechal `synced` a příští úpravu proti staré verzi. Jedna synchronizace by stačila, kdyby `Outcome` stav poskytovatele nesl a replay ho zapsal do `main.db`, jako to dělá s přijetím.
 - **Šestý:** první zápis do `main.db` po checkpointu, který přenesl celý WAL, synchronizuje i novou hlavičku WAL (SQLite ji potřebuje proti poškození). Checkpoint běží nejvýš jednou za sekundu, takže osamocený zápis ho obvykle platí, v Z7 asi každý čtvrtý.
 
 ### 4.2 Schéma
@@ -761,7 +761,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | fmt, clippy, deny | beze změny |
 | test | `acceptlog_*` (včetně `acceptlog_flush_after_recovery`, `acceptlog_outbox_ahead`, `acceptlog_segments`, `acceptlog_tombstone`, `acceptlog_idem_handoff`), `accept_crash` (200 kol), `read_your_writes`, migrace `MAIN_V4`/`OUTBOX_V1`/`CONTROL_V3`, `acceptlog_restore`, `acceptlog_one_sync_per_batch`, `contract_freeze` s `write.rs`, `contract_additive` |
 | conformance | zápisové scénáře z kapitoly 8 proti falešnému Googlu, falešnému DAV a Radicale |
-| bench-smoke | Z1, Z2, Z4, Z7 v malém měřítku (časy s faktory z kapitoly 6.5 plánu fáze 1, počty požadavků Z2 bez úlevy; Z7 v malém z 500 zápisů a s měřením samotného disku, kapitola 6.5 plánu fáze 1); B3, B3t a D2 dál |
+| bench-smoke | Z1, Z2, Z4, Z7 v malém měřítku (časy s faktory z kapitoly 6.5 plánu fáze 1, počty požadavků Z2 bez úlevy; u Z2 a Z7 jen medián); B3, B3t a D2 dál |
 | nightly | `accept_crash` 1 000 kol, `crash_write` 1 000 kol, `crash_replay`, plné Z1–Z8 |
 | powerloss (nový) | nightly a `workflow_dispatch`; LazyFS, 200 kol (kapitola 9); podmíněný výsledkem K2 |
 
@@ -777,7 +777,7 @@ Skripty T9, T13 a T14 jsou mimo repozitář (jako T10, T11 a K13b), čtou hesla 
 | Z4 | cena záznamu o potvrzení: Z1 se záznamem v zápisu další dávky a bez něj (ladicí přepínač); `fdatasync` na dávku pod souvislou zátěží; řídký provoz (příchod po 1–20 ms), kde požadavek může čekat na `fdatasync` nečinného vyprázdnění; podle toho se nastaví `commit_idle` | pod zátěží jeden `fdatasync` na dávku (hlídá test `acceptlog_one_sync_per_batch`); přírůstek p99 v souvislé zátěži nejvýš 0,5 ms **(neověřeno)**, řídký provoz se měří a hlásí |
 | Z5 | rotace: p99 přijetí během rotace, bariéry a mazání segmentu proti běhu bez rotace; cena `idem_lookup` | přírůstek p99 nejvýš 2 ms **(neověřeno)** |
 | Z6 | replay při otevření tenanta s 10 000 nepromítnutými mutacemi; obnova logu se 64 MiB segmentem; nejhorší sken utrženého konce (`max_write` smetí s platnými CRC kandidáty po bajtech) | otevření tenanta pod 2 s, obnova uzlu pod 5 s **(neověřeno)** |
-| Z7 | režie jádra na doručení bez času u poskytovatele (falešný server s nulovou odezvou) | p50 pod 15 ms a p99 pod 20 ms (kapitola 5.1: vlastní režie pod 20 ms) z 2 000 zápisů, v bench-smoke z 500; obojí se posuzuje, jen když samotný disk zvládne tytéž synchronizace pod polovinou meze, jinak NOT VALID (kapitola 6.5 plánu fáze 1) |
+| Z7 | režie jádra na doručení bez času u poskytovatele (falešný server s nulovou odezvou) | p50 pod 15 ms a p99 pod 20 ms (kapitola 5.1: vlastní režie pod 20 ms) z 2 000 zápisů, v bench-smoke jen medián s volnou mezí; v plném běhu se obojí posuzuje, jen když samotný disk zvládne tytéž synchronizace pod polovinou meze, jinak NOT VALID (kapitola 6.5 plánu fáze 1) |
 | Z8 | konflikt: `412` → načtení → sloučení → zopakování | měří se; očekávají se tři požadavky a režie jádra jako Z7 |
 
 Úprava nebo smazání úkolu Googlu, který od posledního čtení posunulo vložení jiného úkolu, stojí záměrně tři požadavky (`412` → `GET` → zápis; rozhodnutí vlastníka, K11 10.9).

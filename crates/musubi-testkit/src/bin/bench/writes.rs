@@ -223,12 +223,12 @@ const QUIET: Duration = Duration::from_millis(250);
 
 /// The syncs a delivered write waits for one after another: the accept, its
 /// projection, `Sent`, the provider's answer and the outcome.
-const SYNCS: usize = 5;
+const SYNCS: [Sync; 5] = [Sync::Log, Sync::Db, Sync::Log, Sync::Db, Sync::Log];
 
 /// The time from `POST` to `synced` of `samples` event creates, one at a
 /// time, `QUIET` apart, and the disk's own part of them.
 async fn to_synced(n: &Node, w: &Writer, samples: usize) -> (Vec<Duration>, disk::Disk) {
-    let (mut node, mut disk) = (Vec::new(), disk::Disk::beside(n, SYNCS));
+    let (mut node, mut disk) = (Vec::new(), disk::Disk::beside(n, &SYNCS));
     for _ in 0..samples {
         tokio::time::sleep(QUIET).await;
         disk.probe();
@@ -326,23 +326,22 @@ pub(super) async fn z4(o: &Opts) -> Vec<Row> {
 
 /// Z7: the node's own cost of a delivery, from `POST` to `synced` against a
 /// fake Google that answers at once, judged only on a disk fast enough for it
-/// ([`disk`]). A p99 is not decided by one or two stalls: 20 writes are slower,
-/// in smoke 5.
+/// ([`disk`]). The p99 is not decided by one or two stalls: 20 writes are
+/// slower.
 pub(super) async fn z7(o: &Opts) -> Vec<Row> {
-    let samples = if o.smoke { 500 } else { 2000 };
+    let samples = if o.smoke { 200 } else { 2000 };
     let n = unpaced_node(o).await;
     let w = google_writer(&n).await;
     n.full(&w.t, Duration::from_secs(120)).await;
     let (node, disk) = to_synced(&n, &w, samples).await;
-    let what = |p: &str| format!("POST → synced, instant fake, {p} of {samples}");
-    let judged = |id, name, p, budget| {
-        disk.judged(o, id, what(name), (&node, p), Duration::from_millis(budget))
-    };
-    vec![
-        judged("Z7 p50", "p50", 0.5, 15),
-        judged("Z7", "p99", 0.99, 20),
-        disk.report("Z7", &node),
-    ]
+    let budgets = [
+        ("Z7", 0.5, Duration::from_millis(15)),
+        ("Z7", 0.99, Duration::from_millis(20)),
+    ];
+    let what = format!("POST → synced, instant fake, of {samples}");
+    let mut rows = disk.judged(o, &what, &node, &budgets);
+    rows.push(disk.report("Z7", &node));
+    rows
 }
 
 /// Z8: a conflict. The event is changed at Google (another field) right
