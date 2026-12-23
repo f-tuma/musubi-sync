@@ -630,7 +630,11 @@ fn without_untouched(
     if !b.contains_key(EXCEPTIONS) || SERIES.iter().any(differs) {
         return Ok(None);
     }
-    let (was, now) = (exceptions(&b)?, exceptions(&a)?);
+    // Equal as a whole, none of them differs and they need not be told apart.
+    let (was, now) = match differs(&EXCEPTIONS) {
+        true => (exceptions(&b)?, exceptions(&a)?),
+        false => Default::default(),
+    };
     let same = |k: &&String| was.get(*k).map(|v| v.get()) == now.get(*k).map(|v| v.get());
     let (equal, touched): (Vec<&String>, Vec<&String>) = was
         .keys()

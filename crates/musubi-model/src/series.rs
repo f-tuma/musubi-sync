@@ -29,9 +29,12 @@ pub const RULES: [&str; 2] = ["recurrenceRules", "excludedRecurrenceRules"];
 /// be one of the occurrences `at`, which are in the zone of their series: two
 /// zones are less than two days apart. What is no date may be any.
 pub fn near(value: &str, at: &BTreeSet<DateTime>) -> bool {
+    if at.is_empty() {
+        return false;
+    }
     let day = value.trim_ascii_start().get(..8);
     let Some(day) = day.and_then(|d| Date::strptime("%Y%m%d", d).ok()) else {
-        return !at.is_empty();
+        return true;
     };
     let from = day.saturating_sub(2.days()).to_datetime(Time::MIN);
     let to = day.saturating_add(2.days()).to_datetime(Time::MAX);
