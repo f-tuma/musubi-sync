@@ -631,7 +631,7 @@ async fn tenants_of_one_google_user_deliver_contacts_one_at_a_time() {
     sent.sort_unstable();
     assert_eq!(sent.len(), 4);
     for s in sent.windows(2) {
-        let apart = Duration::from_millis((s[1] - s[0]).unsigned_abs());
+        let apart = Duration::from_micros((s[1] - s[0]).unsigned_abs());
         assert!(apart >= latency, "recorded as sent while waiting: {sent:?}");
     }
 }

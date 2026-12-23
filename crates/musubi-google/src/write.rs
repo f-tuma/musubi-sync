@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::provider::Provider;
@@ -92,7 +92,8 @@ const UPDATABLE: &[&str] = &[
 /// It reads a store, so it runs on the blocking pool.
 pub(crate) type UserOf = Arc<dyn Fn(AccountId) -> Result<String, StoreError> + Send + Sync>;
 
-type Locks<K> = Mutex<HashMap<K, Arc<tokio::sync::Mutex<()>>>>;
+/// The locks that are held or waited for.
+type Locks<K> = Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>;
 
 /// Who delivers a contact: Google asks for one mutate request at a time per
 /// user (O8), and two tenants may connect the same one. The node is the only
@@ -117,7 +118,13 @@ pub struct PeopleTurn {
 async fn acquire<K: Eq + Hash>(locks: &Locks<K>, key: K) -> OwnedMutexGuard<()> {
     let lock = {
         let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key).or_default().clone()
+        map.retain(|_, l| l.strong_count() > 0);
+        let known = map.get(&key).and_then(Weak::upgrade);
+        known.unwrap_or_else(|| {
+            let new = Arc::default();
+            map.insert(key, Arc::downgrade(&new));
+            new
+        })
     };
     lock.lock_owned().await
 }
@@ -1043,22 +1050,28 @@ mod tests {
 
     /// One tenant has a queue of writes: the user's other tenant goes after
     /// the one that is out, not after the queue.
-    #[tokio::test]
-    async fn a_waiting_tenant_gets_its_turn_while_the_other_keeps_writing() {
+    #[test]
+    fn a_waiting_tenant_gets_its_turn_while_the_other_keeps_writing() {
+        // With one thread, a lookup is done when a task given after it is.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(turns_alternate());
+    }
+
+    async fn turns_alternate() {
         let locks = PeopleLocks::new(Arc::new(|_| Ok("ada".into())));
         let (busy, other) = (AccountId::from_u128(1), AccountId::from_u128(2));
 
         let first = locks.turn(busy).await.unwrap();
         let mut second = Box::pin(locks.turn(busy));
-        assert!(second.as_mut().now_or_never().is_none());
-        let waiting = locks.turn(other);
-        tokio::pin!(waiting);
-        // Its user is read on another thread; then it is in the user's queue.
-        while locks.accounts.lock().unwrap().len() < 2
-            || Arc::strong_count(&locks.users.lock().unwrap()["ada"]) < 3
-        {
-            assert!(waiting.as_mut().now_or_never().is_none());
-            tokio::task::yield_now().await;
+        let mut waiting = Box::pin(locks.turn(other));
+        // Each is as far as it gets before the next one asks.
+        for turn in [&mut second, &mut waiting] {
+            assert!(turn.as_mut().now_or_never().is_none());
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(turn.as_mut().now_or_never().is_none());
         }
 
         drop(first);
@@ -1069,7 +1082,12 @@ mod tests {
         };
         assert!(second.as_mut().now_or_never().is_none(), "two at once");
         drop(turn);
-        second.await.unwrap();
+        drop(second.await.unwrap());
+
+        // Only the locks in use are kept.
+        let _third = locks.turn(other).await.unwrap();
+        assert_eq!(locks.accounts.lock().unwrap().len(), 1);
+        assert_eq!(locks.users.lock().unwrap().len(), 1);
     }
 
     #[test]

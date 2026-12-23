@@ -632,6 +632,7 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Step::Wait);
         };
 
+        let running = self.rt(&rec).running;
         let turn = self.inner.providers.turn(&rec.provider, rec.id, kind);
         let _turn = match turn.await {
             Ok(turn) => turn,
@@ -641,16 +642,23 @@ impl<S: Storage + 'static> Engine<S> {
                 return Ok(step);
             }
         };
-        // After the turn: the delivery before may have been told to wait.
-        if self.rt(&rec).blocked_until.is_some_and(|u| u > self.now()) {
-            return Ok(Step::Wait);
-        }
-
         // The account-wide limit, held across the provider calls.
-        let _slot = match self.rt(&rec).running {
+        let _slot = match running {
             Some(s) => Some(s.acquire_owned().await.map_err(|_| EngineError::Stopped)?),
             None => None,
         };
+        // The account as it is after the waits. No longer active, nothing goes
+        // out: the placement is looked at again from the start.
+        let Some(rec) = self.account(rec.id).await? else {
+            return Ok(Step::Done);
+        };
+        if rec.state != AccountState::Active {
+            return Ok(Step::Done);
+        }
+        // The delivery before may have been told to wait.
+        if self.rt(&rec).blocked_until.is_some_and(|u| u > self.now()) {
+            return Ok(Step::Wait);
+        }
 
         let r = Ready {
             tenant,

@@ -210,6 +210,28 @@ async fn a_contact_that_waits_for_its_turn_is_not_sent_and_holds_no_slot() {
     assert_eq!(nicknames(&h, &keys), ["new"; 3]);
 }
 
+/// The account is being removed, or needs a new sign-in, once the turn comes.
+#[tokio::test]
+async fn a_contact_whose_account_changed_while_it_waited_is_not_sent() {
+    for (state, left) in [
+        (AccountState::Removing, DeliveryState::Pending),
+        (AccountState::ReauthRequired, DeliveryState::Failed),
+    ] {
+        let (user, asked) = (Arc::new(tokio::sync::Mutex::new(())), Arc::new(AtomicU64::new(0)));
+        let h = address_book(&["a"], Some(turns_of(&user, &asked))).await;
+        let edits = renamed(&h, &["a"]).await;
+        let other = user.clone().lock_owned().await;
+        let engine = h.engine.clone();
+        let run = tokio::spawn(async move { engine.deliver(TENANT).await });
+        until(|| asked.load(Ordering::Relaxed) == 1).await;
+        h.control.set_account_state(ACCOUNT, state).unwrap();
+        drop(other);
+        run.await.unwrap().unwrap();
+        assert_eq!(h.fake.calls().apply, 0, "{state:?}");
+        assert_eq!(states(&h, edits[0]), [left], "{state:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_contact_behind_a_rate_limited_one_waits_too() {
     let h = address_book(&["a", "b"], Some(turns_of(&Arc::default(), &Arc::default()))).await;
