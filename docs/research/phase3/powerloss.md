@@ -60,6 +60,11 @@ Předtím čtyři lokální běhy po 200 kolech před rebase (první bez `restor
 - Úložiště, seed `1797998110294522031`: 69 `clear`, 58 `torn`, 34 `kill`, 33 `acks`, 5 `restore`, 1 `restore` přerušená, 0 `hung`; 7987 přijetí, 5379 `Sent`, 2706 `Outcome`, H1 zopakoval 33 přijetí.
 - Celý uzel (kapitola 5a), seed `1797998335994085864`: 57 `acks`, 55 `held`, 51 `lost`, 37 `seen`; 603 potvrzených vytvoření, 41 bez odpovědi, všech 51 ztracených odesláno znovu.
 
+**Opakování po sloučení výsledku a stavu doručení do jednoho čekaného flushe** (#165, 2026-12-23, jádro 7.3.9, `run.sh <lazyfs> 30`): **30 kol úložiště i 30 kol celého uzlu bez nálezu.** Změna zapisuje `Outcome` bez vlastního čekání (plán 4.1).
+
+- Úložiště: 9 `torn`, 8 `clear`, 8 `kill`, 3 `acks`, 2 `restore`, 0 `hung`; 909 přijetí, 546 `Sent`, 259 `Outcome`, H1 zopakoval 10 přijetí.
+- Celý uzel (kapitola 5a): 10 `held`, 8 `acks`, 5 `lost`, 5 `seen`, 2 `done`; 83 potvrzených vytvoření, 6 bez odpovědi, všech 5 ztracených odesláno znovu.
+
 Tabulka níže je z původního běhu.
 
 ### Stavy podle řádků tabulky 3.2
@@ -156,6 +161,14 @@ Výslovně podle K2: **potvrzená dávka se neodřízla** (každý bod viděl v�
 | XFS | výchozí | 934 | 141 | 747 | 130 | 57 | 0 | 0 | 150 s |
 | btrfs | `nodatacow` | 524 | 172 | 379 | 87 | 58 | 0 | 0 | 72 s |
 
+**Opakování pro #165** (2026-12-23, jádro 7.3.9, výchozí `KILL_AT=60` a `END_AT=200`): **na všech třech FS bez nálezu** v žádném z 2314 bodů. Stav konce v posledním stavu byl na všech FS `NoCommit`.
+
+| FS | mount | FUA bodů | potvrzených přijetí | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | `TornHeader` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 918 | 148 | 777 | 42 | 95 | 4 | 0 | 130 s |
+| XFS | výchozí | 912 | 152 | 783 | 40 | 83 | 4 | 2 | 192 s |
+| btrfs | `nodatacow` | 484 | 177 | 386 | 25 | 73 | 0 | 0 | 124 s |
+
 ### Varianta H1
 
 `H1=1 scripts/powerloss/dm-log-writes.sh …` pustí místo dvou potomků variantu „kill, restart, opakování, výpadek" z kapitoly 9 plánu, stejně jako kolo `kill` v `acceptlog-after-write` u LazyFS (kapitola 5). První potomek jen přijímá (`MUSUBI_PL_ACCEPTS_ONLY`, žádné `Sent` ani `Outcome`, viz Opravy skriptu 4) do `acceptlog-after-write:$KILL_AT` (po `write`, před `fdatasync`) a dostane `kill -9`. Druhý potomek, `h1::powerloss_repeat_child`, nastartuje nad konec logu v page cache, z výstupu prvního vezme každý klíč, který má `try` a nemá `acked`, a zopakuje ho se stejným klíčem jako klient. Každou odpověď vypíše jako `acked` a řádkem `repeat … new|duplicate` řekne, zda start klíč našel v konci logu. Pak dostane `kill -9` a skript zapíše značku `h1`. Výpadek je poslední FUA bod před `h1`: stav bez všeho, co po posledním flushi nebylo trvalé. V tom bodě `powerloss_step` kromě obvyklých kontrol vyžaduje každé dosud potvrzené přijetí, opakovaná včetně. Skript selže, když žádné opakování nebylo `duplicate` (pak H1 neproběhla) nebo před `h1` není žádný FUA bod. Přehrání ostatních bodů a kontrola posledního stavu zůstaly beze změny.
@@ -179,6 +192,14 @@ Při `kill -9` v `acceptlog-after-write` zůstane bez odpovědi jen dávka, kter
 | ext4 | výchozí | 432 | 70 | 1 (1) | 4321, `NoBatch` | 236 | 139 | 47 | 9 | 1 | 55 s |
 | XFS | výchozí | 432 | 62 | 2 (1) | 1685, `NoCommit` | 265 | 132 | 35 | 0 | 0 | 66 s |
 | btrfs | `nodatacow` | 237 | 68 | 1 (1) | 4945, `NoBatch` | 119 | 88 | 30 | 0 | 0 | 31 s |
+
+**Opakování pro #165** (2026-12-23, jádro 7.3.9, `H1=1`, výchozí `KILL_AT=60`): **na všech třech FS bez nálezu.**
+
+| FS | mount | FUA bodů | potvrzených přijetí | z toho opakovaných (`duplicate`) | bod výpadku (záznam, stav konce) | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 320 | 64 | 1 (1) | 3701, `NoBatch` | 232 | 47 | 39 | 2 | 73 s |
+| XFS | výchozí | 308 | 71 | 2 (1) | 1573, `NoCommit` | 235 | 38 | 35 | 0 | 64 s |
+| btrfs | `nodatacow` | 164 | 62 | 1 (1) | 4260, `NoBatch` | 122 | 22 | 20 | 0 | 26 s |
 
 ### VM a prostředí
 
