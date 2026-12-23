@@ -663,7 +663,12 @@ impl<S: Storage + 'static> Engine<S> {
             codecs,
             wf,
         };
-        let step = self.exchange(&r).await?;
+        // Our store failing anywhere in it is a failure in passing too, also
+        // while an error of the provider is recorded.
+        let step = match self.exchange(&r).await {
+            Err(e @ EngineError::Store(_)) => Step::Down(e),
+            step => step?,
+        };
         self.note_attempt(tenant, p, r.rec.id, &step);
         Ok(step)
     }

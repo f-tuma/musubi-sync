@@ -872,36 +872,52 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
-    /// Extends the job's lease until it is lost. A failed extension leaves
-    /// the lease as it was, so the next beat tries again; when that one would
-    /// come after the lease ends, the job is given up before another runner
-    /// can take it.
+    /// Extends the job's lease every third of it, and returns when the job is
+    /// to be given up: the lease is lost, or a third of it is left. That end is
+    /// fixed by the lease held, not by the calls: one that takes longer is not
+    /// waited for, and one that fails is tried again until then. So the job
+    /// stops before another runner can take it.
     async fn heartbeat(&self, job: &Job) {
         let lease_for = self.inner.config.lease_for;
         let beat = lease_for / 3;
         let (id, lease) = (job.id, job.lease);
-        let mut until = job.lease_until;
+        let give_up = |until| before(until, beat);
+        let mut end = give_up(job.lease_until);
+        let mut next = before(end, beat);
         loop {
-            tokio::time::sleep(beat).await;
+            tokio::time::sleep(self.until(next)).await;
             let now = self.now();
-            match self
-                .ctl(move |c| c.extend_lease(id, lease, now, lease_for))
-                .await
-            {
-                Ok(end) => until = end,
-                Err(EngineError::Store(StoreError::LeaseLost)) => {
+            let left = self.until(end);
+            let extended = if left.is_zero() {
+                None
+            } else {
+                let call = self.ctl(move |c| c.extend_lease(id, lease, now, lease_for));
+                tokio::time::timeout(left, call).await.ok()
+            };
+            match extended {
+                Some(Ok(until)) => {
+                    end = give_up(until);
+                    next = before(end, beat);
+                }
+                Some(Err(EngineError::Store(StoreError::LeaseLost))) => {
                     tracing::warn!(job = id.0, "lease lost; job abandoned");
                     return;
                 }
-                Err(e) if after(self.now(), beat) >= until => {
-                    tracing::warn!(job = id.0, error = %e, "lease runs out; job abandoned");
-                    return;
-                }
-                Err(e) => {
+                Some(Err(e)) => {
                     tracing::warn!(job = id.0, error = %e, "extending the lease failed; trying again");
+                    next = after(self.now(), beat / 4).min(end);
+                }
+                None => {
+                    tracing::warn!(job = id.0, "lease runs out; job abandoned");
+                    return;
                 }
             }
         }
+    }
+
+    /// How long until `t`; zero once it passed.
+    fn until(&self, t: Timestamp) -> Duration {
+        Duration::try_from(t.duration_since(self.now())).unwrap_or_default()
     }
 
     fn now(&self) -> Timestamp {
@@ -1064,6 +1080,10 @@ fn lane_ix(lane: Lane) -> usize {
 
 fn after(t: Timestamp, d: Duration) -> Timestamp {
     t.saturating_add(d).unwrap_or(Timestamp::MAX)
+}
+
+fn before(t: Timestamp, d: Duration) -> Timestamp {
+    t.saturating_sub(d).unwrap_or(Timestamp::MIN)
 }
 
 /// `NotFound` from a step that deletes something means it is done already.
