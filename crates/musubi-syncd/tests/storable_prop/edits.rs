@@ -267,17 +267,29 @@ fn facts(doc: &Value) -> BTreeMap<String, String> {
     out
 }
 
-/// [`facts`] with what they imply: who is `optional` or `chair` is an
+/// What the roles of `facts` imply: who is `optional` or `chair` is an
 /// `attendee` too, a provider has one role for both.
+fn implied(facts: &BTreeMap<String, String>) -> Vec<String> {
+    let set = facts.iter().filter(|(_, v)| *v == "true");
+    set.filter_map(|(k, _)| k.strip_suffix("/optional").or(k.strip_suffix("/chair")))
+        .map(|k| format!("{k}/attendee"))
+        .collect()
+}
+
+/// [`facts`] with what they imply: whether a provider still says one of them.
 fn told(doc: &Value) -> BTreeMap<String, String> {
     let mut out = facts(doc);
-    let implied: Vec<String> = out
-        .iter()
-        .filter(|(_, v)| *v == "true")
-        .filter_map(|(k, _)| k.strip_suffix("/optional").or(k.strip_suffix("/chair")))
-        .map(|k| format!("{k}/attendee"))
-        .collect();
+    let implied = implied(&out);
     out.extend(implied.into_iter().map(|k| (k, "true".to_owned())));
+    out
+}
+
+/// [`facts`] without what they imply: equal only if a provider says the same
+/// role, so a plain `attendee` is not one who is `optional`.
+fn told_apart(doc: &Value) -> BTreeMap<String, String> {
+    let mut out = facts(doc);
+    let implied = implied(&out);
+    out.retain(|k, _| !implied.contains(k));
     out
 }
 
@@ -285,7 +297,7 @@ fn told(doc: &Value) -> BTreeMap<String, String> {
 /// with `all` also what an entry may only repeat.
 fn unmet(before: &Value, after: &Value, then: &Value, all: bool) -> Vec<String> {
     let (was, now) = (facts(before), facts(after));
-    let (want, then) = (told(after), told(then));
+    let (want, then) = (told_apart(after), told_apart(then));
     let keys: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
     // An address corrected in place keeps the rest of its entry, which the
     // edit then only repeats: `pref` is the provider's.

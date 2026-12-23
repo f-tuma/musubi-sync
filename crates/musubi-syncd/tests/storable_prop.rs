@@ -667,3 +667,32 @@ fn cases_that_failed_once() {
         assert_eq!(seen, answers, "case {i}");
     }
 }
+
+/// The engine takes the edit, for the write is what the projection says; the
+/// provider has another role than the one asked for, and `check` must say so.
+#[test]
+fn a_role_that_codec_and_projection_both_misname_is_lost() {
+    let guest = json!({ "email": "ann@x.test", "roles": { "attendee": true } });
+    let c = Case {
+        native: true,
+        made: vec![],
+        edits: vec![Edit::Put("participants", "ann", guest)],
+        repeat: 0,
+    };
+    let t = Target {
+        kind: EVENT,
+        google: false,
+    };
+    let rt = runtime();
+    let mut run = rt.block_on(Run::start(t));
+    rt.block_on(run.check(&c)).unwrap();
+    assert_eq!(run.seen.accepted, 1);
+
+    run.with(Codecs {
+        event_write: Some(misnames_attendees()),
+        ..t.codecs()
+    });
+    let e = rt.block_on(run.check(&c)).unwrap_err().to_string();
+    let lost = r#"lost ["participants/\"ann@x.test\"/roles/attendee: None, not Some(\"true\")"#;
+    assert!(e.contains(lost), "{e}");
+}
