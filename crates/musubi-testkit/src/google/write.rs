@@ -96,11 +96,6 @@ impl State {
     }
 }
 
-/// Ends the connection task without an answer; the panic hook is skipped.
-fn drop_answer() -> ! {
-    std::panic::resume_unwind(Box::new("answer lost after commit"))
-}
-
 /// Answers `resp` unless the answer is to be spoiled.
 fn finish(
     mut s: std::sync::MutexGuard<'_, State>,
@@ -115,7 +110,7 @@ fn finish(
         Some(Spoil::Garbled) => (StatusCode::OK, "<html>garbled</html>").into_response(),
         Some(Spoil::Dropped) => {
             drop(s);
-            drop_answer()
+            crate::served::lose_answer()
         }
     }
 }

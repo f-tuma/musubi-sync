@@ -268,7 +268,7 @@ async fn a_google_series_with_a_changed_occurrence_does_not_move() {
         "patch": {
             "uid": "standup@musubi.test", "title": "Standup", "start": "2026-11-02T09:00:00",
             "timeZone": "Etc/UTC", "duration": "PT30M",
-            "recurrenceRules": ["FREQ=WEEKLY;COUNT=5"],
+            "recurrenceRules": ["FREQ=DAILY;INTERVAL=7;COUNT=5"],
         },
     });
     let (s, v) = post(&w.api, &w.admin, "create", &create).await;
@@ -290,7 +290,10 @@ async fn a_google_series_with_a_changed_occurrence_does_not_move() {
     assert_eq!((s, &v["error"]), (422, &json!("unsupported_field")), "{v}");
     assert_eq!(v["fields"], json!(["start", "recurrenceOverrides"]), "{v}");
     // Under each of these rules the 4th occurrence is still there.
-    for (key, rule) in [("fewer", "FREQ=WEEKLY;COUNT=4"), ("endless", "FREQ=WEEKLY")] {
+    for (key, rule) in [
+        ("fewer", "FREQ=DAILY;INTERVAL=7;COUNT=4"),
+        ("endless", "FREQ=DAILY;INTERVAL=7"),
+    ] {
         let (s, v) = update(key, json!({ "recurrenceRules": [rule] })).await;
         assert_eq!((s, &v["error"]), (422, &json!("unsupported_field")), "{v}");
         let fields = json!(["recurrenceRules", "recurrenceOverrides"]);
@@ -311,7 +314,7 @@ async fn an_extra_date_of_a_google_series_is_renamed() {
         "patch": {
             "uid": "standup@musubi.test", "title": "Standup", "start": "2026-11-02T09:00:00",
             "timeZone": "Etc/UTC", "duration": "PT30M",
-            "recurrenceRules": ["FREQ=WEEKLY;COUNT=5"],
+            "recurrenceRules": ["FREQ=DAILY;INTERVAL=7;COUNT=5"],
             "recurrenceOverrides": { "2026-11-11T09:00:00": {} },
         },
     });

@@ -61,6 +61,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use self::instance::event_or_instance;
+
+mod instance;
 mod people;
 mod tasks;
 mod write;
@@ -457,6 +460,7 @@ impl Drop for FakeGoogle {
         for t in &self.tasks {
             t.abort();
         }
+        self.inner.served.check_on_drop();
     }
 }
 
@@ -669,11 +673,14 @@ impl FakeGoogle {
                 crate::served::record,
             ))
             .with_state(inner.clone());
-        let server = tokio::spawn(async move {
-            // shortcut: serve errors end the task silently; tests then see connection errors.
-            let _ = axum::serve(listener, app).await;
-        });
-        let notifier = tokio::spawn(deliver(inner.clone(), rx));
+        let server = tokio::spawn(crate::served::serve(listener, app, inner.served.clone()));
+        let notifier = {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                let log = inner.served.clone();
+                crate::served::guard(&log, "the notifier", deliver(inner, rx)).await;
+            })
+        };
         Ok(Self {
             inner,
             addr,
@@ -949,7 +956,9 @@ impl FakeGoogle {
 }
 
 impl Inner {
+    /// Panics once the fake is broken ([`crate::served::Log::check`]).
     fn lock(&self) -> MutexGuard<'_, State> {
+        self.served.check();
         // Every mutation completes under the lock; a panicking test leaves it consistent.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1985,57 +1994,6 @@ async fn events_get(
         Some(e) => ok(e),
         None => not_found(),
     }
-}
-
-/// The event `id`, or for `<series id>_<original start>` without an event of
-/// its own the unchanged instance Google shows for that occurrence: the
-/// series' fields without `recurrence`, at the occurrence's time, with
-/// `recurringEventId` and `originalStartTime` (`modified-occurrence.json`
-/// of the live fixtures has the shape). The original start is UTC
-/// `YYYYMMDDTHHMMSSZ`, or `YYYYMMDD` for an all-day series. It keeps the
-/// series' etag, so a change of the series is a stale `If-Match` for it.
-fn event_or_instance(c: &Calendar, id: &str) -> Option<Value> {
-    if let Some(e) = c.events.get(id) {
-        return Some(e.body.clone());
-    }
-    let (series, at) = id.rsplit_once('_')?;
-    let m = &c.events.get(series)?.body;
-    if is_cancelled(m) || m.get("recurrence").is_none() {
-        return None;
-    }
-    let start = when(&m["start"])?;
-    let len = start.duration_until(when(&m["end"])?);
-    let all_day = m["start"].get("date").is_some();
-    let name = m["start"]["timeZone"].as_str().unwrap_or("UTC");
-    let (original, zone) = if all_day {
-        let d = Date::strptime("%Y%m%d", at).ok()?;
-        (d.to_zoned(TimeZone::UTC).ok()?.timestamp(), None)
-    } else {
-        let t = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", at).ok()?;
-        let tz = TimeZone::get(name).ok()?;
-        (t.to_zoned(TimeZone::UTC).ok()?.timestamp(), Some(tz))
-    };
-    let local = |t: Timestamp| t.to_zoned(zone.clone().unwrap_or(TimeZone::UTC)).datetime();
-    // shortcut: any day from the series start at its local time is an occurrence (no RRULE expansion; testkit may not depend on musubi-recurrence); check the rule if a test needs a non-daily one.
-    if original < start || local(original).time() != local(start).time() {
-        return None;
-    }
-    let time = |t: Timestamp| match &zone {
-        None => json!({ "date": t.to_zoned(TimeZone::UTC).date().to_string() }),
-        Some(tz) => json!({
-            "dateTime": t.to_zoned(tz.clone()).strftime("%Y-%m-%dT%H:%M:%S%:z").to_string(),
-            "timeZone": name,
-        }),
-    };
-    let mut inst = m.clone();
-    let o = inst.as_object_mut()?;
-    o.remove("recurrence");
-    o.insert("id".into(), json!(id));
-    o.insert("recurringEventId".into(), json!(series));
-    o.insert("originalStartTime".into(), time(original));
-    o.insert("start".into(), time(original));
-    o.insert("end".into(), time(original + len));
-    Some(inst)
 }
 
 #[derive(Deserialize)]
