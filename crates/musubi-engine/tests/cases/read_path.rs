@@ -1109,7 +1109,7 @@ async fn removal_during_a_discovery_leaves_nothing_behind() {
     // The discovery waits on the provider while the account is removed.
     let engine = h.engine.clone();
     let remove = tokio::spawn(async move { engine.remove_account(ACCOUNT).await });
-    idle_for(Duration::from_millis(1)).await;
+    idle_for(Duration::from_secs(60)).await;
     assert_ne!(h.state(), Some(AccountState::Removing), "removal waits");
     assert!(!remove.is_finished(), "removal waits for the discovery");
     h.fake.release(Op::Discover);

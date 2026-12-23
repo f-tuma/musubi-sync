@@ -10,7 +10,7 @@
 //! its data in the backup.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, TryLockError};
+use std::sync::{Arc, LockResult, PoisonError, TryLockError, TryLockResult};
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
@@ -29,6 +29,24 @@ use crate::config::Config;
 use crate::crypto::{random, random_token, sha256};
 use crate::read::hex;
 use crate::{ApiError, App, Caller, lock_data_dir};
+
+/// The guard of `App::tenant_set` from `lock`, waited for when `try_lock` finds
+/// it held; the wait is announced as `_name` to the crash harness.
+fn wait_for<G>(
+    _name: &str,
+    try_lock: impl FnOnce() -> TryLockResult<G>,
+    lock: impl FnOnce() -> LockResult<G>,
+) -> G {
+    match try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            #[cfg(feature = "crash-points")]
+            musubi_store_sqlite::crash::mark(_name);
+            lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+}
 
 type Created = Result<(StatusCode, Json<Value>), ApiError>;
 
@@ -106,7 +124,11 @@ async fn remove_tenant(app: &Arc<App>, id: TenantId) -> Result<(), ApiError> {
             .map_err(|e| ApiError::internal(&e))?;
     }
     app.run(move |a| {
-        let _tenants = a.tenant_set.read().unwrap_or_else(PoisonError::into_inner);
+        let _tenants = wait_for(
+            "tenant-set-read",
+            || a.tenant_set.try_read(),
+            || a.tenant_set.read(),
+        );
         // A tombstoned tenant whose files are still there: the deletion before
         // this one stopped halfway, and this one finishes it.
         let again = match a.control.delete_tenant(id) {
@@ -234,10 +256,11 @@ pub(crate) async fn backup_route(
 }
 
 fn backup_into(app: &App, to: &Path) -> Result<usize, ApiError> {
-    let _tenants = app
-        .tenant_set
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _tenants = wait_for(
+        "tenant-set-write",
+        || app.tenant_set.try_write(),
+        || app.tenant_set.write(),
+    );
     let copied = backup::copy(&app.data_dir, &app.storage, to)?;
     Ok(copied.finish(crate::write::acked_head(app)?)?)
 }

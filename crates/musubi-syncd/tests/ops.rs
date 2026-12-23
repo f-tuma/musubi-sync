@@ -308,11 +308,16 @@ async fn a_permanent_provider_error_is_logged_once() {
     );
     let mark = "permanent provider error";
     // The job stores the error after both the adapter and the engine could
-    // log it, and is not retried.
-    until("the stored error", async || {
-        let failed = "SELECT count(*) FROM collections WHERE err_permanent = 1";
-        let n = w.main_db().query_row(failed, [], |r| r.get::<_, i64>(0));
-        (n.expect("collections") == 1).then_some(())
+    // log it, then ends without a retry: no job is left for the collection.
+    until("the stored error and the end of its job", async || {
+        let failed = "SELECT lower(hex(id)) FROM collections WHERE err_permanent = 1";
+        let col = w.main_db().query_row(failed, [], |r| r.get::<_, String>(0));
+        let col = col.ok()?;
+        let jobs = "SELECT count(*) FROM jobs WHERE replace(dedup, '-', '') = ?1";
+        let left = w
+            .control_db()
+            .query_row(jobs, [format!("sync:{col}")], |r| r.get::<_, i64>(0));
+        (left.expect("jobs") == 0).then_some(())
     })
     .await;
     let log = w.node.take().expect("node running").into_log();

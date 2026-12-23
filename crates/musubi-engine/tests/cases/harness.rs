@@ -399,7 +399,8 @@ fn ts(s: &str) -> Timestamp {
 
 /// Lets `d` pass in paused time, which moves only while no task and no store
 /// call can run on. After it, everything that was going on has ended or waits
-/// for a lock, for a held provider call or for a timer later than `d`.
+/// for a lock, for a held provider call or for a timer later than `d`. Panics
+/// on a multi-thread runtime and in a test that already paused its time.
 async fn idle_for(d: Duration) {
     tokio::time::pause();
     tokio::time::sleep(d).await;

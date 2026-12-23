@@ -628,11 +628,41 @@ impl Run<'_> {
         Ok(out)
     }
 
+    /// When each collection the node still has was last synced.
+    async fn synced(&self) -> Result<BTreeMap<String, Value>, String> {
+        let v = self.get("/v1/collections").await?;
+        let cols = v["collections"].as_array().ok_or("collections")?;
+        let live = cols.iter().filter(|c| c["gone"] != true);
+        Ok(live
+            .map(|c| (c["id"].to_string(), c["synced_at"].clone()))
+            .collect())
+    }
+
+    /// Waits until every collection has ended another sync.
+    async fn synced_again(&self, timeout: Duration) -> Result<(), String> {
+        let before = self.synced().await?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let now = self.synced().await?;
+            let same = |(id, at): &(&String, &Value)| now.get(*id) == Some(*at);
+            let Some((id, at)) = before.iter().find(same) else {
+                return Ok(());
+            };
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "collection {id} not synced again within {timeout:?}, last at {at}"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn expect(&mut self, e: &Expect) -> Result<(), String> {
         let timeout = Duration::from_millis(e.timeout_ms.unwrap_or(20_000));
-        let quiet = Duration::from_millis(e.quiet_ms.unwrap_or(2_000));
         if e.unchanged || !e.no_requests.is_empty() {
-            tokio::time::sleep(quiet).await;
+            // One sync may have begun before the previous step ended.
+            self.synced_again(timeout).await?;
+            self.synced_again(timeout).await?;
         }
         let deadline = Instant::now() + timeout;
         loop {
