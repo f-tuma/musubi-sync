@@ -55,6 +55,13 @@ Seed `1795989310794666415`, 125,4 s. 200 kol: 69 `clear`, 35 `acks`, 40 `kill` (
 
 Předtím čtyři lokální běhy po 200 kolech před rebase (první bez `restore` a H1): tři bez nálezu, ve zbývajícím se v kole 196 zasekl LazyFS (viz níže).
 
+**Opakování pro vstupní bránu E2 pilotu A** (2026-12-23, `ac27ab8`, strom `e7064ea` shodný s `28a9952` na `main`, jádro 7.3.9, `scripts/ci.sh --nightly --only powerloss`, 365 s): **200 kol úložiště i 200 kol celého uzlu bez nálezu.** Accept log se od předchozího běhu přepracoval (#125, #126, #131).
+
+- Úložiště, seed `1797998110294522031`: 69 `clear`, 58 `torn`, 34 `kill`, 33 `acks`, 5 `restore`, 1 `restore` přerušená, 0 `hung`; 7987 přijetí, 5379 `Sent`, 2706 `Outcome`, H1 zopakoval 33 přijetí.
+- Celý uzel (kapitola 5a), seed `1797998335994085864`: 57 `acks`, 55 `held`, 51 `lost`, 37 `seen`; 603 potvrzených vytvoření, 41 bez odpovědi, všech 51 ztracených odesláno znovu.
+
+Tabulka níže je z původního běhu.
+
 ### Stavy podle řádků tabulky 3.2
 
 | Řádek tabulky 3.2 | `TailState` | Počet |
@@ -140,9 +147,17 @@ Stav konce v posledním stavu byl na všech FS `NoCommit`. `TornAfterBatch`, `Co
 
 Výslovně podle K2: **potvrzená dávka se neodřízla** (každý bod viděl všechno, co viděl bod před ním, a konec obsahoval každé potvrzené přijetí) a **start se po výpadku nezastavil** v žádném z 2232 bodů. `TornHeader` (hlavička nového segmentu ještě nebyla trvalá), který LazyFS nikdy nevyvolal, tu nastal na ext4 i XFS a start ho prošel.
 
+**Opakování pro vstupní bránu E2 pilotu A** (2026-12-23, `ac27ab8`, strom shodný s `28a9952` na `main`, jádro 7.3.9, výchozí `KILL_AT=60` a `END_AT=200`): **na všech třech FS bez nálezu** v žádném z 2422 bodů. Stav konce v posledním stavu byl na všech FS `NoCommit`.
+
+| FS | mount | FUA bodů | potvrzených přijetí | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | `TornHeader` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 964 | 155 | 765 | 128 | 67 | 2 | 2 | 122 s |
+| XFS | výchozí | 934 | 141 | 747 | 130 | 57 | 0 | 0 | 150 s |
+| btrfs | `nodatacow` | 524 | 172 | 379 | 87 | 58 | 0 | 0 | 72 s |
+
 ### Varianta H1
 
-`H1=1 scripts/powerloss/dm-log-writes.sh …` pustí místo dvou potomků variantu „kill, restart, opakování, výpadek" z kapitoly 9 plánu, stejně jako kolo `kill` v `acceptlog-after-write` u LazyFS (kapitola 5). První potomek přijímá do `acceptlog-after-write:$KILL_AT` (po `write`, před `fdatasync`) a dostane `kill -9`. Druhý potomek, `powerloss_repeat_child`, nastartuje nad konec logu v page cache, z výstupu prvního vezme každý klíč, který má `try` a nemá `acked`, a zopakuje ho se stejným klíčem jako klient. Každou odpověď vypíše jako `acked` a řádkem `repeat … new|duplicate` řekne, zda start klíč našel v konci logu. Pak dostane `kill -9` a skript zapíše značku `h1`. Výpadek je poslední FUA bod před `h1`: stav bez všeho, co po posledním flushi nebylo trvalé. V tom bodě `powerloss_step` kromě obvyklých kontrol vyžaduje každé dosud potvrzené přijetí, opakovaná včetně. Skript selže, když žádné opakování nebylo `duplicate` (pak H1 neproběhla) nebo před `h1` není žádný FUA bod. Přehrání ostatních bodů a kontrola posledního stavu zůstaly beze změny.
+`H1=1 scripts/powerloss/dm-log-writes.sh …` pustí místo dvou potomků variantu „kill, restart, opakování, výpadek" z kapitoly 9 plánu, stejně jako kolo `kill` v `acceptlog-after-write` u LazyFS (kapitola 5). První potomek jen přijímá (`MUSUBI_PL_ACCEPTS_ONLY`, žádné `Sent` ani `Outcome`, viz Opravy skriptu 4) do `acceptlog-after-write:$KILL_AT` (po `write`, před `fdatasync`) a dostane `kill -9`. Druhý potomek, `h1::powerloss_repeat_child`, nastartuje nad konec logu v page cache, z výstupu prvního vezme každý klíč, který má `try` a nemá `acked`, a zopakuje ho se stejným klíčem jako klient. Každou odpověď vypíše jako `acked` a řádkem `repeat … new|duplicate` řekne, zda start klíč našel v konci logu. Pak dostane `kill -9` a skript zapíše značku `h1`. Výpadek je poslední FUA bod před `h1`: stav bez všeho, co po posledním flushi nebylo trvalé. V tom bodě `powerloss_step` kromě obvyklých kontrol vyžaduje každé dosud potvrzené přijetí, opakovaná včetně. Skript selže, když žádné opakování nebylo `duplicate` (pak H1 neproběhla) nebo před `h1` není žádný FUA bod. Přehrání ostatních bodů a kontrola posledního stavu zůstaly beze změny.
 
 Běh z 12. 12. 2026, větev `dm-log-writes-h1` (základ `e3ddd67`), `H1=1`, výchozí `KILL_AT=60`: **na všech třech FS bez nálezu.** Opakované přijetí, potvrzené po restartu, bylo v bodě výpadku na každém FS. Start se nezastavil v žádném bodě a žádný klíč nebyl dvakrát.
 
@@ -185,11 +200,12 @@ H1=1 scripts/powerloss/dm-log-writes.sh ext4 target/release/deps/powerloss-<hash
 
 ### Opravy skriptu
 
-Skript před tímto během nikdy neběžel a měl tři chyby; žádná nebyla v kódu uzlu:
+Skript před během z 12. 12. 2026 nikdy neběžel a měl tři chyby; čtvrtou ukázalo opakování H1 23. 12. 2026. Žádná nebyla v kódu uzlu:
 
 1. **Přehrávání začínalo u `mkfs`, ne po založení uzlu.** První FUA body ležely uprostřed `setup` (adresář `node` ještě neexistoval, `control.db` prázdný), start pak selhal (`accept log store: store backend error`, později `unable to open database file: …/outbox.db`). Založení uzlu v testu není odolné vůči pádu a test LazyFS ho dělá před každou chybou. Skript teď po `setup` a `sync` zapíše značku `setup` a přehrává od ní.
 2. **`grep '^powerloss-step:'` nikdy nic nenašel**: s `--nocapture` libtest tiskne `test powerloss_step ... ` na začátek téhož řádku. S `pipefail` by skript skončil chybou u prvního bodu. Teď `grep -o 'powerloss-step:.*'`.
 3. **Souhrn stavů** řadil celé řádky (`entry N: …`) a teprve pak ořezával, takže `uniq -c` nesčítal. Teď ořízne, seřadí a sečte.
+4. **Varianta H1 někdy neměla co opakovat.** Zápis, na kterém `kill -9` dopadl, mohl obsahovat jen `Sent` a `Outcome`; bez odpovědi pak nezůstalo žádné přijetí, nebo jen takové, které se do logu nedostalo. Na XFS a btrfs běh skončil za 0,4 s před přehráváním a skript zahodil stderr potomka, takže neřekl proč. Mimo VM, jen s `kill -9`, to nastalo ve 24 z 60 pokusů; start přitom neselhal nikdy. První potomek H1 teď jen přijímá, takže každá zapsaná dávka má přijetí, a skript vypíše, co potomek řekl. Hlídá to test `h1::a_kill_after_any_write_leaves_an_accept_to_repeat` (20 zabití) v kroku `test-acceptlog`.
 
 ## 7. Co test neověřuje
 

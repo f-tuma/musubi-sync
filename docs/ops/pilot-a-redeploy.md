@@ -11,34 +11,37 @@ that changed here and what it could not show.
 
 | | Runs now | Goes out |
 | --- | --- | --- |
-| musubi-syncd | `ca516fe339a0b22fe6fe514a3352d9eadc037c81` | `C`: the last squash commit of the train on `main`, with the tree of `ac27ab8` (`e7064ea55a6e1faabc5e25b70bdb5d08c32c1a21`) |
+| musubi-syncd | `ca516fe339a0b22fe6fe514a3352d9eadc037c81` | `C`: `28a9952f7fe928e002b932aec8b9a239f90c18ea` (#127, the last commit of the train on `main`) |
 | Image | `sha256:6832f477da19d248ecf6ab2eac1420a2a682dd2f588dd2b28e7389d07765e937` | built by Dokploy from `deploy/pilot-a`; its id goes into the pilot log |
 | Files | `control.db` 3, `main.db` 5, `outbox.db` 2 | `control.db` 3, `main.db` **6**, `outbox.db` **3**; migrated at the first start |
-| musubi-pilot | `d69a6a157e148ce327cff172f77588aae021e990` (#2) | `P`: `main` with #3 (errors name the endpoint and phase, skipped hours listed), #4 (counts after every terminal state, a delete that was not carried out fails the day), #5 (its own CI script) |
+| musubi-pilot | `d69a6a157e148ce327cff172f77588aae021e990` (#2) | `P`: `a10d3c14dc7e014d529ff00e84a8b18b5e7541d7`, which adds #3 (errors name the endpoint and phase, skipped hours listed), #4 (counts after every terminal state, a delete that was not carried out fails the day), #5 (its own CI script) |
 | Backup | none | daily, encrypted, in S3, verified every day |
 | Monitor | no growth or WAL limits | `day1` baseline and the G8 limits (#122) |
 
-57 commits lie between the two (`git log --no-merges ca516fe..ac27ab8`): from `main` #112, #114 to #117,
-#122, #123, #128, #129, #133, #136 and the CI scripts; from the train #125, #126, #127, #130, #131, #132,
-#135. What the node does differently: a backup carries a completeness record and `restore` refuses one
-without it; a missing `outbox.db` is refused instead of replaced by an empty one; old changes, raw
+18 commits lie between the two (`git log ca516fe..28a9952`): #112, #114 to #117, #122, #123, #125 to #133,
+#135 and #136. What the node does differently: a backup carries a completeness record and `restore`
+refuses one without it; a missing `outbox.db` is refused instead of replaced by an empty one; old changes, raw
 versions and ended mutations are pruned daily (30 days); a create whose answer was lost is searched for
 more carefully before it is sent again; a late listing no longer moves an item back to a version we
 replaced.
 
 **Entry gates of `C`** (plan section 5):
 
-- **E1**: passed for this tree on the development machine, except the benchmarks, which are still to run
-  on a quiet machine. The squash gives another hash, so compare trees: `git rev-parse "$C^{tree}"`.
-- **E2 does not hold as written.** It asks for 200 power loss rounds on `C` (30 have run) and for no change
-  of the accept log since the dm-log-writes run (#95/#96); the accept log was reworked since (+1128/−560
-  lines). Proposal: `scripts/ci.sh --nightly --only powerloss` on `C` before the deploy (limit 45
-  minutes), and the owner accepts that dm-log-writes is not repeated, or asks for it.
+The checks ran on 2026-12-23 on `ac27ab8`, the tip of the train. The squash gave `C` another hash and the
+same tree, `e7064ea55a6e1faabc5e25b70bdb5d08c32c1a21` (`git rev-parse "$C^{tree}"`).
+
+- **E1: passed** on the development machine with `scripts/ci.sh`, benchmarks included. `deny`, `conformance`,
+  `conformance-dav` and `image` ran one commit earlier, on `a92817e`; only test files changed after it.
+- **E2: passed.** 200 LazyFS rounds of the store and 200 of the whole node, no failure. The accept log was
+  reworked since the last dm-log-writes run (#95/#96), so that was repeated in a throwaway VM: the
+  node started at every one of 2422 power loss points on ext4 (964), XFS (934) and btrfs `nodatacow` (524),
+  no write seen at one point was missing at a later one, and the last state held every acknowledged
+  write. The host's data volume is on ext4. Numbers: `../research/phase3/powerloss.md`, sections 5 and 6.
 - **E3, E4**: never done; this sheet does them (3.9, section 6).
 
 ## 2. Before the day
 
-- `C` is on `main`, its tree is the one above, E1 and E2 are settled.
+- `C` stays the commit above when `main` moves on: a newer one needs E1 and E2 again.
 - The owner's age key exists and its public line is at hand; so is the read-only S3 key with the bucket
   policy (runbook 9.3 steps 1 and 4). Read the bucket's present policy before replacing it.
 - `backup.env` and `rclone.conf` are on the host (runbook 9.3 step 5), written in an editor with
@@ -70,7 +73,7 @@ umask 077
 APP=musubi-pilot-a-bsvqr9
 API=http://127.0.0.1:18080
 R=ca516fe339a0b22fe6fe514a3352d9eadc037c81
-C=<squash commit on main>
+C=28a9952f7fe928e002b932aec8b9a239f90c18ea
 OLD=sha256:6832f477da19d248ecf6ab2eac1420a2a682dd2f588dd2b28e7389d07765e937
 T=$(python3 -c 'import json; print(json.load(open("/etc/musubi-pilot-a/monitor.json"))["tenant"])')
 KEEP=/var/lib/musubi-pilot/before-redeploy
@@ -123,10 +126,12 @@ before doing anything else. The timers are not enabled yet.
 
 ### 3.3 Stage the scripts and the tool
 
-From a computer with both checkouts: `SYNC` and `PILOT` are their paths, `P` the commit of musubi-pilot,
-`HOST` the ssh name of the host, `C` as above.
+From a computer with both checkouts: `SYNC` and `PILOT` are their paths, `HOST` the ssh name
+of the host.
 
 ```sh
+C=28a9952f7fe928e002b932aec8b9a239f90c18ea
+P=a10d3c14dc7e014d529ff00e84a8b18b5e7541d7
 git -C "$SYNC" archive "$C" scripts/pilot-a |
   ssh "$HOST" 'umask 077 && mkdir /root/pilot-a && tar -x --strip-components=2 -C /root/pilot-a && install -m 0700 /root/pilot-a/backup.sh /usr/local/sbin/musubi-pilot-backup'
 git -C "$PILOT" archive "$P" |
@@ -567,8 +572,8 @@ Features wait. Work on `main` goes on; it is just not deployed.
 
 ## 10. What the rehearsal changed
 
-A node of `ca516fe` with made-up data on the fake providers was taken through section 3 to `ac27ab8`, with the
-drills, and back through section 4, by running the blocks of this file.
+A node of `ca516fe` with made-up data on the fake providers was taken through section 3 to `ac27ab8`
+(the tree of `C`), with the drills, and back through section 4, by running the blocks of this file.
 
 | Found | Changed |
 | --- | --- |
