@@ -295,7 +295,7 @@ K0 ─┬─ K1 úložiště ──┬─ K5 engine ─────────�
   - syntetický import 50 000 událostí se souběžnými čtenáři: největší WAL nepřekročí 256 MB a `stats()` hlásí délky `TRUNCATE` a neúspěšné resety; v release buildu (CI ho tak pouští) proběhne aspoň jeden `TRUNCATE`, neúspěšných resetů není víc než úspěšných a nejdelší čekání čtení na bránu je do 50 ms bez ohledu na rychlost fsync (`SqliteTenant::gate_wait_max`, protože `StoreStats` je typ modelu);
   - záloha za běhu zápisu přes backup API, obnova do nového adresáře: `range` a `changes` vrací totéž co zdroj k okamžiku zálohy;
   - líná migrace při otevření: tenant se starší verzí schématu se otevře a migruje, novější verzi odmítne;
-  - LRU zavře nejdéle nepoužitý soubor a znovuotevření je pod 1 ms (měří se, nehlídá).
+  - LRU zavře nejdéle nepoužitý soubor a znovuotevření je pod 1 ms (měří se, nehlídá). Tenanta, kterého minutu nikdo neotevřel, zavře checkpointer, ať je otevřených kolik chce: jeho spojení drží asi 1 MB haldy.
 - **Závisí na:** K0.
 - **Souběžně:** K2, K3, K4.
 

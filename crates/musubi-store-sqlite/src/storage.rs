@@ -49,6 +49,10 @@ const TENANT_AUTOCHECKPOINT: u32 = 65536;
 const TMP_SUFFIX: &str = ".new";
 /// How long a backup retries a busy or locked source.
 const BACKUP_BUSY: Duration = Duration::from_secs(30);
+/// How long a tenant nobody opens stays cached. Its connections hold about 1 MB
+/// (page caches, prepared statements); opening it again takes less than one
+/// millisecond.
+const TENANT_IDLE: Duration = Duration::from_secs(60);
 /// Idle read connections kept per tenant.
 const IDLE_READERS: usize = 4;
 
@@ -65,25 +69,35 @@ struct Inner {
     /// What the checkpointer sleeps on.
     bell: Arc<Bell>,
     checkpoint_after: Duration,
+    tenant_idle: Duration,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
     lost: LostOutboxes,
 }
 
-/// Open tenants. `lru` holds the cached ones; `live` every tenant that still
-/// has a handle somewhere, so that a reopen after eviction finds the same
-/// writer instead of creating a second one for the file.
+/// Open tenants. `lru` holds the cached ones with the time of their last open;
+/// `live` every tenant that still has a handle somewhere, so that a reopen after
+/// eviction finds the same writer instead of creating a second one for the file.
 #[derive(Default)]
 struct Open {
-    tick: u64,
-    lru: HashMap<TenantId, (Arc<Shared>, u64)>,
+    lru: HashMap<TenantId, (Arc<Shared>, Instant)>,
     live: HashMap<TenantId, Weak<Shared>>,
 }
 
 impl SqliteStorage {
     /// Opens the data directory `dir` (created if missing), keeping at most
-    /// `capacity` tenants open (at least 1), and starts the background checkpointer.
+    /// `capacity` tenants open (at least 1), each for a minute after its last
+    /// open, and starts the background checkpointer.
     pub fn new(dir: &Path, capacity: usize) -> Result<Self, StoreError> {
-        Self::with_checkpoint_after(dir, capacity, CHECKPOINT_AFTER)
+        Self::with(dir, capacity, CHECKPOINT_AFTER, TENANT_IDLE)
+    }
+
+    /// [`Self::new`] that closes a tenant `idle` after its last open.
+    pub fn with_tenant_idle(
+        dir: &Path,
+        capacity: usize,
+        idle: Duration,
+    ) -> Result<Self, StoreError> {
+        Self::with(dir, capacity, CHECKPOINT_AFTER, idle)
     }
 
     /// [`Self::new`] whose small WALs are moved to the database file `after`
@@ -92,6 +106,15 @@ impl SqliteStorage {
         dir: &Path,
         capacity: usize,
         after: Duration,
+    ) -> Result<Self, StoreError> {
+        Self::with(dir, capacity, after, TENANT_IDLE)
+    }
+
+    fn with(
+        dir: &Path,
+        capacity: usize,
+        after: Duration,
+        idle: Duration,
     ) -> Result<Self, StoreError> {
         let tenants = dir.join("tenants");
         fs::create_dir_all(&tenants).map_err(StoreError::Io)?;
@@ -112,6 +135,7 @@ impl SqliteStorage {
             open: Mutex::default(),
             bell: Arc::default(),
             checkpoint_after: after,
+            tenant_idle: idle,
             outbox_writer: Arc::default(),
             lost: LostOutboxes::default(),
         });
@@ -197,10 +221,9 @@ impl Inner {
                 }
             }
         };
-        o.tick += 1;
-        let tick = o.tick;
+        let now = Instant::now();
         if let Some((_, used)) = o.lru.get_mut(&t) {
-            *used = tick;
+            *used = now;
             return Ok(shared);
         }
         // Closed after the lock: that may checkpoint, and every open takes it.
@@ -214,22 +237,44 @@ impl Inner {
         {
             evicted = o.lru.remove(&oldest);
         }
-        o.lru.insert(t, (shared.clone(), tick));
+        let first = o.lru.is_empty() && evicted.is_none();
+        o.lru.insert(t, (shared.clone(), now));
         o.live.retain(|_, w| w.strong_count() > 0);
         drop(o);
         drop(evicted);
+        // The checkpointer closes it once idle. With others cached it wakes up
+        // for the oldest of them anyway.
+        if first {
+            self.bell.ring();
+        }
         Ok(shared)
+    }
+
+    /// Lets go of the cached tenants not opened for [`Self::tenant_idle`]: the
+    /// last handle closes the files. When the next one is due.
+    fn close_idle(&self) -> Option<Instant> {
+        let mut o = self.open_mut();
+        let now = Instant::now();
+        // Closed after the lock: that may checkpoint, and every open takes it.
+        let idle: Vec<_> = o
+            .lru
+            .extract_if(|_, (_, used)| *used + self.tenant_idle <= now)
+            .collect();
+        let next = o.lru.values().map(|(_, used)| *used).min();
+        drop(o);
+        drop(idle);
+        next.map(|used| used + self.tenant_idle)
     }
 
     fn checkpoint_loop(&self) {
         loop {
+            let mut next = self.close_idle();
             let live: Vec<Arc<Shared>> = self
                 .open_mut()
                 .live
                 .values()
                 .filter_map(Weak::upgrade)
                 .collect();
-            let mut next: Option<Instant> = None;
             for s in live {
                 if s.wal().due().is_some_and(|at| at <= Instant::now()) {
                     // Still due after an error; the fuse bounds the WAL meanwhile.
