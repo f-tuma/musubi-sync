@@ -368,19 +368,18 @@ pub struct Expect {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_state: Option<String>,
     /// No entity entry in the journal since the previous `expect` step (or
-    /// since `connect`), checked after `quiet_ms`. Collection entries (sync
-    /// state) do not count.
+    /// since `connect`), checked after two more complete syncs of every
+    /// collection, as the node reports them (`synced_at`). So it holds for the
+    /// polls of an unchanged account, on a foreign server too; it says nothing
+    /// about what a later poll or a timer longer than that does. Collection
+    /// entries (sync state) do not count.
     #[serde(default)]
     pub unchanged: bool,
     /// Requests ([`Target::requests`] labels, e.g. `REPORT calendar-multiget`)
     /// the provider must not have received since the previous `expect`
-    /// step (or since `connect`), checked after `quiet_ms`.
+    /// step (or since `connect`), checked when `unchanged` is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub no_requests: Vec<String>,
-    /// How long `unchanged` and `no_requests` must stay true, in
-    /// milliseconds (default 2000).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quiet_ms: Option<u64>,
     /// The raw provider bytes of a ref's item (`/v1/items/{id}?include=raw`)
     /// contain a text, typically an object's `unknown` value.
     #[serde(default, skip_serializing_if = "Option::is_none")]

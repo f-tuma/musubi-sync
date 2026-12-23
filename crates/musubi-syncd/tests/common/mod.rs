@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 pub const ADMIN_KEY: &str = "instance-admin-key-for-tests-0123456789";
 
 /// Longest wait for what must come.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The result of `f`; panics when it takes longer than `limit`, whatever `f`
 /// is waiting for.

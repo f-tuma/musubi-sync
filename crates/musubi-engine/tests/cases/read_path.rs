@@ -231,6 +231,8 @@ async fn sleeping_lane_runs_a_coalesced_push_when_due() {
     let deltas = h.fake.calls().deltas;
 
     let _running = h.engine.start();
+    // The lanes sleep now.
+    idle_for(Duration::from_millis(1)).await;
     h.put_at("b", 2);
     h.engine.on_push(&channel).await.unwrap();
     h.advance(musubi_engine::COALESCE + Duration::from_millis(1));
@@ -1021,7 +1023,7 @@ async fn busy_collection_neither_blocks_the_lane_nor_runs_twice() {
     // gives it back: discovery still runs.
     h.engine.on_push(&ch).await.unwrap();
     h.advance(Duration::from_secs(1));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    idle_for(Duration::from_millis(40)).await;
     h.engine.connect(ACCOUNT).await.unwrap();
     until(|| h.fake.calls().discover == before.discover + 1).await;
 
@@ -1196,7 +1198,7 @@ async fn removal_during_a_discovery_leaves_nothing_behind() {
     // The discovery waits on the provider while the account is removed.
     let engine = h.engine.clone();
     let remove = tokio::spawn(async move { engine.remove_account(ACCOUNT).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    idle_for(Duration::from_secs(60)).await;
     assert_ne!(h.state(), Some(AccountState::Removing), "removal waits");
     assert!(!remove.is_finished(), "removal waits for the discovery");
     h.fake.release(Op::Discover);

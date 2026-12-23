@@ -49,6 +49,8 @@ sentry = { workspace = true, features = ["test"] }
 musubi-testkit.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
+# `test-util`: the engine's test harness, included by some suites, pauses the clock.
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "crash"
