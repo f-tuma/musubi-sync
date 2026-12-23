@@ -6,8 +6,8 @@ use std::time::Duration;
 use jiff::Timestamp;
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
 use musubi_model::capability::ConditionalWrite;
-use musubi_model::provider::{Clock, Credential};
-use musubi_model::remote::RemoteRef;
+use musubi_model::provider::{Clock, Codec, Credential, Decoded};
+use musubi_model::remote::{MediaType, RemoteRef, Validator};
 use musubi_model::store::reserved_key;
 use musubi_model::write::{
     CodecWrite, ContactPatch, EventPatch, SendUpdates, TaskPatch, WriteBase,
@@ -677,6 +677,50 @@ async fn people_create_update_delete() {
             .await,
         Located::Absent
     );
+}
+
+/// `updateContact` answers 400 to a second name, note or birthday, and one
+/// of the Google profile is not the contact's: only the contact's own is
+/// sent, and the profile's stays.
+#[tokio::test]
+async fn a_single_value_is_sent_without_the_profiles() {
+    let e = env().await;
+    let person = include_str!("fixtures/people/two_sources.json");
+    let person: Value = serde_json::from_str(person).unwrap();
+    let key = e.g.put_contact(person.clone());
+    let stored = e.g.contacts().pop().unwrap();
+    let base = RemoteObject::new(
+        RemoteKey(key),
+        EntityKind::Contact,
+        Validator(stored["etag"].as_str().unwrap().into()),
+        Raw {
+            media_type: MediaType::Json,
+            body: serde_json::to_vec(&stored).unwrap(),
+        },
+    );
+    let patch = json!({
+        "anniversaries": [{"kind": "birth", "date": {"year": 1990, "month": 5, "day": 8}}],
+        "notes": ["Met in Praha"],
+        "name": {"full": "Jana Malá", "components": [
+            {"kind": "given", "value": "Jana"}, {"kind": "surname", "value": "Malá"}]},
+    });
+    let patch = ContactPatch(patch.as_object().unwrap().clone());
+    let next = PeopleCodec::encode(Some(&base.raw), &patch).unwrap();
+    let o = applied(
+        e.apply(&update(EntityKind::Contact, &base, contacts(), next))
+            .await,
+    );
+    let now = body(&o);
+    for field in ["names", "biographies", "birthdays"] {
+        let all = now[field].as_array().unwrap();
+        assert_eq!(all.len(), 2, "{field}: {all:?}");
+        assert!(all.contains(&person[field][0]), "{field}: {all:?}");
+    }
+    let Decoded::Canonical(c) = PeopleCodec::decode(&o.raw) else {
+        panic!("not a contact");
+    };
+    assert_eq!(c.notes, ["Met in Praha"]);
+    assert_eq!(c.anniversaries[0].date.day, Some(8));
 }
 
 #[tokio::test]

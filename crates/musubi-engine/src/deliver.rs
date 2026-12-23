@@ -56,9 +56,11 @@ pub mod status;
 mod unlisted;
 
 use crate::asof::{self, AsOf, page};
+use crate::edits::Change;
 use crate::jobs::Cx;
+use crate::storable::{Refused, Sending, Theirs, unstamped};
 use crate::{
-    Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, merge, project,
+    Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, project, storable,
 };
 use candidates::Since;
 
@@ -799,9 +801,18 @@ impl<S: Storage + 'static> Engine<S> {
     /// entity and records what came of it.
     async fn send(&self, r: &Ready<'_>, mut cx: Cx) -> Result<Step, EngineError> {
         let (tenant, p, t) = (r.tenant, r.p, r.t);
-        let req = match self.request(&r.wf, &r.codecs, p, t, r.item, r.col) {
+        let sending = self.sending(tenant, t).await?;
+        let req = match self.request(&r.wf, &r.codecs, p, t, &sending, r.item, r.col) {
             Ok(req) => req,
-            Err(why) => return self.fail(tenant, p, t, "unsupported", Some(why)).await,
+            Err(Refused { rows, why }) => {
+                let refused = |r: &DueDelivery| rows.contains(&r.mutation);
+                let (refused, rest): (Vec<_>, Vec<_>) = t.rows.iter().cloned().partition(refused);
+                let step = self
+                    .reject(tenant, p, &t.with(refused), "unsupported", Some(why))
+                    .await?;
+                // The others go out over the entity without them.
+                return Ok(if rest.is_empty() { step } else { Step::Done });
+            }
         };
         let Some((req, target)) = req else {
             // Nothing the provider does not have: settled without a write.
@@ -824,7 +835,7 @@ impl<S: Storage + 'static> Engine<S> {
             since,
         });
         if let Err(why) = self.sent(tenant, p, &t.rows, Some(sent.clone())).await? {
-            return self.fail(tenant, p, t, "unsupported", Some(why)).await;
+            return self.reject(tenant, p, t, "unsupported", Some(why)).await;
         }
         let mut refreshed = false;
         let outcome = loop {
@@ -1393,18 +1404,37 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(step)
     }
 
+    /// The mutations being delivered.
+    async fn sending(&self, tenant: TenantId, t: &Target) -> Result<Vec<Sending>, EngineError> {
+        let rows: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
+        self.read(tenant, move |s| {
+            let sending = |pos: Pos| {
+                let corrupt = |e| StoreError::Corrupt(format!("mutation {}: {e}", pos.0));
+                let m = s
+                    .mutation(pos)?
+                    .ok_or_else(|| corrupt("delivered but not stored".to_owned()))?;
+                let change = Change::of(&m)?;
+                Ok(Sending { pos, change })
+            };
+            rows.into_iter().map(sending).collect()
+        })
+        .await
+    }
+
     /// The write that brings the provider to the projection of the entity,
     /// with that projection (`None` for a delete); `None` if it has it.
-    #[allow(clippy::type_complexity)]
+    /// Refused as [`storable::write`] refuses it.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn request(
         &self,
         wf: &WriteFn,
         codecs: &crate::Codecs,
         placement: PlacementId,
         t: &Target,
+        sending: &[Sending],
         item: &ItemView,
         col: &CollectionState,
-    ) -> Result<Option<(WriteRequest, Option<patch::Map>)>, String> {
+    ) -> Result<Option<(WriteRequest, Option<patch::Map>)>, Refused> {
         let now = self.now();
         let kind = t.entity.kind;
         let target = || remote(col, item);
@@ -1418,34 +1448,15 @@ impl<S: Storage + 'static> Engine<S> {
             let op = WriteOp::delete(target(), item.validator.clone());
             return Ok(Some((WriteRequest::new(kind, op, now), None)));
         };
-        // `updated` is the engine's to set: the provider's (or the one our
-        // create carried) is no change of ours.
-        let ours = unstamped(projected(wf, doc).ok_or("the entity does not project")?);
-        // The provider's last state is the raw layer (`observed` is the entity's).
-        let base = match provisional {
-            false => {
-                let o = ingest::provider_state(item, codecs, self.index())
-                    .ok_or("the item does not decode")?;
-                unstamped(projected(wf, &o).ok_or("the item does not project")?)
-            }
-            true => patch::Map::new(),
-        };
-        let mut p = patch::diff(&base, &ours);
-        if p.is_empty() && !provisional {
+        let theirs = Theirs::of(item, codecs).map_err(|e| Refused {
+            rows: sending.iter().map(|s| s.pos).collect(),
+            why: e.to_string(),
+        })?;
+        let body = storable::write(wf, kind, doc, theirs.as_ref(), sending, now)?;
+        let Some((body, sent)) = body else {
             return Ok(None);
-        }
-        let mut sent = ours;
-        // The codec has no clock and iCalendar needs a DTSTAMP (K4), which
-        // holds whole seconds.
-        if provisional {
-            let at = jiff::Timestamp::from_second(now.as_second()).map_err(|e| e.to_string())?;
-            let at = serde_json::to_value(at).map_err(|e| e.to_string())?;
-            p.insert(merge::STAMP.into(), at.clone());
-            sent.insert(merge::STAMP.into(), at);
-        }
-        let raw = (!provisional).then(|| item.raw.clone()).flatten();
-        let body = (wf.encode)(raw.as_ref(), &p).map_err(|e| e.to_string())?;
-        let op = match raw {
+        };
+        let op = match theirs.map(Theirs::into_raw) {
             // The item may be stored under the provider's key of the object
             // already (`Codecs::created_key`); the create carries the reserved one.
             None => WriteOp::create(col.remote.remote.clone(), reserved_key(placement), body),
@@ -1504,7 +1515,13 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(target), Some(doc)) = (target, decode(cx, o, self.index())) else {
             return false;
         };
-        projected(wf, &doc).map(unstamped) == Some(unstamped(target.clone()))
+        // The target may be of a `Sent` recorded by an older version, whose
+        // codec projected otherwise: both sides under today's projection.
+        let target = match (wf.project)(&Value::Object(target.clone())) {
+            Some(Value::Object(m)) => m,
+            _ => target.clone(),
+        };
+        storable::projection(wf, &doc).map(unstamped) == Some(unstamped(target))
     }
 
     /// The provider's state `o`, an answer as `asof` says, as an incoming
@@ -1849,21 +1866,6 @@ fn remote(col: &CollectionState, item: &ItemView) -> RemoteRef {
         collection: col.remote.remote.clone(),
         key: item.key.clone(),
     }
-}
-
-/// The codec's projection of `doc`, as a JSON object.
-fn projected(wf: &WriteFn, doc: &CanonicalJson) -> Option<patch::Map> {
-    let v: Value = serde_json::from_str(doc.get()).ok()?;
-    match (wf.project)(&v)? {
-        Value::Object(m) => Some(m),
-        _ => None,
-    }
-}
-
-/// A projection without the time of the last change, which every write moves.
-fn unstamped(mut m: patch::Map) -> patch::Map {
-    m.remove(merge::STAMP);
-    m
 }
 
 fn decode(cx: &Cx, o: &RemoteObject, index: ingest::Index) -> Option<CanonicalJson> {

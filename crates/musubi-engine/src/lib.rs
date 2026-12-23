@@ -24,12 +24,12 @@ use musubi_model::control::{
 use musubi_model::event::PatchObject;
 use musubi_model::provider::{Clock, Limiter};
 use musubi_model::remote::{CollectionRef, Cursor, RemoteKey};
-use musubi_model::store::CollectionState;
+use musubi_model::store::{CollectionState, Include};
 use musubi_model::write::{CodecWrite, KindWrite, Unsupported, WriteRequest};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, EntityKind,
-    Event, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId,
-    TenantStore, TokenVault,
+    Event, ItemId, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task,
+    TenantId, TenantStore, TokenVault,
 };
 use tokio::sync::{Notify, Semaphore};
 
@@ -37,12 +37,16 @@ mod accept;
 mod asof;
 mod attendee;
 mod deliver;
+mod edits;
 mod ingest;
 mod jobs;
 mod merge;
 mod overlay;
 mod project;
+mod reapply;
 mod redecode;
+mod series;
+mod storable;
 mod task_index;
 mod writer;
 
@@ -171,7 +175,14 @@ pub struct Codecs {
     /// collection: its own attendee there may change its reply (plan 5.5,
     /// K8). `None`, or a collection it gives none for: no reply is written.
     pub own_address: Option<OwnAddressFn>,
+    /// The content of a series without its exceptions, so that a mutation
+    /// that concerns none is checked without reading them. `None`, or an
+    /// object it gives none for: the whole content is read.
+    pub master: Option<MasterFn>,
 }
+
+/// [`Codecs::master`].
+pub type MasterFn = fn(&Raw) -> Option<Raw>;
 
 /// [`Codecs::exceptions`].
 pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String)>;
@@ -227,14 +238,18 @@ impl<S: Storage> Inner<S> {
         kind: EntityKind,
         client_key: &RemoteKey,
     ) -> Result<Option<RemoteKey>, StoreError> {
+        Ok(self
+            .codecs(col)?
+            .and_then(|c| c.created_key)
+            .and_then(|f| f(&col.remote.remote, kind, client_key)))
+    }
+
+    /// The codecs of the provider of `col`; `None` without its account.
+    fn codecs(&self, col: &CollectionState) -> Result<Option<Codecs>, StoreError> {
         let Some(rec) = self.control.account(col.account)? else {
             return Ok(None);
         };
-        Ok(self
-            .providers
-            .get(&rec.provider)
-            .and_then(|(_, c)| c.created_key)
-            .and_then(|f| f(&col.remote.remote, kind, client_key)))
+        Ok(self.providers.get(&rec.provider).map(|(_, c)| *c))
     }
 
     /// What the account may write of participants in `cols` (plan 5.5):
@@ -254,6 +269,37 @@ impl<S: Storage> Inner<S> {
             found.push((c.id, channel, own.and_then(|f| f(&c.remote.remote))));
         }
         Ok(attendee::Attendance::of(cols, found))
+    }
+
+    /// Whether a provider of the series at `placements` keeps its exceptions
+    /// as objects of their own ([`Codecs::exceptions`]), and has any.
+    fn exceptions_apart<T: TenantStore>(
+        &self,
+        store: &T,
+        targets: &[(CollectionId, Option<ItemId>)],
+    ) -> Result<accept::Apart, StoreError> {
+        let cols = store.collections()?;
+        let mut apart = accept::Apart::No;
+        for (col, item) in targets {
+            let Some(c) = cols.iter().find(|c| c.id == *col) else {
+                continue;
+            };
+            let rec = self.control.account(c.account)?;
+            let codecs = rec.and_then(|r| self.providers.get(&r.provider).map(|(_, c)| *c));
+            if codecs.is_none_or(|c| c.exceptions.is_none()) {
+                continue;
+            }
+            let item = item.map(|id| store.item(id, Include::default()));
+            let held = match item.transpose()?.flatten() {
+                Some(i) => !store.exceptions_of(c.id, &[i.key])?.is_empty(),
+                None => false,
+            };
+            if held {
+                return Ok(accept::Apart::Objects { held });
+            }
+            apart = accept::Apart::Objects { held };
+        }
+        Ok(apart)
     }
 }
 
@@ -960,7 +1006,7 @@ impl<S: Storage + 'static> Engine<S> {
             let mut s = storage.open(tenant)?;
             let head = s.head()?;
             let keys = |c: &_, k, key: &_| inner.created_key(c, k, key);
-            project::project(&mut s, tenant, &ov, index, &keys)?;
+            project::project(&mut s, tenant, &ov, index, &keys, &|c| inner.codecs(c))?;
             // Replayed: deliveries cut short by a restart resume now.
             delivery.wake(tenant);
             Ok((s, head))
