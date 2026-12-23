@@ -11,47 +11,54 @@ that changed here and what it could not show.
 
 | | Runs now | Goes out |
 | --- | --- | --- |
-| musubi-syncd | `ca516fe339a0b22fe6fe514a3352d9eadc037c81` | `C`: `28a9952f7fe928e002b932aec8b9a239f90c18ea` (#127, the last commit of the train on `main`) |
+| musubi-syncd | `ca516fe339a0b22fe6fe514a3352d9eadc037c81` | `C`: **open**, filled in once the next train is merged |
 | Image | `sha256:6832f477da19d248ecf6ab2eac1420a2a682dd2f588dd2b28e7389d07765e937` | built by Dokploy from `deploy/pilot-a`; its id goes into the pilot log |
-| Files | `control.db` 3, `main.db` 5, `outbox.db` 2 | `control.db` 3, `main.db` **6**, `outbox.db` **3**; migrated at the first start |
+| Files | `control.db` 3, `main.db` 5, `outbox.db` 2 | `control.db` 3, `main.db` **6**, `outbox.db` **3** (as on `28a9952`); migrated at the first start |
 | musubi-pilot | `d69a6a157e148ce327cff172f77588aae021e990` (#2) | `P`: `a10d3c14dc7e014d529ff00e84a8b18b5e7541d7`, which adds #3 (errors name the endpoint and phase, skipped hours listed), #4 (counts after every terminal state, a delete that was not carried out fails the day), #5 (its own CI script) |
-| Backup | none | daily, encrypted, in S3, verified every day |
-| Monitor | no growth or WAL limits | `day1` baseline and the G8 limits (#122) |
+| Backup | none | none: an accepted risk, section 6 |
+| Monitor | no growth or WAL limits | `day1` baseline and the G8 limits (#122); `"backup": "none"` said explicitly |
 
-18 commits lie between the two (`git log ca516fe..28a9952`): #112, #114 to #117, #122, #123, #125 to #133,
-#135 and #136. What the node does differently: a backup carries a completeness record and `restore`
+Filip decided on 2026-12-23 to deploy after the next train. Until then this sheet describes `28a9952`
+(`28a9952f7fe928e002b932aec8b9a239f90c18ea`, #127), the commit it was rehearsed with. 18 commits lie between
+it and the running node (`git log ca516fe..28a9952`): #112, #114 to #117, #122, #123, #125 to #133, #135 and
+#136. What the node does differently: a backup carries a completeness record and `restore`
 refuses one without it; a missing `outbox.db` is refused instead of replaced by an empty one; old changes, raw
 versions and ended mutations are pruned daily (30 days); a create whose answer was lost is searched for
 more carefully before it is sent again; a late listing no longer moves an item back to a version we
 replaced.
 
-**Entry gates of `C`** (plan section 5):
+**When the train is merged**, fill in `C` (the full hash of the last train commit on `main`) here, in 3.1 and
+in 3.3. Until then the commands that use it stop with an error. It must contain the pull request of this sheet,
+because 3.3 takes the monitor from it. Then repeat, on exactly that commit:
 
-The checks ran on 2026-12-23 on `ac27ab8`, the tip of the train. The squash gave `C` another hash and the
-same tree, `e7064ea55a6e1faabc5e25b70bdb5d08c32c1a21` (`git rev-parse "$C^{tree}"`).
+1. **The text above:** the commits, what the node does differently, and the file versions
+   (`git diff 28a9952 "$C" -- crates/musubi-store-sqlite/src/schema.rs`). Other versions also change the
+   checks of 4.2.
+2. **E1:** `scripts/ci.sh` with the benchmarks.
+3. **E2:** 200 LazyFS rounds of the store and of the whole node, **and a new dm-log-writes run** on ext4, XFS
+   and btrfs, with its H1 variant. #147 changes how the outbox is closed and synced, so the last run does not
+   cover it.
+4. **The restore drill** (E3) and sections 3, 4 and 7 on the made-up node with the image of `C`: the outbox
+   takes part in the copy, the migration and the way back.
+
+**What is known so far** (plan section 5), for `28a9952` only. The checks ran on 2026-12-23 on `ac27ab8`, which
+has the same tree, `e7064ea55a6e1faabc5e25b70bdb5d08c32c1a21`:
 
 - **E1: passed** on the development machine with `scripts/ci.sh`, benchmarks included. `deny`, `conformance`,
   `conformance-dav` and `image` ran one commit earlier, on `a92817e`; only test files changed after it.
-- **E2: passed.** 200 LazyFS rounds of the store and 200 of the whole node, no failure. The accept log was
-  reworked since the last dm-log-writes run (#95/#96), so that was repeated in a throwaway VM: the
-  node started at every one of 2422 power loss points on ext4 (964), XFS (934) and btrfs `nodatacow` (524),
-  no write seen at one point was missing at a later one, and the last state held every acknowledged
-  write. The H1 variant (kill before the sync, restart, repeat, power loss) was repeated too, on the same node
-  code with the test script fixed (`4d7dbd0`): 1101 points on the three, no failure. The host's data volume
-  is on ext4. Numbers: `../research/phase3/powerloss.md`, sections 5 and 6.
-- **E3, E4**: never done; this sheet does them (3.9, section 6).
+- **E2: passed.** 200 LazyFS rounds of the store and 200 of the whole node, and dm-log-writes on ext4, XFS and
+  btrfs `nodatacow` with the H1 variant, no failure. The host's data volume is on ext4. Numbers:
+  `../research/phase3/powerloss.md`, sections 5 and 6.
+- **E3: passed on a made-up node**, not on the host (section 6).
+- **E4** does not apply to Pilot A (section 6).
 
 ## 2. Before the day
 
-- `C` does not follow `main`; only Filip changes it. A newer `C` goes into section 1, 3.1 and 3.3 and needs E1
-  and E2 again. If it changes the accept log or the outbox, E2 includes a new dm-log-writes run, not only the
-  LazyFS rounds.
-- The owner's age key exists and its public line is at hand; so is the read-only S3 key with the bucket
-  policy (runbook 9.3 steps 1 and 4). Read the bucket's present policy before replacing it.
-- `backup.env` and `rclone.conf` are on the host (runbook 9.3 step 5), written in an editor with
-  `umask 077`; `S3=pilot:musubi/pilot-a/musubi-pilot-a-bsvqr9`.
+- `C` is filled in and the four points of section 1 are done. After that it does not follow `main`; only Filip
+  changes it, and a newer `C` needs the four points again. dm-log-writes is among them whenever the accept log or
+  the outbox changed since its last run, not only the LazyFS rounds.
 - **Day and hour (D).** A working day, start about 08:40 UTC, after the canary's run at 08:20. Away from
-  03:30 to 06:05 UTC (backup, verifier), from 23:50 (Dokploy prunes unused images) and 00:30 (report).
+  05:00 (verifier), from 23:50 (Dokploy prunes unused images) and 00:30 (report).
   Start the stops of 3.6 and 3.7 outside minutes 04 to 06, when the monitor asks the node.
 
 | UTC | Step |
@@ -60,13 +67,13 @@ same tree, `e7064ea55a6e1faabc5e25b70bdb5d08c32c1a21` (`git rev-parse "$C^{tree}
 | 08:40 | 3.4, 3.5: canary off, clean up; the last write |
 | 09:45 | 3.6: first outage; an hour after the last write |
 | 09:55 | 3.7, 3.8: build about 4 minutes, second outage, checks |
-| 10:15 | 3.9, 3.10, 3.11 |
-| 13:00 | section 7 (drills), then section 6 (restore) |
+| 10:10 | 3.9, 3.10 |
+| 13:00 | section 7 (drills) |
 
 ## 3. The order
 
 Everything runs as `root` on the host in one shell, except 3.3. After an unexpected answer stop: until
-3.11 nothing is lost by waiting, the node reads on.
+3.10 nothing is lost by waiting, the node reads on.
 
 ### 3.1 Names
 
@@ -77,13 +84,15 @@ umask 077
 APP=musubi-pilot-a-bsvqr9
 API=http://127.0.0.1:18080
 R=ca516fe339a0b22fe6fe514a3352d9eadc037c81
-C=28a9952f7fe928e002b932aec8b9a239f90c18ea
+C=    # open, see section 1
 OLD=sha256:6832f477da19d248ecf6ab2eac1420a2a682dd2f588dd2b28e7389d07765e937
 T=$(python3 -c 'import json; print(json.load(open("/etc/musubi-pilot-a/monitor.json"))["tenant"])')
 KEEP=/var/lib/musubi-pilot/before-redeploy
 L=/var/lib/musubi-pilot/state/canary-ledger.jsonl
 running() { docker ps -q --filter "label=com.docker.swarm.service.name=$APP"; }
 stats() { curl -sS -H @/etc/musubi-pilot-a/admin.h "$API/v1/admin/tenants/$T/stats"; echo; }
+# True when no node has the data open: a node holds this lock as long as it lives.
+stopped() { [ ! -e "$vol/musubi.lock" ] || flock -n "$vol/musubi.lock" true; }
 code() { curl -s -o /dev/null -w '%{http_code}\n' "$API/v1/collections"; }
 versions() { python3 - "$1" <<'EOF'
 import pathlib, sqlite3, sys
@@ -106,47 +115,30 @@ vol=$(docker volume inspect musubi-pilot-data --format '{{.Mountpoint}}')
 The node is not touched.
 
 ```sh
-apt-get install -y age rclone
-docker volume create musubi-pilot-backup
-docker volume create musubi-pilot-offsite
-docker run --rm -v musubi-pilot-backup:/backup debian:trixie-slim sh -c 'chown 10001:10001 /backup && chmod 0700 /backup'
-docker run --rm -v musubi-pilot-offsite:/offsite debian:trixie-slim chmod 0700 /offsite
 mkdir "$KEEP"
 ```
 
-```sh
-for step in backup:make:03:30 backup-verify:verify:05:15; do
-  IFS=: read -r unit arg at <<<"$step"
-  printf '[Unit]\nDescription=Pilot A backup of musubi-syncd (%s)\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/musubi-pilot-backup %s\n' \
-    "$arg" "$arg" >"/etc/systemd/system/musubi-pilot-$unit.service"
-  printf '[Unit]\nDescription=Daily Pilot A backup of musubi-syncd (%s)\n[Timer]\nOnCalendar=*-*-* %s:00 UTC\nPersistent=true\n[Install]\nWantedBy=timers.target\n' \
-    "$arg" "$at" >"/etc/systemd/system/musubi-pilot-$unit.timer"
-done
-chmod 0644 /etc/systemd/system/musubi-pilot-backup*
-```
+`mkdir` fails if a first attempt left the directory: look into it before doing anything else.
 
-`mkdir` fails if a first attempt left the directory: look into it
-before doing anything else. The timers are not enabled yet.
-
-### 3.3 Stage the scripts and the tool
+### 3.3 Stage the monitor and the tool
 
 From a computer with both checkouts: `SYNC` and `PILOT` are their paths, `HOST` the ssh name
 of the host.
 
 ```sh
-C=28a9952f7fe928e002b932aec8b9a239f90c18ea
+C=    # open, see section 1
 P=a10d3c14dc7e014d529ff00e84a8b18b5e7541d7
-git -C "$SYNC" archive "$C" scripts/pilot-a |
-  ssh "$HOST" 'umask 077 && mkdir /root/pilot-a && tar -x --strip-components=2 -C /root/pilot-a && install -m 0700 /root/pilot-a/backup.sh /usr/local/sbin/musubi-pilot-backup'
+: "${C:?}" && git -C "$SYNC" archive "$C" scripts/pilot-a/monitor.py |
+  ssh "$HOST" 'umask 077 && mkdir /root/pilot-a && tar -x --strip-components=2 -C /root/pilot-a'
 git -C "$PILOT" archive "$P" |
   ssh "$HOST" "mkdir /opt/musubi-pilot.new && tar -x -C /opt/musubi-pilot.new && echo $P >/opt/musubi-pilot.new/REVISION"
 ```
 
-Check on the host: the revision is `P`, and `systemd-analyze` names no problem of the backup units.
+Check on the host: the revision is `P`, and the monitor knows the setting of 3.9.
 
 ```sh
 cat /opt/musubi-pilot.new/REVISION
-systemd-analyze verify /etc/systemd/system/musubi-pilot-backup*
+grep -c 'no backup setting' /root/pilot-a/monitor.py
 ```
 
 ### 3.4 Stop the canary, change its tool, clean up once
@@ -202,15 +194,16 @@ replaced, so a listing that lags behind them could still move an item back.
 ```sh
 cid=$(running)
 docker service scale --detach "$APP=0" && docker wait "$cid"
-[ -z "$(running)" ] && [ ! -e "$KEEP/data" ] && cp -a "$vol" "$KEEP/data" && diff -r "$vol" "$KEEP/data" && echo 'copy: same'
+stopped && [ ! -e "$KEEP/data" ] && cp -a "$vol" "$KEEP/data" && diff -r "$vol" "$KEEP/data" &&
+  touch "$KEEP/copied" && echo 'copy: same'
 docker service scale "$APP=1"
 code
 ```
 
 Check: `docker wait` prints `0` (a clean stop), then `copy: same`, then `401` (up; the API wants a key).
-On anything but `0` start the node again (`docker service scale "$APP=1"`), look into its log and repeat;
-the copy of an unclean stop is not kept. The copy holds personal data and sealed tokens; it stays in a
-directory only root can open.
+On anything but `0`, or without `copy: same`, look into the node's log, delete `$KEEP/data` and `$KEEP/copied`, and
+repeat; without the copy there is no way back, and 3.7 stops. The copy holds personal data and sealed tokens;
+it stays in a directory only root can open.
 
 ```sh
 cp -a "$KEEP/data" "$KEEP/check"
@@ -224,18 +217,17 @@ database may write to it.
 ### 3.7 Deploy (second outage)
 
 ```sh
-sed -i "s/musubi-syncd@$R/musubi-syncd@$C/" /etc/musubi-pilot-a/config.json
+[ -e "$KEEP/copied" ] && sed -i "s/musubi-syncd@$R/musubi-syncd@${C:?}/" /etc/musubi-pilot-a/config.json
 ls -l /etc/musubi-pilot-a/config.json
 ```
 
-Check: owner `10001`, mode `-rw-------`. Then:
+Check: owner `10001`, mode `-rw-------`, and `grep -c "$C" /etc/musubi-pilot-a/config.json` prints `1`. Then:
 
 1. From a clone (this push needs the owner's yes; autodeploy is off, so it starts nothing):
-   `git push --force-with-lease origin "$C:refs/heads/deploy/pilot-a"`.
-2. Dokploy, application → Advanced → Volumes: volume `musubi-pilot-backup` at `/backup`, volume
-   `musubi-pilot-offsite` at `/offsite`.
-3. Dokploy, Environment → build-time arguments: `REVISION=` the full `C`.
-4. **Deploy.** The old node serves while the image is built; then it stops and the new one starts and
+   `git push --force-with-lease origin "${C:?}:refs/heads/deploy/pilot-a"`. With an empty `C` git would delete
+   the branch; `:?` stops that.
+2. Dokploy, Environment → build-time arguments: `REVISION=` the full `C`.
+3. **Deploy.** The old node serves while the image is built; then it stops and the new one starts and
    migrates the files.
 
 Do not press Dokploy's cleaning of volumes at any point of this sheet.
@@ -257,8 +249,7 @@ done
 Check:
 
 - one task `Running`, the previous one `Shutdown`, no restarts;
-- the mounts are `/data /backup /offsite /etc/musubi-syncd/config.json`, the revision is `C`; note the
-  image id;
+- the mounts are `/data` and `/etc/musubi-syncd/config.json`, the revision is `C`; note the image id;
 - the log has `listening on` and no `ERROR`; `401`;
 - `entities` and `items` equal the values from before, apart from what the owner changed meanwhile;
   `reset_failures` 0;
@@ -266,35 +257,11 @@ Check:
 
 If the task keeps restarting, or a count is wrong without a reason: section 4, from 4.2.
 
-### 3.9 First complete backup
-
-```sh
-systemctl daemon-reload
-systemctl start musubi-pilot-backup.service ; journalctl -u musubi-pilot-backup -n 20
-b=$(docker volume inspect musubi-pilot-backup --format '{{.Mountpoint}}')/$(date -u +%F)
-python3 /root/pilot-a/backup_content.py "$b"
-cp -a "$b" "$KEEP/check"; versions "$KEEP/check"; rm -r "$KEEP/check"
-```
-
-Check: `{"tenants":1}`; the content lists both accounts and the counts of 3.8; versions 3, 6, 3.
-
-Then Dokploy, application → **Volume Backups** → create: volume `musubi-pilot-offsite`, destination
-`Musubi`, prefix `pilot-a`, schedule `30 4 * * *`, keep latest `14`. Leave **Turn Off Container**
-unchecked and the destination without encryption. Press **Run** once, wait for its end, then:
-
-```sh
-systemctl start musubi-pilot-backup-verify.service ; journalctl -u musubi-pilot-backup-verify -n 20
-cat /var/lib/musubi-pilot/backup-verified
-(set -a; RCLONE_CONFIG=/etc/musubi-pilot-a/rclone.conf; . /etc/musubi-pilot-a/backup.env
- echo x | rclone rcat "$S3/write-test")
-```
-
-Check: `verify` names today's archive, `backup-verified` is today. The write test **must fail** with
-`AccessDenied`. If it succeeds the key can write: runbook 9.3 step 7.
-
-### 3.10 Monitor and timers
+### 3.9 Monitor and timers
 
 `day1` is D: the monitor takes the last stats of D as the baseline and judges growth from D+1 on.
+`backup` says that this pilot has none (section 6); without the setting the monitor reports an error every
+hour.
 
 ```sh
 python3 - <<'EOF'
@@ -302,6 +269,7 @@ import datetime, json, os
 p = "/etc/musubi-pilot-a/monitor.json"
 d = json.load(open(p))
 d["day1"] = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+d["backup"] = "none"
 with open(p + ".new", "w") as f:
     json.dump(d, f)
 os.replace(p + ".new", p)
@@ -310,17 +278,16 @@ install -m 0700 /root/pilot-a/monitor.py /usr/local/sbin/musubi-pilot-monitor
 install -m 0644 /opt/musubi-pilot/systemd/musubi-pilot-canary.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl restart musubi-pilot-canary.timer
-systemctl enable --now musubi-pilot-backup.timer musubi-pilot-backup-verify.timer
 systemctl list-timers 'musubi-pilot*' --no-pager
 systemctl start musubi-pilot-monitor.service; journalctl -u musubi-pilot-monitor -n 3
 ```
 
 Only the canary's **timer** is copied from the tool: its `.service` files are made for a user session and
 would replace the host's. The new timer starts at the full hour, up to five minutes late, and may run once
-at once, which the stopped canary answers without writing. Check: six `musubi-pilot` timers with their
-hours; the monitor reports `problems: []`.
+at once, which the stopped canary answers without writing. Check: four `musubi-pilot` timers (canary, its
+report, verifier, monitor) with their hours; the monitor reports `problems: []`.
 
-### 3.11 Canary on
+### 3.10 Canary on
 
 > **This is the point of no return for the simple way back.** Until here the new node has accepted no
 > write, so going back loses nothing. From the first new write on, section 4 needs its first step as well,
@@ -342,7 +309,7 @@ Apple; the old node reads again whatever changed since.
 
 ### 4.1 Settle
 
-Only after 3.11, and only if the new node still answers.
+Only after 3.10, and only if the new node still answers.
 
 ```sh
 musubi-pilot canary stop
@@ -366,7 +333,8 @@ cp -a "$KEEP/data" "$KEEP/restore-from"
 install -d -o 10001 -g 10001 -m 0700 "$KEEP/data-old"
 docker run --rm -v "$KEEP/data-old:/data" -v "$KEEP/restore-from:/backup" \
   -v "$KEEP/config.json:/etc/musubi-syncd/config.json:ro" \
-  "$APP:latest" restore --config /etc/musubi-syncd/config.json --from /backup
+  "$APP:latest" restore --config /etc/musubi-syncd/config.json --from /backup &&
+  touch "$KEEP/restored"
 versions "$KEEP/data-old"
 ```
 
@@ -380,8 +348,8 @@ Then the switch, the third outage:
 ```sh
 cp -p "$KEEP/config.json" /etc/musubi-pilot-a/config.json
 cid=$(running)
-mkdir "$KEEP/data-new" && docker service scale --detach "$APP=0" && docker wait "$cid"
-[ -z "$(running)" ] &&
+[ -e "$KEEP/restored" ] && mkdir "$KEEP/data-new" && docker service scale --detach "$APP=0" && docker wait "$cid"
+[ -e "$KEEP/restored" ] && stopped &&
   { [ -e "$KEEP/data-new/moved" ] ||
     { find "$vol" -mindepth 1 -maxdepth 1 -exec mv -t "$KEEP/data-new" {} + && touch "$KEEP/data-new/moved"; }; } &&
   find "$KEEP/data-old" -mindepth 1 -maxdepth 1 -exec mv -t "$vol" {} + &&
@@ -389,21 +357,22 @@ mkdir "$KEEP/data-new" && docker service scale --detach "$APP=0" && docker wait 
 code
 ```
 
+Without a finished `restore` the block does nothing and the new node runs on. Then give it its image back at once,
+so that a restart does not start the old one: `docker tag <image id of 3.8> "$APP:latest"`.
+
 Check: `docker wait` prints `0` (an error or another number only if the new node was not running properly),
 then `401`; then 3.8 with the revision `$R`. The new node's files stay in `$KEEP/data-new` for the analysis.
 
 If a move fails, the node stays at 0 with its files in two places. Do not scale it up by hand: fix the cause and
-paste the block again from `[ -z "$(running)" ]` on. It goes on where it stopped and starts the node only when all
+paste the block again from its line with `stopped` on. It goes on where it stopped and starts the node only when all
 old files are back.
 
 Dokploy still points at `C`, and its next deploy would bring the new version back. So set the branch
-(`git push --force-with-lease origin "$R:refs/heads/deploy/pilot-a"`) and `REVISION=$R` back at once, and
-disable the volume backup, which would push the last archive again every day. The two mounts may stay.
+(`git push --force-with-lease origin "$R:refs/heads/deploy/pilot-a"`) and `REVISION=$R` back at once.
 
 ### 4.3 The rest
 
 ```sh
-systemctl disable --now musubi-pilot-backup.timer musubi-pilot-backup-verify.timer
 install -m 0700 "$KEEP/musubi-pilot-monitor" /usr/local/sbin/musubi-pilot-monitor
 musubi-pilot canary resume
 musubi-pilot canary run
@@ -418,12 +387,13 @@ canary timer comes back with `cp "$KEEP/musubi-pilot-canary.timer" /etc/systemd/
 
 | Stop | Rehearsal | Expected on the host |
 | --- | --- | --- |
-| Copy (3.6) | 2.2 s | under 15 s: about 6 MB, plus the proxy |
-| Deploy (3.7) | 0.5 s | under 30 s: `main.db` is twelve times the rehearsal's and is migrated |
-| Way back (4.2) | 1.5 s | under 30 s |
+| Copy (3.6) | 2.2 and 4.8 s | under 15 s: about 6 MB, plus the proxy |
+| Deploy (3.7) | 0.5 and 1.2 s | under 30 s: `main.db` is twelve times the rehearsal's and is migrated |
+| Way back (4.2) | 1.5 and 6.5 s | under 30 s |
 | `kill -9` (7.2, 7.3) | 5.3 to 5.9 s | about 6 s: Swarm waits 5 s before it starts a task again |
 
-The host's column is an estimate. Above two minutes something is wrong: `docker service ps "$APP"`.
+The second number is the rehearsal of the shortened order, on a machine busy with other work. The host's column
+is an estimate. Above two minutes something is wrong: `docker service ps "$APP"`.
 
 - **Google push.** Notifications sent while the node is down get `502` from the proxy and are lost; Google
   does not repeat them. The node does not rely on them: at start it asks for the changes of every
@@ -440,20 +410,23 @@ The host's column is an estimate. Above two minutes something is wrong: `docker 
   `sent` until then. This is so in the old version too.
 - The outside uptime probe may report one short outage per stop.
 
-## 6. The restore drill (E3, E4)
+## 6. No backup: the accepted risk
 
-On D, with the archive of 3.9, by runbook 10.2, on the owner's computer: a scratch node without network, so
-it cannot reach Google or Apple. It needs Docker, `age` (`pacman -S age`), `python3`, `config.json` and the
-age key from the password manager.
+Decided by Filip on 2026-12-23: Pilot A serves only him, so it runs without backups outside the host.
 
-It passes when: `restore` prints `1 tenants` and a marker `M`; `www.googleapis.com` does not resolve; the
-counts of `backup_content.py` and of the node agree; the iCloud account is `active` with its user name (the
-keys fit); a new write gets a position above `M` and stays `pending` or `sent`. The result goes to
-`docs/research/pilot-a/restore-drill.md`, then everything is shredded (step 8).
+**If the host or its disk is lost, the pilot starts again from nothing, and the writes the node had accepted
+but not yet delivered are lost.** The originals of everything else are with Google and iCloud: a new node reads
+them again after both accounts are connected anew. The history of changes, conflicts and canary results is lost
+too, and the 14 days begin again. The copies in `$KEEP` do not help here, they are on the same disk; they
+protect the deploy.
 
-E4 is complete when `journalctl -u musubi-pilot-backup-verify` shows the scheduled runs of D+1 and D+2.
-E3 asks for the drill on the pilot host; the scratch node on another computer replaces that, because on the
-host it would hold live tokens next to the real one.
+Backups come back as a gate (E4) before the first user other than Filip. The scripts and the runbook's sections
+9 and 10 stay for that.
+
+**The restore drill (E3)** is done on a made-up node instead of the host: `../research/pilot-a/restore-drill.md`.
+It leaves unproven: a restore at the real size, about twelve times the drill's; real tokens under the host's
+`token_key`; catching up with the real Google and iCloud after a restore; the host's own disk, kernel and the
+image built by Dokploy; the way over S3 with `age`; and bringing up a new host.
 
 ## 7. The drills of G6
 
@@ -536,16 +509,13 @@ contact of that name in Google in between, the delete `synced`. Any other last s
 ## 8. What Filip has to do himself
 
 1. Say yes to this sheet and to a day D; the node is away twice for less than a minute.
-2. Make the backup key on your own computer (`age-keygen -pq=false -o musubi-pilot-age.key`), keep it in the
-   password manager, and send only its public line.
-3. In Hetzner, make a read-only storage key in another project and type it into the file on the host.
-4. In Dokploy, press the buttons of 3.7 and 3.9 (or let the agent do it), and do the restore drill with your key.
-5. During the 14 days, change a pilot item in Google or iCloud about twice a week and answer one test invitation a week.
+2. In Dokploy, press the buttons of 3.7 (or let the agent do it).
+3. During the 14 days, change a pilot item in Google or iCloud about twice a week and answer one test invitation a week.
 
 ## 9. Proposal for the new 14 days
 
-D is the day of the deploy and of the drills. **The clock starts on D+1 at 00:00 UTC**, if on D the backup was
-verified, the restore drill and section 7 passed, and the canary's first hours are clean. Days 1 to 14 are D+1
+D is the day of the deploy and of the drills. **The clock starts on D+1 at 00:00 UTC**, if on D section 7
+passed and the canary's first hours are clean. Days 1 to 14 are D+1
 to D+14. The run of the old version counts for nothing any more.
 
 | Gate | Judged how | By |
@@ -555,25 +525,21 @@ to D+14. The run of the old version counts for nothing any more.
 | G3 no writes elsewhere | the ledger's collections, plus the verifier's changes in real collections that nobody can account for | agent; owner for flagged items |
 | G4 no `uncertain` over 1 h | the same report; up to twelve minutes of `sent` after a kill is normal | agent |
 | G5 no unexplained error or restart | Rustrak groups and `docker service ps`, daily | agent |
-| G6 drills | day 3: 7.1. Day 7: 7.2 and 7.3. Day 10: section 6 with the archive of day 9 | agent, day 10 with the owner |
+| G6 drills | day 3: 7.1. Day 7: 7.2 and 7.3. No restore on day 10 (section 6) | agent |
 | G7 push and polling alive | monitor: accounts `active`; days 7 and 14: every Google collection has an open channel | monitor, agent |
 | G8 limits | monitor: WAL up to 64 MB, `reset_failures` 0, growth against D | monitor |
 | G9 latency, reported only | the canary's medians and p95 on days 7 and 14 against Google 365/1719 ms and iCloud 560/774 ms; twice that is a P1 | agent |
-| E4 backup | verified every day; a missed day is repeated the same day | monitor |
 
-Differences from the plan that need a yes:
-
-- **Day 10** restores to a scratch node without network, instead of making the restored node the running
-  one. A switch would be a third outage and loses the writes since the backup on purpose.
-- **A restart caused by the host** (Docker re-created the node three times on 2026-12-21 between 03:05 and
-  03:29 UTC) does not fail G5 if the cause is in the host's log and the day's reports are clean.
+One difference from the plan needs a yes: **a restart caused by the host** (Docker re-created the node three
+times on 2026-12-21 between 03:05 and 03:29 UTC) does not fail G5 if the cause is in the host's log and the
+day's reports are clean.
 
 **What may be deployed without starting again:**
 
 - anything outside the node: documents, the monitor, musubi-pilot, as long as no check gets weaker and no
   day goes without its report. A day without a verifier or canary report does not count and is added at
   the end;
-- a fix of a P1 finding, with the backup of runbook section 7 first and the new image id in the pilot log.
+- a fix of a P1 finding, with the copy of 9.1 first and the new image id in the pilot log.
 
 **What starts the 14 days again:**
 
@@ -585,17 +551,34 @@ Differences from the plan that need a yes:
 
 Features wait. Work on `main` goes on; it is just not deployed.
 
+### 9.1 The copy before a fix
+
+The new version writes complete backups, so the node keeps running. It can only write into its volume; the
+copy is moved out at once.
+
+```sh
+B=/var/lib/musubi-pilot/before-fix-$(date -u +%Y%m%dT%H%M)
+mkdir "$B" &&
+  docker exec "$(running)" musubi-syncd backup --config /etc/musubi-syncd/config.json --to /data/before-fix &&
+  mv "$vol/before-fix" "$B/data" && docker save -o "$B/image.tar" "$APP:latest" && ls "$B" "$B/data"
+```
+
+Check: `{"tenants":1}`, then `data`, `image.tar`, and in `data` a `backup-complete.json`. If the fix is no good, the
+previous image goes back on the same files; this is possible because a fix that changes their format starts the
+14 days again. The copy is for files the fix damaged.
+
 ## 10. What the rehearsal changed
 
 A node of `ca516fe` with made-up data on the fake providers was taken through section 3 to `ac27ab8`
-(the tree of `C`), with the drills, and back through section 4, by running the blocks of this file.
+(the tree of `28a9952`), with the drills, and back through section 4, by running the blocks of this file.
+After the backup was taken out, sections 3, 4 and 9.1 were run again the same way on 2026-12-23; section 7 did not change and was not.
 
 | Found | Changed |
 | --- | --- |
-| Current `age-keygen` makes post-quantum keys (`age1pq…`); `age` 1.0.0, the version on the host, refuses them, so no backup could be made | `-pq=false` (section 8; runbook 9.3) |
 | After a plain copy back, the old node gave out positions the new one had used; a Google create failed with `remote_id_collision` | 4.2 uses the old version's `restore` |
 | `restore` failed on the read-only copy (`unable to open database file`), and by then the node was down and its volume empty | 4.2 restores from a second, writable copy into a new directory while the node still runs; the stop only swaps the files |
-| `systemd-analyze verify` complains until the backup script is installed | the check moved from 3.2 to 3.3 |
+| Right after `docker wait`, `docker ps` still listed the stopped node once, so 3.6 made no copy | `stopped` asks for the node's own lock instead |
+| Without that copy, 4.2 restored nothing and still put an empty node in place | 4.2 needs a finished `restore`, 3.7 a finished copy |
 | `docker service scale` itself waits 5 seconds longer than the stop | `--detach` and `docker wait`, which also shows that the stop was clean |
 | The old image and config were loaded while the node was down | moved before the stop |
 | The version of a file is in its table `meta`, not in `user_version` | `versions` in 3.1 |
@@ -603,15 +586,14 @@ A node of `ca516fe` with made-up data on the fake providers was taken through se
 | The canary logs `accepted` only after the delivery, too late for a kill; a late `tail` waited forever | `run_until_write` waits for `planned` and ends with the run |
 | A Google contact cut off by a kill needs ten to twelve minutes | 7.2 has a second block; sections 4.1 and 5 say it |
 | The canary's timer would have used up the hour of the drill | 7.1 stops it, 7.2 starts it |
-| The new tool's `.service` files do not fit the host | 3.10 copies the timer only |
+| The new tool's `.service` files do not fit the host | 3.9 copies the timer only |
 | The write of 7.3 needs a `uid`, its delete a `base_rev` | in the blocks |
 
 **What it could not show:**
 
 - the hour before 3.6 was shortened, and the file sizes are a twelfth of the real ones;
-- Dokploy, systemd, S3 and Sentry were stand-ins: the build, the clicks, the timers, the bucket policy and
-  the monitor's report to Rustrak are first tried on the host. The stand-in for S3 refused the write test
-  with `500`, not with `AccessDenied`;
+- Dokploy, systemd and Sentry were stand-ins: the build, the clicks, the timers and the monitor's report to
+  Rustrak are first tried on the host. The monitor's own record had `problems: []`;
 - the fakes answer in milliseconds, so one or two kills an hour hit a write; Google and iCloud are slower and
   more will;
 - the made-up node had no Google push channel. What section 5 says about push is read from the code and its
@@ -620,5 +602,5 @@ A node of `ca516fe` with made-up data on the fake providers was taken through se
 ## 11. Afterwards
 
 The pilot log gets `C`, the image id, the times of both outages, the counts before and after, and the results
-of sections 6 and 7. `$KEEP`, `/root/pilot-a` and `$KEEP/data-new`, if there is one, stay until the 14 days are
+of section 7. `$KEEP` with `$KEEP/data-new`, `/root/pilot-a` and the copies of 9.1 stay until the 14 days are
 over; they hold personal data, so they are deleted then, with the owner's yes.

@@ -5,6 +5,9 @@ and private routes, the Google and Apple credentials, deploys, backups, and how 
 is `docs/plan/pilot-a.md` (task A2, entry gates E3, E4 and E9); the image is described in
 `docs/ops/container.md`; the accepted limits are in `docs/research/pilot-a/shortcuts.md`.
 
+**Pilot A runs without backups** since the owner's decision of 2026-12-23 (plan 2.3). What is marked "not used by
+Pilot A" below stays for the first user other than the owner, before whom backups are a gate.
+
 ## 0. Names used below
 
 | Placeholder | Meaning |
@@ -12,7 +15,7 @@ is `docs/plan/pilot-a.md` (task A2, entry gates E3, E4 and E9); the image is des
 | `sync.example.com` | the dedicated public subdomain of the node (not the Musubi API host) |
 | `$APP` | the Dokploy **App Name** of the application (Dokploy generates it, e.g. `musubi-pilot-a-xxxxxx`); it is the Swarm service name and the node's DNS name on `dokploy-network` |
 | `$HOST` | the pilot host (the Dokploy server) as reached over SSH |
-| "Musubi" | the S3 destination in Dokploy (Hetzner Object Storage, bucket `musubi`) that receives the backups |
+| "Musubi" | the S3 destination in Dokploy (Hetzner Object Storage, bucket `musubi`) that receives the backups; not used by Pilot A |
 | `/etc/musubi-pilot-a/` | directory on `$HOST` holding the node's config file, root-owned `0700` |
 
 Every command marked *on `$HOST`* runs as root on the pilot host. No secret is ever passed as a
@@ -142,8 +145,8 @@ One application in its own Dokploy project, not part of Musubi's compose stack (
 | Type | Source | Mount path |
 | --- | --- | --- |
 | Volume | `musubi-pilot-data` | `/data` |
-| Volume | `musubi-pilot-backup` | `/backup` |
-| Volume | `musubi-pilot-offsite` | `/offsite` |
+| Volume (not used by Pilot A) | `musubi-pilot-backup` | `/backup` |
+| Volume (not used by Pilot A) | `musubi-pilot-offsite` | `/offsite` |
 | Bind | `/etc/musubi-pilot-a/config.json` | `/etc/musubi-syncd/config.json` |
 
 `/data` holds `control.db`, `tenants/`, `musubi.lock` and the accept log (`/data/accept-log`). A
@@ -313,7 +316,8 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
    cid=$(docker ps -q --filter "label=com.docker.swarm.service.name=$APP")
    docker exec "$cid" musubi-syncd backup --config /etc/musubi-syncd/config.json --to "/backup/pre-deploy-$C"
    ```
-   (skip on the very first deploy). Go on only when it printed `{"tenants": N}` with the expected
+   (skip on the very first deploy). Pilot A has no `/backup`: there use the block of
+   `pilot-a-redeploy.md` section 9.1 instead. Go on only when it printed `{"tenants": N}` with the expected
    `N`. Note whether the schema changes between the running commit
    `R` and `C`: `git diff --stat "$R" "$C" -- crates/musubi-store-sqlite/src/schema.rs`.
    If `C` brings `MAIN_V6` and `R` does not, first pause the writes (section 11 step 1), and start
@@ -340,7 +344,7 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
 **Rolling back a deploy** to the previous commit `R`: repeat steps 3 to 5 with `R`. If the schema
 changed between `R` and `C`, the older binary refuses the newer files (`SchemaTooNew`,
 `crates/musubi-store-sqlite/src/schema.rs`) and the task stops; then restore
-`/backup/pre-deploy-$C` (section 10.1) and deploy `R` on the restored volume. What clients see of the
+`/backup/pre-deploy-$C` (section 10.1; in Pilot A the copy of step 2) and deploy `R` on the restored volume. What clients see of the
 mutations accepted after that backup is in section 10.1 step 10.
 
 ## 8. Tenant and accounts
@@ -374,6 +378,10 @@ different account subject (`oauth.rs`, `dav.rs`), so the real accounts are conne
 accounts, preferably into a new tenant so the verifier's counts start clean.
 
 ## 9. Daily backup (E4)
+
+**Not used by Pilot A** since the owner's decision of 2026-12-23 (plan 2.3); kept for the first user other than
+him, before whom backups are a gate. Section 9.4 on a missing or
+empty `outbox.db` applies to Pilot A too, with options 1 and 3; option 2 needs a backup.
 
 Three steps a day, all UTC, each checked by the next one:
 
@@ -541,7 +549,7 @@ backups have `backup-complete.json`.
    ```
    If the write test succeeds, the key is not read-only: delete the object `write-test` under
    `pilot-a/<App Name>/` in Hetzner's console, delete the key, and repeat step 4. Install the new
-   `monitor.py` last, with `day1` in `monitor.json` (section 12); from 06:00 UTC on it reports an
+   `monitor.py` last, with `day1` and `"backup": "s3"` in `monitor.json` (section 12); from 06:00 UTC on it reports an
    error until a backup was verified that day.
 
 E4 evidence: `journalctl -u musubi-pilot-backup-verify` after the first two scheduled runs, and one
@@ -655,6 +663,10 @@ check it with the new key and a version of an object put there for the test:
 `aws s3api get-object --bucket musubi --key <key> --version-id <id> offsite.tar`.
 
 ## 10. Restore
+
+**Not used by Pilot A** since the owner's decision of 2026-12-23 (plan 2.3); kept for the first user other than
+him, before whom backups are a gate. The one exception is a copy made before a
+deploy (section 7 step 2).
 
 `restore` refuses, before it writes anything, a backup that is not complete: one without
 `backup-complete.json`, with a file missing or not the one written (size and SHA-256), with a tenant
@@ -793,6 +805,8 @@ The archives under the old App Name are not pruned by anybody: delete them by ha
 
 ### 10.2 Drill from S3 (E3, E4)
 
+Not used by Pilot A; its drill is `docs/research/pilot-a/restore-drill.md`.
+
 On the owner's computer, never on `$HOST`. The scratch node runs with `--network none`: it holds real
 tokens and must not reach Google or Apple, where it would deliver changes a second time. Needs
 Docker, `age`, `python3`, a checkout of the repository, and from the password manager the age key
@@ -883,11 +897,11 @@ so stopping the canary and the node stops all writes. On `$HOST` unless said oth
    Emergency (no waiting): `cid=$(docker ps -q --filter "label=com.docker.swarm.service.name=$APP")`,
    then `docker service scale --detach "$APP=0" && docker kill "$cid"`. The worst case is one
    uncertain write in a pilot collection. Also stop the bridge: `docker stop musubi-pilot-bridge`.
-3. **Keep, do not delete.** Keep `musubi-pilot-data`, `musubi-pilot-backup` and the archives in S3
-   for 30 days: first disable the volume backup in Dokploy, so that it does not replace old archives
+3. **Keep, do not delete.** Keep `musubi-pilot-data` and the copies made before deploys in
+   `/var/lib/musubi-pilot/` for 30 days, and stop the monitor (`musubi-pilot-monitor.timer`). With backups (not in
+   Pilot A) keep `musubi-pilot-backup` and the archives in S3 as well: first disable the volume backup in Dokploy, so that it does not replace old archives
    with copies of the last one, then
-   `systemctl disable --now musubi-pilot-backup.timer musubi-pilot-backup-verify.timer`. The monitor
-   reports the missing backup from the next day on; stop it too (`musubi-pilot-monitor.timer`). Do **not** call `DELETE /v1/admin/tenants/{id}` before the analysis (it never deletes
+   `systemctl disable --now musubi-pilot-backup.timer musubi-pilot-backup-verify.timer`. Do **not** call `DELETE /v1/admin/tenants/{id}` before the analysis (it never deletes
    provider objects, `shortcuts.md` section 5, but it deletes the local evidence).
 4. **Cut access.** In the owner's Google account, myaccount.google.com/connections (*Linked
    apps*): the pilot app is listed under the domain of its OAuth consent screen, not under its
@@ -900,7 +914,8 @@ so stopping the canary and the node stops all writes. On `$HOST` unless said oth
    the owner approves explicitly (plan Q9): the canary's cleanup mode after the owner approved the
    list it prints, or by hand. iCloud brings back the content of a deleted calendar recreated at
    the same URL (`docs/research/phase2/live-k13.md` 4.5), so a later pilot uses new names.
-6. **After 30 days**, unless the owner extends retention:
+6. **After 30 days**, unless the owner extends retention (what belongs to the backup, S3 and `age` does not exist
+   in Pilot A; its copies made before deploys in `/var/lib/musubi-pilot/` go too):
    ```sh
    docker volume rm musubi-pilot-data musubi-pilot-backup musubi-pilot-offsite
    shred -u /etc/musubi-pilot-a/config.json /etc/musubi-pilot-a/*.h /etc/musubi-pilot-a/rclone.conf
@@ -935,7 +950,7 @@ the node is stopped and `404` once the domains are gone.
 **Stats, account states, disk, failed units, backup (E6).** `scripts/pilot-a/monitor.py`, installed as
 `/usr/local/sbin/musubi-pilot-monitor` (mode `0700`) with its inputs in
 `/etc/musubi-pilot-a/monitor.json` (`{"tenant": "<tenant>", "accounts": ["<id>", …], "day1":
-"<YYYY-MM-DD>"}`, `0600`; `day1` is the pilot's first day in UTC and changes with every new run),
+"<YYYY-MM-DD>", "backup": "none"}`, `0600`; `day1` is the pilot's first day in UTC and changes with every new run),
 runs hourly at `:05` from a `oneshot` service and timer (`musubi-pilot-monitor.service`,
 `OnCalendar=*-*-* *:05:00 UTC`, `Persistent=true`). It appends `stats`, account states, disk use
 of the volume's filesystem and failed `musubi-pilot*` units to
@@ -952,7 +967,10 @@ are problems too, so the growth is never left unjudged. `main.db` never shrinks,
 node with pruning is first deployed set `day1` in `monitor.json` to that day.
 The script's tests: `python3 -m unittest discover -s scripts/pilot-a`.
 
-From 06:00 UTC on it is also a problem when no backup of the current day was verified in S3
+`backup` has no default: `"none"` says that this pilot has no backup (Pilot A), `"s3"` that the daily one
+must be there; a missing or other value is a problem.
+
+With `"s3"` it is also a problem from 06:00 UTC on when no backup of the current day was verified in S3
 (section 9): whatever step failed, or did not run at all, the alert comes at 06:05. Rustrak runs on
 the same host, so the loss of the whole host raises no alert there; that needs a probe from outside.
 

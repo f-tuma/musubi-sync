@@ -26,7 +26,7 @@ Musubi's `calendar-relay-context.md` (gate G4) and `sync-refactor-roadmap.md` (M
 - Write (create, update, delete; series and single occurrence where phase 3 supports it) into **dedicated pilot collections only** (Q3), plus tagged canary contacts.
 - Conflicts, uncertain outcomes, `resolve`, as they occur; provoked conflicts by the owner editing pilot objects in provider UIs.
 - Google own-attendee RSVP (K8), one scripted check per week with the second test Google account as organizer (addresses owned by the owner, as in T9).
-- Operations: container, single replica, scheduled backups, one restore drill, error reporting to Rustrak, monitoring.
+- Operations: container, single replica, one restore drill on a made-up node, error reporting to Rustrak, monitoring.
 
 ### 2.2 Explicitly excluded
 
@@ -37,6 +37,10 @@ Musubi's `calendar-relay-context.md` (gate G4) and `sync-refactor-roadmap.md` (M
 - CalDAV RSVP and organizer flows: CalDAV channel is `none` (documented `shortcut:` from K8); organizer time change on Google only as observed inbound behavior, not as a pilot write path.
 - Release 1.0 criteria: accept latency p99 under 10 ms on a PLP disk, WAL shipping, `restore --replay-log`.
 - Contract changes. Contract v0.1 stays frozen; a finding that needs a breaking change stops the pilot (section 7) instead of being patched in.
+
+### 2.3 No backup: an accepted risk
+
+Decided by the owner on 2026-12-23: Pilot A serves only him, so it runs without backups outside the host. **If the host or its disk is lost, the pilot starts a new run from nothing, and the writes accepted but not yet delivered are lost.** The originals of everything else are with Google and iCloud. The local copy made before a deploy stays; it protects the deploy, not the host. Backups (E4) are a gate again before the first user other than the owner.
 
 ## 3. Who and what runs where
 
@@ -70,8 +74,8 @@ All must hold on the exact commit that is deployed (pinned by image digest; Sent
 | --- | --- | --- |
 | E1 | CI green on the pinned commit: `test`, `conformance`, `bench-smoke` (Z2 core overhead in budget), `deny` | CI run link or `scripts/ci.sh` summary in the pilot log |
 | E2 | Power loss: LazyFS `powerloss` job green on the pinned commit (200 rounds: `scripts/ci.sh --nightly --only powerloss`) and no `acceptlog`/outbox change since the last dm-log-writes run (`powerloss.md` 6) | run link or summary; `git log` of `crates/musubi-store-sqlite/src/acceptlog` since the commit of that run |
-| E3 | Backup and restore drill **on the pilot host with the pilot image**: start node, connect test accounts, write, `musubi-syncd backup`, copy off-host, stop, `restore` into an empty volume, start, entity and item counts equal, a write after restore gets a position above the marker | `docs/research/pilot-a/restore-drill.md` (A3) |
-| E4 | Scheduled backup running: daily `backup` into a dated dir, off-host copy, retention 14 days; config and keys (`token_key`, `signing_key`) stored separately from backups (without `token_key` a restored node cannot use its tokens) | first two scheduled runs listed |
+| E3 | Backup and restore drill with the pinned commit **on a made-up node** (since 2026-12-23; before, on the pilot host; the report says what that leaves unproven): start node, connect test accounts, write, `musubi-syncd backup`, copy off-host, stop, `restore` into an empty volume, start, entity and item counts equal, a write after restore gets a position above the marker | `docs/research/pilot-a/restore-drill.md` (A3) |
+| E4 | **Not for Pilot A** (2.3); a gate before the first user other than the owner. Scheduled backup running: daily `backup` into a dated dir, off-host copy, retention 14 days; config and keys (`token_key`, `signing_key`) stored separately from backups (without `token_key` a restored node cannot use its tokens) | first two scheduled runs listed |
 | E5 | Error reporting: Sentry DSN to a Rustrak project for the pilot; one forced `error!` arrives; check that an event carries no titles, descriptions, addresses or tokens (scrubbing in `report.rs`, here on real data) | screenshot-free note in the pilot log: event id and the field list seen |
 | E6 | Monitoring: external uptime probe of the public callback path (expects its error status, proves the proxy and node are up); daily `GET /v1/admin/tenants/{id}/stats` captured (`wal_bytes`, `wal_max_bytes`, `items`, `entities`, `reset_failures`); disk usage alert on the volume | A5 output for two days |
 | E7 | Verifier (A4) and canary writer (A6) pass one full cycle against the test accounts on the pilot host | their first report |
@@ -87,7 +91,7 @@ All must hold on the exact commit that is deployed (pinned by image digest; Sent
 - Canary writer (A6), hourly: per target (Google event, task, contact; iCloud event, VTODO, contact) one create, one update, one delete; daily one recurring series with one changed occurrence (Google) and one on iCloud (series via syncd on iCloud is not yet verified live, K11 section 9); every call with an `Idempotency-Key`, recorded in its own ledger before sending. It calls `POST /v1/interest` while running, like an app would.
 - Owner, about twice a week: edit a pilot object in the provider UI while a canary update is pending, to produce real conflicts.
 - Weekly: Google RSVP check (organizer = second test account invites the owner; owner answers through syncd; organizer sees the answer).
-- Drills: day 3 planned restart; day 7 `kill -9` during canary writes; day 10 real restore from the previous day's backup into a fresh volume (the node that runs afterwards is the restored one; lost mutations must answer `410 lost_in_restore` or be documented as re-created where the log was absent, phase 3 3.5).
+- Drills: day 3 planned restart; day 7 `kill -9` during canary writes. No restore on day 10, because there is no backup (2.3); the E3 drill makes the restored node the running one instead, and lost mutations must answer `410 lost_in_restore` there (phase 3 3.5).
 
 **Pass gates (all over the full duration).**
 
@@ -98,7 +102,7 @@ All must hold on the exact commit that is deployed (pinned by image digest; Sent
 | G3 | **No writes outside pilot collections.** syncd writes only what a mutation names (phase 3 has no rules or fan-out); the canary ledger names only pilot collections and tagged contacts; the verifier shows no etag change in real collections that the owner cannot account for | A4, owner spot check of flagged items |
 | G4 | No `uncertain` older than 1 h without a `resolve`; no `Ambiguous` left open | A6 |
 | G5 | No unexplained Rustrak error group; no panic; node restarts only planned ones | Rustrak, container restart count |
-| G6 | Drills pass: restart and `kill -9` lose no acknowledged mutation and duplicate nothing; restore drill behaves as phase 3 3.5 documents | drill notes in the report |
+| G6 | Drills pass: restart and `kill -9` lose no acknowledged mutation and duplicate nothing (the restore is judged in E3) | drill notes in the report |
 | G7 | Push and polling stay alive: no Google collection without push for longer than one renewal period; account state stays `active` (no `missing` caused by token expiry) | `GET /v1/accounts/{id}`, A5 |
 | G8 | Resource bounds: `wal_bytes` stays under the configured limit, `reset_failures` 0, data dir growth roughly linear with items (`Maintain` prunes daily; threshold in `docs/research/pilot-a/shortcuts.md` 2.1) | A5 |
 | G9 | Latency reported, not gated: live "write confirmed by provider" median and p95 per provider from the canary, compared with K11 10.6 (Google 365 / 1 719 ms, iCloud 560 / 774 ms); inbound change → SSE time for Google with push. A regression above 2× the K11 numbers is a P1 to explain | A6, report |
@@ -113,10 +117,10 @@ Provider data is never touched by stopping. syncd changes provider data only by 
 
 1. **Pause writes:** stop the canary; wait until its ledger has no non-terminal mutation (or 10 min); record anything left as uncertain with its collection, all of which are pilot collections.
 2. **Stop the node:** stop the Dokploy app (SIGTERM). Emergency: stop immediately; the worst case is one uncertain write in a pilot collection.
-3. **Keep, do not delete:** keep the volume and the last backups for 30 days for analysis. Do not call `DELETE /v1/admin/tenants/{id}` before the analysis; to confirm in A7: that tenant removal only stops Google channels and deletes local files, never provider objects.
+3. **Keep, do not delete:** keep the volume and the copies made before deploys for 30 days for analysis. Do not call `DELETE /v1/admin/tenants/{id}` before the analysis; to confirm in A7: that tenant removal only stops Google channels and deletes local files, never provider objects.
 4. **Cut access:** remove the app's access in the Google account settings; revoke the Apple app-specific password. This touches no data.
 5. **Pilot collections and canary contacts:** left in place. Deleting them is a separate cleanup the owner approves explicitly (Q9), done by the canary's cleanup mode or by hand; iCloud resurrects content of a deleted calendar recreated at the same URL (live-k13.md 4.5), so use new names next time.
-6. **After 30 days:** delete volume and backups (they hold personal data and encrypted tokens), unless the owner extends retention.
+6. **After 30 days:** delete the volume and those copies (they hold personal data and encrypted tokens), unless the owner extends retention.
 
 Nothing in Musubi needs rolling back, because Musubi did nothing (section 4).
 
@@ -129,8 +133,8 @@ PR-sized, numbered A1–A9. Tools that hold credentials and touch real accounts 
 | # | Task | Where | Depends on |
 | --- | --- | --- | --- |
 | A1 | **Container image.** Multi-stage `Dockerfile` (release build, non-root user, `/data` volume, config path argument), CI job building it on main; image labelled with the commit. Add an unauthenticated liveness route only if the probe in E6 cannot use the callback path | musubi-sync | — |
-| A2 | **Pilot runbook.** `docs/ops/pilot-a.md`: Dokploy app definition, secret config file, proxy path allow-list, OAuth client setup (Q5), deploy and pin procedure, backup schedule, stop and rollback (section 7) | musubi-sync docs | A1 |
-| A3 | **Restore drill on the pilot host** (E3, E4) and its report | ops + `docs/research/pilot-a/restore-drill.md` | A2 |
+| A2 | **Pilot runbook.** `docs/ops/pilot-a.md`: Dokploy app definition, secret config file, proxy path allow-list, OAuth client setup (Q5), deploy and pin procedure, backup schedule (not used by Pilot A, 2.3), stop and rollback (section 7) | musubi-sync docs | A1 |
+| A3 | **Restore drill on a made-up node** (E3) and its report | `docs/research/pilot-a/restore-drill.md` | A2 |
 | A4 | **Verifier.** Reads providers directly with its own read-only credentials (Google `calendar.readonly`, Tasks and People read scopes; iCloud same app password is acceptable) and syncd's items; per-collection diff with in-flight allowance; daily report | out of repo; reports in repo | — |
 | A5 | **Monitoring.** Rustrak project and alert on new issue groups; uptime probe; daily `stats` and account-state capture; disk alert | ops | A2 |
 | A6 | **Canary writer.** Hourly workload of section 6, ledger before send, terminal-state wait via `GET /v1/mutations/{id}`, duplicate count at the provider, latency samples, cleanup mode | out of repo | A4 (shares listing code) |
@@ -138,7 +142,7 @@ PR-sized, numbered A1–A9. Tools that hold credentials and touch real accounts 
 | A8 | **Fixes required by A7**, one PR each, only those marked "fix" (candidate: per-placement backoff for 1550 if a provider outage would flood Rustrak) | musubi-sync | A7 |
 | A9 | **Pilot report and exit decision**: `docs/research/pilot-a/report.md` with G1–G9 results, drills, findings and their PRs, accepted residual risks, and the recommendation for phase 4 entry | musubi-sync docs | 14 days |
 
-Order: A1, A4, A7 in parallel → A2, A6, A8 → A3, A5 → entry gates E1–E9 on test accounts → switch the tenant to the real accounts (re-connect, Q1) → 14 days → A9.
+Order: A1, A4, A7 in parallel → A2, A6, A8 → A3, A5 → entry gates E1–E9 without E4 on test accounts → switch the tenant to the real accounts (re-connect, Q1) → 14 days → A9.
 
 ## 9. Risks
 
@@ -150,7 +154,8 @@ Order: A1, A4, A7 in parallel → A2, A6, A8 → A3, A5 → entry gates E1–E9 
 | A provider outage makes a node built before S3 retry every 15 s for every placement | A7/A8; Rustrak grouping; S3 backs off per placement |
 | Unbounded growth (pruning not keeping up, in-memory replay) over 14 days | G8 metrics; A7 decides the threshold that stops the pilot |
 | Second real writer (Musubi production) on the same calendars | intended; conflicts are recorded, never silently overwritten (K11 4) |
-| VPS disk not honouring FLUSH/FUA | stated assumption; backups limit the damage |
+| VPS disk not honouring FLUSH/FUA | stated assumption; damage means a new run (2.3) |
+| The host or its disk is lost: no backup exists | accepted by the owner on 2026-12-23 (2.3): a new run, and the loss of writes not yet delivered; the originals are with Google and iCloud |
 
 ## 10. Open questions for the owner (summary)
 
