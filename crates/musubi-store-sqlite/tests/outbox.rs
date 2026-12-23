@@ -629,28 +629,27 @@ fn a_conflict_placement_is_journalled() {
     assert!(tenant.conflict(id + 1).unwrap().is_none());
 }
 
-/// The applier, the accept lookup and the tenant's reader all open an outbox
-/// on first use: concurrent first opens of a missing file all succeed (a new
-/// file switched to WAL by one of them used to fail the other with `Busy`)
-/// and leave nothing but the outbox behind.
+/// The storage and the applier may both create the first outbox of a tenant
+/// from before phase 3: both succeed (a new file switched to WAL in place would
+/// fail the other with `Busy`) and leave nothing but the outbox behind.
 #[test]
-fn concurrent_first_opens_of_a_missing_outbox() {
+fn concurrent_creations_of_an_outbox() {
     let d = TempDir::new();
     for i in 0..200 {
         let dir = d.path().join(i.to_string());
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("outbox.db");
         let go = Arc::new(std::sync::Barrier::new(2));
-        let opens: Vec<_> = (0..2)
+        let creations: Vec<_> = (0..2)
             .map(|_| {
                 let (path, go) = (path.clone(), go.clone());
                 std::thread::spawn(move || {
                     go.wait();
-                    Outbox::open(&path).map(drop)
+                    Outbox::create(&path).map(drop)
                 })
             })
             .collect();
-        for o in opens {
+        for o in creations {
             o.join().unwrap().unwrap();
         }
         let left: Vec<_> = std::fs::read_dir(&dir)

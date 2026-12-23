@@ -70,6 +70,26 @@ for open ones and exits 0.
 docker exec musubi-syncd musubi-syncd backup --config /etc/musubi-syncd/config.json --to /backup/<name>
 ```
 
+The node writes `/backup/<name>.partial`, syncs it, writes `backup-complete.json` as its last file
+and renames the directory to `<name>`, so `<name>` is always a complete backup. A failed or killed
+backup leaves `<name>.partial`, and the next backup to the same name replaces it. Never delete it
+yourself while the node runs: killing `docker exec` does not stop the backup inside the node. While
+one runs, a second backup and the deletion of a tenant wait, and the creation of a tenant is
+refused (`409 backup_running`).
+
 `restore` needs the node stopped: stop the container, then run a one-off
 container on the same volumes with
-`restore --config /etc/musubi-syncd/config.json --from /backup/<name>`.
+`restore --config /etc/musubi-syncd/config.json --from /backup/<name>`. It
+refuses an incomplete backup before writing anything: one without `backup-complete.json` (also
+every backup made before that file existed), with a file missing or not the one written (size and
+SHA-256), with a tenant
+of `control.db` without data, or with a tenant directory `control.db` does not name.
+
+Restoring into a new volume, copy the old volume's `accept-log` directory into it first. Without it a
+retry with the `Idempotency-Key` of a change accepted after the backup is a new change, and a create
+that was already delivered is made twice (`docs/ops/pilot-a.md` section 10.1, steps 7 and 10).
+
+A tenant whose `outbox.db` is missing is refused (`500 tenant_damaged`) while the others run on. If the
+file cannot be put back, either restore, or give up the tenant's undelivered changes with a one-off
+container and the node stopped: `accept-outbox-loss --config /etc/musubi-syncd/config.json --tenant
+<id>` (`docs/ops/pilot-a.md` section 9.4).

@@ -32,7 +32,7 @@ use rusqlite::{
 };
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::{Result, connect, enum_text, opt_ts, parse_enum, ts, us};
+use crate::{Result, connect, connect_new, enum_text, opt_ts, parse_enum, ts, us};
 
 /// The instance's control plane (`control.db`).
 pub struct SqliteControl {
@@ -65,6 +65,15 @@ fn after(now: Timestamp, d: Duration) -> Result<Timestamp> {
     now.checked_add(d).map_err(crate::corrupt)
 }
 
+/// Tenants without a tombstone in the `control.db` open as `c`.
+pub(crate) fn live_tenants(c: &Connection) -> Result<Vec<TenantId>> {
+    let mut st = c.prepare_cached("SELECT id FROM tenants WHERE deleted_at IS NULL")?;
+    let ids = st.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+    Ok(ids
+        .map(|id| id.map(TenantId::from_bytes))
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 impl SqliteControl {
     /// Opens (creating if missing) and, if older, migrates the control database
     /// at `path`. A newer file is `SchemaTooNew` before any pragma or write
@@ -75,7 +84,7 @@ impl SqliteControl {
         if found > supported {
             return Err(StoreError::SchemaTooNew { found, supported });
         }
-        let mut writer = connect(path, "FULL", 1000)?;
+        let mut writer = connect_new(path, "FULL", 1000)?;
         crate::schema::migrate_control(&mut writer)?;
         let reader = connect(path, "FULL", 1000)?;
         Ok(Self {
@@ -108,6 +117,18 @@ impl SqliteControl {
         })
     }
 
+    /// Makes every job of `t` due at `now` at the latest, with no failed
+    /// attempts: the retry backoff from before says nothing about the next run.
+    pub(crate) fn run_now(&self, t: TenantId, now: Timestamp) -> Result<(), StoreError> {
+        self.write(|c| {
+            c.execute(
+                "UPDATE jobs SET due = min(due, ?2), attempts = 0 WHERE tenant = ?1",
+                params![t.to_bytes(), us(now)],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Tenants deleted by `delete_tenant` whose tombstone is still there (plan 3.4).
     pub fn tombstones(&self) -> Result<Vec<TenantId>, StoreError> {
         self.read(|c| {
@@ -121,13 +142,7 @@ impl SqliteControl {
 
     /// Live tenants (without a tombstone).
     pub fn tenants(&self) -> Result<Vec<TenantId>, StoreError> {
-        self.read(|c| {
-            let mut st = c.prepare_cached("SELECT id FROM tenants WHERE deleted_at IS NULL")?;
-            let ids = st.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
-            Ok(ids
-                .map(|id| id.map(TenantId::from_bytes))
-                .collect::<rusqlite::Result<_>>()?)
-        })
+        self.read(|c| live_tenants(c))
     }
 
     /// Whether `t` exists without a tombstone.

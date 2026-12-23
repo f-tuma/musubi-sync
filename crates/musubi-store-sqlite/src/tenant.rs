@@ -22,7 +22,7 @@ use musubi_model::store::{
     RangeQuery, SeriesRef, StoreStats, TenantStore,
 };
 use musubi_model::time::TimeWindow;
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde_json::value::RawValue;
 
 use crate::outbox::pos_sql;
@@ -1640,6 +1640,51 @@ impl TenantStore for SqliteTenant {
             Ok(n == 1)
         })?)
     }
+}
+
+/// Validator of an item whose stored state may differ from the provider's: it
+/// equals none a provider gives, so the next full read fetches the item, and
+/// it is not empty, which means "never delivered".
+const UNKNOWN_VALIDATOR: &str = "outbox-lost";
+
+/// For a tenant whose outbox is gone ([`crate::outbox_loss`]), in one
+/// transaction: no delivery and no conflict is left open, and every collection
+/// is read again in full, item by item. Returns the placements that were not
+/// `synced` and the collections.
+pub(crate) fn read_again(c: &mut Connection, now: Timestamp) -> Result<(usize, usize)> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut j = Journal::new(&tx)?;
+    let placements: Vec<[u8; 16]> = tx
+        .prepare(
+            "UPDATE placements SET delivery = ?1 WHERE delivery <> ?1 AND tombstone = 0
+             RETURNING id",
+        )?
+        .query_map([enum_text(&Delivery::Synced)?], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &p in &placements {
+        j.record(
+            ChangeTarget::Placement(PlacementId::from_bytes(p)),
+            ChangeOp::Updated,
+        );
+    }
+    tx.execute(
+        "UPDATE conflicts SET resolved = ?1 WHERE resolved IS NULL",
+        [us(now)],
+    )?;
+    // Not provisional: a created item the provider never got is then absent
+    // from the full read like any other and goes with it.
+    tx.execute(
+        "UPDATE items SET validator = ?1, provisional = 0",
+        [UNKNOWN_VALIDATOR],
+    )?;
+    // Without a cursor the next sync is a full read.
+    let collections = tx.execute(
+        "UPDATE collections SET cursor = NULL, active_read = NULL, read_complete = 0",
+        [],
+    )?;
+    j.flush(&tx, now)?;
+    tx.commit()?;
+    Ok((placements.len(), collections))
 }
 
 /// [`TenantStore::project`] in the writer's transaction.

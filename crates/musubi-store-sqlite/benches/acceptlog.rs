@@ -142,7 +142,9 @@ fn node_dir(tenants: usize) -> (tempfile::TempDir, Arc<SqliteControl>, Vec<Tenan
     let ids: Vec<TenantId> = (1..=tenants as u128).map(TenantId::from_u128).collect();
     for &t in &ids {
         control.insert_tenant(t).expect("tenant");
-        std::fs::create_dir_all(d.path().join("tenants").join(t.to_string())).expect("dir");
+        let dir = d.path().join("tenants").join(t.to_string());
+        std::fs::create_dir_all(&dir).expect("dir");
+        Outbox::create(&dir.join("outbox.db")).expect("outbox");
     }
     (d, control, ids)
 }
@@ -309,7 +311,7 @@ fn z7_in_turn(tenants: usize, open: usize, rounds: usize) {
         };
         ids.iter().map(one).collect::<Vec<_>>()
     };
-    // Creates the outboxes; not measured. The prune comes back once all are applied.
+    // The first applies; not measured. The prune comes back once all are applied.
     round(0);
     acc.prune().expect("prune");
     let acked: Vec<_> = (1..=rounds).flat_map(round).collect();

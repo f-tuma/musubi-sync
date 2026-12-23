@@ -10,6 +10,7 @@ use musubi_model::store::CmdKind;
 use super::AcceptLogError;
 use super::accept::outbox_path;
 use super::recover::{Found, Record};
+use crate::lost::LostOutboxes;
 use crate::outbox::{IdemHit, Outbox, OutboxMeta};
 
 /// What the start needs to know of a segment's records above the restore marker.
@@ -21,46 +22,55 @@ pub(super) struct SegUse {
     pub replay: bool,
 }
 
+/// The tenants to replay, and the use of each segment by first position.
+type Checked = (HashMap<TenantId, OutboxMeta>, HashMap<u64, SegUse>);
+
 /// Sees every record of the log once, in order, and keeps none: of a record
 /// still to be applied only its idempotency key and position.
 pub(super) struct StartCheck<'a> {
-    metas: &'a HashMap<TenantId, OutboxMeta>,
+    metas: HashMap<TenantId, OutboxMeta>,
+    live: &'a HashSet<TenantId>,
     tombs: &'a HashSet<TenantId>,
     /// The restore marker.
     r: u64,
     segs: HashMap<u64, SegUse>,
     keys: HashMap<TenantId, HashMap<String, u64>>,
-    /// The first record that failed; nothing after it is looked at.
-    error: Option<AcceptLogError>,
+    /// The first record that failed of each tenant, in log order; nothing of
+    /// the tenant after it is looked at.
+    failed: Vec<(TenantId, AcceptLogError)>,
 }
 
 impl<'a> StartCheck<'a> {
-    /// `metas` has every live tenant, `tombs` every deleted one with a tombstone.
+    /// `metas` has every tenant of `live` whose outbox is not lost, `tombs`
+    /// every deleted one with a tombstone.
     pub(super) fn new(
-        metas: &'a HashMap<TenantId, OutboxMeta>,
+        metas: HashMap<TenantId, OutboxMeta>,
+        live: &'a HashSet<TenantId>,
         tombs: &'a HashSet<TenantId>,
         r: u64,
     ) -> Self {
         StartCheck {
             metas,
+            live,
             tombs,
             r,
             segs: HashMap::new(),
             keys: HashMap::new(),
-            error: None,
+            failed: Vec::new(),
         }
     }
 
     /// The next record, of the segment starting at `seg`: above the marker
     /// its tenant is known, and a key still to be applied is unique in the log.
     pub(super) fn record(&mut self, seg: u64, rec: Record) {
-        if self.error.is_some() || rec.pos.0 <= self.r {
+        let (tenant, pos) = (rec.cmd.tenant, rec.pos.0);
+        if pos <= self.r || self.failed.iter().any(|f| f.0 == tenant) {
             return;
         }
-        let (tenant, pos) = (rec.cmd.tenant, rec.pos.0);
         let meta = self.metas.get(&tenant);
-        if meta.is_none() && !self.tombs.contains(&tenant) {
-            self.error = Some(AcceptLogError::UnknownTenant { tenant, pos });
+        if !self.live.contains(&tenant) && !self.tombs.contains(&tenant) {
+            let e = AcceptLogError::UnknownTenant { tenant, pos };
+            self.failed.push((tenant, e));
             return;
         }
         let u = self.segs.entry(seg).or_default();
@@ -72,12 +82,13 @@ impl<'a> StartCheck<'a> {
         if let CmdKind::Accept { idem_key, .. } = rec.cmd.kind {
             let keys = self.keys.entry(tenant).or_default();
             if let Some(&first) = keys.get(&idem_key) {
-                self.error = Some(AcceptLogError::DuplicateIdemKey {
+                let e = AcceptLogError::DuplicateIdemKey {
                     tenant,
                     key: idem_key,
                     first,
                     second: pos,
-                });
+                };
+                self.failed.push((tenant, e));
                 return;
             }
             keys.insert(idem_key, pos);
@@ -86,25 +97,36 @@ impl<'a> StartCheck<'a> {
 
     /// The checks that need the whole log: positions against the outboxes and
     /// the marker, then the first record that failed, then the keys against
-    /// the tenants' outboxes. Returns the use of each segment by first position.
+    /// the tenants' outboxes. A tenant whose outbox turns out to be emptied
+    /// ([`LostOutboxes::is_emptied`]) is left out.
     pub(super) fn finish(
-        self,
+        mut self,
         found: &Found,
         tenants: &Path,
-    ) -> Result<HashMap<u64, SegUse>, AcceptLogError> {
+        lost: &LostOutboxes,
+    ) -> Result<Checked, AcceptLogError> {
         // Without a kept segment the new one starts the log.
         let first = found.segments.first().map_or(found.head + 1, |s| s.0);
-        check_positions(self.metas, found.head, self.r, first)?;
-        if let Some(e) = self.error {
+        let kept = first..=found.head;
+        let mut emptied = HashSet::new();
+        self.metas.retain(|&t, m| {
+            let main = tenants.join(t.to_string()).join("main.db");
+            let gone = lost.is_emptied(t, &main, m.applied, &kept);
+            if gone {
+                emptied.insert(t);
+            }
+            !gone
+        });
+        check_positions(&self.metas, found.head, self.r, first)?;
+        let mut failed = self.failed.into_iter();
+        if let Some((_, e)) = failed.find(|(t, _)| !emptied.contains(t)) {
             return Err(e);
         }
         for (tenant, keys) in self.keys {
-            let path = outbox_path(tenants, tenant);
-            // No outbox yet: it holds no key.
-            if !path.exists() {
+            if emptied.contains(&tenant) {
                 continue;
             }
-            let ob = Outbox::open(&path)?;
+            let ob = Outbox::open(&outbox_path(tenants, tenant))?;
             for (key, second) in keys {
                 if let Some(IdemHit::Mutation { pos, .. }) = ob.idem_lookup(&key)?
                     && pos.0 != second
@@ -118,7 +140,7 @@ impl<'a> StartCheck<'a> {
                 }
             }
         }
-        Ok(self.segs)
+        Ok((self.metas, self.segs))
     }
 }
 

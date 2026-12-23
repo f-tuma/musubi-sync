@@ -21,6 +21,7 @@ use super::slots::Slots;
 use super::start::StartCheck;
 use super::{AcceptLog, AcceptLogError, Fed, Options, Recovery, Ticket, recover};
 use crate::SqliteControl;
+use crate::lost::LostOutboxes;
 use crate::outbox::{IdemHit, Outbox, OutboxWriter};
 
 /// The time source of the deduplication window (fixed in tests).
@@ -41,6 +42,9 @@ pub struct AcceptorOptions {
     pub log: Options,
     /// `<data>/tenants`: tenant `t` keeps its outbox at `<tenants>/<t>/outbox.db`.
     pub tenants: PathBuf,
+    /// The tenants refused for a lost outbox: the storage's
+    /// ([`crate::SqliteStorage::lost_outboxes`]), so both refuse the same ones.
+    pub lost: LostOutboxes,
     /// Time of pruning (the deduplication window).
     pub clock: Clock,
     /// Settled mutations older than this are pruned.
@@ -73,6 +77,7 @@ impl AcceptorOptions {
             // The id is replaced by `control.db`'s in `Acceptor::open`.
             log: Options::new(log_dir, 0),
             tenants: tenants.into(),
+            lost: LostOutboxes::default(),
             clock: Arc::new(Timestamp::now),
             dedup_window: DEDUP_WINDOW,
             open_outboxes: OPEN_OUTBOXES,
@@ -138,6 +143,8 @@ pub struct Acceptor {
     log: Option<AcceptLog>,
     control: Arc<SqliteControl>,
     slots: Arc<Slots>,
+    tenants: PathBuf,
+    lost: LostOutboxes,
     /// The applier's feed for prune requests and step 1; `None` once stopped.
     feed: Arc<Mutex<Option<Sender<Fed>>>>,
     /// The log's state, for why the applier stopped.
@@ -152,7 +159,9 @@ impl Acceptor {
     /// files, replays every live tenant's records above its `meta.applied` and
     /// the restore marker, one segment in memory at a time, runs
     /// the rotation maintenance (the new segment of recovery is a rotation)
-    /// and starts the applier. Fails closed on every check.
+    /// and starts the applier. Fails closed on every check. A tenant whose
+    /// outbox is lost ([`LostOutboxes`]) is left out of all of it: its records
+    /// are neither checked nor replayed and hold every segment back.
     pub fn open(
         control: Arc<SqliteControl>,
         o: AcceptorOptions,
@@ -172,13 +181,16 @@ impl Acceptor {
         };
         let tombs: HashSet<TenantId> = control.tombstones()?.into_iter().collect();
         let mut metas = HashMap::new();
-        for t in control.tenants()? {
-            metas.insert(t, Outbox::read_meta(&outbox_path(&o.tenants, t))?);
+        let live: HashSet<TenantId> = control.tenants()?.into_iter().collect();
+        for &t in &live {
+            if !o.lost.is_lost(t, &o.tenants.join(t.to_string()))? {
+                metas.insert(t, Outbox::read_meta(&outbox_path(&o.tenants, t))?);
+            }
         }
         let (log_dir, log_id) = (lo.dir.clone(), lo.log_id);
-        let mut check = StartCheck::new(&metas, &tombs, r);
+        let mut check = StartCheck::new(metas, &live, &tombs, r);
         let opening = AcceptLog::read(lo, &mut |seg, rec| check.record(seg, rec))?;
-        let mut uses = check.finish(&opening.found, &o.tenants)?;
+        let (metas, mut uses) = check.finish(&opening.found, &o.tenants, &o.lost)?;
         let (tx, rx) = mpsc::channel();
         let (log, Recovery { head, segments }) = opening.start(Some(tx.clone()))?;
 
@@ -208,7 +220,8 @@ impl Acceptor {
         let slots = Arc::new(Slots::new(o.tenants.clone(), o.open_outboxes));
         let mut a = Applier {
             control: control.clone(),
-            tenants: o.tenants,
+            tenants: o.tenants.clone(),
+            lost: o.lost.clone(),
             log_dir,
             outboxes: Lru::new(o.open_outboxes),
             slots: slots.clone(),
@@ -221,7 +234,7 @@ impl Acceptor {
             window: o.dedup_window,
             on_applied: o.on_applied,
             #[cfg(feature = "crash-points")]
-            hold: o.hold,
+            hold: None,
             #[cfg(feature = "crash-points")]
             fail_barrier: o.fail_barrier,
         };
@@ -229,6 +242,11 @@ impl Acceptor {
             a.replay(recover::read_sealed(&path, log_id, first)?, &metas)?;
         }
         a.maintain()?;
+        // Holds the applier's thread, never this one.
+        #[cfg(feature = "crash-points")]
+        {
+            a.hold = o.hold;
+        }
         let applier = std::thread::Builder::new()
             .name("accept-applier".into())
             .spawn(move || a.run(rx))?;
@@ -237,6 +255,8 @@ impl Acceptor {
             log: Some(log),
             control,
             slots,
+            tenants: o.tenants,
+            lost: o.lost,
             feed: Arc::new(Mutex::new(Some(tx))),
             applier: Some(applier),
         })
@@ -249,7 +269,8 @@ impl Acceptor {
     /// waits for that mutation with [`AcceptLog::wait_acked`]; another
     /// hash is `IdemKeyReused`; a lost key is `LostInRestore`. A tenant
     /// that does not exist or is deleted is `UnknownTenant` (position 0) and
-    /// nothing reaches the log. `body` gives the record's body only for a new
+    /// nothing reaches the log; so is one whose outbox is lost, as
+    /// `Store(Corrupt)`. `body` gives the record's body only for a new
     /// key, under the tenant's lock, so a retry is answered before anything
     /// checks it again; its error is returned and nothing is submitted.
     pub fn accept<E: From<AcceptLogError>>(
@@ -264,6 +285,9 @@ impl Acceptor {
         // lock, so the key is always found in one of the two places.
         self.slots.with(tenant, |pending| {
             let log = self.live_log(tenant)?;
+            self.lost
+                .check(tenant, &self.tenants.join(tenant.to_string()))
+                .map_err(AcceptLogError::from)?;
             let hit = match pending.get(&idem_key) {
                 Some(&(pos, request_hash)) => Some(IdemHit::Mutation { pos, request_hash }),
                 None => self.slots.lookup(tenant, &idem_key)?,

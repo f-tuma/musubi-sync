@@ -19,6 +19,7 @@ use super::lru::Lru;
 use super::slots::Slots;
 use super::{AcceptLogError, Fed, Record};
 use crate::SqliteControl;
+use crate::lost::LostOutboxes;
 use crate::outbox::{Outbox, OutboxMeta};
 
 /// A segment and the tenants with records in it above the restore marker.
@@ -33,6 +34,7 @@ pub(super) struct Seg {
 pub(super) struct Applier {
     pub control: Arc<SqliteControl>,
     pub tenants: PathBuf,
+    pub lost: LostOutboxes,
     pub log_dir: PathBuf,
     pub outboxes: Lru,
     pub slots: Arc<Slots>,
@@ -117,21 +119,34 @@ impl Applier {
         Ok(())
     }
 
-    /// The outbox of `t`, opened (and created) if it is not open; `at` is the
-    /// record it is opened for, or the last one applied. `None` for a deleted
-    /// tenant: its files are going, or gone. One deleted after this check
-    /// keeps them until the applier gets to its [`Fed::Release`].
+    /// Whether `t` lost its outbox; its open handle is of the lost file and goes.
+    fn is_lost(&mut self, t: TenantId) -> Result<bool, AcceptLogError> {
+        let lost = self.lost.is_lost(t, &self.tenants.join(t.to_string()))?;
+        if lost {
+            drop(self.outboxes.take(t));
+        }
+        Ok(lost)
+    }
+
+    /// The outbox of `t`, opened if it is not open; `at` is the record it is
+    /// opened for, or the last one applied. `None` for a deleted tenant: its
+    /// files are going, or gone. One deleted after this check keeps them until
+    /// the applier gets to its [`Fed::Release`]. A lost outbox is an error.
     fn outbox(&mut self, t: TenantId, at: Pos) -> Result<Option<&mut Outbox>, AcceptLogError> {
-        if !self.outboxes.contains(t) {
-            if !self.control.is_live(t)? {
-                if self.control.tombstones()?.contains(&t) {
-                    return Ok(None);
-                }
-                return Err(AcceptLogError::UnknownTenant {
-                    tenant: t,
-                    pos: at.0,
-                });
+        let open = self.outboxes.contains(t);
+        if !open && !self.control.is_live(t)? {
+            if self.control.tombstones()?.contains(&t) {
+                return Ok(None);
             }
+            return Err(AcceptLogError::UnknownTenant {
+                tenant: t,
+                pos: at.0,
+            });
+        }
+        if self.is_lost(t)? {
+            return Err(self.lost.refusal(t).into());
+        }
+        if !open {
             self.hold(HoldAt::BeforeOpen, at);
             let o = Outbox::open(&outbox_path(&self.tenants, t))?;
             drop(self.outboxes.put(t, o));
@@ -159,8 +174,13 @@ impl Applier {
     }
 
     /// Commits `recs`, records of `t` in position order, to its outbox in one
-    /// transaction. False for a deleted tenant: they are skipped (plan 3.4).
+    /// transaction. False when they are skipped: for a deleted tenant (plan
+    /// 3.4), and for one that lost its outbox, whose records stay in the log,
+    /// which `maintain` keeps whole for it.
     fn apply_to(&mut self, t: TenantId, recs: &[Record]) -> Result<bool, AcceptLogError> {
+        if self.is_lost(t)? {
+            return Ok(false);
+        }
         let Some(o) = self.outbox(t, recs[0].pos)? else {
             return Ok(false);
         };
@@ -216,23 +236,32 @@ impl Applier {
     #[cfg(not(feature = "crash-points"))]
     fn hold(&mut self, _at: HoldAt, _pos: Pos) {}
 
-    /// Live tenants with an outbox.
-    fn with_outbox(&self) -> Result<Vec<TenantId>, AcceptLogError> {
-        let mut ts = self.control.tenants()?;
-        ts.retain(|&t| outbox_path(&self.tenants, t).exists());
-        Ok(ts)
+    /// Live tenants with an outbox, and whether another one lost its own.
+    fn with_outbox(&mut self) -> Result<(Vec<TenantId>, bool), AcceptLogError> {
+        let mut with = Vec::new();
+        let mut lost = false;
+        for t in self.control.tenants()? {
+            // Logged when it was found.
+            if self.is_lost(t)? {
+                lost = true;
+            } else if outbox_path(&self.tenants, t).exists() {
+                with.push(t);
+            }
+        }
+        Ok((with, lost))
     }
 
     /// After a rotation (plan 3.3): the barrier and pruning in every live
-    /// outbox, then the oldest segments while they may go, then the
-    /// tombstones nothing needs.
+    /// outbox, then the oldest segments while they may go (none while a tenant
+    /// lacks its outbox: its records are the only copy), then the tombstones
+    /// nothing needs.
     pub(super) fn maintain(&mut self) -> Result<(), AcceptLogError> {
         let tombs: HashSet<TenantId> = self.control.tombstones()?.into_iter().collect();
         let before = (self.clock)() - self.window;
         let mut durable = HashMap::new();
-        let mut failed = false;
+        let (with_outbox, mut failed) = self.with_outbox()?;
         // One visit per tenant: with more of them than stay open each is opened once.
-        for t in self.with_outbox()? {
+        for t in with_outbox {
             match self.settle(t, before) {
                 Ok(Some(d)) => {
                     durable.insert(t, d);
@@ -324,7 +353,7 @@ impl Applier {
     fn prune(&mut self) -> Result<usize, AcceptLogError> {
         let before = (self.clock)() - self.window;
         let mut n = 0;
-        for t in self.with_outbox()? {
+        for t in self.with_outbox()?.0 {
             if let Some(o) = self.outbox(t, Pos(self.fed))? {
                 n += o.prune(before)?;
             }

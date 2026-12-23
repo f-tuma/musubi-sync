@@ -120,12 +120,12 @@ run = "cargo test -p musubi-syncd --features crash-points --release --locked --t
 # Google and DAV servers (`crash_write`), and replay before ingest after a
 # kill between the two projection steps (`crash_replay`); a conflict
 # row settles its delivery after a kill before the stale marks
-# (`crash_conflict`, R10).
+# (`crash_conflict`, R10). A backup keeps its guarantees while it runs (`backup_lock`).
 [[step]]
 name = "test-crash-write"
 group = "test"
 modes = ["full"]
-run = "cargo test -p musubi-syncd --features crash-points --release --locked --no-fail-fast --test crash_write --test crash_replay --test crash_conflict -- --nocapture"
+run = "cargo test -p musubi-syncd --features crash-points --release --locked --no-fail-fast --test backup_lock --test crash_write --test crash_replay --test crash_conflict -- --nocapture"
 
 # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
 # (`accept_crash`), with named crash points; the accept path with a

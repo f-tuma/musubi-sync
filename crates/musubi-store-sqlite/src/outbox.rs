@@ -22,7 +22,9 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, pa
 use serde_json::value::RawValue;
 
 use crate::schema::{OUTBOX_MIGRATIONS, main_version, migrate, open_probe};
-use crate::{Result, checkpoint_close, connect, corrupt, enum_text, parse_enum, sync_dir, us};
+use crate::{
+    Result, checkpoint_close, connect, connect_new, corrupt, enum_text, parse_enum, sync_dir, us,
+};
 
 /// The positions an outbox records (plan 3.5 and 4.2); a missing key is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -328,47 +330,69 @@ fn outcome(tx: &Connection, pos: Pos, b: &OutcomeBody) -> Result<()> {
     })
 }
 
-/// Creates the missing outbox at `path`: built aside, then linked into place,
-/// so the file only ever appears with its schema and in WAL mode. `PRAGMA
-/// journal_mode=WAL` on a new file that another connection has open fails with
-/// `SQLITE_BUSY` at once, without the busy timeout; the applier, the accept
-/// lookup and the tenant's reader all open the outbox on first use and must
-/// never meet a new file. If another opener links first, its file is kept.
-fn create(path: &Path) -> Result<(), StoreError> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    name.push(format!(".{}.{n}.new", std::process::id()));
-    // shortcut: a crash between build and unlink leaves this hidden file behind; it goes with the tenant's directory.
-    let tmp = path.with_file_name(name);
-    let built = (|| -> Result<()> {
-        let mut c = connect(&tmp, "NORMAL", 1000)?;
-        migrate(&mut c, OUTBOX_MIGRATIONS)?;
-        checkpoint_close(c)?;
-        match std::fs::hard_link(&tmp, path) {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
-            _ => {}
+/// Removes the outboxes in tenant directory `dir` that a crash left unfinished
+/// (see [`Outbox::create`]); no creation may run in it.
+pub(crate) fn remove_unfinished(dir: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        // With SQLite's `-wal` and `-shm` of one.
+        if name.starts_with("outbox.db.") && name.contains(".new") {
+            std::fs::remove_file(e.path())?;
         }
-        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-        let dir = dir.unwrap_or(Path::new("."));
-        sync_dir(dir)?;
-        Ok(())
-    })();
-    if let Err(e) = std::fs::remove_file(&tmp)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("removing {}: {e}", tmp.display());
     }
-    Ok(built?)
+    Ok(())
 }
 
 impl Outbox {
-    /// Opens (creating if missing) and migrates the outbox at `path`. A newer
-    /// file is `SchemaTooNew` before any pragma or write touches it.
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
-        if !path.exists() {
-            create(path)?;
+    /// Creates an empty outbox at `path`, synced, unless one is there: only
+    /// for a tenant that never had one.
+    pub fn create(path: &Path) -> Result<(), StoreError> {
+        Outbox::create_with(path, |_| Ok(()))
+    }
+
+    /// [`Outbox::create`] with `finish` run on the file before it appears at
+    /// `path`: built aside, then linked into place, so the file only ever
+    /// appears complete and in WAL mode. `PRAGMA journal_mode=WAL` on a new
+    /// file that another connection has open fails with `SQLITE_BUSY` at once,
+    /// without the busy timeout. If another creator links first, its file is
+    /// kept. The storage clears what a crash leaves aside when it starts.
+    pub(crate) fn create_with(
+        path: &Path,
+        finish: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        name.push(format!(".{}.{n}.new", std::process::id()));
+        let tmp = path.with_file_name(name);
+        let built = (|| -> Result<()> {
+            let mut c = connect_new(&tmp, "NORMAL", 1000)?;
+            migrate(&mut c, OUTBOX_MIGRATIONS)?;
+            checkpoint_close(c)?;
+            finish(&tmp)?;
+            match std::fs::hard_link(&tmp, path) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+                _ => {}
+            }
+            let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+            sync_dir(dir.unwrap_or(Path::new(".")))?;
+            Ok(())
+        })();
+        if let Err(e) = std::fs::remove_file(&tmp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("removing {}: {e}", tmp.display());
         }
+        Ok(built?)
+    }
+
+    /// Opens and migrates the outbox at `path`. A missing file is an error,
+    /// never created: its mutations would be gone unseen. A newer file is
+    /// `SchemaTooNew` before any pragma or write touches it.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        std::fs::metadata(path).map_err(StoreError::Io)?;
         let found = crate::schema::probe_version(path)?;
         let supported = OUTBOX_MIGRATIONS.len() as u32;
         if found > supported {
@@ -846,8 +870,7 @@ impl Outbox {
         Ok(r?)
     }
 
-    /// Writes the restore marker into the outbox at `path` (plan 3.5), creating
-    /// an empty outbox of the latest version for a phase-2 backup:
+    /// Writes the restore marker into the existing outbox at `path` (plan 3.5):
     /// `restored_from` = its `applied`, `restored_at_pos` = `applied` =
     /// `durable` = `r`, the keys the restore lost and `restored_keys_from` =
     /// `known_from`, the first position `lost` covers. The file is

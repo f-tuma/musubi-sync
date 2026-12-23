@@ -76,7 +76,8 @@ fn new_event(summary: &str) -> Value {
     })
 }
 
-fn run(args: &[&str]) {
+/// Its stdout.
+fn run(args: &[&str]) -> String {
     let out = tokio::task::block_in_place(|| Command::new(BIN).args(args).output())
         .expect("run musubi-syncd");
     assert!(
@@ -84,6 +85,7 @@ fn run(args: &[&str]) {
         "{args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    String::from_utf8(out.stdout).expect("utf8")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -345,15 +347,25 @@ fn copies(w: &World, title: &str) -> usize {
         .count()
 }
 
+/// What a restore has of the old node's accept log.
+#[derive(Clone, Copy, PartialEq)]
+enum Log {
+    Lost,
+    /// `accept_log_dir` is outside the lost data directory.
+    Outside,
+    /// Copied from the old data directory into the new one.
+    Copied,
+}
+
 /// Plan 3.5: a backup, then mutations delivered to the fake, then the
 /// backup restored into an empty data directory. The lost mutations answer
 /// `410`, no position is used twice, and what was delivered comes back by
-/// delta as a new entity. With the log lost too (`log_kept` false) a retry
-/// with an old key is a new mutation and a second copy at the fake, as
-/// documented; with the log kept outside the data directory it is `410`.
-async fn restore_older_backup(log_kept: bool) {
+/// delta as a new entity. With the log lost too a retry with an old key is a
+/// new mutation: a second copy at the fake, unless the delivered one was
+/// deleted there first. With the log at hand the retry is `410`.
+async fn restore_older_backup(log: Log) {
     let mut w = World::start(google::Config::default(), &[]).await;
-    if log_kept {
+    if log == Log::Outside {
         // Nothing accepted yet: the node moves to a log outside its data.
         w.kill();
         let mut c: Value =
@@ -380,16 +392,36 @@ async fn restore_older_backup(log_kept: bool) {
     assert_eq!((s, &lost["state"]), (200, &json!("synced")), "{lost}");
     assert!(position(&lost) > position(&v), "{lost}");
     assert_eq!(copies(&w, "after the backup"), 1);
+    let (s, v) = create(&w, "after-2", "deleted by hand").await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
 
     w.kill();
-    std::fs::remove_dir_all(w.data()).expect("lose the data");
-    run(&[
+    let old = w.dir.path().join("old-data");
+    std::fs::rename(w.data(), &old).expect("set the data aside");
+    if log == Log::Copied {
+        // Runbook 10.1 step 7: the new volume holds the old log and nothing else.
+        std::fs::create_dir(w.data()).expect("new data directory");
+        let copied = Command::new("cp")
+            .arg("-a")
+            .args([old.join("accept-log"), w.data()])
+            .status()
+            .expect("cp");
+        assert!(copied.success());
+    }
+    std::fs::remove_dir_all(&old).expect("lose the data");
+    let said = run(&[
         "restore",
         "--config",
         &cfg,
         "--from",
         backup.to_str().expect("utf8"),
     ]);
+    let keys = if log == Log::Lost {
+        "has only 0 of"
+    } else {
+        "by their 2 idempotency keys"
+    };
+    assert!(said.contains(keys), "{said}");
     w.serve(&[]);
     let path = format!("/v1/mutations/{}", position(&lost));
     let (s, m) = w
@@ -422,7 +454,7 @@ async fn restore_older_backup(log_kept: bool) {
     assert_eq!(s, 404, "the lost entity id does not come back: {e}");
 
     let (s, retry) = create(&w, "after", "after the backup").await;
-    if log_kept {
+    if log != Log::Lost {
         assert_eq!(
             (s, &retry["error"]),
             (410, &json!("lost_in_restore")),
@@ -437,6 +469,23 @@ async fn restore_older_backup(log_kept: bool) {
             "a position reused: {retry}"
         );
         assert_eq!(copies(&w, "after the backup"), 2);
+
+        // Runbook 10.1 step 10: the delivered copy deleted at the provider
+        // before the retry leaves the retry's as the only one.
+        let cal = w.fake.primary();
+        let events = w.fake.snapshot(&cal);
+        let (id, _) = events
+            .iter()
+            .find(|(_, e)| e["summary"] == "deleted by hand")
+            .expect("delivered before the restore");
+        w.fake.delete_event(&cal, id);
+        let (s, retry) = create(&w, "after-2", "deleted by hand").await;
+        assert_eq!((s, &retry["state"]), (200, &json!("synced")), "{retry}");
+        let live = w.fake.snapshot(&cal);
+        let live = live
+            .values()
+            .filter(|e| e["summary"] == "deleted by hand" && e["status"] != "cancelled");
+        assert_eq!(live.count(), 1);
     }
     let (s, next) = create(&w, "next", "after the restore").await;
     assert_eq!((s, &next["state"]), (200, &json!("synced")), "{next}");
@@ -448,10 +497,15 @@ async fn restore_older_backup(log_kept: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restore_older_backup_without_the_log() {
-    restore_older_backup(false).await;
+    restore_older_backup(Log::Lost).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restore_older_backup_with_the_log_kept() {
-    restore_older_backup(true).await;
+    restore_older_backup(Log::Outside).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_older_backup_with_the_log_copied() {
+    restore_older_backup(Log::Copied).await;
 }
