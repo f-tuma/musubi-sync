@@ -30,6 +30,10 @@ deferred); the copy of `main.db` in section 4 is the only one.
 | E8 | Shortcut triage merged | **PASS** | `docs/research/pilot-a/shortcuts.md`, #108 |
 | E9 | Stop and rollback rehearsed | **PASS** | section 5 |
 
+**For the redeploy** (`028b7ddf8927b7e01c6db9bc6889bab5486a74d5`, 2026-12-23; `../../ops/pilot-a-redeploy.md`
+section 1): E1 **PASS** (`scripts/ci.sh`, 25 of 25 steps), E2 **PASS** (LazyFS and dm-log-writes,
+`../phase3/powerloss.md` sections 5 and 6), E3 **PASS** on a made-up node (`restore-drill.md`), E4 not a gate.
+
 The owner started the pilot on the real accounts on 2026-12-14 with E3/E4 still deferred; see
 `run-log.md`.
 
