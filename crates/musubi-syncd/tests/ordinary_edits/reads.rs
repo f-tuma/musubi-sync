@@ -164,7 +164,7 @@ fn accept_reads_no_more_of_a_series_with_more_exceptions() {
                 let mut w = World::with(&s, counting(provider.starts_with("Google")));
                 w.has(&s).expect("the series is synced");
                 READ.store(0, SeqCst);
-                let taken = w.accept(&s, &edit).expect("an answer");
+                let taken = w.accept(&s, &edit, None).expect("an answer");
                 assert!(taken.is_ok(), "{provider}, {name}: {:?}", taken.err());
                 (name, READ.load(SeqCst))
             };

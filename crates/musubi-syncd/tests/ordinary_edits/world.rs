@@ -11,7 +11,7 @@
     reason = "the manual clock stands still in `run_until_idle`, so no job comes due again"
 )]
 
-use musubi_engine::WriteFn;
+use musubi_engine::{Acceptance, WriteFn};
 use musubi_google::{GoogleCodec, PeopleCodec, TasksCodec};
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::capability::SchedulingMode;
@@ -158,18 +158,19 @@ impl World {
     }
 
     /// Has `edit` of `s` accepted: the mutation, or the fields it is refused
-    /// for.
+    /// for. `over`: the revision of an accepted edit that is not delivered yet.
     pub fn accept(
         &mut self,
         s: &Shape,
         edit: &Map,
-    ) -> Result<Result<musubi_engine::Acceptance, Vec<String>>, String> {
+        over: Option<u64>,
+    ) -> Result<Result<Acceptance, Vec<String>>, String> {
         let entity = self.has(s)?;
         let p = Proposal {
             entity,
             kind: s.kind,
             op: MutationOp::Update,
-            base_rev: Some(self.document(entity).0),
+            base_rev: over.or(Some(self.document(entity).0)),
             patch: edit.clone(),
         };
         let accept = self.h.engine.accept(TENANT, p, self.log.submit());
@@ -187,10 +188,15 @@ impl World {
     /// fields accept refuses the edit for. What accept takes and the provider
     /// does not get is an error.
     pub fn edit(&mut self, s: &Shape, edit: &Map) -> Result<Result<Written, Vec<String>>, String> {
-        let accepted = match self.accept(s, edit)? {
-            Ok(accepted) => accepted,
-            Err(fields) => return Ok(Err(fields)),
-        };
+        match self.accept(s, edit, None)? {
+            Ok(accepted) => self.deliver(s, &accepted).map(Ok),
+            Err(fields) => Ok(Err(fields)),
+        }
+    }
+
+    /// What the provider has once it has all that was accepted of `s`,
+    /// `last` the last of it.
+    pub fn deliver(&mut self, s: &Shape, last: &Acceptance) -> Result<Written, String> {
         let entity = self.h.entity_of(&self.col, KEY);
         self.log.apply(&self.h);
         let failed = |e: EngineError| format!("{e:?}");
@@ -199,9 +205,9 @@ impl World {
         let (_, want) = self.document(entity);
         let deliver = self.h.engine.deliver(TENANT);
         self.rt.block_on(deliver).map_err(failed)?;
-        let states = states(&self.h, accepted.pos);
+        let states = states(&self.h, last.pos);
         if states != [DeliveryState::Synced] {
-            let why = reason(&self.log, accepted.pos);
+            let why = reason(&self.log, last.pos);
             return Err(format!("accepted, then {states:?}: {why:?}"));
         }
         let raw = self.remote().ok_or("the provider has it no more")?;
@@ -212,6 +218,6 @@ impl World {
             doc,
             ..*s
         };
-        Ok(Ok(Written { want, shape }))
+        Ok(Written { want, shape })
     }
 }
