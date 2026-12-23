@@ -33,6 +33,8 @@ mod prune;
 mod schema;
 mod storage;
 mod tenant;
+mod wakers;
+mod wal;
 
 use std::path::Path;
 use std::time::Duration;

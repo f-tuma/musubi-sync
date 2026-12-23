@@ -1,6 +1,6 @@
 // What the API reads of a mutation and how the application resolves an
 // `uncertain` delivery (docs/plan/phase3.md K9). Uses the accept log of
-// `k3.rs` and the delivering engine of `k7.rs`.
+// `log.rs` and the delivering engine of `k7.rs`.
 
 use musubi_engine::{Resolve, Resolved};
 use musubi_model::remote::RemoteRef;

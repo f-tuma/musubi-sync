@@ -58,7 +58,7 @@ use serde_json::{Map, Value};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::encode::{INSTANCES, event_view, same_task};
-use crate::people::PERSON_FIELDS;
+use crate::people::{PERSON_FIELDS, written};
 use crate::provider::{
     GoogleProvider, Target, body, classify, join, permanent, raw_object, retry_after,
 };
@@ -716,8 +716,7 @@ impl GoogleProvider {
                     .into_iter()
                     .filter(|(k, _)| UPDATABLE.contains(&k.as_str()))
                     .map(|(k, _)| {
-                        // A removed list is sent empty: the field mask clears it.
-                        let v = new.get(&k).cloned().unwrap_or(Value::Array(Vec::new()));
+                        let v = written(&k, new.get(&k));
                         (k, v)
                     })
                     .collect();

@@ -15,10 +15,10 @@ const CHANNEL_TOKEN: &str = "x-goog-channel-token";
 const RESOURCE_ID: &str = "x-goog-resource-id";
 const RESOURCE_STATE: &str = "x-goog-resource-state";
 
-/// The parts of the `events.watch` reply we need. Lenient, so a reply missing
+/// The parts of the `events.watch` reply we need. Both optional, so a reply missing
 /// one still yields the other (see [`GoogleProvider::subscribe`]).
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Channel {
     resource_id: Option<String>,
     expiration: Option<serde_json::Value>,
@@ -86,7 +86,8 @@ impl PushSource for GoogleProvider {
         });
         let url = self.url(&["calendars", &col.0, "events", "watch"]);
         let bytes = self.call(cx, self.http.post(url).json(&body), None).await?;
-        let ch: Channel = serde_json::from_slice(&bytes).unwrap_or_default();
+        let ch: Channel =
+            serde_json::from_slice(&bytes).map_err(|e| permanent(format!("events.watch: {e}")))?;
         match (ch.resource_id, ch.expiration.as_ref().and_then(millis)) {
             (Some(resource), Some(expiration)) => Ok(Subscription::new(
                 channel.clone(),

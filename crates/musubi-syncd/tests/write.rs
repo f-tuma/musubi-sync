@@ -806,7 +806,11 @@ async fn a_task_created_after_a_restart_waits_for_one_listing() {
             })
             .await;
         }
-        let from = w.fake.requests().len();
+        // The restarted node may have listed before its API answered.
+        let from = match restart {
+            true => w.mark,
+            false => w.fake.requests().len(),
+        };
         let body = json!({ "op": "create", "kind": "task", "collection": col,
                            "patch": { "uid": format!("{title}@musubi.test"), "title": title } });
         let t0 = Instant::now();

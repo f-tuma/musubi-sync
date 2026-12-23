@@ -25,6 +25,7 @@ reqwest.workspace = true
 ring.workspace = true
 # Online copy of control.db for `backup` (`VACUUM INTO`).
 rusqlite.workspace = true
+rustix.workspace = true
 rustls.workspace = true
 secrecy.workspace = true
 sentry.workspace = true
@@ -46,6 +47,7 @@ crash-points = ["musubi-store-sqlite/crash-points"]
 # The test transport of tests/report.rs.
 sentry = { workspace = true, features = ["test"] }
 musubi-testkit.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 
 [[test]]
