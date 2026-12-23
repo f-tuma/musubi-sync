@@ -1137,6 +1137,28 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn stray_exceptions(&self, col: CollectionId) -> Result<Vec<ItemView>, StoreError> {
+        Ok(self.shared.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT e.id FROM items e
+                 WHERE e.collection = ?1 AND e.uid IS NOT NULL AND e.uid <> e.key
+                   AND e.tombstone = 0 AND e.provisional = 0
+                   AND NOT EXISTS (SELECT 1 FROM items m
+                                   WHERE m.collection = ?1 AND m.key = e.uid AND m.tombstone = 0)
+                 ORDER BY e.key",
+            )?;
+            let ids = st
+                .query_map([col.to_bytes()], |r| r.get::<_, [u8; 16]>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids.into_iter()
+                .map(|id| {
+                    item(c, ItemId::from_bytes(id), Include::default())?
+                        .ok_or_else(|| corrupt("listed item vanished"))
+                })
+                .collect()
+        })?)
+    }
+
     fn range(&self, q: &RangeQuery) -> Result<RangePage, StoreError> {
         Ok(self.shared.read(|c| range(c, q))?)
     }
