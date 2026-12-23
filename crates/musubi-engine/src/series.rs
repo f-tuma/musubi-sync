@@ -44,8 +44,8 @@ pub(crate) const TIMES: &[&str] = &[
 /// of the exceptions the client did not mention: the patch that is accepted,
 /// stored and shown. Unchanged unless it changes a member of [`TIMES`].
 ///
-/// A rule the patch leaves as it is keeps its number of occurrences: its
-/// `UNTIL` moves with the series ([`until::moved`]).
+/// The end of a rule the patch leaves as it is follows the dates: its
+/// `UNTIL` stays or moves as they do ([`until::moved`]).
 ///
 /// An exception stays with its occurrence, as [`musubi_model::series::SeriesMove::pairs`] tells
 /// them. Of the exceptions, a patch that replaces `recurrenceOverrides` whole has said

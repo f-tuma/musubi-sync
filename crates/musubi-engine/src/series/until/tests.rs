@@ -4,21 +4,16 @@ use serde_json::json;
 use super::*;
 use crate::{merge, series};
 
-/// The rule of the series `item` after `edit`, which leaves the number of
-/// its occurrences as it was.
+/// The rule of the series `item` after `edit`.
 fn rule_after(kind: EntityKind, item: Value, edit: Value) -> String {
     let patch = |v: Value| v.as_object().expect("object").clone();
     let doc = merge::apply_patch(kind, None, &patch(item)).expect("a series");
     let new = series::moved(kind, &doc, &patch(edit)).expect("moves");
-    let (old, new) = (series::object(&doc), series::object(&new));
-    let (old, new) = (old.expect("object"), new.expect("object"));
-    let rule = |m: &Map| m["recurrenceRules"][0].as_str().expect("a rule").to_owned();
-    let count = |m: &Map| {
-        let all = Repeats::of(m).expect("a time").occurrences(&rule(m));
-        all.expect("expands").len()
-    };
-    assert_eq!(count(&new), count(&old), "{} to {}", rule(&old), rule(&new));
-    rule(&new)
+    let new = series::object(&new).expect("object");
+    new["recurrenceRules"][0]
+        .as_str()
+        .expect("a rule")
+        .to_owned()
 }
 
 fn event(start: &str, zone: Value, rule: &str) -> Value {
@@ -50,14 +45,11 @@ fn the_last_moment_moves_on_the_clock() {
         "20261030T090000Z"
     );
     assert_eq!(
-        to(json!({ "start": "2026-10-22T09:00:00" })),
-        "20261102T080000Z"
+        to(json!({ "start": "2026-10-22T10:00:00" })),
+        "20261030T090000Z"
     );
-    // From 9:00 to 1:00 the next day.
-    assert_eq!(
-        to(json!({ "start": "2026-10-20T01:00:00" })),
-        "20261031T000000Z"
-    );
+    // From 9:00 to 1:00 the next day: this end lets the same date in.
+    assert_eq!(to(json!({ "start": "2026-10-20T01:00:00" })), last);
     // The same wall time; New York changes its clocks a week later.
     assert_eq!(
         to(json!({ "timeZone": "America/New_York" })),
@@ -67,7 +59,7 @@ fn the_last_moment_moves_on_the_clock() {
 }
 
 #[test]
-fn a_date_moves_by_the_days_of_the_series() {
+fn a_date_moves_with_a_time_over_midnight() {
     let to = |at, edit| moved(daily(at, "20261030"), edit);
     assert_eq!(
         to("09:00:00", json!({ "start": "2026-10-19T10:00:00" })),
@@ -90,10 +82,7 @@ fn an_end_that_still_holds_stays() {
     let end_of_day = "20261030T225959Z";
     let to = |edit| moved(daily("09:00:00", end_of_day), edit);
     assert_eq!(to(json!({ "start": "2026-10-19T10:00:00" })), end_of_day);
-    assert_eq!(
-        to(json!({ "start": "2026-10-20T09:00:00" })),
-        "20261031T225959Z"
-    );
+    assert_eq!(to(json!({ "start": "2026-10-20T09:00:00" })), end_of_day);
 }
 
 #[test]
@@ -106,7 +95,7 @@ fn the_end_has_the_form_of_the_series() {
         e
     };
     let day_later = json!({ "start": "2026-10-20T00:00:00" });
-    assert_eq!(moved(all_day("20261030"), day_later), "20261031");
+    assert_eq!(moved(all_day("20261030"), day_later), "20261030");
     let timed = json!({ "showWithoutTime": false, "start": "2026-10-19T09:00:00",
                         "timeZone": "Europe/Prague", "duration": "PT1H" });
     assert_eq!(moved(all_day("20261030"), timed), "20261030T080000Z");
@@ -123,27 +112,115 @@ fn the_end_has_the_form_of_the_series() {
     assert_eq!(moved(floating, hour), "20261030T100000");
 }
 
-/// Mondays, and the end on the Sunday after the fourth: the series starts
-/// on Tuesday now, its rule still gives Mondays.
+/// The rule after another start in Prague, from Monday 19 October 2026 at
+/// 9:00 on.
+fn from(start: &str, rule: &str) -> String {
+    let item = event("2026-10-19T09:00:00", json!("Europe/Prague"), rule);
+    rule_after(EntityKind::Event, item, json!({ "start": start }))
+}
+
+/// Mondays until 9 November from a week later on: 16 November is no part of
+/// them. So with weekdays until Friday 30 October from a day later on, and
+/// Monday 2 November.
 #[test]
-fn a_rule_with_days_of_its_own_ends_at_its_last_occurrence() {
-    let rule = "FREQ=WEEKLY;UNTIL=20261115T225959Z;BYDAY=MO";
-    let item = event("2026-10-19T09:00:00", json!("Europe/Prague"), rule);
-    let to = rule_after(
-        EntityKind::Event,
-        item,
-        json!({ "start": "2026-10-20T09:00:00" }),
+fn where_the_dates_stay_the_end_stays() {
+    for (rule, start) in [
+        ("FREQ=WEEKLY;UNTIL=20261109T080000Z;BYDAY=MO", "10-26T09"),
+        ("FREQ=WEEKLY;UNTIL=20261109T080000Z", "10-26T09"),
+        ("FREQ=WEEKLY;UNTIL=20261109", "10-26T10"),
+        ("FREQ=WEEKLY;UNTIL=20261109T080000Z;BYDAY=MO", "10-20T09"),
+        ("FREQ=WEEKLY;UNTIL=20261109T080000Z;BYDAY=MO", "10-12T09"),
+        (
+            "FREQ=WEEKLY;UNTIL=20261030T080000Z;BYDAY=MO,TU,WE,TH,FR",
+            "10-20T09",
+        ),
+        ("FREQ=DAILY;UNTIL=20261030T080000Z", "10-22T09"),
+        (
+            "FREQ=MONTHLY;UNTIL=20270315T080000Z;BYMONTHDAY=15",
+            "11-02T09",
+        ),
+        ("FREQ=DAILY;UNTIL=20261030T140000Z;BYHOUR=9,15", "10-20T09"),
+        ("FREQ=HOURLY;UNTIL=20261030T140000Z", "10-19T12"),
+    ] {
+        assert_eq!(from(&format!("2026-{start}:00:00"), rule), rule, "{start}");
+    }
+    let rule = "FREQ=WEEKLY;UNTIL=20261109T080000Z;BYDAY=MO";
+    assert_eq!(
+        from("2026-10-26T10:00:00", rule),
+        "FREQ=WEEKLY;UNTIL=20261109T090000Z;BYDAY=MO"
     );
-    assert_eq!(to, rule, "four before, four after");
-    let rule = "FREQ=WEEKLY;UNTIL=20261115T225959Z;BYDAY=MO,WE";
-    let item = event("2026-10-19T09:00:00", json!("Europe/Prague"), rule);
-    // Thursday, then every Monday and Wednesday: the first is one of eight.
-    let to = rule_after(
-        EntityKind::Event,
-        item,
-        json!({ "start": "2026-10-22T09:00:00" }),
-    );
-    assert_eq!(to, "FREQ=WEEKLY;UNTIL=20261116T080000Z;BYDAY=MO,WE");
+}
+
+#[test]
+fn where_the_dates_move_the_end_moves() {
+    for (start, was, now) in [
+        // Mondays become Tuesdays.
+        (
+            "10-20T09",
+            "FREQ=WEEKLY;UNTIL=20261109T080000Z",
+            "FREQ=WEEKLY;UNTIL=20261110T080000Z",
+        ),
+        (
+            "10-20T09",
+            "FREQ=WEEKLY;UNTIL=20261109",
+            "FREQ=WEEKLY;UNTIL=20261110",
+        ),
+        // The other weeks.
+        (
+            "10-26T09",
+            "FREQ=WEEKLY;INTERVAL=2;UNTIL=20261116T080000Z;BYDAY=MO",
+            "FREQ=WEEKLY;INTERVAL=2;UNTIL=20261123T080000Z;BYDAY=MO",
+        ),
+        (
+            "10-19T10",
+            "FREQ=HOURLY;INTERVAL=5;UNTIL=20261030T140000Z",
+            "FREQ=HOURLY;INTERVAL=5;UNTIL=20261030T150000Z",
+        ),
+        // The 15th of every other month, five of them.
+        (
+            "11-19T09",
+            "FREQ=MONTHLY;INTERVAL=2;UNTIL=20270615T070000Z;BYMONTHDAY=15",
+            "FREQ=MONTHLY;INTERVAL=2;UNTIL=20270715T070000Z;BYMONTHDAY=15",
+        ),
+    ] {
+        assert_eq!(from(&format!("2026-{start}:00:00"), was), now);
+    }
+}
+
+/// An end no calendar reaches stays; one that only is far moves like any
+/// other. Neither is counted to: a series this long does not expand.
+#[test]
+fn a_far_end_does_not_hold_the_series() {
+    for freq in ["DAILY", "WEEKLY", "MONTHLY", "HOURLY", "HOURLY;INTERVAL=5"] {
+        for end in ["99991231", "99991231T000000Z", "99991231T235959Z"] {
+            let rule = format!("FREQ={freq};UNTIL={end}");
+            for start in ["2026-10-19T10:00:00", "2026-10-20T09:00:00"] {
+                assert_eq!(from(start, &rule), rule, "{start}");
+            }
+        }
+    }
+    for (was, now) in [
+        (
+            "DAILY;UNTIL=99980101T080000Z",
+            "DAILY;UNTIL=99980101T090000Z",
+        ),
+        (
+            "DAILY;UNTIL=29991231T080000Z",
+            "DAILY;UNTIL=29991231T090000Z",
+        ),
+        (
+            "HOURLY;UNTIL=20991231T080000Z",
+            "HOURLY;UNTIL=20991231T080000Z",
+        ),
+    ] {
+        let now = format!("FREQ={now}");
+        assert_eq!(from("2026-10-19T10:00:00", &format!("FREQ={was}")), now);
+    }
+    let all_day = json!({ "start": "2026-10-19T00:00:00", "showWithoutTime": true,
+                          "timeZone": null, "duration": "P1D" });
+    for end in ["99991231T000000Z", "99991231T235959Z"] {
+        assert_eq!(moved(daily("09:00:00", end), all_day.clone()), "99991231");
+    }
 }
 
 #[test]

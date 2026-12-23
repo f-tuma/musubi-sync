@@ -11,8 +11,8 @@
 //! its own, so the refusal to move one, or to repeat it by another rule, is
 //! tested through the API (`tests/series_move.rs`).
 //!
-//! A second law: a series that ends has as many occurrences after a move as
-//! before it, however its end is written. A third: no edit of a series brings
+//! A second law: the end of a series follows its dates when it moves, however
+//! it is written ([`ends`]). A third: no edit of a series brings
 //! a cancelled occurrence back or takes a change from one that is still
 //! there ([`exceptions`]).
 

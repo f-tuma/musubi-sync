@@ -2,7 +2,7 @@
 //! occurrences before and after come from the rules alone, so nothing here
 //! asks the code under test which occurrence is which.
 
-use jiff::civil::Time;
+use jiff::civil::{Date, Time};
 use jiff::{SignedDuration, Timestamp, ToSpan, Unit};
 use musubi_recurrence::{Series, expand};
 use proptest::prelude::*;
@@ -102,6 +102,17 @@ fn case() -> impl Strategy<Value = Case> {
                 }
             },
         )
+}
+
+/// `item` with its rules going on for ever.
+fn endless(item: &Map) -> Map {
+    let mut item = item.clone();
+    for rule in item["recurrenceRules"].as_array_mut().expect("rules") {
+        let parts = rule.as_str().expect("a rule").split(';');
+        let open = parts.filter(|p| !p.starts_with("UNTIL=") && !p.starts_with("COUNT="));
+        *rule = json!(open.collect::<Vec<_>>().join(";"));
+    }
+    item
 }
 
 /// The occurrences `item` has by its rules, in the two years from September
@@ -219,7 +230,9 @@ fn exceptions(doc: &Map) -> (BTreeMap<DateTime, DateTime>, BTreeSet<DateTime>) {
 }
 
 proptest! {
-    /// Another start: as many occurrences as before, and each exception on
+    /// Another start: where the rule still gives the dates it gave, an
+    /// `UNTIL` takes none of them away and lets none in after the last;
+    /// else there are as many occurrences as before. Each exception is on
     /// the day it was where the series still has it.
     #[test]
     fn every_exception_stays_with_its_occurrence(c in case()) {
@@ -240,7 +253,25 @@ proptest! {
         };
         let now = on(&new);
         if c.end.is_some() {
-            prop_assert_eq!(was.len(), now.len(), "{:?}", new["recurrenceRules"]);
+            let rules = (&object(&doc).expect("object")["recurrenceRules"], &new["recurrenceRules"]);
+            let later = c.start.max(c.to).date();
+            let dates = |item: &Map| -> Vec<Date> {
+                let on = on(&endless(item)).into_iter().map(|t| t.date());
+                // Another time of day is another side of where `on` cuts off.
+                on.filter(|d| *d > later && d.year() < 2028).collect()
+            };
+            let stay = dates(&object(&doc).expect("object")) == dates(&new);
+            if stay && matches!(c.end, Some((_, Some(_)))) {
+                let last = *was.last().expect("the start");
+                let end = last.date().max(c.own_day(last).date()).max(c.to.date());
+                prop_assert!(now.iter().all(|t| t.date() <= end), "one too many: {rules:?}");
+                let there = on(&endless(&new));
+                let lost = was.iter().map(|k| c.own_day(*k)).find(|t| there.contains(t) && !now.contains(t));
+                let on_date = was.iter().any(|k| lost.is_some_and(|t| t.date() == k.date()));
+                prop_assert!(lost.is_none() || !on_date && !c.far(), "{lost:?} is lost: {rules:?}");
+            } else {
+                prop_assert_eq!(was.len(), now.len(), "{:?}", rules);
+            }
         }
         let (renamed, cancelled) = exceptions(&new);
         prop_assert!(renamed.keys().eq(held.0.keys()), "none is lost");
