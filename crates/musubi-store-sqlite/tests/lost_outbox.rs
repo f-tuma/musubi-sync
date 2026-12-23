@@ -383,6 +383,29 @@ fn accepting_the_loss_reopens_the_tenant_and_reads_everything_again() {
     a.close().unwrap();
 }
 
+/// Losses accepted within one second each keep what was left under a name of
+/// their own.
+#[test]
+fn a_second_loss_in_the_same_second_keeps_the_first_rest() {
+    let d = TempDir::new().unwrap();
+    let (n, s) = node(d.path());
+    log(&n, &s).close().unwrap();
+    drop(s);
+    let mut kept = Vec::new();
+    for i in 0u8..3 {
+        std::fs::remove_file(n.outbox(A)).unwrap();
+        for f in ["outbox.db-wal", "outbox.db-shm"] {
+            std::fs::write(n.outbox(A).with_file_name(f), [i; 9]).unwrap();
+        }
+        let aside = accept(&n, A).unwrap().aside;
+        assert_eq!(aside.len(), 2);
+        kept.extend(aside.into_iter().map(|p| (p, [i; 9])));
+        for (p, bytes) in &kept {
+            assert_eq!(std::fs::read(p).unwrap(), bytes, "{}", p.display());
+        }
+    }
+}
+
 /// A log that ends before what the tenant holds cannot give a position.
 #[test]
 fn a_loss_with_the_log_behind_the_tenant_is_not_accepted() {

@@ -40,9 +40,9 @@ impl Lru {
     }
 
     /// Keeps `o` open for `t`. Returns the outbox it pushed out, for the
-    /// caller to close outside its lock.
+    /// caller to close outside its lock, and its tenant.
     #[must_use]
-    pub(super) fn put(&mut self, t: TenantId, o: Outbox) -> Option<Outbox> {
+    pub(super) fn put(&mut self, t: TenantId, o: Outbox) -> Option<(TenantId, Outbox)> {
         self.tick += 1;
         self.open.insert(t, (self.tick, o));
         if self.open.len() <= self.cap {
@@ -50,6 +50,6 @@ impl Lru {
         }
         let oldest = self.open.iter().min_by_key(|(_, (used, _))| *used);
         let oldest = oldest.map(|(&t, _)| t)?;
-        self.take(oldest)
+        self.take(oldest).map(|o| (oldest, o))
     }
 }

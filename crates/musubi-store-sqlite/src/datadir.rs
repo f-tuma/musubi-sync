@@ -38,7 +38,7 @@ pub enum StartRefused {
     /// fresh `control.db` would start a node without those tenants, or stop
     /// on the log only after creating itself.
     #[error(
-        "{} holds tenants, an accept log or the -wal or -shm of a control.db but no control.db; restore a backup into it",
+        "{} holds tenants, an accept log or the -wal or -shm of a control.db but no control.db; keep them and restore a backup into an empty data directory (its accept log may stay there)",
         .0.display()
     )]
     NoControlDb(PathBuf),

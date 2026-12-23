@@ -592,7 +592,7 @@ still running.
      and so do their idempotency keys that the accept log still has; for the others step 10 of section
      10.1 applies. An empty outbox is kept as
      `outbox.db.lost-<seconds>`, a `-wal` and `-shm` left of the lost one as the same name with `-wal` and
-     `-shm`.
+     `-shm`. A second loss in the same second gets `.1` after the seconds; nothing is overwritten.
 
   Start the node (`docker service scale "$APP=1"`) and run `make`. A tenant in this state cannot be
   deleted either; `DELETE /v1/admin/tenants/{id}` works again after one of the three. If option 3

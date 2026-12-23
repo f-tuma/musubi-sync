@@ -28,8 +28,8 @@ use crate::{
     Result, checkpoint_close, connect, connect_new, corrupt, enum_text, parse_enum, sync_dir, us,
 };
 
-/// The WAL a barrier leaves beside the file, in bytes. Folding one in costs two
-/// syncs, so a tenant that writes little keeps its own.
+/// The WAL a barrier and the applier's closing leave beside the file, in bytes.
+/// Folding one in costs two syncs, so a tenant that writes little keeps its own.
 const WAL_KEPT: u64 = 256 << 10;
 
 /// The positions an outbox records (plan 3.5 and 4.2); a missing key is 0.
@@ -445,7 +445,10 @@ impl Outbox {
     /// Closing it writes and syncs nothing: the `-wal` stays beside the file,
     /// a part of it, with commits as durable as they were. At its close SQLite
     /// would checkpoint and remove it (three syncs with the next one's header),
-    /// for each applied record once more tenants write than stay open.
+    /// for each applied record once more tenants write than stay open. Nothing
+    /// bounds that `-wal` while each commit has its own connection (SQLite
+    /// starts it anew only on the one that checkpointed it), so whoever closes
+    /// a writer calls [`Outbox::fold_wal`] first.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         std::fs::metadata(path).map_err(StoreError::Io)?;
         let found = crate::schema::probe_version(path)?;
@@ -849,8 +852,7 @@ impl Outbox {
     /// SQLite writes, and so syncs, nothing for the values that are there: a
     /// process killed before its sync left them, then the WAL is synced as it is.
     ///
-    /// A WAL over [`WAL_KEPT`] then goes into the file: closing leaves it
-    /// there, and every tenant's would stay at its largest.
+    /// Then [`Outbox::fold_wal`], also for the outboxes that stay open.
     pub fn durability_barrier(&mut self, through: u64) -> Result<u64, StoreError> {
         let durable = self.raise_durable(through)?;
         self.fold_wal()?;
@@ -875,9 +877,12 @@ impl Outbox {
     }
 
     /// Checkpoints and truncates a WAL over [`WAL_KEPT`]. One that a reader
-    /// holds stays for the next barrier: the applier does not wait for it.
-    fn fold_wal(&self) -> Result<(), StoreError> {
-        let wal = crate::beside(Path::new(self.c.path().unwrap_or_default()), "-wal");
+    /// holds stays for the next call: the applier does not wait for it. That of
+    /// a lost file stays as it is, `Corrupt`.
+    pub(crate) fn fold_wal(&self) -> Result<(), StoreError> {
+        let path = Path::new(self.c.path().unwrap_or_default());
+        crate::refuse_left_behind(path)?;
+        let wal = crate::beside(path, "-wal");
         if std::fs::metadata(wal).map_err(StoreError::Io)?.len() <= WAL_KEPT {
             return Ok(());
         }

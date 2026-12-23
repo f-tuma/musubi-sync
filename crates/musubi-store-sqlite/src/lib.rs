@@ -317,8 +317,16 @@ mod tests {
         c.execute_batch("COMMIT").unwrap();
         assert_eq!(o.durability_barrier(2).unwrap(), 2);
         assert_eq!(wal(), 0);
-        drop((o, c));
         assert_eq!(outbox::Outbox::read_meta(&path).unwrap().durable, 2);
+        // The WAL of a file lost while it is open is all that is left of it.
+        c.execute_batch(
+            "CREATE TABLE fill(b); INSERT INTO fill VALUES (zeroblob(400000)); DROP TABLE fill;",
+        )
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let rest = std::fs::read(beside(&path, "-wal")).unwrap();
+        assert!(matches!(o.fold_wal(), Err(StoreError::Corrupt(_))));
+        assert!(std::fs::read(beside(&path, "-wal")).unwrap() == rest);
     }
 
     /// A reader holding the file blocks the checkpoint: the caller gets

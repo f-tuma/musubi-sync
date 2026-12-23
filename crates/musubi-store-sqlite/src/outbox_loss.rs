@@ -111,16 +111,18 @@ pub fn accept_outbox_loss(
         });
     }
 
+    let to = lost_name(&outbox, now)?;
     let mut aside = Vec::new();
     if !missing {
-        aside.push(set_aside(&outbox, now)?);
+        set_aside(&outbox, &to)?;
+        aside.push(to.clone());
     }
     let (placements, collections) = read_again(&main, now)?;
     control.run_now(t, now)?;
     // Only now: `main.db` is migrated, so without them the outbox is still lost.
     for suffix in left_behind(&outbox).map_err(StoreError::Io)? {
-        let to = beside(&lost_name(&outbox, now), suffix);
-        rename_synced(&beside(&outbox, suffix), &to)?;
+        let to = beside(&to, suffix);
+        rename_new(&beside(&outbox, suffix), &to)?;
         aside.push(to);
     }
     // What a killed run of this command was building.
@@ -138,21 +140,37 @@ pub fn accept_outbox_loss(
     })
 }
 
-/// Renames the outbox, its WAL folded in, to `outbox.db.lost-<seconds>`.
-fn set_aside(outbox: &Path, now: Timestamp) -> Result<PathBuf, StoreError> {
-    let to = lost_name(outbox, now);
+/// Renames the outbox, its WAL folded in, to `to`.
+fn set_aside(outbox: &Path, to: &Path) -> Result<(), StoreError> {
     let c = connect(outbox, "FULL", 1000)?;
     checkpoint_close(c)?;
-    rename_synced(outbox, &to)?;
-    Ok(to)
+    rename_new(outbox, to)
 }
 
-fn lost_name(outbox: &Path, now: Timestamp) -> PathBuf {
-    outbox.with_file_name(format!("outbox.db.lost-{}", now.as_second()))
+/// `outbox.db.lost-<seconds>`, with `.1`, `.2`, … when an earlier loss has it,
+/// alone or with `-wal` or `-shm`.
+fn lost_name(outbox: &Path, now: Timestamp) -> Result<PathBuf, StoreError> {
+    let first = format!("outbox.db.lost-{}", now.as_second());
+    let mut name = first.clone();
+    for n in 1u32.. {
+        let to = outbox.with_file_name(&name);
+        let mut taken = false;
+        for suffix in ["", "-wal", "-shm"] {
+            taken |= beside(&to, suffix).try_exists().map_err(StoreError::Io)?;
+        }
+        if !taken {
+            return Ok(to);
+        }
+        name = format!("{first}.{n}");
+    }
+    Err(StoreError::Io(std::io::ErrorKind::AlreadyExists.into()))
 }
 
-fn rename_synced(from: &Path, to: &Path) -> Result<(), StoreError> {
-    std::fs::rename(from, to).map_err(StoreError::Io)?;
+/// Renames `from` to `to`, synced, and fails when `to` is there. A crash in
+/// between leaves both names, and the next run sets `from` aside again.
+fn rename_new(from: &Path, to: &Path) -> Result<(), StoreError> {
+    std::fs::hard_link(from, to).map_err(StoreError::Io)?;
+    std::fs::remove_file(from).map_err(StoreError::Io)?;
     sync_dir(from.parent().unwrap_or(Path::new("."))).map_err(StoreError::Io)
 }
 

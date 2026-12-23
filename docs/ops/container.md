@@ -99,10 +99,16 @@ With a limit below 1920 the node warns at the start (`the open-files limit has n
 outboxes kept open`): it still keeps 64 open, and with many busy tenants it can run out of files.
 
 A closed outbox keeps its `outbox.db-wal`. It holds changes `outbox.db` does not have yet: copy, move
-or put back the two together, also with the node stopped. Plan disk space for it: up to about 4 MB per
-tenant, so about 2 GB with 512 tenants that all write a lot within one hour. The hourly rotation of
-the accept log (sooner after 64 MB) empties every one over 256 KB, which leaves at most about 150 MB
-with 512 tenants.
+or put back the two together, also with the node stopped. Plan disk space for these files:
+
+- A closed outbox keeps at most 256 KB, plus an `outbox.db-shm` of 32 KB. A reader that holds the file
+  at that moment delays this to the next time the outbox is closed or the accept log rotates (hourly,
+  sooner after 64 MB).
+- An open outbox that is written a lot keeps about 4 MB until the rotation.
+
+Measured with 512 tenants and 64 open outboxes: at most 148 MB when all write in turn, and 357 MB when
+64 of them write a lot. A higher `open_outboxes` allows about 4 MB for each busy tenant: about 2 GB
+with 512 busy ones all open. On a small disk keep it low.
 
 ## Backup and restore
 

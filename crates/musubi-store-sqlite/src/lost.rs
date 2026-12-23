@@ -41,9 +41,17 @@ impl LostOutboxes {
         }
         let why = match outbox_lost(dir) {
             Ok(false) => return Ok(false),
-            Ok(true) => "outbox.db is missing: the tenant's undelivered changes are gone with \
-                         it; put the file back, restore the node or accept the loss"
-                .into(),
+            Ok(true) => {
+                let left = left_behind(&dir.join("outbox.db")).map_err(StoreError::Io)?;
+                let keep: String = left
+                    .iter()
+                    .map(|s| format!("; keep its outbox.db{s}"))
+                    .collect();
+                format!(
+                    "outbox.db is missing: the tenant's undelivered changes are gone with it; \
+                     put the file back, restore the node or accept the loss{keep}"
+                )
+            }
             Err(e @ (StoreError::Io(_) | StoreError::Busy)) => return Err(e),
             // One damaged tenant must not stop the node for the others.
             Err(e) => format!("outbox.db is missing and main.db cannot be read: {e}"),
