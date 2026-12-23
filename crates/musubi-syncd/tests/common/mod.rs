@@ -57,6 +57,7 @@ pub async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
 /// further apart than a job takes: with faster ones a job is always due and
 /// this fails at the deadline. There, run [`SyncEngine::start`] and wait for
 /// the result with [`until`].
+#[expect(clippy::disallowed_methods, reason = "the deadline is here")]
 pub async fn run_jobs(engine: &SyncEngine) {
     within(PATIENCE, "the due jobs", engine.run_until_idle())
         .await

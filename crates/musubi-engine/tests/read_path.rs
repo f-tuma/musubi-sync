@@ -5,6 +5,11 @@
 //! The cases live in `cases/`; `registry.rs` runs them again as another
 //! provider.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the manual clock stands still in `run_until_idle`, so no job comes due again"
+)]
+
 const SECOND: bool = false;
 
 include!("cases/harness.rs");
