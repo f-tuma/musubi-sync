@@ -2,15 +2,17 @@
 """Pilot A monitoring (A5), run hourly on the pilot host by `musubi-pilot-monitor.timer`.
 
 Captures the tenant's stats and the accounts' states, checks the stats against the plan's
-resource bounds (G8), the disk use of the volume, the pilot's systemd units and that the day's
-backup is in S3 (as recorded by `backup.sh verify`), appends the record to
+resource bounds (G8), the disk use of the volume, the pilot's systemd units and, where
+`monitor.json` says that this pilot has a backup, that the day's backup is in S3 (as recorded by
+`backup.sh verify`), appends the record to
 `/var/lib/musubi-pilot/monitor/<UTC day>.jsonl` and checks in to the Rustrak cron monitor
 `pilot-a-monitor`: `ok`, or `error` with any problem. An `error` check-in opens a Rustrak issue;
 a run that dies before its check-in is a missed check-in, which opens one too.
 Nothing is retried. Standard library only (the host's python3).
 Inputs (root-only, `docs/ops/pilot-a.md` sections 2, 8 and 12): `config.json` (`sentry.dsn`),
 `admin.h`, `tenant.h`, `monitor.json` (`{"tenant": id, "accounts": [id, ...], "day1":
-"YYYY-MM-DD"}`; `day1` is the pilot's first day, UTC).
+"YYYY-MM-DD", "backup": "s3" | "none"}`; `day1` is the pilot's first day, UTC; `backup` has no
+default, so a pilot without a backup is one that says so).
 """
 
 from __future__ import annotations  # the host's python3 may predate `X | None`
@@ -131,6 +133,23 @@ def run(args: list[str]) -> str:
 
 
 def backup(now: datetime.datetime, rec: dict[str, Any], problems: list[str]) -> None:
+    """With `"backup": "s3"` in monitor.json the day's backup must be in S3; with `"none"` the
+    record says that there is none. A missing or any other setting is a problem of its own: a
+    backup must not go unwatched because nobody configured it."""
+    try:
+        setting = json.loads(read("monitor.json")).get("backup")
+    except (OSError, ValueError) as e:
+        problems.append(f"backup: {type(e).__name__}")
+        return
+    if setting == "none":
+        rec["backup"] = "none"
+        return
+    if setting is None:
+        problems.append("backup: no backup setting in monitor.json")
+        return
+    if setting != "s3":
+        problems.append(f"backup: unknown setting {setting!r} in monitor.json")
+        return
     due = (now - BACKUP_DUE).date()
     try:
         with open(BACKUP_VERIFIED) as f:
