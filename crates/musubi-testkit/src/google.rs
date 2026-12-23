@@ -447,7 +447,13 @@ impl FakeGoogle {
             ))
             .with_state(inner.clone());
         let server = tokio::spawn(crate::served::serve(listener, app, inner.served.clone()));
-        let notifier = tokio::spawn(deliver(inner.clone(), rx));
+        let notifier = {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                let log = inner.served.clone();
+                crate::served::guard(&log, "the notifier", deliver(inner, rx)).await;
+            })
+        };
         Ok(Self {
             inner,
             addr,

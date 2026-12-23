@@ -105,8 +105,8 @@ impl Daily {
                     _ => unknown(),
                 },
                 Some(("COUNT", n)) => match n.parse() {
-                    Ok(n) => count = Some(n),
-                    Err(_) => unknown(),
+                    Ok(n) if n > 0 => count = Some(n),
+                    _ => unknown(),
                 },
                 Some(("UNTIL", v)) => {
                     until = Some(if let Ok(d) = Date::strptime("%Y%m%d", v) {
@@ -120,7 +120,8 @@ impl Daily {
                 _ => unknown(),
             }
         }
-        if !daily {
+        // Google refuses a rule with both ends.
+        if !daily || (count.is_some() && until.is_some()) {
             unknown();
         }
         Self {
@@ -191,6 +192,8 @@ mod tests {
             json!(["RRULE:FREQ=DAILY;BYDAY=MO"]),
             json!(["RRULE:FREQ=DAILY;INTERVAL=0"]),
             json!(["RRULE:FREQ=DAILY;UNTIL=soon"]),
+            json!(["RRULE:FREQ=DAILY;COUNT=0"]),
+            json!(["RRULE:FREQ=DAILY;COUNT=2;UNTIL=20260328"]),
             json!(["RRULE:COUNT=3"]),
             json!(["RRULE:FREQ=DAILY", "EXDATE:20260328T013000Z"]),
             json!([]),
