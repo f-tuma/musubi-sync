@@ -13,13 +13,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use musubi_engine::WriteFn;
-use musubi_google::{GoogleCodec, PeopleCodec};
+use musubi_google::{GoogleCodec, PeopleCodec, TasksCodec};
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::capability::SchedulingMode;
 use musubi_model::event::PatchObject;
 use musubi_model::remote::MediaType;
 use musubi_model::write::{CodecWrite, KindWrite};
-use musubi_model::{Contact, RemoteObject, Validator};
+use musubi_model::{Contact, RemoteObject, Task, Validator};
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any};
 use proptest::test_runner::{Config as PropConfig, RngSeed, TestCaseError, TestRunner};
@@ -32,176 +32,11 @@ include!("../../musubi-engine/tests/cases/harness.rs");
 include!("../../musubi-engine/tests/cases/warnings.rs");
 include!("../../musubi-engine/tests/cases/log.rs");
 include!("storable_prop/edits.rs");
+include!("storable_prop/target.rs");
 
-/// One provider's codec of one kind.
-#[derive(Clone, Copy)]
-struct Target {
-    kind: EntityKind,
-    google: bool,
-}
-
-impl Target {
-    fn codecs(self) -> Codecs {
-        // The account is one of the guests: only its own reply can change.
-        let mut c = Codecs {
-            own_address: Some(|_| Some("ann@x.test".into())),
-            ..Codecs::default()
-        };
-        (c.event, c.contact) = match self.google {
-            true => (
-                Some(DecodeFn::of::<GoogleCodec>()),
-                Some(DecodeFn::of::<PeopleCodec>()),
-            ),
-            false => (
-                Some(DecodeFn::of::<IcalCodec>()),
-                Some(DecodeFn::of::<VCardCodec>()),
-            ),
-        };
-        (c.event_write, c.contact_write) = match self.google {
-            true => (
-                Some(WriteFn::of::<Event, GoogleCodec>()),
-                Some(WriteFn::of::<Contact, PeopleCodec>()),
-            ),
-            false => (
-                Some(WriteFn::of::<Event, IcalCodec>()),
-                Some(WriteFn::of::<Contact, VCardCodec>()),
-            ),
-        };
-        c
-    }
-
-    /// The same as an older build had them: they drop without a word what
-    /// the provider does not store.
-    fn silent(self) -> Codecs {
-        let mut c = self.codecs();
-        (c.event_write, c.contact_write) = match self.google {
-            true => (
-                Some(silent::<Event, GoogleCodec>()),
-                Some(silent::<Contact, PeopleCodec>()),
-            ),
-            false => (
-                Some(silent::<Event, IcalCodec>()),
-                Some(silent::<Contact, VCardCodec>()),
-            ),
-        };
-        c
-    }
-
-    fn decode(self, raw: &Raw) -> Value {
-        match (self.kind, self.google) {
-            (EntityKind::Contact, true) => decoded::<Contact, PeopleCodec>(raw),
-            (EntityKind::Contact, _) => decoded::<Contact, VCardCodec>(raw),
-            (_, true) => decoded::<Event, GoogleCodec>(raw),
-            (_, false) => decoded::<Event, IcalCodec>(raw),
-        }
-    }
-
-    /// The provider's object for `doc`, as a person made it there.
-    fn native(self, doc: &Value) -> Raw {
-        let list = |k: &str| doc[k].as_array().cloned().unwrap_or_default();
-        let (media_type, body) = match (self.kind, self.google) {
-            (EntityKind::Contact, true) => {
-                // The first entry of each list is the primary one.
-                let entries = |k: &str, v: &str| -> Vec<Value> {
-                    let of = |(i, e): (usize, &Value)| json!({ "value": e[v], "type": e["label"], "metadata": { "primary": i == 0 } });
-                    list(k).iter().enumerate().map(of).collect()
-                };
-                let person = json!({
-                    "resourceName": format!("people/{}", doc["uid"].as_str().unwrap()),
-                    "names": [{ "displayName": "Ada", "givenName": "Ada" }],
-                    "emailAddresses": entries("emails", "address"),
-                    "phoneNumbers": entries("phones", "number"),
-                });
-                (MediaType::Json, person.to_string())
-            }
-            (EntityKind::Contact, _) => {
-                let mut s = format!(
-                    "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{}\r\nFN:Ada\r\n",
-                    doc["uid"].as_str().unwrap()
-                );
-                for (k, name, v) in [("emails", "EMAIL", "address"), ("phones", "TEL", "number")] {
-                    for (i, e) in list(k).iter().enumerate() {
-                        let pref = if i == 0 { ";PREF=1" } else { "" };
-                        s += &format!("{name}{pref}:{}\r\n", e[v].as_str().unwrap());
-                    }
-                }
-                (MediaType::VCard, s + "END:VCARD\r\n")
-            }
-            (_, true) => {
-                let guests = doc["participants"].as_object().cloned().unwrap_or_default();
-                let guests: Vec<Value> = guests
-                    .values()
-                    .map(|p| json!({ "email": p["email"] }))
-                    .collect();
-                let event = json!({
-                    "id": doc["uid"], "iCalUID": doc["uid"], "summary": doc["title"],
-                    "start": { "dateTime": "2026-12-01T10:00:00Z", "timeZone": "Etc/UTC" },
-                    "end": { "dateTime": "2026-12-01T11:00:00Z", "timeZone": "Etc/UTC" },
-                    "sequence": 2, "created": "2026-01-01T00:00:00Z",
-                    "organizer": { "email": "org@example.test" }, "attendees": guests,
-                    "reminders": { "useDefault": true },
-                });
-                (MediaType::Json, event.to_string())
-            }
-            (_, false) => {
-                let s = format!(
-                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//EN\r\nBEGIN:VEVENT\r\nUID:{}\r\n\
-                     DTSTAMP:20260101T000000Z\r\nDTSTART:20261201T100000Z\r\nDURATION:PT1H\r\n\
-                     SUMMARY:{}\r\nLOCATION:Room\r\nX-OTHER:kept\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-                    doc["uid"].as_str().unwrap(),
-                    doc["title"].as_str().unwrap()
-                );
-                (MediaType::Calendar, s)
-            }
-        };
-        Raw {
-            media_type,
-            body: body.into_bytes(),
-        }
-    }
-}
-
-fn silent<K: KindWrite, C: CodecWrite<K>>() -> WriteFn
-where
-    K::Canonical: serde::Serialize + std::fmt::Debug,
-{
-    WriteFn {
-        encode: |base, patch| {
-            let codec = WriteFn::of::<K, C>();
-            let kept = |doc: &Value| match (codec.project)(doc) {
-                Some(Value::Object(m)) => m,
-                _ => panic!("the document does not project: {doc}"),
-            };
-            let old = decoded::<K, C>(base.expect("an update"));
-            let mut new = old.clone();
-            musubi_model::patch::apply(&mut new, patch)?;
-            let mut written = PatchObject::new();
-            for (k, v) in musubi_model::patch::diff(&kept(&old), &kept(&new)) {
-                let mut with = written.clone();
-                with.insert(k, v);
-                if (codec.encode)(base, &with).is_ok() {
-                    written = with;
-                }
-            }
-            (codec.encode)(base, &written)
-        },
-        project: |v| Some(v.clone()),
-    }
-}
-
-fn decoded<K: KindWrite, C: Codec<K>>(raw: &Raw) -> Value
-where
-    K::Canonical: serde::Serialize + std::fmt::Debug,
-{
-    match C::decode(raw) {
-        Decoded::Canonical(c) => serde_json::to_value(c).unwrap(),
-        d => panic!("the provider's copy does not decode: {d:?}"),
-    }
-}
-
-/// An entity to edit: made at the provider, or by an older build that kept
-/// what the provider dropped; what it is made of; the edits and which
-/// members the patch repeats.
+/// An entity to edit: made at the provider, or here by an older build that
+/// kept what the provider dropped and did not learn what it added; what it
+/// is made of; the edits and which members the patch repeats.
 #[derive(Debug, Clone)]
 struct Case {
     native: bool,
@@ -301,9 +136,10 @@ impl Run {
     fn dropping(&self, key: &str, patch: &Members) -> Value {
         let key = RemoteKey(key.to_owned());
         let o = self.h.fake.object(&cal("col"), &key).unwrap();
-        let c = self.t.silent();
+        let c = self.t.silent::<false>();
         let wf = match self.t.kind {
             EntityKind::Contact => c.contact_write,
+            EntityKind::Task => c.task_write,
             _ => c.event_write,
         };
         let raw = (wf.unwrap().encode)(Some(&o.raw), patch).unwrap();
@@ -311,9 +147,16 @@ impl Run {
     }
 
     /// What of the edit from `before` to `after` the provider has not, if it
-    /// has `then`.
-    fn missing(&self, before: &Value, after: &Value, then: &Value, ordered: bool) -> Vec<String> {
-        let mut out = unmet(before, after, then);
+    /// has `then`; `all` as in [`unmet`].
+    fn missing(
+        &self,
+        before: &Value,
+        after: &Value,
+        then: &Value,
+        ordered: bool,
+        all: bool,
+    ) -> Vec<String> {
+        let mut out = unmet(before, after, then, all);
         for (list, id) in LISTS {
             if ordered && order(list, id, after, then) != order(list, id, then, after) {
                 out.push(format!("{list}: the order"));
@@ -328,11 +171,13 @@ impl Run {
         let uid = format!("u{}", self.n);
         let mut doc = match self.t.kind {
             EntityKind::Contact => json!({ "uid": uid, "name": { "full": "Ada" } }),
+            EntityKind::Task => json!({ "uid": uid, "title": "t" }),
             _ => json!({ "uid": uid, "title": "t", "start": "2026-12-01T10:00:00",
                          "timeZone": "Etc/UTC", "duration": "PT1H" }),
         };
-        if c.native {
-            c.made.iter().for_each(|e| e.apply(&mut doc));
+        c.made.iter().for_each(|e| e.apply(&mut doc));
+        if !c.native {
+            return self.created(doc).await;
         }
         let raw = self.t.native(&doc);
         let object = RemoteObject::new(
@@ -347,22 +192,42 @@ impl Run {
         self.h
             .advance(self.h.config.poll_every_push + Duration::from_secs(1));
         self.h.engine.run_until_idle().await.unwrap();
-        let e = self.h.entity_of("col", &uid);
-        if c.native {
-            return Ok((e, uid));
-        }
-        let (rev, before) = self.doc(e);
-        let mut after = before.clone();
-        c.made.iter().for_each(|e| e.apply(&mut after));
-        let p = self.update(e, rev, changes(&before, &after));
-        self.with(self.t.silent());
+        Ok((self.h.entity_of("col", &uid), uid))
+    }
+
+    /// `doc` created through an older build at a provider that adds to it.
+    async fn created(&mut self, doc: Value) -> Result<(EntityId, String), TestCaseError> {
+        let entity = EntityId::from_u128(u128::from(self.n));
+        let op = MutationOp::Create {
+            collection: self.h.col("col"),
+        };
+        let p = Proposal {
+            entity,
+            kind: self.t.kind,
+            op,
+            base_rev: None,
+            patch: doc.as_object().unwrap().clone(),
+        };
+        self.with(self.t.silent::<true>());
         let accepted = self.h.engine.accept(TENANT, p, self.log.submit()).await;
-        self.settle().await;
+        if accepted.is_ok() {
+            // A new engine sends a create once it has listed the collection.
+            self.settle().await;
+            self.h.engine.run_until_idle().await.unwrap();
+            self.settle().await;
+        }
         self.with(self.t.codecs());
         // No such entity, if the edits made no valid one.
-        match (accepted, delivery(&self.h, e)) {
-            (Ok(_), Delivery::Synced) => Ok((e, uid)),
-            (r, d) => Err(TestCaseError::reject(format!("{r:?}, {d:?}"))),
+        let Ok(m) = accepted else {
+            return Err(TestCaseError::reject(format!("{accepted:?}")));
+        };
+        let d = self.h.store().deliveries_of(m.pos).unwrap().remove(0);
+        match (d.state, d.remote_key) {
+            (DeliveryState::Synced, Some(key)) => Ok((entity, key.0)),
+            (state, _) => {
+                let why = reason(&self.log, m.pos);
+                Err(TestCaseError::reject(format!("{state:?} {why:?}")))
+            }
         }
     }
 
@@ -387,17 +252,11 @@ impl Run {
         let (e, key) = self.seed(c).await?;
         let (rev, before) = self.doc(e);
         // The older build can leave a guest under our key and the provider's:
-        // a fact of it is then a fact of either. Or it took one from the
-        // entity that the provider still has: which guest the next edit
-        // removes nobody can say then, and a refusal is right.
-        let mails = |doc: &Value| -> Vec<String> {
-            let guests = doc["participants"].as_object();
-            let all = guests.iter().flat_map(|m| m.values());
-            all.map(|p| p["email"].to_string()).collect()
-        };
-        let (ours, theirs) = (mails(&before), mails(&self.remote(&key)));
-        let known: BTreeSet<&String> = ours.iter().collect();
-        if known.len() < ours.len() || !theirs.iter().all(|m| known.contains(m)) {
+        // a fact of it is then a fact of either.
+        let guests = before["participants"].as_object();
+        let mails = guests.iter().flat_map(|m| m.values());
+        let mails: Vec<String> = mails.map(|p| p["email"].to_string()).collect();
+        if mails.iter().collect::<BTreeSet<_>>().len() < mails.len() {
             return Err(TestCaseError::reject("which guest is which nobody can say"));
         }
         self.seen.lost_before += u32::from(told(&before) != told(&self.remote(&key)));
@@ -422,7 +281,7 @@ impl Run {
                     self.seen.refused += 1;
                     // A write that drops them says which it would have lost.
                     let then = self.dropping(&key, &sent);
-                    let lost = self.missing(&before, &after, &then, true);
+                    let lost = self.missing(&before, &after, &then, true, true);
                     let real = |f: &String| {
                         let member = f.split('/').next().unwrap();
                         // Google has either alerts or the default ones: of
@@ -454,7 +313,7 @@ impl Run {
             // Which entry of a vCard comes first its `PREF` says, not the
             // order of its lines (RFC 6350, 5.3).
             let ordered = self.t.kind != EntityKind::Contact || self.t.google;
-            let lost = self.missing(&before, &after, &then, ordered);
+            let lost = self.missing(&before, &after, &then, ordered, false);
             if !lost.is_empty() {
                 return Err(TestCaseError::fail(format!(
                     "lost {lost:?}: {what}, got {then}"
@@ -511,6 +370,7 @@ fn accepted_means_delivered(t: Target, edit: impl Strategy<Value = Edit> + Clone
 
 const CONTACT: EntityKind = EntityKind::Contact;
 const EVENT: EntityKind = EntityKind::Event;
+const TASK: EntityKind = EntityKind::Task;
 
 #[test]
 fn google_contacts_get_what_accept_takes() {
@@ -556,15 +416,40 @@ fn icalendar_events_get_what_accept_takes() {
     );
 }
 
+#[test]
+fn google_tasks_get_what_accept_takes() {
+    accepted_means_delivered(
+        Target {
+            kind: TASK,
+            google: true,
+        },
+        task_edit().boxed(),
+    );
+}
+
+#[test]
+fn icalendar_tasks_get_what_accept_takes() {
+    accepted_means_delivered(
+        Target {
+            kind: TASK,
+            google: false,
+        },
+        task_edit().boxed(),
+    );
+}
+
 /// Cases random runs once failed on. `check` judges both answers; how many
 /// of each there are says that a case is still what it was.
 #[test]
 fn cases_that_failed_once() {
     let mail = |a: &str| json!({ "address": a });
     let first = || Edit::Add("emails", 0, mail("a@x.test"));
-    let owner = json!({ "attendee": true, "owner": true });
-    let alert =
-        json!({ "trigger": { "@type": "OffsetTrigger", "offset": "-PT10M" }, "action": "display" });
+    let owner = json!({ "email": "org@example.test" });
+    let guest = |who: &'static str| {
+        let guest = json!({ "email": format!("{who}@x.test"), "roles": { "attendee": true } });
+        Edit::Put("participants", who, guest)
+    };
+    let alert = json!({ "trigger": { "@type": "OffsetTrigger", "offset": "-PT10M", "relativeTo": "start" }, "action": "display" });
     let lost = json!({ "address": "a@x.test", "label": "boat", "pref": 1 });
     let cases = [
         // Another address in the place of the primary one is another item.
@@ -604,8 +489,8 @@ fn cases_that_failed_once() {
         (
             EVENT,
             true,
-            false,
-            vec![Edit::Within("participants", 0, "roles", owner)],
+            true,
+            vec![Edit::Put("participants", "org", owner)],
             vec![Edit::Drop("participants", 0)],
             (0, 1),
         ),
@@ -616,7 +501,7 @@ fn cases_that_failed_once() {
             false,
             vec![
                 Edit::Set("useDefaultAlerts", json!(false)),
-                Edit::Put("alerts", "1", alert),
+                Edit::Put("alerts", "1", alert.clone()),
             ],
             vec![
                 Edit::Set("title", json!("a")),
@@ -653,6 +538,42 @@ fn cases_that_failed_once() {
                 json!({ "email": "ann@x.test" }),
             )],
             vec![Edit::Reply("accepted")],
+            (1, 0),
+        ),
+        // A guest the provider never took goes, beside those only it has.
+        (
+            EVENT,
+            false,
+            false,
+            vec![guest("ann")],
+            vec![Edit::Drop("participants", 0)],
+            (1, 0),
+        ),
+        // The same beside one that stays.
+        (
+            EVENT,
+            false,
+            false,
+            vec![guest("ann"), guest("bob")],
+            vec![Edit::Drop("participants", 1)],
+            (1, 0),
+        ),
+        // And an alert, beside the provider's own.
+        (
+            EVENT,
+            false,
+            false,
+            vec![Edit::Put("alerts", "2", alert)],
+            vec![Edit::Drop("alerts", 0)],
+            (1, 0),
+        ),
+        // A date says that a task is a whole day long: without one it is not.
+        (
+            TASK,
+            false,
+            true,
+            vec![Edit::Set("due", json!("2026-12-01T00:00:00"))],
+            vec![Edit::Set("due", Value::Null)],
             (1, 0),
         ),
     ];

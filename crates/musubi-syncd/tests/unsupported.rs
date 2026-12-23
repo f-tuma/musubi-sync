@@ -388,3 +388,87 @@ async fn a_list_repeats_what_google_set_itself() {
     let (s, v) = w.post("pref", &update(&e, &second)).await;
     assert_eq!((s, &v["fields"]), (422, &json!(["emails/1/pref"])), "{v}");
 }
+
+/// What Google adds to an event made here is no edit: the guests go, one or
+/// all of them, though it lists the organizer among them, whom nobody named.
+#[tokio::test(flavor = "multi_thread")]
+async fn guests_leave_an_event_google_gave_an_organizer() {
+    let w = World::google().await;
+    let col = w.collection("event").await;
+    let guest = |name: &str| json!({ "email": format!("{name}@example.test"), "roles": { "attendee": true } });
+    let mut doc = an_event();
+    doc["uid"] = json!("party@musubi.test");
+    doc["participants"] = json!({ "bob": guest("bob") });
+    let create = json!({ "op": "create", "kind": "event", "collection": col, "patch": doc });
+    let (s, v) = w.post("party", &create).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let id = v["entity"].as_str().expect("entity").to_owned();
+    let calendar = w.n.google.primary();
+    let guests = || {
+        let events = w.n.google.snapshot(&calendar);
+        let event = events.values().next().expect("the event");
+        let of = event["attendees"].as_array().cloned();
+        let of = of.unwrap_or_default().into_iter();
+        of.map(|a| a["email"].as_str().expect("email").to_owned())
+            .collect::<Vec<_>>()
+    };
+    let steps = [
+        (
+            "add",
+            json!({ "bob": guest("bob"), "carol": guest("carol") }),
+            2,
+        ),
+        ("one", json!({ "bob": guest("bob") }), 1),
+        ("none", Value::Null, 0),
+    ];
+    for (key, people, left) in steps {
+        let (_, e) = w.get(&format!("/v1/entities/{id}")).await;
+        let known = e["canonical"]["participants"].as_object();
+        let owner = |p: &Value| p["roles"]["owner"] == true;
+        assert!(!known.is_some_and(|k| k.values().any(owner)), "{e}");
+        let mut whole = e["canonical"].clone();
+        whole["participants"] = people;
+        let update = json!({ "op": "update", "kind": "event", "entity": id, "base_rev": e["rev"], "patch": whole });
+        let (s, v) = w.post(key, &update).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{key}: {v}");
+        assert_eq!(guests().len(), left, "{key}: {:?}", guests());
+    }
+}
+
+/// Without a due date nothing says that it has no time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_google_task_loses_its_due_date() {
+    let w = World::google().await;
+    let col = w.collection("task").await;
+    let due = json!({ "due": "2026-12-01T00:00:00", "showWithoutTime": true });
+    let mut patch = due.clone();
+    patch["uid"] = json!("milk@musubi.test");
+    patch["title"] = json!("milk");
+    let create = json!({ "op": "create", "kind": "task", "collection": col, "patch": patch });
+    let (s, v) = w.post("milk", &create).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let id = v["entity"].as_str().expect("entity").to_owned();
+    let steps = [
+        json!({ "due": null, "showWithoutTime": null }),
+        due.clone(),
+        json!({ "due": null, "showWithoutTime": false }),
+        due.clone(),
+        json!({ "due": null }),
+        due,
+    ];
+    for (i, patch) in steps.iter().enumerate() {
+        let (_, e) = w.get(&format!("/v1/entities/{id}")).await;
+        let update = json!({ "op": "update", "kind": "task", "entity": id, "base_rev": e["rev"], "patch": patch });
+        let (s, v) = w.post(&format!("step-{i}"), &update).await;
+        assert_eq!((s, &v["state"]), (200, &json!("synced")), "{patch}: {v}");
+        let (_, e) = w.get(&format!("/v1/entities/{id}")).await;
+        let has = e["canonical"].get("due").is_some();
+        assert_eq!(has, patch["due"].is_string(), "{patch}: {e}");
+    }
+    // With a date it does: Google keeps no time, so the flag stays.
+    let (_, e) = w.get(&format!("/v1/entities/{id}")).await;
+    let update = json!({ "op": "update", "kind": "task", "entity": id, "base_rev": e["rev"],
+                         "patch": { "showWithoutTime": null } });
+    let (s, v) = w.post("time", &update).await;
+    assert_eq!((s, &v["fields"]), (422, &json!(["showWithoutTime"])), "{v}");
+}

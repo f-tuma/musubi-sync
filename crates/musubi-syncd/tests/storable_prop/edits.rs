@@ -153,7 +153,7 @@ fn event_edit() -> impl Strategy<Value = Edit> {
     });
     let alert = (0..3usize, any::<bool>()).prop_map(|(i, whole)| {
         let offset = if whole { "-PT10M" } else { "-PT90S" };
-        let alert = json!({ "trigger": { "@type": "OffsetTrigger", "offset": offset }, "action": "display" });
+        let alert = json!({ "trigger": { "@type": "OffsetTrigger", "offset": offset, "relativeTo": "start" }, "action": "display" });
         Edit::Put("alerts", ["1", "2", "x"][i], alert)
     });
     prop_oneof![
@@ -183,6 +183,26 @@ fn event_edit() -> impl Strategy<Value = Edit> {
         1 => (0..9u8).prop_map(|v| Edit::Set("sequence", json!(v))),
         1 => prop_oneof![Just("PT60M"), Just("PT2H")].prop_map(|v| Edit::Set("duration", json!(v))),
         1 => any::<bool>().prop_map(|v| Edit::Set("useDefaultAlerts", json!(v))),
+    ]
+}
+
+fn task_edit() -> impl Strategy<Value = Edit> {
+    let maybe = |k: &'static str, v: Value| {
+        any::<bool>().prop_map(move |set| Edit::Set(k, if set { v.clone() } else { Value::Null }))
+    };
+    prop_oneof![
+        2 => "[a-z]{1,9}".prop_map(|v| Edit::Set("title", json!(v))),
+        2 => option::of("[a-z]{1,9}").prop_map(|v| Edit::Set("description", json!(v))),
+        4 => prop_oneof![Just(Value::Null), Just(json!("2026-12-01T00:00:00")), Just(json!("2026-12-02T10:30:00"))]
+            .prop_map(|v| Edit::Set("due", v)),
+        3 => prop_oneof![Just(Value::Null), Just(json!(true)), Just(json!(false))]
+            .prop_map(|v| Edit::Set("showWithoutTime", v)),
+        2 => prop_oneof![Just("needs-action"), Just("completed"), Just("in-process")]
+            .prop_map(|v| Edit::Set("progress", json!(v))),
+        1 => (0..9u8).prop_map(|v| Edit::Set("priority", json!(v))),
+        1 => (0..=100u8).prop_map(|v| Edit::Set("percentComplete", json!(v))),
+        1 => maybe("keywords", json!(["a"])),
+        1 => any::<bool>().prop_map(|v| Edit::Set("hidden", json!(v))),
     ]
 }
 
@@ -252,8 +272,9 @@ fn told(doc: &Value) -> BTreeMap<String, String> {
     out
 }
 
-/// What `after` says that `before` does not, and `then` does not say either.
-fn unmet(before: &Value, after: &Value, then: &Value) -> Vec<String> {
+/// What `after` says that `before` does not, and `then` does not say either;
+/// with `all` also what an entry may only repeat.
+fn unmet(before: &Value, after: &Value, then: &Value, all: bool) -> Vec<String> {
     let (was, now) = (facts(before), facts(after));
     let (want, then) = (told(after), told(then));
     let keys: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
@@ -277,7 +298,16 @@ fn unmet(before: &Value, after: &Value, then: &Value) -> Vec<String> {
     };
     keys.into_iter()
         .filter(|k| was.get(*k) != now.get(*k) && want.get(*k) != then.get(*k))
-        .filter(|k| !repeated(k))
+        .filter(|k| all || !repeated(k))
+        // Absent is `false` (RFC 8984, 4.1.3), and of no date it says nothing
+        // that it has a time.
+        .filter(|k| {
+            let whole = |f: &BTreeMap<String, String>| f.get(*k).is_some_and(|v| v == "true");
+            *k != "showWithoutTime"
+                || (whole(&was) != whole(&now)
+                    && whole(&want) != whole(&then)
+                    && (after.get("due").is_some() || whole(&now)))
+        })
         .map(|k| format!("{k}: {:?}, not {:?}", then.get(k), want.get(k)))
         .collect()
 }
