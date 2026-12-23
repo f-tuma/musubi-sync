@@ -23,7 +23,7 @@ use musubi_model::control::{
 };
 use musubi_model::event::PatchObject;
 use musubi_model::provider::{Clock, Limiter};
-use musubi_model::remote::{CollectionRef, RemoteKey};
+use musubi_model::remote::{CollectionRef, Cursor, RemoteKey};
 use musubi_model::store::CollectionState;
 use musubi_model::write::{CodecWrite, KindWrite, Unsupported, WriteRequest};
 use musubi_model::{
@@ -47,7 +47,7 @@ mod writer;
 
 pub use accept::{Acceptance, Body, Proposal, Submitted};
 pub use deliver::RecordLog;
-pub use deliver::resolve::{Resolve, Resolved, candidates};
+pub use deliver::resolve::{Resolve, Resolved, candidates, deleted_candidates};
 pub use deliver::status::MutationStatus;
 pub use overlay::OVERLAY_CAP;
 
@@ -486,6 +486,11 @@ struct CollectionRt {
     /// Provider states of its items the delivery worker recorded
     /// ([`Engine::recording`]), counted before each write.
     recorded: u64,
+    /// Where the last listing of it that got to its end leaves off (`None`
+    /// inside: the provider gave no cursor); `None` before this process
+    /// finished one. The stored cursor may be of the middle of one, which it
+    /// only resumes.
+    listed: Option<Option<Cursor>>,
 }
 
 /// The guard of [`Engine::account_writes`].

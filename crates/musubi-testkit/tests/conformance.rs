@@ -83,6 +83,7 @@ const TABLE: &[(&str, &str)] = &[
     ("write_rejected", "yyyy"),
     ("write_uncertain_create", "yyys"),
     ("write_uncertain_tasks_ambiguous", "ysss"),
+    ("write_uncertain_tasks_known_twin", "ysss"),
     ("write_uncertain_update", "yyys"),
     ("write_update_occurrence", "yyyy"),
     ("write_update_series", "yyyy"),
@@ -663,7 +664,12 @@ impl Run<'_> {
                     return Err(format!("entities {got:?}, want {want:?}"));
                 }
                 let cols = self.get("/v1/collections").await?;
-                for c in cols["collections"].as_array().ok_or("collections")? {
+                let cols = cols["collections"].as_array().ok_or("collections")?;
+                // An empty provider matches a node that has read nothing.
+                if cols.is_empty() {
+                    return Err("no collection discovered yet".into());
+                }
+                for c in cols {
                     // The node keeps the marker on a kind it may not read (plan 7.4).
                     let unreadable = !e.missing.is_empty()
                         && c["error"]["message"]

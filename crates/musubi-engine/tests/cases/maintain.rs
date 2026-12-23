@@ -42,18 +42,18 @@ fn there(h: &H, e: EntityId) -> bool {
 }
 
 /// An object seen and deleted by the provider: its tombstone.
-async fn deleted(h: &H, key: &str) -> EntityId {
+async fn put_and_deleted(h: &H, key: &str) -> EntityId {
     h.put_at(key, 5);
-    poll(h).await;
+    next_poll(h).await;
     let e = h.entity_of("cal1", key);
     h.fake.delete(&cal("cal1"), &RemoteKey(key.into()));
-    poll(h).await;
+    next_poll(h).await;
     assert!(stored(h, e).tombstone);
     e
 }
 
 /// Polls the provider.
-async fn poll(h: &H) {
+async fn next_poll(h: &H) {
     h.advance(h.config.poll_every_push + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
 }
@@ -80,17 +80,17 @@ async fn maintain_prunes_what_is_older_than_the_retention() {
     h.put_at("gone", 2);
     h.connect_and_sync().await;
     h.fake.delete(&cal("cal1"), &RemoteKey("gone".into()));
-    poll(&h).await;
+    next_poll(&h).await;
     let gone = h.entity_of("cal1", "gone");
     assert!(h.store().entity(gone, Include::default()).unwrap().unwrap().tombstone);
     let cursor = h.store().head().unwrap();
     let then = Timestamp::now();
     h.put_at("new", 3);
     h.put_at("new-gone", 4);
-    poll(&h).await;
+    next_poll(&h).await;
     let new_gone = h.entity_of("cal1", "new-gone");
     h.fake.delete(&cal("cal1"), &RemoteKey("new-gone".into()));
-    poll(&h).await;
+    next_poll(&h).await;
     let newer = h.store().changes(cursor, 1000).unwrap().changes;
     assert!(!newer.is_empty());
 
@@ -159,7 +159,7 @@ async fn an_unresolved_update_outlives_the_retention() {
     h.fake.fail(Op::Locate, SyncError::Transient("down".into()));
     h.engine.deliver(TENANT).await.unwrap();
     h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
-    poll(&h).await;
+    next_poll(&h).await;
     assert!(stored(&h, e).tombstone);
     retained(&h).await;
     assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
@@ -175,7 +175,7 @@ async fn an_unresolved_update_outlives_the_retention() {
 async fn echo_gone_and_back(h: &H, key: &RemoteKey, echo: EntityId, pruned: bool) {
     let doc = remote(h, &key.0);
     h.fake.delete(&cal("cal1"), key);
-    poll(h).await;
+    next_poll(h).await;
     assert!(stored(h, echo).tombstone);
     if pruned {
         retained(h).await;
@@ -194,7 +194,7 @@ async fn a_lost_create_is_located_after_its_echo_was_pruned() {
         echo_gone_and_back(&c.h, &c.key, c.echo, pruned).await;
         c.settle().await;
         assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced], "pruned: {pruned}");
-        poll(&c.h).await;
+        next_poll(&c.h).await;
         assert_eq!(c.created(), vec![c.key.clone()], "one object, pruned: {pruned}");
         assert_eq!(c.h.item("cal1", &c.key.0).entity, c.id, "pruned: {pruned}");
         let edit = retitle(c.id, stored(&c.h, c.id).rev, "ours");
@@ -218,7 +218,7 @@ async fn a_landed_edit_of_a_pruned_echo_moves_to_our_entity() {
         echo_gone_and_back(&c.h, &key, c.echo, pruned).await;
         c.adopt().await;
         c.settle().await;
-        poll(&c.h).await;
+        next_poll(&c.h).await;
         assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced], "pruned: {pruned}");
         assert_eq!(remote(&c.h, "srv")["title"], "echo edit");
         assert_eq!(c.h.item("cal1", "srv").entity, c.id, "pruned: {pruned}");
@@ -256,13 +256,13 @@ async fn a_waiting_edit_of_a_tombstoned_echo_ends_as_a_lasting_conflict() {
     let edit = projected(&c.h, &c.log, c.edit()).await;
     let doc = remote(&c.h, &c.key.0);
     c.h.fake.delete(&cal("cal1"), &c.key);
-    poll(&c.h).await;
+    next_poll(&c.h).await;
     assert!(stored(&c.h, c.echo).tombstone);
     retained(&c.h).await;
     c.h.put("cal1", &c.key.0, "back", &ev(doc), None);
     c.settle().await;
     c.h.engine.deliver(TENANT).await.unwrap();
-    poll(&c.h).await;
+    next_poll(&c.h).await;
     assert_eq!(states(&c.h, c.m), vec![DeliveryState::Synced]);
     assert_eq!(c.created(), vec![c.key.clone()], "one object");
     assert_eq!(c.h.item("cal1", &c.key.0).entity, c.id);
@@ -305,10 +305,10 @@ async fn startup_queues_maintain_without_a_discovery() {
 async fn a_jump_over_the_retention_skips_one_run() {
     let h = H::new();
     h.connect_and_sync().await;
-    let first = deleted(&h, "first").await;
+    let first = put_and_deleted(&h, "first").await;
     // Before the first recorded run, and after one.
     for e in [first, EntityId::from_u128(0)] {
-        let e = if e == first { e } else { deleted(&h, "second").await };
+        let e = if e == first { e } else { put_and_deleted(&h, "second").await };
         h.advance(h.config.retention + h.config.maintain_every * 2);
         let (warnings, _guard) = Warnings::capture();
         h.engine.run_until_idle().await.unwrap();
@@ -333,7 +333,7 @@ async fn a_clock_that_went_back_skips_a_run() {
     h.engine.run_until_idle().await.unwrap();
     assert!(pruned(&h));
     // The store stamps with the wall clock: old for the test's clock at once.
-    let e = deleted(&h, "a").await;
+    let e = put_and_deleted(&h, "a").await;
     let day = SignedDuration::try_from(h.config.maintain_every).unwrap();
     for _ in 0..2 {
         h.clock.advance(-day);
@@ -374,7 +374,7 @@ async fn a_revivable_delete_outlives_the_retention() {
             records(&log, &h)(cmd).unwrap();
             if gone {
                 h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
-                poll(&h).await;
+                next_poll(&h).await;
             }
             retained(&h).await;
             assert!(pruned(&h), "{case}");
@@ -401,7 +401,7 @@ async fn an_open_conflict_outlives_its_entity_and_mutation() {
     let (h, e, rev, log) = delivering().await;
     let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
     h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
-    poll(&h).await;
+    next_poll(&h).await;
     assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
     let open = h.store().conflicts(e).unwrap();
     assert_eq!(open.len(), 1);
