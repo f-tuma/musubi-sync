@@ -565,6 +565,7 @@ fn a_full_read_keeps_a_create_delivered_during_it() {
             mapping_version: w.mapping_version,
         }),
         gone: false,
+        versions: None,
         delivered_hash: None,
         delivery: Some(Delivery::Synced),
     };
@@ -753,10 +754,13 @@ fn main_v4_file(dir: &TempDir) -> (PathBuf, EntityId) {
         .join("tenants")
         .join(TENANT.to_string())
         .join("main.db");
-    // The `MAIN_V4` file: no `conflict_mutations`, schema 4.
+    // The `MAIN_V4` file: no `conflict_mutations`, no item versions, schema 4.
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch(
-        "DROP TABLE conflict_mutations;
+        "DROP INDEX items_check;
+         ALTER TABLE items DROP COLUMN check_at;
+         ALTER TABLE items DROP COLUMN versions;
+         DROP TABLE conflict_mutations;
          UPDATE meta SET v = 4 WHERE k = 'schema';",
     )
     .unwrap();
@@ -768,11 +772,11 @@ fn main_v4_file(dir: &TempDir) -> (PathBuf, EntityId) {
 }
 
 /// docs/plan/phase3.md R10: a `MAIN_V4` file with an entity, its placement,
-/// occurrences, journal and an open conflict migrates to `MAIN_V5` on open
+/// occurrences, journal and an open conflict migrates to `MAIN_V6` on open
 /// and keeps every row; the old conflict names no mutation, and a new
 /// conflict stores and reports the mutations it settles.
 #[test]
-fn main_v4_file_with_a_conflict_migrates_to_v5() {
+fn main_v4_file_with_a_conflict_migrates_to_v6() {
     let dir = TempDir::new();
     let (_path, entity) = main_v4_file(&dir);
     let mut v4 = main_rows(&dir);
@@ -782,9 +786,9 @@ fn main_v4_file_with_a_conflict_migrates_to_v5() {
 
     let (_s, mut tenant, _o) = attach(SqliteStorage::new(dir.path(), 8).unwrap(), &dir);
     let old = tenant.conflicts(entity).unwrap();
-    let mut v5 = main_rows(&dir);
-    let (t, rows) = v5.remove(
-        v5.iter()
+    let mut v6 = main_rows(&dir);
+    let (t, rows) = v6.remove(
+        v6.iter()
             .position(|(t, _)| t == "conflict_mutations")
             .unwrap(),
     );
@@ -795,11 +799,17 @@ fn main_v4_file_with_a_conflict_migrates_to_v5() {
                 .iter_mut()
                 .filter(|r| r[0] == "schema".to_owned().into())
             {
-                r[1] = 5.into();
+                r[1] = 6.into();
+            }
+        }
+        if t == "items" {
+            // `versions` and `check_at`.
+            for r in rows.iter_mut() {
+                r.extend([rusqlite::types::Value::Null, rusqlite::types::Value::Null]);
             }
         }
     }
-    assert_eq!(v5, v4, "migration keeps every row");
+    assert_eq!(v6, v4, "migration keeps every row");
 
     assert_eq!(old.len(), 1);
     assert_eq!(old[0].1.field, "title");

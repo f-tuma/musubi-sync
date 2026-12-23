@@ -65,7 +65,7 @@ impl<S: Storage + 'static> Engine<S> {
             self.enqueue(job).await?;
         }
         // Ended before the wait was noted: nothing else would wake it.
-        if self.with_col(id, |rt| rt.listed.is_some()) {
+        if self.with_col(id, |rt| rt.listed_to.is_some()) {
             lock(&self.inner.delivery.unlisted).remove(&key);
             return Ok(Step::Done);
         }

@@ -23,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use common::whole::check_store;
-use common::writes::{Request, Target, Writes};
+use common::within;
+use common::writes::{Request, Target, WAIT, Writes};
 use musubi_model::EntityId;
 use musubi_testkit::dav::{Fault as DavFault, Req};
 use musubi_testkit::google::{Endpoint, Fault};
@@ -269,9 +270,12 @@ async fn a_lost_insert_answer_settles_on_one_object() {
     let (s, v) = ws.post(&c, "").await.expect("post");
     assert!(s == 200 || s == 202, "{v}");
     // The provisional item gets a validator from the first page of it.
-    while items(&ws, "WHERE validator != ''") == before {
-        tokio::time::sleep(POLL).await;
-    }
+    within(WAIT, "the event from the poll", async {
+        while items(&ws, "WHERE validator != ''") == before {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await;
     ws.w.fake.clear_faults();
     let v = ws.settle(&c).await;
     assert_eq!(v["state"], "synced", "{v}");

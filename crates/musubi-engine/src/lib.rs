@@ -34,6 +34,7 @@ use musubi_model::{
 use tokio::sync::{Notify, Semaphore};
 
 mod accept;
+mod asof;
 mod attendee;
 mod deliver;
 mod ingest;
@@ -476,6 +477,8 @@ struct CollectionRt {
     push_refused_until: Option<Timestamp>,
     /// Reads in a row without a change (plan 7.2).
     quiet: u32,
+    /// The last listing read to its end: the stored cursor starts a new one.
+    listed: bool,
     /// The running read wrote a change (an upsert or a removal).
     changed: bool,
     /// The provider gives synthetic `musubi:sha256:` validators (plan 7.2).
@@ -483,14 +486,11 @@ struct CollectionRt {
     /// When a read of it last asked for a rediscovery, with the account's
     /// [`AccountRt::discoveries`] then; cleared by a read that works.
     rediscovered: Option<(Timestamp, u64)>,
-    /// Provider states of its items the delivery worker recorded
-    /// ([`Engine::recording`]), counted before each write.
-    recorded: u64,
     /// Where the last listing of it that got to its end leaves off (`None`
     /// inside: the provider gave no cursor); `None` before this process
     /// finished one. The stored cursor may be of the middle of one, which it
     /// only resumes.
-    listed: Option<Option<Cursor>>,
+    listed_to: Option<Option<Cursor>>,
 }
 
 /// The guard of [`Engine::account_writes`].

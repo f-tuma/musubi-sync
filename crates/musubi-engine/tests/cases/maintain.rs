@@ -349,7 +349,7 @@ async fn a_clock_that_went_back_skips_a_run() {
 
 /// A delete that failed for want of a sign-in or consent waits longer than the
 /// retention for its revival, also when the provider deleted the object
-/// itself; once it ended, nothing of it stays.
+/// itself; once it ended, its entity goes.
 #[tokio::test]
 async fn a_revivable_delete_outlives_the_retention() {
     for reason in musubi_model::store::REVIVABLE {
@@ -382,16 +382,33 @@ async fn a_revivable_delete_outlives_the_retention() {
             assert_eq!(states(&h, m), vec![DeliveryState::Failed], "{case}: kept");
 
             h.engine.deliver(TENANT).await.unwrap();
-            // Without the object there is nothing left to deliver: final.
-            let end = if gone { DeliveryState::Failed } else { DeliveryState::Synced };
-            assert_eq!(states(&h, m), vec![end], "{case}");
+            // Without the object the provider holds what we asked for.
+            assert_eq!(states(&h, m), vec![DeliveryState::Synced], "{case}");
             assert!(h.fake.object(&cal("cal1"), &RemoteKey("a".into())).is_none(), "{case}");
             retained(&h).await;
             assert!(!there(&h, e), "{case}: settled");
             // The accept log prunes what was synced.
-            assert_eq!(states(&h, m).is_empty(), gone, "{case}");
+            assert!(!states(&h, m).is_empty(), "{case}");
         }
     }
+}
+
+/// A delivery the provider refused for good is pruned with its entity, once
+/// that is deleted for longer than the retention.
+#[tokio::test]
+async fn a_delivery_failed_for_good_is_pruned_with_its_entity() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "refused")).await;
+    h.fake.fail(Op::Apply, SyncError::Permanent("no".into()));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
+    next_poll(&h).await;
+    assert!(stored(&h, e).tombstone);
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed], "not before the retention");
+    retained(&h).await;
+    assert!(!there(&h, e));
+    assert_eq!(states(&h, m), vec![]);
 }
 
 /// An edit that waits for a sign-in when the provider deletes its object ends
@@ -439,6 +456,7 @@ fn pruned_at_once(h: &H, log: &Log) {
                 removals: vec![RemoteKey("a".into())],
                 conflicts: Vec::new(),
                 merged: Default::default(),
+                versions: Vec::new(),
             })?;
             let cut = Timestamp::now() + SignedDuration::from_hours(1);
             let mut next = Some(PruneStep::default());
@@ -478,8 +496,11 @@ async fn a_conflict_after_the_merge_rounds_pruned_at_once_is_no_error() {
     let (h, e, rev, log) = delivering().await;
     pruned_at_once(&h, &log);
     let m = projected(&h, &log, retitle(e, rev, "ours")).await;
-    for _ in 0..3 {
-        h.fake.script_apply(ApplyOutcome::conflict(None));
+    for round in 1..=3 {
+        let d = json!(format!("theirs {round}"));
+        change_remote(&h, "a", &format!("v1{round}"), |doc| doc["description"] = d);
+        let now = h.fake.object(&cal("cal1"), &RemoteKey("a".into()));
+        h.fake.script_apply(ApplyOutcome::conflict(now));
     }
     let (warnings, _guard) = Warnings::capture();
     h.engine.deliver(TENANT).await.unwrap();

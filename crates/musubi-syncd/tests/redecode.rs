@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::tasks;
+use common::{run_jobs, tasks};
 use jiff::{SignedDuration, Timestamp};
 use musubi_engine::{Codecs, Config, DecodeFn, Engine, Providers};
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider};
@@ -130,7 +130,7 @@ async fn google_items_redecode_canonically_identical_with_nothing_journaled() {
 
     let old = engine(DecodeFn::of::<OlderGoogle>());
     old.connect(ACCOUNT).await.expect("connect");
-    old.run_until_idle().await.expect("sync");
+    run_jobs(&old).await;
     let store = storage.open(TENANT).expect("open");
     let range = || {
         store

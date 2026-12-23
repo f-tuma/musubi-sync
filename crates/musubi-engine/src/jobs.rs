@@ -30,9 +30,10 @@ use musubi_model::{
 use secrecy::SecretString;
 use tokio::sync::Semaphore;
 
+use crate::asof::{self, AsOf};
 use crate::{
     AccountRt, Codecs, CollectionRt, Engine, EngineError, MISSING_SCOPE, after, blocking,
-    discover_job, extend_job, gone_ok, ingest, maintain_job, project, sync_dedup,
+    discover_job, extend_job, gone_ok, ingest, maintain_job, sync_dedup,
 };
 
 /// An account's provider context: the adapter's [`AccountCx`] with the
@@ -50,6 +51,14 @@ impl Deref for Cx {
     fn deref(&self) -> &AccountCx {
         &self.cx
     }
+}
+
+/// The listing a page belongs to.
+struct Listing {
+    /// The full read it is part of.
+    read: Option<ReadId>,
+    /// When it began; `None` if it goes on where another one stopped.
+    began: Option<Timestamp>,
 }
 
 /// What becomes of a job after it ran.
@@ -585,13 +594,6 @@ impl<S: Storage + 'static> Engine<S> {
         f(map.entry(id).or_default())
     }
 
-    /// Counts a provider state of an item of `col` the delivery worker is
-    /// about to record: a full read that listed `col` before it then
-    /// verifies what it did not see ([`Engine::finish`]).
-    pub(crate) fn recording(&self, col: CollectionId) {
-        self.with_col(col, |rt| rt.recorded += 1);
-    }
-
     /// The account's in-memory state, made with its provider's limits.
     pub(crate) fn with_rt<R>(&self, rec: &AccountRecord, f: impl FnOnce(&mut AccountRt) -> R) -> R {
         let mut map = self
@@ -928,11 +930,10 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(());
         }
         let background = lane == Lane::Background;
-        let recorded = Some(self.with_col(id, |rt| rt.recorded));
+        self.run_checks(tenant, cx, &col).await?;
         if let Some(r) = col.active_read {
-            // Started by an earlier pass: what was recorded since is unknown.
             if col.read_complete {
-                return self.finish(rec, cx, &col, r, true, None).await;
+                return self.finish(rec, cx, &col, r, true).await;
             }
             if !background {
                 return self.ensure_full(tenant, rec.id, id).await;
@@ -946,12 +947,12 @@ impl<S: Storage + 'static> Engine<S> {
                 }
                 res => res.map(|_| r)?,
             };
-            return self.finish(rec, cx, &col, r, true, None).await;
+            return self.finish(rec, cx, &col, r, true).await;
         }
         let wants_full = col.cursor.is_none() || col.status.coverage != Coverage::Full;
         if background && wants_full {
             let r = self.full_read(tenant, cx, &col).await?;
-            return self.finish(rec, cx, &col, r, true, recorded).await;
+            return self.finish(rec, cx, &col, r, true).await;
         }
         // A background job with no full read left is one whose finish
         // committed before a crash took its `synced`: the delta below
@@ -1000,11 +1001,11 @@ impl<S: Storage + 'static> Engine<S> {
                     }
                 }
                 let r = self.full_read(tenant, cx, &col).await?;
-                self.finish(rec, cx, &col, r, true, recorded).await
+                self.finish(rec, cx, &col, r, true).await
             }
             // The delta listed the whole collection (`Pass::Full`, a ctag
             // change): what it did not list is gone, as after a full read.
-            Ok(Some(r)) => self.finish(rec, cx, &col, r, false, recorded).await,
+            Ok(Some(r)) => self.finish(rec, cx, &col, r, false).await,
             Ok(None) => self.synced(rec, cx, &col, false).await,
             Err(e) => Err(e),
         }
@@ -1058,26 +1059,34 @@ impl<S: Storage + 'static> Engine<S> {
         col: &CollectionState,
         cursor: Option<Cursor>,
         start: Start,
-        mut read: Option<ReadId>,
+        read: Option<ReadId>,
     ) -> Result<Option<ReadId>, EngineError> {
+        // Whether the stored cursor is one inside a listing is known only of
+        // what this process read.
+        let ended = self.with_col(col.id, |rt| std::mem::take(&mut rt.listed));
+        let mut listing = Listing {
+            read,
+            began: (cursor.is_none() || ended).then(|| self.now()),
+        };
         let mut hint = FetchHint::new(start);
         hint.page_size = self.inner.config.page_size;
         let mut pages = cx.provider.changes(cx, &col.remote.remote, cursor, hint);
         let mut exceptions = Vec::new();
         while let Some(page) = pages.next().await {
             let page = page?;
-            if read.is_none() && page.pass == Pass::Full {
+            if listing.read.is_none() && page.pass == Pass::Full {
                 let last = col.active_read.max(col.last_read).map_or(0, |r| r.0);
-                read = Some(ReadId(last + 1));
+                listing.read = Some(ReadId(last + 1));
             }
             let last = page.last;
-            self.ingest(tenant, cx, col, page, read, &mut exceptions)
+            self.ingest(tenant, cx, col, page, &listing, &mut exceptions)
                 .await?;
             if last {
+                self.with_col(col.id, |rt| rt.listed = true);
                 break;
             }
         }
-        Ok(read)
+        Ok(listing.read)
     }
 
     /// Fetches the page's changed stubs (plan 3.4), decodes and expands the
@@ -1091,7 +1100,7 @@ impl<S: Storage + 'static> Engine<S> {
         cx: &Cx,
         col: &CollectionState,
         page: ChangePage,
-        read: Option<ReadId>,
+        listing: &Listing,
         exceptions: &mut Vec<ingest::Exception>,
     ) -> Result<Seq, EngineError> {
         let ChangePage {
@@ -1118,7 +1127,7 @@ impl<S: Storage + 'static> Engine<S> {
             .collect();
         let known = blocking(move || Ok(storage.open(tenant)?.items_by_remote(id, &keys)?)).await?;
         let mut unchanged = Vec::new();
-        let mut refs = Vec::new();
+        let mut direct = Vec::new();
         for stub in stubs {
             // An equal validator is unchanged whatever its versions: a stale
             // view is the re-decode's job, not a reason to download.
@@ -1127,15 +1136,14 @@ impl<S: Storage + 'static> Engine<S> {
             });
             match same {
                 true => unchanged.push(stub.key),
-                false => refs.push(RemoteRef {
-                    collection: col.remote.remote.clone(),
-                    key: stub.key,
-                }),
+                false => direct.push(stub.key),
             }
         }
         // An object `fetch` does not return was deleted since the listing:
         // absence removes it after a full read, the next delta otherwise.
+        let refs = asof::refs(col, direct.iter().cloned());
         upserts.extend(self.fetch(cx, refs).await?);
+        let asof = AsOf::listing(listing.began, &known, direct, &removals);
         // A delta's exceptions, and the stored ones of the masters it removes.
         let delta = pass == Pass::Delta;
         let listed_keys: Vec<RemoteKey> = upserts.iter().map(|o| o.key.clone()).collect();
@@ -1182,7 +1190,7 @@ impl<S: Storage + 'static> Engine<S> {
         let w = PageWrite {
             collection: id,
             pass,
-            read,
+            read: listing.read,
             last,
             cursor,
             upserts,
@@ -1190,10 +1198,11 @@ impl<S: Storage + 'static> Engine<S> {
             removals,
             conflicts: Vec::new(),
             merged: Vec::new(),
+            versions: Vec::new(),
         };
-        let seq = self.commit_page(tenant, cx.codecs, w).await?.0;
+        let seq = self.commit_page(tenant, cx, col, w, asof).await?.0;
         if end.is_some() {
-            self.with_col(id, |rt| rt.listed = end);
+            self.with_col(id, |rt| rt.listed_to = end);
             self.listing_ended(tenant, id);
         }
         Ok(seq)
@@ -1222,15 +1231,8 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// Ends a completed full read: deletes what it did not see. Above the
-    /// guard threshold every missing item is first fetched again; those that
-    /// still exist are marked seen and survive.
-    ///
-    /// So is every missing item when the delivery worker recorded a provider
-    /// state in the collection since `recorded`, taken before the read's
-    /// listing (`None`: unknown, a read an earlier pass started): such an
-    /// item may be newer than the listing. The store marks the states
-    /// recorded once the read is active as seen by it; this covers those
-    /// recorded before its first page.
+    /// guard threshold every missing item is read directly first; below it,
+    /// those a listing never overrules (`crate::asof`).
     async fn finish(
         &self,
         rec: &AccountRecord,
@@ -1238,7 +1240,6 @@ impl<S: Storage + 'static> Engine<S> {
         col: &CollectionState,
         r: ReadId,
         full: bool,
-        recorded: Option<u64>,
     ) -> Result<(), EngineError> {
         let (tenant, id) = (rec.tenant, col.id);
         let missing = self.read(tenant, move |s| s.unseen_count(id, r)).await?;
@@ -1246,56 +1247,28 @@ impl<S: Storage + 'static> Engine<S> {
             self.with_col(id, |rt| rt.changed = true);
         }
         let batch = self.inner.config.guard_batch.max(1);
-        let raced = recorded != Some(self.with_col(id, |rt| rt.recorded));
-        if missing > self.inner.config.guard_threshold || (missing > 0 && raced) {
+        let all = missing > self.inner.config.guard_threshold;
+        if all {
             tracing::info!(collection = %id, missing, "verifying missing items before deletion");
-            let mut from: Option<RemoteKey> = None;
-            loop {
-                let keys = self
-                    .read(tenant, move |s| s.unseen(id, r, from.as_ref(), batch))
-                    .await?;
-                let Some(last) = keys.last().cloned() else {
-                    break;
-                };
-                let more = keys.len() >= batch as usize;
-                let refs: Vec<RemoteRef> = keys
-                    .into_iter()
-                    .map(|key| RemoteRef {
-                        collection: col.remote.remote.clone(),
-                        key,
-                    })
-                    .collect();
-                let found = self.fetch(cx, refs).await?;
-                if !found.is_empty() {
-                    let mut page = ChangePage::new(Pass::Full, None, false);
-                    page.upserts = found;
-                    self.ingest(tenant, cx, col, page, Some(r), &mut Vec::new())
-                        .await?;
-                }
-                if !more {
-                    break;
-                }
-                from = Some(last);
-            }
+        }
+        let mut from: Option<RemoteKey> = None;
+        let mut more = missing > 0;
+        while more {
+            let (keys, mut known) = self
+                .read(tenant, move |s| {
+                    let keys = s.unseen(id, r, from.as_ref(), batch)?;
+                    let known = s.items_by_remote(id, &keys)?;
+                    Ok((keys, known))
+                })
+                .await?;
+            known.retain(|s| all || s.versions.is_some());
+            self.verify(tenant, cx, col, known, Some(r)).await?;
+            more = keys.len() >= batch as usize;
+            from = keys.last().cloned();
         }
         self.write(tenant, move |s| s.finish_full_read(id, r))
             .await?;
         self.synced(rec, cx, col, full).await
-    }
-
-    /// Writes an incoming page, merged with the mutations still on their way
-    /// ([`project::rebase_page`]). Returns the mutations it left stale.
-    pub(crate) async fn commit_page(
-        &self,
-        tenant: TenantId,
-        codecs: Codecs,
-        mut w: PageWrite,
-    ) -> Result<(Seq, Vec<musubi_model::store::Pos>), EngineError> {
-        let (ov, index, now) = (self.inner.overlays.of(tenant), self.index(), self.now());
-        self.write(tenant, move |s| {
-            project::commit_page(s, &mut w, &codecs, &ov, now, index)
-        })
-        .await
     }
 
     /// [`Provider::fetch`] in calls of at most `limits.max_batch` refs.
@@ -1385,7 +1358,10 @@ impl<S: Storage + 'static> Engine<S> {
             Push::None => adaptive(),
         };
         let mut job = sync_job(rec.tenant, rec.id, col.id, Lane::Sync, now);
-        job.due = after(now, every);
+        let id = col.id;
+        let check = self.read(rec.tenant, move |s| s.next_check(id)).await?;
+        let due = after(now, every);
+        job.due = check.map_or(due, |at| due.min(at.max(now)));
         self.enqueue(job).await
     }
 

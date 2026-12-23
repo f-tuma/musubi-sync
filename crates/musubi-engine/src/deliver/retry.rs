@@ -69,6 +69,12 @@ impl<S: Storage + 'static> Engine<S> {
             .is_some_and(|u| u > self.now())
     }
 
+    /// The placement's failures in a row.
+    pub(super) fn failures(&self, tenant: TenantId, p: PlacementId) -> u32 {
+        let m = lock(&self.inner.delivery.retries);
+        m.get(&(tenant, p)).map_or(0, |r| r.failures)
+    }
+
     /// The application asked for the placement: its delay is over.
     pub(super) fn retry_now(&self, tenant: TenantId, p: PlacementId) {
         if let Some(r) = lock(&self.inner.delivery.retries).get_mut(&(tenant, p)) {

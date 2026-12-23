@@ -44,7 +44,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use common::whole::{BIN, World, open};
 use jiff::SignedDuration;
@@ -144,18 +144,22 @@ async fn post(w: &World, col: &str, uid: &str, crash: Option<&str>) -> Option<St
 /// Polls `check` until it gives a value; panics with the node's log after
 /// [`STALL`].
 async fn until<T>(w: &World, what: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + STALL;
-    loop {
-        if let Some(v) = check().await {
-            return v;
+    let polled = async {
+        loop {
+            if let Some(v) = check().await {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(
-            Instant::now() < deadline,
-            "{what}: nothing within {STALL:?}\n{}",
-            w.node.as_ref().map_or(String::new(), |n| n.tail(40))
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    };
+    tokio::time::timeout(STALL, polled)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{what}: nothing within {STALL:?}\n{}",
+                w.node.as_ref().map_or(String::new(), |n| n.tail(40))
+            )
+        })
 }
 
 /// The id of the tenant's collection of events, once discovered.

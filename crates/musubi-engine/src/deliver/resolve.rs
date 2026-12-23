@@ -193,7 +193,7 @@ impl<S: Storage + 'static> Engine<S> {
             }
             // Ours, and deleted at the provider since: so is the entity.
             let target = sent.target.as_ref();
-            self.delivered(tenant, p, &sub, None, true, target, &rec)
+            self.delivered(tenant, p, &sub, None, true, target, &cx)
                 .await?;
             return Ok(Resolved::Done);
         };
@@ -216,7 +216,7 @@ impl<S: Storage + 'static> Engine<S> {
             Some(object),
             false,
             sent.target.as_ref(),
-            &rec,
+            &cx,
         )
         .await?;
         Ok(Resolved::Done)

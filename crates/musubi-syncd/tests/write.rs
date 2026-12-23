@@ -5,8 +5,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::Node;
 use common::whole::World;
+use common::{Node, until, within};
 use jiff::Timestamp;
 use musubi_model::store::{ConflictRow, ProjectionWrite, PruneStep};
 use musubi_model::{EntityId, Storage, TenantId, TenantStore};
@@ -15,17 +15,8 @@ use musubi_testkit::google::{self, Endpoint, Fault};
 use musubi_testkit::harness::Api;
 use serde_json::{Value, json};
 
-/// Polls `f` until it gives a value.
-async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(v) = f().await {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
+/// Longest wait for a write to reach the fake.
+const HELD: Duration = Duration::from_secs(20);
 
 /// `POST /v1/mutations{query}` with `key` as `Idempotency-Key`.
 async fn post(
@@ -316,6 +307,52 @@ async fn a_created_event_keeps_its_uid_when_ingested_again() {
     assert_eq!(echoes, 1);
 }
 
+/// Google counted the event up (`sequence`, `updated`, a new etag) without an
+/// edit since our last state of it: our delete meets the new etag, is no
+/// conflict and reaches Google.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_does_not_lose_to_googles_own_count() {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    let col = collection(&w.api, &w.read, "event").await;
+    let wait = "?wait=primary&timeout_ms=20000";
+    let (s, v) = post(&w.api, &w.admin, Some("c"), wait, &event(&col, "counted")).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let entity = v["entity"].as_str().expect("entity").to_owned();
+    let cal = w.fake.primary();
+    let snap = w.fake.snapshot(&cal);
+    let (key, ev) = snap
+        .iter()
+        .find(|(_, e)| e["summary"] == "counted")
+        .expect("the event");
+
+    w.fake.hold();
+    let path = format!("/v1/entities/{entity}");
+    let (_, e) = get(&w.api, &w.read, &path).await;
+    let body = json!({ "op": "delete", "kind": "event", "entity": entity, "base_rev": e["rev"] });
+    let (s, v) = post(&w.api, &w.admin, Some("d"), "", &body).await;
+    assert_eq!(s, 202, "{v}");
+    let pos = v["position"].as_str().expect("position").to_owned();
+    within(HELD, "the held write", w.fake.holding(1)).await;
+    let mut counted = ev.clone();
+    counted["sequence"] = json!(ev["sequence"].as_u64().unwrap_or(0) + 1);
+    w.fake.put_event(&cal, counted);
+    w.fake.release();
+    let state = until("a settled delivery", async || {
+        let (_, v) = get(&w.api, &w.read, &format!("/v1/mutations/{pos}")).await;
+        let done = ["synced", "conflict", "failed", "uncertain"];
+        done.iter()
+            .any(|d| v["state"] == *d)
+            .then(|| v["state"].clone())
+    })
+    .await;
+    assert_eq!(state, "synced");
+    let left = w.fake.snapshot(&cal).remove(key);
+    assert!(left.is_none_or(|e| e["status"] == "cancelled"));
+    let (_, v) = get(&w.api, &w.read, &format!("/v1/conflicts?entity={entity}")).await;
+    assert_eq!(v["conflicts"], json!([]), "{v}");
+    w.kill();
+}
+
 /// `patch` of `entity` at its current revision, waited for until synced.
 async fn synced_update(w: &World, entity: &str, key: &str, patch: Value) {
     let (_, e) = get(&w.api, &w.read, &format!("/v1/entities/{entity}")).await;
@@ -432,7 +469,7 @@ async fn an_occurrence_edited_again_before_its_hand_over_is_a_conflict() {
         // before its write reaches Google, the two would leave as one write.
         w.fake.hold();
         let first = queued_update(&w, &series, &format!("a{n}"), first).await;
-        w.fake.holding(1).await;
+        within(HELD, "the held write", w.fake.holding(1)).await;
         let second = queued_update(&w, &series, &format!("b{n}"), second).await;
         w.fake.release();
         let state = |pos: String| {
@@ -769,8 +806,16 @@ impl Todo {
         let (admin, _) = n.key(t, "admin").await;
         let (read, _) = n.key(t, "read").await;
         api.connect(&admin).await;
-        n.app.engine().run_until_idle().await.expect("import");
-        let col = collection(&api, &read, "task").await;
+        let col = {
+            let _polls = n.app.engine().start();
+            until("the imported list", async || {
+                let (_, v) = get(&api, &read, "/v1/collections").await;
+                let mut all = v["collections"].as_array()?.iter();
+                let c = all.find(|c| c["remote"]["kind"] == "task")?;
+                (!c["full_read_at"].is_null()).then(|| c["id"].as_str().expect("id").to_owned())
+            })
+            .await
+        };
         Self {
             n,
             api,
@@ -812,8 +857,8 @@ impl Todo {
     /// The mutation at `path` once its delivery waits for no answer.
     async fn answered(&self, path: &str) -> Value {
         let engine = self.n.app.engine();
+        let _polls = engine.start();
         until("the answer", async || {
-            engine.run_until_idle().await.expect("poll");
             engine.deliver(self.t).await.expect("deliver");
             let (_, v) = get(&self.api, &self.read, path).await;
             (v["state"] != "sent").then_some(v)
@@ -842,13 +887,14 @@ async fn a_change_of_a_task_whose_insert_answer_is_lost_makes_no_second_task() {
         assert_eq!(v["state"], "sent", "{v}");
 
         n.google.clear_faults();
+        let polls = engine.start();
         let echo = until("the task ingested as another entity", async || {
-            engine.run_until_idle().await.expect("poll");
             let (_, v) = get(api, read, "/v1/entities?kind=task").await;
             let mut all = v["entities"].as_array()?.iter();
             all.find(|e| e["id"] != *ours).cloned()
         })
         .await;
+        drop(polls);
         let mut body = json!({ "op": op, "kind": "task", "entity": echo["id"],
                                "base_rev": echo["rev"] });
         if op == "update" {
@@ -928,8 +974,8 @@ async fn a_lost_task_insert_beside_an_unknown_task_is_left_to_the_application() 
         } else {
             vec!["bread", "buy milk"]
         };
+        let _polls = engine.start();
         until("one entity per task", async || {
-            engine.run_until_idle().await.expect("poll");
             engine.deliver(w.t).await.expect("deliver");
             let (_, m) = get(api, read, &create).await;
             let (_, v) = get(api, read, "/v1/entities?kind=task").await;

@@ -19,7 +19,7 @@ use musubi_model::store::{
     ItemState, ItemView, ItemWrite, Mutation, OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView,
     OccurrenceWrite, PageWrite, PlacementView, PlacementWrite, Pos, ProjectionState,
     ProjectionWrite, PruneClock, PruneInfo, PruneStage, PruneStep, RangeCursor, RangePage,
-    RangeQuery, SeriesRef, StoreStats, TenantStore,
+    RangeQuery, SeriesRef, StoreStats, TenantStore, Versions,
 };
 use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -466,6 +466,17 @@ fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
         if let Some((item, entity)) = live {
             tombstone(c, &mut j, item, entity, now)?;
         }
+    }
+    for (k, v) in &p.versions {
+        c.prepare_cached(
+            "UPDATE items SET versions = ?3, check_at = ?4 WHERE collection = ?1 AND key = ?2",
+        )?
+        .execute(params![
+            col,
+            k.0,
+            serde_json::to_string(v)?,
+            v.check_at.map(us)
+        ])?;
     }
     for e in &p.merged {
         project_entity(c, &mut j, e, false, now)?;
@@ -1014,7 +1025,8 @@ impl TenantStore for SqliteTenant {
         Ok(self.shared.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT i.id, i.entity, i.validator, i.raw_hash, i.schema_version,
-                        i.mapping_version, i.tombstone, e.indexed_until
+                        i.mapping_version, i.tombstone, e.indexed_until,
+                        i.versions, i.check_at
                  FROM items i LEFT JOIN entities e ON e.id = i.entity
                  WHERE i.collection = ?1 AND i.key = ?2",
             )?;
@@ -1033,17 +1045,75 @@ impl TenantStore for SqliteTenant {
                                 mapping_version: r.get(5)?,
                                 tombstone: r.get(6)?,
                                 indexed_until: None,
+                                versions: None,
                             },
                             r.get::<_, Option<i64>>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                            r.get::<_, Option<i64>>(9)?,
                         ))
                     })
                     .optional()?;
-                if let Some((mut s, until)) = s {
+                if let Some((mut s, until, versions, check_at)) = s {
                     s.indexed_until = opt_ts(until)?;
+                    s.versions = match (versions, check_at) {
+                        (Some(json), at) => Some(Versions {
+                            check_at: opt_ts(at)?,
+                            ..serde_json::from_str(&json)
+                                .map_err(|e| corrupt(format!("versions of {}: {e}", s.item)))?
+                        }),
+                        (None, None) => None,
+                        (None, Some(_)) => {
+                            return Err(corrupt(format!("a check of {} without versions", s.item)));
+                        }
+                    };
                     out.push(s);
                 }
             }
             Ok(out)
+        })?)
+    }
+
+    fn checks_due(
+        &self,
+        col: CollectionId,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<RemoteKey>, StoreError> {
+        Ok(self.shared.read(|c| {
+            c.prepare_cached(
+                "SELECT key FROM items WHERE collection = ?1 AND check_at <= ?2
+                 ORDER BY check_at, key LIMIT ?3",
+            )?
+            .query_map(params![col.to_bytes(), us(now), limit], |r| {
+                Ok(RemoteKey(r.get(0)?))
+            })?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(Into::into)
+        })?)
+    }
+
+    fn next_check(&self, col: CollectionId) -> Result<Option<Timestamp>, StoreError> {
+        Ok(self.shared.read(|c| {
+            let at = c
+                .prepare_cached(
+                    "SELECT min(check_at) FROM items
+                     WHERE collection = ?1 AND check_at IS NOT NULL",
+                )?
+                .query_row([col.to_bytes()], |r| r.get(0))?;
+            opt_ts(at)
+        })?)
+    }
+
+    fn collection_gone(&self, p: PlacementId) -> Result<bool, StoreError> {
+        Ok(self.shared.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT NOT EXISTS (SELECT 1 FROM collections c
+                                    WHERE c.id = p.collection AND c.gone = 0)
+                 FROM placements p WHERE p.id = ?1",
+            )?
+            .query_row([p.to_bytes()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false))
         })?)
     }
 
@@ -1870,6 +1940,10 @@ fn placement_write(
                 .execute(params![id, at])?;
             j.record(ChangeTarget::Placement(p.placement), ChangeOp::Deleted);
         }
+    }
+    if let Some(v) = &p.versions {
+        c.prepare_cached("UPDATE items SET versions = ?2, check_at = ?3 WHERE id = ?1")?
+            .execute(params![item, serde_json::to_string(v)?, v.check_at.map(us)])?;
     }
     if let Some(h) = &p.delivered_hash {
         c.prepare_cached("UPDATE placements SET delivered_hash = ?2 WHERE id = ?1")?

@@ -597,3 +597,63 @@ async fn a_create_says_why_it_waits_for_a_listing_that_keeps_failing() {
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
     assert_eq!(titles(&h), ["new"]);
 }
+
+/// The listing the search reads lags behind the object, changed or deleted
+/// since: the store takes the object as it is, not as it is listed.
+#[tokio::test]
+async fn a_candidate_a_lagging_listing_shows_is_stored_as_it_is_now() {
+    for gone in [false, true] {
+        let (h, log) = naming().await;
+        let m = lost(&h, &log, 0x5416, "new", false).await;
+        h.put("cal1", "app1", "v1", &titled(&h, "theirs"), None);
+        h.fake.lag(&cal("cal1"), false);
+        match gone {
+            true => h.fake.delete(&cal("cal1"), &RemoteKey("app1".into())),
+            false => change_remote(&h, "app1", "v2", |d| d["title"] = "theirs, edited".into()),
+        }
+        pass(&h).await;
+        assert_eq!(asked(&h, m), ["app1"], "gone {gone}");
+        match gone {
+            true => {
+                assert_eq!(deleted(&h, m), ["app1"]);
+                assert!(h.live("cal1", &["app1"]).is_empty(), "not brought back");
+            }
+            false => {
+                assert_eq!(deleted(&h, m), [""; 0]);
+                assert_eq!(at(&h, "app1").1, "theirs, edited");
+            }
+        }
+    }
+}
+
+/// A delete whose answer is lost, and its calendar is dropped before it is
+/// located: whether it was deleted or access to it is lost, nothing tells.
+/// A delete seen gone in a calendar that is still there did what we asked.
+#[tokio::test]
+async fn a_delete_in_a_collection_gone_since_ends_collection_gone() {
+    for (sent, dropped) in [(true, true), (false, true), (true, false)] {
+        let (h, e, rev, log) = delivering().await;
+        let m = projected(&h, &log, removal(e, rev)).await;
+        if sent {
+            h.fake.lose_apply_reply();
+            h.fake.fail(Op::Locate, down());
+            h.engine.deliver(TENANT).await.unwrap();
+            assert_eq!(states(&h, m), vec![DeliveryState::Sent]);
+        }
+        if dropped {
+            h.fake.unlist_collection(&cal("cal1"));
+        }
+        h.advance(h.config.rediscover_every + Duration::from_secs(1));
+        h.engine.run_until_idle().await.unwrap();
+        assert_eq!(h.collection("cal1").is_none(), dropped);
+        pass(&h).await;
+        let case = format!("sent {sent}, dropped {dropped}");
+        match dropped {
+            true => {
+                assert_eq!(states(&h, m), vec![DeliveryState::Failed], "{case}");
+                assert_eq!(why(&h, m).await.0.as_deref(), Some("collection_gone"), "{case}");
+            }
+            false => assert_eq!(states(&h, m), vec![DeliveryState::Synced], "{case}"),
+        }
+    }
+}

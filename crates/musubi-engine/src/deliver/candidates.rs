@@ -28,7 +28,7 @@ use jiff::Timestamp;
 use musubi_model::journal::{ChangeOp, ChangeTarget};
 use musubi_model::patch;
 use musubi_model::provider::{FetchHint, Start};
-use musubi_model::remote::{Cursor, RemoteRef};
+use musubi_model::remote::Cursor;
 use musubi_model::store::{CollectionState, DueDelivery, ItemView, Pos, created_item};
 use musubi_model::write::WriteOp;
 use musubi_model::{
@@ -40,6 +40,7 @@ use serde_json::Value;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 use super::{Candidate, Ready, Resume, Seen, Sent, SentWrite, decode, lock, unstamped};
+use crate::asof::{AsOf, refs};
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, merge};
 
@@ -133,7 +134,7 @@ impl<S: Storage + 'static> Engine<S> {
     pub(super) async fn since(&self, r: &Ready<'_>) -> Result<Option<Since>, EngineError> {
         // Not the stored cursor: in the middle of a listing it resumes that
         // one, which leaves out what happens to our object after it began.
-        let Some(cursor) = self.with_col(r.col.id, |rt| rt.listed.clone()) else {
+        let Some(cursor) = self.with_col(r.col.id, |rt| rt.listed_to.clone()) else {
             return Ok(None);
         };
         Ok(Some(Since {
@@ -259,20 +260,32 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Resume::Send);
         }
         let (id, keys) = (r.col.id, found.keys().cloned().collect::<Vec<_>>());
-        let candidate = |(key, o): (&RemoteKey, &Option<RemoteObject>)| Candidate {
-            key: key.clone(),
-            deleted: o.is_none(),
-        };
-        let all = found.iter().map(candidate).collect();
         let stored = self
             .read(r.tenant, move |s| s.items_by_remote(id, &keys))
             .await?;
-        for (key, o) in found {
-            if let Some(o) = o.filter(|_| !stored.iter().any(|i| i.key == key)) {
-                self.incoming(r.tenant, cx, r.col, o).await?;
-            }
+        // The listing may be older than what the collection's sync has taken
+        // already, a deletion it kept nothing of included: what is stored is
+        // read directly.
+        let new: Vec<RemoteKey> = found
+            .iter()
+            .filter(|(k, o)| o.is_some() && !stored.iter().any(|i| i.key == **k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &new {
+            found.insert(key.clone(), None);
         }
-        Ok(Resume::Ambiguous(all))
+        for o in self.read_applied(r, cx, refs(r.col, new)).await? {
+            found.insert(o.key.clone(), Some(o.clone()));
+            let asof = AsOf::known(&[]);
+            self.incoming(r.tenant, cx, r.col, o, asof).await?;
+        }
+        let candidate = |(key, o): (RemoteKey, Option<RemoteObject>)| Candidate {
+            key,
+            deleted: o.is_none(),
+        };
+        Ok(Resume::Ambiguous(
+            found.into_iter().map(candidate).collect(),
+        ))
     }
 
     /// What changed in the collection since `sent`, by key; `None` for an
@@ -310,7 +323,7 @@ impl<S: Storage + 'static> Engine<S> {
         let mut all = BTreeMap::new();
         while let Some(page) = pages.next().await {
             let page = page?;
-            let stubs = page.stubs.into_iter().map(|s| s.key).collect();
+            let stubs = page.stubs.into_iter().map(|s| s.key);
             let fetched = self.fetch(cx, refs(r.col, stubs)).await?;
             all.extend(page.removals.into_iter().map(|k| (k, None)));
             let live = page.upserts.into_iter().chain(fetched);
@@ -440,14 +453,6 @@ impl OtherCreate {
 fn candidates(keys: Vec<RemoteKey>, deleted: bool) -> Vec<Candidate> {
     let of = |key| Candidate { key, deleted };
     keys.into_iter().map(of).collect()
-}
-
-fn refs(col: &CollectionState, keys: Vec<RemoteKey>) -> Vec<RemoteRef> {
-    let at = |key| RemoteRef {
-        collection: col.remote.remote.clone(),
-        key,
-    };
-    keys.into_iter().map(at).collect()
 }
 
 /// The entities the store created after `since`, by the journal from there

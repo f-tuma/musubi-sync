@@ -6,23 +6,11 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{ADMIN_KEY, Node, next_event};
+use common::{ADMIN_KEY, Node, next_event, until};
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::control::AccountState;
 use musubi_model::{AccountId, ControlStore, TokenVault};
 use serde_json::{Value, json};
-
-/// Polls `f` until it gives a value.
-async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(v) = f().await {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
 
 /// Occurrence starts of a `GET /v1/entities` body.
 fn starts(v: &Value) -> Vec<Timestamp> {

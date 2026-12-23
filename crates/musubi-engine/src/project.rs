@@ -15,6 +15,7 @@ use std::collections::HashMap;
 
 use jiff::Timestamp;
 use musubi_model::event::PatchObject;
+use musubi_model::patch;
 use musubi_model::remote::MediaType;
 use musubi_model::store::{
     CanonicalJson, CollectionState, ConflictRow, DeliveryWrite, EntityProjection, Include,
@@ -27,6 +28,7 @@ use musubi_model::{
 };
 use serde_json::value::RawValue;
 
+use crate::deliver::flight::InFlight;
 use crate::ingest::{self, Index};
 use crate::{Codecs, merge, overlay};
 
@@ -222,10 +224,11 @@ pub(crate) fn commit_page<T: TenantStore>(
     w: &mut PageWrite,
     codecs: &Codecs,
     overlay: &overlay::Tenant,
+    flight: &InFlight,
     now: Timestamp,
     index: Index,
 ) -> Result<(Seq, Vec<Pos>), StoreError> {
-    let r = rebase_page(s, w, codecs, now, index)?;
+    let r = rebase_page(s, w, codecs, flight, now, index)?;
     let mut st = overlay.lock();
     let seq = s.apply_page(w)?;
     for (e, doc, rev) in r.merged {
@@ -260,10 +263,11 @@ pub(crate) fn hand_over<T: TenantStore>(
     w: &mut PageWrite,
     codecs: &Codecs,
     overlay: &overlay::Tenant,
+    flight: &InFlight,
     now: Timestamp,
     index: Index,
 ) -> Result<bool, StoreError> {
-    let rebased = rebase_page(store, w, codecs, now, index)?;
+    let rebased = rebase_page(store, w, codecs, flight, now, index)?;
     let decode = |item| ingest::redecode_write(item, codecs, index)?.canonical;
     let replay = |m: &Mutation, patch: &PatchObject| {
         let touches = patch.keys().any(|k| match merge::segments(k).as_slice() {
@@ -322,13 +326,15 @@ const OVERRIDES: &str = "recurrenceOverrides";
 /// undelivered mutations gets the three-way merge of the provider's new
 /// state (theirs) with the entity (ours) over the item's last observed state
 /// (base) into `w.merged`, with the losing values in `w.conflicts`; a removed
-/// one keeps the deletion and loses ours whole. Returns the mutations left
-/// with nothing to deliver (their deliveries become conflicts once the page
-/// is written) and the merged states for the overlay.
+/// one keeps the deletion and loses ours whole. What theirs has of our own
+/// write on its way (`flight`) is no edit of theirs ([`echoed`]). Returns
+/// the mutations left with nothing to deliver (their deliveries become
+/// conflicts once the page is written) and the merged states for the overlay.
 pub(crate) fn rebase_page<T: TenantStore>(
     store: &T,
     w: &mut PageWrite,
     codecs: &Codecs,
+    flight: &InFlight,
     now: Timestamp,
     index: Index,
 ) -> Result<Rebased, StoreError> {
@@ -382,25 +388,40 @@ pub(crate) fn rebase_page<T: TenantStore>(
             Some(i) => ingest::provider_state(&i, codecs, index),
             None => None,
         };
+        let on = f.placements.iter().filter(|p| p.item == st.item);
+        let on: Vec<PlacementId> = on.map(|p| p.id).collect();
+        let sent = flight.target(store, &on, &outs)?;
+        let sent = match sent {
+            Some((target, through)) => {
+                let n = outs.partition_point(|m| m.pos <= through);
+                Some(OurWrite {
+                    target,
+                    set: set_by(&outs[..n])?,
+                    since: set_by(&outs[n..])?,
+                })
+            }
+            None => None,
+        };
+        let wf = codecs.writer(f.kind);
         let (doc, lost) = rebase(
             f.kind,
-            codecs.writer(f.kind),
+            wf,
+            sent.as_ref(),
             base.as_ref(),
             f.canonical.as_ref(),
             theirs,
         );
-        // Ours lost whole: every mutation on its way is left with nothing to deliver.
-        let settled: Vec<Pos> = match lost.iter().any(|l| l.field.is_empty()) {
-            true => outs.iter().map(|m| m.pos).collect(),
-            false => Vec::new(),
-        };
+        let settled = settled(&outs, &lost, wf, theirs, doc.as_ref())?;
         for p in &f.placements {
-            w.conflicts.extend(
-                lost.iter()
-                    .map(|l| l.clone().row(st.entity, Some(p.id), now, &settled)),
-            );
+            w.conflicts.extend(lost.iter().map(|l| {
+                let of = settled
+                    .iter()
+                    .filter(|(_, fields)| fields.contains(&l.field));
+                let of: Vec<Pos> = of.map(|(pos, _)| *pos).collect();
+                l.clone().row(st.entity, Some(p.id), now, &of)
+            }));
         }
-        out.stale.extend(settled);
+        out.stale.extend(settled.into_iter().map(|(pos, _)| pos));
         if upsert.is_some() && doc.as_ref().map(|d| d.get()) != theirs.map(|d| d.get()) {
             f.canonical = doc.clone();
             f.rev += 1; // the upsert's revision, written over
@@ -412,20 +433,180 @@ pub(crate) fn rebase_page<T: TenantStore>(
     Ok(out)
 }
 
+/// The mutations of `outs` that lost to theirs everything they still had to
+/// deliver, each with the fields of `lost` it set: with ours lost whole, all
+/// of them; else an update none of whose fields differs in `merged` from
+/// `theirs` as the provider carries them. One that keeps a field delivers it.
+fn settled(
+    outs: &[Mutation],
+    lost: &[merge::Lost],
+    wf: Option<crate::WriteFn>,
+    theirs: Option<&CanonicalJson>,
+    merged: Option<&CanonicalJson>,
+) -> Result<Vec<(Pos, Vec<String>)>, StoreError> {
+    if lost.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fields = || lost.iter().map(|l| l.field.clone());
+    if lost.iter().any(|l| l.field.is_empty()) {
+        return Ok(outs.iter().map(|m| (m.pos, fields().collect())).collect());
+    }
+    let carried = |d: Option<&CanonicalJson>| {
+        let v = d.and_then(value)?;
+        match wf.and_then(|wf| (wf.project)(&v)).unwrap_or(v) {
+            serde_json::Value::Object(m) => Some(m),
+            _ => None,
+        }
+    };
+    let (Some(t), Some(m)) = (carried(theirs), carried(merged)) else {
+        return Ok(Vec::new());
+    };
+    let mut left = patch::diff(&t, &m);
+    left.remove(merge::STAMP);
+    let mut out = Vec::new();
+    for m in outs.iter().filter(|m| m.op == MutationOp::Update) {
+        let set = patch_of(m)?;
+        let sets = |field: &str| set.keys().any(|k| merge::overlaps(k, field));
+        let of: Vec<String> = fields().filter(|l| sets(l)).collect();
+        if !of.is_empty() && !left.keys().any(|k| sets(k)) {
+            out.push((m.pos, of));
+        }
+    }
+    Ok(out)
+}
+
+/// Our write on its way: what it makes of the object, and the patch keys our
+/// edits in it and those made since set.
+#[derive(Debug)]
+struct OurWrite {
+    target: patch::Map,
+    set: Vec<String>,
+    since: Vec<String>,
+}
+
+impl OurWrite {
+    /// Whether a value of `member` that is not `target`'s is an edit of ours
+    /// made since, and one that is `target`'s an edit of ours at all.
+    fn sets(&self, member: &str, sent: bool) -> bool {
+        let over = |keys: &[String]| keys.iter().any(|k| merge::overlaps(k, member));
+        over(&self.set) && (sent || over(&self.since))
+    }
+}
+
+/// The patch keys the mutations `outs` set: a create sets every one.
+fn set_by(outs: &[Mutation]) -> Result<Vec<String>, StoreError> {
+    let mut keys = Vec::new();
+    for m in outs {
+        match m.op {
+            MutationOp::Update => keys.extend(patch_of(m)?.keys().cloned()),
+            MutationOp::Create { .. } => keys.push(String::new()),
+            MutationOp::Delete => {}
+        }
+    }
+    Ok(keys)
+}
+
+fn value(d: &CanonicalJson) -> Option<serde_json::Value> {
+    serde_json::from_str(d.get()).ok()
+}
+
 /// The three-way merge of an incoming page ([`merge::merge3`]) over the base
-/// [`uncarried`] adjusts with the page's writer `wf`.
+/// [`echoed`] and [`uncarried`] adjust with the page's writer `wf`; `sent`
+/// is our write on its way.
 fn rebase(
     kind: EntityKind,
     wf: Option<crate::WriteFn>,
+    sent: Option<&OurWrite>,
     base: Option<&CanonicalJson>,
     ours: Option<&CanonicalJson>,
     theirs: Option<&CanonicalJson>,
 ) -> (Option<CanonicalJson>, Vec<merge::Lost>) {
-    let adjusted = match (wf, base, ours, theirs) {
-        (Some(wf), Some(b), Some(o), Some(t)) => uncarried(&wf, b, o, t),
+    let echo = match (&wf, sent, base, theirs) {
+        (Some(wf), Some(s), Some(b), Some(t)) => echoed(wf, s, b, ours, t),
+        _ => None,
+    };
+    let base = echo.as_ref().or(base);
+    let base = match (&wf, base, ours, theirs) {
+        (Some(wf), Some(b), None, Some(t)) if only_counted(wf, b, t) => theirs,
+        _ => base,
+    };
+    let adjusted = match (&wf, base, ours, theirs) {
+        (Some(wf), Some(b), Some(o), Some(t)) => uncarried(wf, b, o, t),
         _ => None,
     };
     merge::merge3(kind, adjusted.as_ref().or(base), ours, theirs)
+}
+
+/// Whether `theirs` differs from `base` only in what the provider counts
+/// itself: `updated`, and `sequence` where the codec does not write it
+/// (Google). No edit, so our deletion does not lose to it.
+fn only_counted(wf: &crate::WriteFn, base: &CanonicalJson, theirs: &CanonicalJson) -> bool {
+    const SEQUENCE: &str = "sequence";
+    let (Some(mut b), Some(mut t)) = (value(base), value(theirs)) else {
+        return false;
+    };
+    let written = |d: &serde_json::Value| (wf.project)(d).map(|p| p.get(SEQUENCE).cloned());
+    let sequence = written(&b).is_some_and(|w| Some(w) == written(&t));
+    for d in [&mut b, &mut t] {
+        if let Some(m) = d.as_object_mut() {
+            m.remove(merge::STAMP);
+            if sequence {
+                m.remove(SEQUENCE);
+            }
+        }
+    }
+    b == t
+}
+
+/// `base` with our write on its way in it, as far as `theirs` shows it: a
+/// top-level member our edits set that has the value we `sent` is no edit of
+/// theirs; any other the write only carried along. Where
+/// ours still is what we sent, theirs stands for it (the provider may have
+/// normalised it); an edit of ours made since is one over what we sent. Our
+/// deletion stands over theirs when that is our write and nothing more.
+/// `None` when theirs shows nothing of the write.
+fn echoed(
+    wf: &crate::WriteFn,
+    write: &OurWrite,
+    base: &CanonicalJson,
+    ours: Option<&CanonicalJson>,
+    theirs: &CanonicalJson,
+) -> Option<CanonicalJson> {
+    use serde_json::Value;
+    let object = |v: Value| match v {
+        Value::Object(m) => Some(m),
+        _ => None,
+    };
+    let sent = &write.target;
+    let (mut b, t) = (object(value(base)?)?, object(value(theirs)?)?);
+    let project = |m: &patch::Map| object((wf.project)(&Value::Object(m.clone()))?);
+    let (pb, pt) = (project(&b)?, project(&t)?);
+    let members = || {
+        let all = pb.keys().chain(sent.keys()).chain(pt.keys());
+        all.filter(|k| *k != merge::STAMP)
+    };
+    let Some(ours) = ours else {
+        return members()
+            .all(|k| pt.get(k) == sent.get(k))
+            .then(|| theirs.clone());
+    };
+    let o = object(value(ours)?)?;
+    let po = project(&o)?;
+    let mut shown = false;
+    let echo = |k: &str| pb.get(k) != sent.get(k) && pt.get(k) == sent.get(k);
+    let ours = |k: &str| write.sets(k, po.get(k) == sent.get(k));
+    for k in members().filter(|k| echo(k) && ours(k)) {
+        let from = if po.get(k) == sent.get(k) { &o } else { &t };
+        match from.get(k) {
+            Some(v) => b.insert(k.clone(), v.clone()),
+            None => b.remove(k),
+        };
+        shown = true;
+    }
+    if !shown {
+        return None;
+    }
+    serde_json::value::to_raw_value(&b).ok()
 }
 
 /// A top-level member where ours differs from `base` only in what the
@@ -803,12 +984,73 @@ mod tests {
         let (merged, lost) = rebase(
             EntityKind::Contact,
             Some(writer()),
+            None,
             Some(&b),
             Some(&o),
             Some(&t),
         );
         let merged = serde_json::from_str(merged.unwrap().get()).unwrap();
         (merged, lost.into_iter().map(|l| l.field).collect())
+    }
+
+    /// A page with our write on its way in it, by what became of ours since.
+    /// The projection leaves out what the provider counts itself (Google's
+    /// `sequence`), so that is no edit either.
+    #[test]
+    fn our_write_on_its_way_is_no_edit_of_theirs() {
+        let wf = crate::WriteFn {
+            encode: |_, _| Err(musubi_model::write::Unsupported::new("not used")),
+            project: |doc| {
+                let mut d = doc.clone();
+                d.as_object_mut()?.remove("sequence");
+                Some(d)
+            },
+        };
+        let event = |v: serde_json::Value| {
+            merge::apply_patch(EntityKind::Event, None, v.as_object().unwrap()).unwrap()
+        };
+        let titled = |t: &str, sequence: u32| {
+            event(json!({
+                "uid": "u", "title": t, "start": "2026-12-01T09:00:00",
+                "duration": "PT30M", "sequence": sequence,
+            }))
+        };
+        let sent = (wf.project)(&value(&titled("sent", 0)).unwrap()).unwrap();
+        let moved = |wf| {
+            let (b, t) = (titled("base", 0), titled("base", 1));
+            let (kind, wf) = (EntityKind::Event, Some(wf));
+            rebase(kind, wf, None, Some(&b), None, Some(&t)).1.len()
+        };
+        assert_eq!(moved(wf), 0, "the provider's count is no edit");
+        assert_eq!(moved(writer()), 1, "one the codec writes is");
+        let run = |set: &[&str], since: &[&str], ours: Option<&str>, theirs: &str| {
+            let (b, t) = (titled("base", 0), titled(theirs, 1));
+            let o = ours.map(|o| titled(o, 0));
+            // Sent with the title "sent", which `ours` may have replaced since.
+            let write = OurWrite {
+                target: sent.as_object().unwrap().clone(),
+                set: set.iter().map(|s| s.to_string()).collect(),
+                since: since.iter().map(|s| s.to_string()).collect(),
+            };
+            let (kind, write) = (EntityKind::Event, Some(&write));
+            let (m, lost) = rebase(kind, Some(wf), write, Some(&b), o.as_ref(), Some(&t));
+            let title = m.map(|m| value(&m).unwrap()["title"].as_str().unwrap().to_owned());
+            (title, lost.len())
+        };
+        let t = &["title"][..];
+        assert_eq!(run(t, t, Some("newer"), "sent"), (Some("newer".into()), 0));
+        assert_eq!(run(t, &[], None, "sent"), (None, 0), "our deletion stands");
+        assert_eq!(
+            run(t, t, Some("newer"), "foreign"),
+            (Some("foreign".into()), 1)
+        );
+        assert_eq!(run(t, &[], None, "foreign"), (Some("foreign".into()), 1));
+        // The title was theirs when the write carried it along.
+        let along = run(&["description"], t, Some("newer"), "sent");
+        assert_eq!(along, (Some("sent".into()), 1));
+        // Another change replaced the sent title, and theirs is its undo.
+        let undone = run(t, &[], Some("base"), "sent");
+        assert_eq!(undone, (Some("sent".into()), 0));
     }
 
     #[test]

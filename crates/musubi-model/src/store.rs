@@ -110,6 +110,23 @@ pub trait TenantStore: Send {
         keys: &[RemoteKey],
     ) -> Result<Vec<ItemState>, StoreError>;
 
+    /// The items of `col`, tombstones included, whose [`Versions::check_at`]
+    /// is not after `now`, earliest first, at most `limit`.
+    fn checks_due(
+        &self,
+        col: CollectionId,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<RemoteKey>, StoreError>;
+
+    /// The earliest [`Versions::check_at`] of the items of `col`.
+    fn next_check(&self, col: CollectionId) -> Result<Option<Timestamp>, StoreError>;
+
+    /// Whether the collection of a placement is gone at the provider or purged
+    /// ([`TenantStore::purge_collection`]), which tombstones the placement.
+    /// `false` for an unknown one: pruned, or never projected.
+    fn collection_gone(&self, p: PlacementId) -> Result<bool, StoreError>;
+
     /// The live items of `col` that are exceptions of one of the series
     /// `masters` (their correlation `uid` is the master's key, their own key
     /// another), as (exception key, master key). Order unspecified.
@@ -553,6 +570,8 @@ pub struct PlacementWrite {
     /// The provider no longer has the item: item, placement and entity are
     /// tombstoned.
     pub gone: bool,
+    /// New [`Versions`] of its item; `None` keeps the stored ones.
+    pub versions: Option<Versions>,
     /// New `placements.delivered_hash`.
     pub delivered_hash: Option<RawHash>,
     /// New delivery state of the placement.
@@ -792,6 +811,54 @@ pub struct PageWrite {
     /// their way, written over what the upserts gave them (an upsert stores
     /// the provider's state in `items.observed` and the entity alike).
     pub merged: Vec<EntityProjection>,
+    /// New [`Versions`] of items, matched by key once the upserts and
+    /// removals are written. An unknown key is ignored.
+    pub versions: Vec<(RemoteKey, Versions)>,
+}
+
+/// What is known of the versions an item went through at the provider, kept
+/// for an item whose state came from a direct answer: the answer to a write
+/// or to a read of that item alone. A listing may lag behind such an answer,
+/// so it does not overrule one. A version is a validator, or `""` for "the
+/// provider does not have the item".
+///
+/// Stored as JSON that refuses unknown fields: an older binary would drop one
+/// it does not know, so a new field takes a new schema version of `main.db`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Versions {
+    /// Versions the stored one replaced, oldest first, at most
+    /// [`Versions::PAST`]. Those that listings gave and replaced are left out.
+    pub past: Vec<Validator>,
+    /// A version was dropped from `past` at that bound: one not in `past` may
+    /// have been replaced too.
+    pub dropped: bool,
+    /// When the direct answer that gave the stored version was recorded;
+    /// `None` if a listing gave it since.
+    pub at: Option<Timestamp>,
+    /// The provider showed the stored version after the answer that gave it.
+    pub confirmed: bool,
+    /// Direct reads in a row that showed one of `past` instead.
+    pub checks: u32,
+    /// When the item is to be read directly again.
+    #[serde(skip)]
+    pub check_at: Option<Timestamp>,
+}
+
+impl Versions {
+    /// How many replaced versions are remembered: enough that few items ever
+    /// drop one, at some 80 bytes each at most.
+    pub const PAST: usize = 32;
+
+    /// Records that `was` was replaced by `now`, the version stored next.
+    pub fn replace(&mut self, was: Validator, now: &Validator) {
+        self.past.retain(|v| *v != was);
+        self.past.push(was);
+        self.past.retain(|v| v != now);
+        let over = self.past.len().saturating_sub(Self::PAST);
+        self.past.drain(..over);
+        self.dropped |= over > 0;
+    }
 }
 
 /// One new or changed item of a page.
@@ -1068,6 +1135,20 @@ pub struct ItemState {
     /// Index horizon of its entity if that is a series ([`SeriesSpan::indexed_until`]):
     /// a re-expansion that fails falls back to it instead of dropping indexed rows.
     pub indexed_until: Option<Timestamp>,
+    /// `None` for an item whose state came only from listings.
+    pub versions: Option<Versions>,
+}
+
+impl ItemState {
+    /// The version of the item at the provider, as [`Versions`] names it
+    /// (the validator of a create not delivered yet is empty).
+    pub fn version(&self) -> Validator {
+        if self.tombstone {
+            Validator(String::new())
+        } else {
+            self.validator.clone()
+        }
+    }
 }
 
 /// Storage metrics.

@@ -316,6 +316,9 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
    (skip on the very first deploy). Go on only when it printed `{"tenants": N}` with the expected
    `N`. Note whether the schema changes between the running commit
    `R` and `C`: `git diff --stat "$R" "$C" -- crates/musubi-store-sqlite/src/schema.rs`.
+   If `C` brings `MAIN_V6` and `R` does not, first pause the writes (section 11 step 1), and start
+   the backup only an hour after the last one ended: the older binary did not store which versions
+   its writes replaced, so a listing that lags behind them could still move their state back.
 3. Point the branch at `C` (from a clone of the repository):
    ```sh
    git push --force-with-lease origin "$C:refs/heads/deploy/pilot-a"

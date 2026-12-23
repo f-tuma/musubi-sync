@@ -751,6 +751,7 @@ pub(crate) mod tests {
             mapping_version: 1,
             tombstone: false,
             indexed_until: None,
+            versions: None,
         };
         let (up, same) = prepare(vec![o.clone()], vec![known.clone()], &codecs(), INDEX);
         assert!(up.is_empty());

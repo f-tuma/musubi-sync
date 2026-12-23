@@ -29,6 +29,7 @@ use serde_json::json;
 
 use super::candidates::names_objects;
 use super::{Ready, Seen, Sent, Step, Target, Worker, lock, projected, unstamped};
+use crate::asof::AsOf;
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, ingest, overlay};
 
@@ -252,17 +253,18 @@ impl<S: Storage + 'static> Engine<S> {
         if let Some(o) = now {
             let same = o.validator == *made || self.matches(&r.wf, cx, &o, sent.target.as_ref());
             let first = if same { o.clone() } else { created };
-            if !self.bind_created(r, first, Some(known)).await? {
+            if !self.bind_created(r, cx, first, Some(known)).await? {
                 return Ok(Step::Wait);
             }
             if !same {
-                self.incoming(tenant, cx, r.col, o).await?;
+                let asof = AsOf::over(o.key.clone(), made.clone());
+                self.incoming(tenant, cx, r.col, o, asof).await?;
             }
         }
         if !live.is_empty() {
             let (sub, target) = (r.t.with(live), sent.target.as_ref());
             let step = self
-                .delivered(tenant, p, &sub, None, gone, target, &r.rec)
+                .delivered(tenant, p, &sub, None, gone, target, cx)
                 .await?;
             if !matches!(step, Step::Done) {
                 return Ok(step);
