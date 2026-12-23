@@ -1,6 +1,7 @@
 //! The times of an item and of its exceptions written for a move that an
 //! edit of single members does not reach: another zone or date form, a
-//! task's first time, a series that moves with its exceptions.
+//! task's first time, a series that moves with its exceptions, a rule that
+//! gives them other occurrences.
 //!
 //! An exception keeps its component with every line no member carries. Its
 //! `RECURRENCE-ID`, and each `EXDATE` and `RDATE` value, names the
@@ -131,6 +132,17 @@ pub(super) fn reframed<T: Writable>(
         keys.extend(moved.read(&mut cx, &master, i)?.into_iter().map(|d| d.at));
     }
     moved.to = targets(&keys, old, new, named)?;
+    // In a cancelled series a component is a cancelled occurrence: one the
+    // patch makes a plain added date goes, and a date line is written for it.
+    let new_ov = overrides(new)?;
+    let cancelled = super::cancelled::<T>(new)?;
+    let mut plain = BTreeSet::new();
+    for &to in at.iter().filter_map(|k| moved.to.get(k)?.as_ref()) {
+        let field = format!("recurrenceOverrides/{}", key(to)?);
+        if cancelled && super::added_date(new_ov.get(&to)) && named.names(&field) {
+            plain.insert(to);
+        }
+    }
     for i in dates {
         moved.rewrite(&mut cx, &mut master, i)?;
     }
@@ -140,13 +152,13 @@ pub(super) fn reframed<T: Writable>(
     }
 
     let old_ov = overrides(old)?;
-    let new_ov = overrides(new)?;
     let mut blocks = vec![(master_comp, master)];
     let mut changes = Vec::new();
     let exceptions = parts.iter().filter(|(_, p)| p.rid.is_some());
     for ((ast, p), k) in exceptions.zip(at) {
         let c = comp(*ast)?;
-        let Some(Some(to)) = moved.to.get(&k).copied() else {
+        let to = moved.to.get(&k).copied().flatten();
+        let Some(to) = to.filter(|to| !plain.contains(to)) else {
             changes.push((doc.comps[c].begin, doc.comps[c].end + 1, Vec::new()));
             continue;
         };
@@ -258,10 +270,22 @@ fn targets(
     let by = SeriesMove::between(old, new);
     let daily = !several_a_day(new);
     let left = |k| daily && by.is_some_and(|by| by.same_day(k) != Some(k));
-    let to = match by {
+    let mut to = match by {
         Some(by) => by.of_exceptions(keys, &places, |k, at| content(k) == content_now(at)),
         None => keys.intersection(&places).map(|k| (*k, *k)).collect(),
     };
+    // An exception the patch also changes is known by its order among those
+    // left with content of their own.
+    let own = |o: Option<&Map>| !excluded(o) && o.is_some_and(|o| !o.is_empty());
+    let left_over = keys.iter().copied();
+    let left_over = left_over.filter(|k| !to.contains_key(k) && own(was.get(k)));
+    let left_over: Vec<DateTime> = left_over.collect();
+    let taken: BTreeSet<DateTime> = to.values().copied().collect();
+    let free = places.difference(&taken).copied();
+    let free: Vec<DateTime> = free.filter(|at| own(there.get(at))).collect();
+    if left_over.len() == free.len() {
+        to.extend(left_over.into_iter().zip(free));
+    }
     let mut out = BTreeMap::new();
     for &k in keys {
         let to = to.get(&k).copied();

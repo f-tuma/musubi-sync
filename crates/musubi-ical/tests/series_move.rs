@@ -323,6 +323,86 @@ fn date_lines_keep_their_own_form() {
     insta::assert_snapshot!(dates(&out));
 }
 
+/// Mondays and Wednesdays with one Wednesday that holds what no member
+/// carries.
+fn twice_a_week(days: &str, changed: &str) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Apple Inc.//iCloud//EN\r\n\
+         BEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20261001T080000Z\r\nDTSTART:20261005T070000Z\r\n\
+         DTEND:20261005T073000Z\r\nRRULE:FREQ=WEEKLY;BYDAY={days}\r\nSUMMARY:Standup\r\n\
+         EXDATE:20261007T070000Z\r\nEND:VEVENT\r\n\
+         BEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20261001T080000Z\r\nRECURRENCE-ID:{changed}T070000Z\r\n\
+         DTSTART:{changed}T070000Z\r\nDTEND:{changed}T073000Z\r\nSUMMARY:Demo\r\n\
+         X-APPLE-STRUCTURED-LOCATION;VALUE=URI;X-TITLE=Dlouha:geo:50.1,14.4\r\n\
+         GEO:50.1;14.4\r\nATTACH:https://example.com/file.pdf\r\nCOMMENT:note\r\n\
+         BEGIN:VALARM\r\nUID:AL-UID\r\nACTION:AUDIO\r\nTRIGGER:-PT15M\r\n\
+         ATTACH;VALUE=URI:Basso\r\nX-APPLE-DEFAULT-ALARM:TRUE\r\nEND:VALARM\r\n\
+         END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+}
+
+/// Only the rule changes: the changed occurrence is another one of it, with
+/// every line it had, also where the patch renames it on the way.
+#[test]
+fn another_rule_keeps_each_exception() {
+    for (was, now, from, to) in [
+        ("MO,WE", "MO,TH", "28", "29"),
+        ("MO,TU", "TU,WE", "26", "21"),
+        ("MO,WE,FR", "MO,TH,FR", "28", "29"),
+    ] {
+        let base = twice_a_week(was, &format!("202610{from}"));
+        let d = decode(&base).expect("reads");
+        let k = |day: &str| format!("2026-10-{day}T07:00:00");
+        let o = &d["recurrenceOverrides"][k(from).as_str()];
+        let mut patch = json!({
+            "recurrenceRules": [format!("FREQ=WEEKLY;BYDAY={now}")],
+            format!("recurrenceOverrides/{}", k("07")): null,
+            format!("recurrenceOverrides/{}", k("08")): { "excluded": true },
+            format!("recurrenceOverrides/{}", k(from)): null,
+            format!("recurrenceOverrides/{}", k(to)): o,
+        });
+        let out = written(&base, patch.clone());
+        assert_eq!(
+            contents(&base)[1],
+            contents(&out)[1],
+            "{was} to {now}\n{out}"
+        );
+        assert!(out.contains(&format!("RECURRENCE-ID:202610{to}T070000Z")));
+        assert!(out.contains("EXDATE:20261008T070000Z"), "{out}");
+
+        patch[format!("recurrenceOverrides/{}", k(to))]["title"] = json!("Review");
+        let out = written(&base, patch);
+        let renamed = contents(&base)[1].replace("SUMMARY:Demo", "SUMMARY:Review");
+        assert_eq!(renamed, contents(&out)[1], "{was} to {now}\n{out}");
+    }
+}
+
+/// In a cancelled series a component would be one more cancelled occurrence:
+/// an exception that becomes a plain added date is written as a date line.
+#[test]
+fn an_exception_becomes_an_added_date_of_a_cancelled_series() {
+    let patch = json!({
+        "status": "cancelled",
+        "recurrenceOverrides/2026-10-27T07:00:00": {},
+    });
+    let body = twice_a_week("MO,TU", "20261027");
+    let out = written(&body, patch);
+    assert!(!out.contains("RECURRENCE-ID"), "{out}");
+    assert!(out.contains("RDATE:20261027T070000Z"), "{out}");
+
+    // Also where the series moves with it.
+    let patch = json!({
+        "status": "cancelled",
+        "start": "2026-10-05T08:00:00",
+        "recurrenceOverrides/2026-10-07T07:00:00": null,
+        "recurrenceOverrides/2026-10-27T07:00:00": null,
+        "recurrenceOverrides/2026-10-27T08:00:00": {},
+    });
+    let out = written(&body, patch);
+    assert!(!out.contains("RECURRENCE-ID"), "{out}");
+    assert!(out.contains("RDATE:20261027T080000Z"), "{out}");
+}
+
 /// Every series of the fixtures and of the corpus with exceptions.
 fn series() -> Vec<(String, String)> {
     let root = env!("CARGO_MANIFEST_DIR");
@@ -409,4 +489,43 @@ fn every_real_series_moves_with_its_exceptions() {
         }
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// The untouched law of an exception that gets another key and nothing else:
+/// in every real series each one in turn goes to a later occurrence with an
+/// edit of the rule alone, and all components keep each line that is not a
+/// time.
+#[test]
+fn every_real_exception_goes_to_another_occurrence_whole() {
+    let mut went = 0;
+    for (name, body) in &series() {
+        let d = decode(body).expect("reads");
+        let all = d["recurrenceOverrides"].as_object().expect("overrides");
+        let mut rules = d["recurrenceRules"].clone();
+        rules[0] = json!(format!("{};WKST=SU", rules[0].as_str().expect("a rule")));
+        if d["recurrenceRules"][0]
+            .as_str()
+            .is_some_and(|r| r.contains("WKST"))
+        {
+            rules = json!(["FREQ=DAILY"]);
+        }
+        for (k, o) in all {
+            let at: DateTime = k.parse().expect("a time");
+            let to = (1..).map(|n| at + Span::new().days(n));
+            let mut to = to.filter(|t| !all.contains_key(&t.to_string()));
+            let to = to.next().expect("a free day");
+            let mut patch = json!({ "recurrenceRules": rules });
+            patch[format!("recurrenceOverrides/{k}")] = Value::Null;
+            patch[format!("recurrenceOverrides/{to}")] = o.clone();
+            let out = written(body, patch);
+            let but_rule = |body: &str| -> Vec<String> {
+                let body = body.replace("\r\n", "\n").replace("\n ", "");
+                let lines = body.lines().filter(|l| !l.starts_with("RRULE"));
+                contents(&lines.map(|l| format!("{l}\n")).collect::<String>())
+            };
+            assert_eq!(but_rule(body), but_rule(&out), "{name} {k}\n{out}");
+            went += 1;
+        }
+    }
+    assert!(went >= 8, "{went} exceptions");
 }

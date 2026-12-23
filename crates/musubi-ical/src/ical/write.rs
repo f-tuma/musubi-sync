@@ -92,6 +92,9 @@ impl CodecWrite<Task> for IcalCodec {
 /// The member with the zone of an item's times.
 const ZONE: &str = "timeZone";
 
+/// The members with the rules of a series.
+const RULES: [&str; 2] = ["recurrenceRules", "excludedRecurrenceRules"];
+
 /// What [`encode`] needs beyond [`Item`].
 trait Writable: Item + DeserializeOwned {
     /// Members a patch may change on one component.
@@ -196,28 +199,36 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
         read: &read,
         patched: &patched,
     };
-    let refused = match written::<T>(&doc, &old_json, &new_json, named) {
-        Ok(out) if !zone_left => return Ok(out),
-        Ok(_) => Unsupported::new("the item leaves a zone without a rule"),
-        Err(e) => e,
+    let differs = |k: &str| changed(&old_json, &new_json, k);
+    // By another rule an exception may be of another occurrence: an edit in
+    // place, which knows it by its key, would write it anew and lose what no
+    // member carries.
+    let rekeyed = RULES.iter().any(|k| differs(k)) && rekeyed(&old_json, &new_json)?;
+    let refused = match rekeyed {
+        true => None,
+        false => match written::<T>(&doc, &old_json, &new_json, named) {
+            Ok(out) if !zone_left => return Ok(out),
+            Ok(_) => Some(Unsupported::new("the item leaves a zone without a rule")),
+            Err(e) => Some(e),
+        },
     };
     // What an edit in place does not reach: another zone or date form, a
     // first time of a task, a series that moves with its exceptions. There
     // the times of the item are written first.
-    let differs = |k: &str| changed(&old_json, &new_json, k);
     // Also where the master's own time lines are in two zones.
-    let two_forms = refused.reason == members::TWO_FORMS
-        && !refused
-            .fields
-            .iter()
-            .any(|f| f.starts_with("recurrenceOverrides/"));
+    let two_forms = refused.as_ref().is_some_and(|e| {
+        let excepted = |f: &String| f.starts_with("recurrenceOverrides/");
+        e.reason == members::TWO_FORMS && !e.fields.iter().any(excepted)
+    });
     let timeless = !old_json.contains_key("start") && !old_json.contains_key("due");
     let anew =
         zone_left || differs("timeZone") || differs("showWithoutTime") || two_forms || timeless;
     let moved = differs("start") || differs("due");
     let excepted = !overrides(&read)?.is_empty();
-    if base.is_none() || !(anew || (moved && excepted)) {
-        return Err(refused);
+    if let Some(e) = refused.clone()
+        && (base.is_none() || !(anew || (moved && excepted)))
+    {
+        return Err(e);
     }
     // A refusal to write the times says more than the first.
     let body = reframe::reframed::<T>(&doc, &old_json, &new_json, named, anew)?;
@@ -231,7 +242,13 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
         };
         written::<T>(&doc, &obj(&old.project().0)?, &new_json, named)
     };
-    again().map_err(|_| refused)
+    again().map_err(|e| refused.unwrap_or(e))
+}
+
+/// An exception of `old` has no key in `new`, which has one at another.
+fn rekeyed(old: &Map, new: &Map) -> Res<bool> {
+    let (old, new) = (overrides(old)?, overrides(new)?);
+    Ok(old.keys().any(|k| !new.contains_key(k)) && new.keys().any(|k| !old.contains_key(k)))
 }
 
 /// The body of `doc` edited from `old` to `new`, accepted only when it
@@ -346,6 +363,7 @@ fn edit<T: Writable>(
         .copied()
         .collect();
     let is_master = parts[base].1.rid.is_none();
+    let cancelled = cancelled::<T>(new)?;
     for at in keys {
         let (o, n) = (old_ov.get(&at), new_ov.get(&at));
         let field = format!("recurrenceOverrides/{}", key(at)?);
@@ -377,6 +395,14 @@ fn edit<T: Writable>(
                         undated(Dates::Excluded)?;
                         undated(Dates::Added)?;
                         changes.push((range.0, range.1, Vec::new()));
+                    }
+                    // In a cancelled series a component is a cancelled
+                    // occurrence; only a date line says an added one.
+                    (Some(_), _) if cancelled && added_date(n) && named => {
+                        undated(Dates::Excluded)?;
+                        undated(Dates::Added)?;
+                        changes.push((range.0, range.1, Vec::new()));
+                        add_rdate = true;
                     }
                     // The whole series is cancelled, and with it an
                     // exception that says nothing of its own status.
@@ -591,6 +617,13 @@ fn overrides(item: &Map) -> Res<BTreeMap<DateTime, Map>> {
             }
         })
         .collect()
+}
+
+/// Whether the whole series `item` is cancelled.
+fn cancelled<T: Writable>(item: &Map) -> Res<bool> {
+    let item: T = serde_json::from_value(Value::Object(item.clone()))
+        .map_err(|e| Unsupported::new(format!("patched item is invalid: {e}")))?;
+    Ok(item.cancelled())
 }
 
 /// The override of an added date without changes.
