@@ -96,6 +96,37 @@ async fn calendar_list_has_documented_shape_and_pages() {
     assert_eq!(all, g.calendars());
 }
 
+/// An instance of a rule the fake does not model fails the test at its next
+/// use of the fake, not only the client's connection.
+#[tokio::test]
+#[should_panic(expected = "the fake models instances of a plain FREQ=DAILY series only")]
+async fn an_instance_of_an_unmodelled_rule_breaks_the_fake() {
+    let g = start(Seed {
+        seed: 1,
+        calendars: 0,
+        events: 0,
+    })
+    .await;
+    let series = g.put_event(
+        "primary",
+        json!({ "summary": "weekly", "start": { "dateTime": "2026-11-12T10:00:00Z" }, "end": { "dateTime": "2026-11-12T11:00:00Z" }, "recurrence": ["RRULE:FREQ=WEEKLY"] }),
+    );
+    let url = format!(
+        "{}/calendars/primary/events/{series}_20261119T100000Z",
+        g.calendar_api()
+    );
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let answer = reqwest::Client::new()
+        .get(url)
+        .bearer_auth(g.access_token())
+        .send()
+        .await;
+    if answer.is_ok() {
+        return; // no panic: the test fails
+    }
+    g.requests();
+}
+
 #[tokio::test]
 async fn full_read_pages_by_max_results_and_matches_documented_fields() {
     let g = start(Seed {

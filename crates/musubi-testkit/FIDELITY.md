@@ -360,6 +360,9 @@ People `people:createContact`, `people/{id}:updateContact` and
   invitations. *Deliberate difference:* `none` on an event with attendees
   (insert, patch or delete) answers `400`, which Google does not: musubi
   never writes such an event silently (plan 5.5).
+- **Instances** of a series are answered for a plain `FREQ=DAILY` rule with
+  `INTERVAL`, `COUNT` and `UNTIL` only. Any other rule panics in the handler,
+  and the test fails at its next use of the fake.
 - **Calendar patch** is a JSON Merge Patch (RFC 7386): objects merge, `null`
   removes, arrays replace. The response is the stored event with its new
   `etag`. A missing event is `404`. A patch that moves `start` or `end` sets
@@ -449,7 +452,9 @@ listed here.
 - **`calendar-query` is a small subset:** one comp-filter (`VEVENT` or
   `VTODO`) under `VCALENDAR`, optionally with a `time-range`. Overlap follows
   RFC 4791 9.9, but a recurring object matches every range from its start
-  on, and TZID or floating times are widened by 14 h instead of resolved.
+  on. A `TZID` is resolved as an IANA name; dates and floating times are read
+  in UTC. A time or duration the fake cannot resolve, a custom `TZID`
+  included, panics; a range bound that is not a UTC date-time answers `400`.
   Property and text filters are ignored.
 - **ETags** are `"e{n}"` per object version; `Quirk::WeakEtag` makes them
   `W/"e{n}"`, and `Quirk::NoEtag` leaves them out of `PROPFIND`, `REPORT` and
