@@ -1,0 +1,366 @@
+# What CI checks (docs/plan/phase1.md, chapter 7), for scripts/ci.sh and for
+# .github/workflows/ci.yml, which only calls it. The keys are the fields of `Step` and
+# `Config` in runner.py. The Rust toolchain comes from rust-toolchain.toml.
+# `timeout_minutes` (15 unless given) is about three times what the step takes.
+
+repo = "musubi-sync"
+cache = ["/target", "/crates/musubi-recurrence/fuzz/target"]
+# The binaries cargo links to where a step can start them. The build of the commit under
+# test puts them back, from the cache if nothing in them changed.
+outputs = ["target/*/*", "crates/musubi-recurrence/fuzz/target/*/*"]
+
+[env]
+CARGO_TERM_COLOR = "never"
+CARGO_INCREMENTAL = "0"
+
+[versions]
+rustc = "rustc -V"
+cargo = "cargo -V"
+cargo-deny = '"$("$CI_DIR/tools.sh" cargo-deny)" --version'
+uv = "uv --version"
+docker = "docker version -f '{{.Server.Version}}'"
+kernel = "uname -r"
+
+[[step]]
+name = "toolchain"
+modes = ["fast", "full", "nightly"]
+always = true
+run = "rustup toolchain install"
+
+[[step]]
+name = "fmt"
+modes = ["fast", "full"]
+run = "cargo fmt --all --check"
+
+[[step]]
+name = "ci-script"
+modes = ["fast", "full"]
+run = 'python3 "$CI_DIR/test_runner.py"'
+
+# The Pilot A host scripts (standard library only), on the Python of the runner image.
+[[step]]
+name = "scripts"
+modes = ["fast", "full"]
+requires = ["uv"]
+run = "uv run --no-project --python 3.12 python -m unittest discover -s scripts/pilot-a"
+
+[[step]]
+name = "deny"
+modes = ["fast", "full", "nightly"]
+requires = ["curl"]
+run = '''
+deny=$("$CI_DIR/tools.sh" cargo-deny)
+"$deny" --log-level warn --manifest-path ./Cargo.toml --all-features --locked check
+'''
+
+[[step]]
+name = "clippy"
+group = "clippy"
+modes = ["full"]
+run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+
+# `--all-targets` skips the conformance runner (`test = false`).
+[[step]]
+name = "clippy-conformance"
+group = "clippy"
+modes = ["full"]
+run = "cargo clippy -p musubi-testkit --test conformance --locked -- -D warnings"
+
+[[step]]
+name = "clippy-dav-radicale"
+group = "clippy"
+modes = ["full"]
+run = "cargo clippy -p musubi-dav --test radicale --locked -- -D warnings"
+
+[[step]]
+name = "clippy-syncd-radicale"
+group = "clippy"
+modes = ["full"]
+run = "cargo clippy -p musubi-syncd --test radicale --locked -- -D warnings"
+
+# The accept log's crash points and the targets that need them (plan K0).
+[[step]]
+name = "clippy-store-crash-points"
+group = "clippy"
+modes = ["full"]
+run = "cargo clippy -p musubi-store-sqlite --features crash-points --all-targets --locked -- -D warnings"
+
+[[step]]
+name = "clippy-syncd-crash-points"
+group = "clippy"
+modes = ["full"]
+run = "cargo clippy -p musubi-syncd --features crash-points --all-targets --locked -- -D warnings"
+
+# Includes the dependency-direction check (musubi-testkit/tests/dependency_direction.rs)
+# and the K9 DAV crash test (musubi-syncd/tests/crash_dav.rs, 20 SIGKILLs during a DAV read).
+[[step]]
+name = "test"
+group = "test"
+modes = ["full"]
+timeout_minutes = 30
+run = "cargo test --workspace --locked --no-fail-fast"
+
+# K1: only an optimized build writes fast enough to reach the WAL hard
+# limit and exercise the TRUNCATE path; the test asserts it in release.
+[[step]]
+name = "test-import"
+group = "test"
+modes = ["full"]
+run = "cargo test -p musubi-store-sqlite --release --locked --test import -- --nocapture"
+
+# K7 (6.3): 20 SIGKILLs of the whole musubi-syncd binary. `crash-points` is an
+# off-by-default feature that only this test target requires.
+[[step]]
+name = "test-crash"
+group = "test"
+modes = ["full"]
+run = "cargo test -p musubi-syncd --features crash-points --release --locked --test crash -- --nocapture"
+
+# K10: 200 SIGKILLs of the whole binary during write load against the fake
+# Google and DAV servers (`crash_write`), and replay before ingest after a
+# kill between the two projection steps (`crash_replay`); a conflict
+# row settles its delivery after a kill before the stale marks
+# (`crash_conflict`, R10).
+[[step]]
+name = "test-crash-write"
+group = "test"
+modes = ["full"]
+run = "cargo test -p musubi-syncd --features crash-points --release --locked --no-fail-fast --test crash_write --test crash_replay --test crash_conflict -- --nocapture"
+
+# K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
+# (`accept_crash`), with named crash points; the accept path with a
+# held applier (`acceptlog`); every other `*_crash` target, like a killed restore and its
+# rerun (`restore_crash`).
+[[step]]
+name = "test-acceptlog"
+group = "test"
+modes = ["full"]
+run = "cargo test -p musubi-store-sqlite --features crash-points --release --locked --no-fail-fast --lib --test '*_crash' --test acceptlog --test acceptlog_killed -- --nocapture"
+
+# Phase 2 (plan 8.1, 8.3, 11.1): the conformance suite, with a local Radicale.
+# The runner spawns the musubi-syncd binary next to it, so that is built in the same step.
+[[step]]
+name = "conformance"
+group = "conformance"
+modes = ["full"]
+requires = ["uv"]
+run = '''
+MUSUBI_RADICALE=$("$CI_DIR/tools.sh" radicale); export MUSUBI_RADICALE
+cargo build -p musubi-syncd --locked
+cargo test -p musubi-testkit --test conformance --locked -- --nocapture
+'''
+
+# K4: the DAV adapter on its own against the same Radicale.
+[[step]]
+name = "conformance-dav"
+group = "conformance"
+modes = ["full"]
+requires = ["uv"]
+run = '''
+MUSUBI_RADICALE=$("$CI_DIR/tools.sh" radicale); export MUSUBI_RADICALE
+cargo test -p musubi-dav --test radicale --locked
+'''
+
+# K8: the whole binary with a DAV account on the same Radicale.
+[[step]]
+name = "conformance-syncd"
+group = "conformance"
+modes = ["full"]
+requires = ["uv"]
+run = '''
+MUSUBI_RADICALE=$("$CI_DIR/tools.sh" radicale); export MUSUBI_RADICALE
+cargo test -p musubi-syncd --test radicale --locked -- --nocapture
+'''
+
+# The container image (docs/ops/container.md): built only, never pushed. Its own builder,
+# because the build runs in the Docker daemon, outside the CPU affinity of the run. The
+# builder's volume is the build cache, cut to 10 GB after the build; the builder and the
+# image go after the step.
+[[step]]
+name = "image"
+modes = ["full"]
+requires = ["docker"]
+run = '''
+docker version >/dev/null
+docker buildx rm --keep-state musubi-ci 2>/dev/null || true
+docker buildx create --name musubi-ci --driver docker-container \
+  --driver-opt image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c \
+  --driver-opt "\"cpuset-cpus=$CI_CPUS\",memory=16g"
+docker buildx build --builder musubi-ci --progress plain --load \
+  --build-arg REVISION="$CI_SHA" -t "musubi-ci/musubi-syncd:$CI_SHA" .
+label=$(docker inspect "musubi-ci/musubi-syncd:$CI_SHA" \
+  -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+test "$label" = "$CI_SHA"
+docker buildx prune --builder musubi-ci --force --max-used-space 10GB
+'''
+cleanup = '''
+if docker image inspect "musubi-ci/musubi-syncd:$CI_SHA" >/dev/null 2>&1; then
+  docker image rm "musubi-ci/musubi-syncd:$CI_SHA"
+fi
+if docker buildx inspect musubi-ci >/dev/null 2>&1; then
+  docker buildx rm --keep-state musubi-ci
+fi
+'''
+
+# K2 (plan 9): power loss on LazyFS (FUSE, mounted without root,
+# docs/research/phase3/powerloss.md): the accept log, then the whole
+# node over the fake Google (K10). 200 rounds each nightly, 30 otherwise.
+# run.sh keeps the work dir (the node under root/, lazyfs.log) and the test log on failure.
+[[step]]
+name = "powerloss"
+modes = ["full"]
+requires = ["/dev/fuse", "fusermount3", "cmake", "g++", "curl"]
+run = '''
+lazyfs=$("$CI_DIR/tools.sh" lazyfs)
+scripts/powerloss/run.sh "$lazyfs" 30
+'''
+keep = [
+  "$TMPDIR/musubi-powerloss-*/lazyfs.log",
+  "$TMPDIR/musubi-powerloss-*/lazyfs.out",
+  "$TMPDIR/musubi-powerloss-*/root/node",
+  "$TMPDIR/musubi-powerloss-*.log",
+]
+
+[[step]]
+name = "powerloss-200"
+group = "powerloss"
+modes = ["nightly"]
+timeout_minutes = 45
+requires = ["/dev/fuse", "fusermount3", "cmake", "g++", "curl"]
+run = '''
+lazyfs=$("$CI_DIR/tools.sh" lazyfs)
+scripts/powerloss/run.sh "$lazyfs" 200
+'''
+keep = [
+  "$TMPDIR/musubi-powerloss-*/lazyfs.log",
+  "$TMPDIR/musubi-powerloss-*/lazyfs.out",
+  "$TMPDIR/musubi-powerloss-*/root/node",
+  "$TMPDIR/musubi-powerloss-*.log",
+]
+
+# K1: kill -9 in the middle of apply_page, 1000 rounds (the full run has 200).
+[[step]]
+name = "crash-apply-page"
+group = "crash"
+modes = ["nightly"]
+env = { MUSUBI_CRASH_ROUNDS = "1000" }
+run = "cargo test -p musubi-store-sqlite --release --locked --test crash"
+
+# K0: 1000 SIGKILLs of an accept log writer (the full run has 200).
+[[step]]
+name = "crash-accept"
+group = "crash"
+modes = ["nightly"]
+env = { MUSUBI_CRASH_ROUNDS = "1000" }
+run = "cargo test -p musubi-store-sqlite --features crash-points --release --locked --test accept_crash -- --nocapture"
+
+# K7 (6.3): 1000 SIGKILLs of the whole binary (50 runs of 20); a failing run prints its seed.
+[[step]]
+name = "crash-syncd"
+group = "crash"
+modes = ["nightly"]
+timeout_minutes = 45
+env = { MUSUBI_SYNCD_CRASH_RUNS = "50" }
+run = "cargo test -p musubi-syncd --features crash-points --release --locked --test crash -- --nocapture"
+
+# K10: 1000 SIGKILLs during write load (the full run has 200).
+[[step]]
+name = "crash-write"
+group = "crash"
+modes = ["nightly"]
+timeout_minutes = 45
+env = { MUSUBI_WRITE_CRASH_ROUNDS = "1000" }
+run = "cargo test -p musubi-syncd --features crash-points --release --locked --test crash_write -- --nocapture"
+
+# Phase 2 K9 (8.4, 11.1): 1000 SIGKILLs during a DAV read (50 runs of 20).
+[[step]]
+name = "crash-dav"
+group = "crash"
+modes = ["nightly"]
+timeout_minutes = 45
+env = { MUSUBI_DAV_CRASH_RUNS = "50" }
+run = "cargo test -p musubi-syncd --release --locked --test crash_dav -- --nocapture"
+
+# K2: the recurrence fuzz harness for 10 minutes. cargo-afl keeps AFL++ under XDG_DATA_HOME.
+[[step]]
+name = "fuzz-recurrence"
+modes = ["nightly"]
+timeout_minutes = 30
+requires = ["clang", "make"]
+run = '''
+afl=$("$CI_DIR/tools.sh" cargo-afl)
+export PATH="$afl/bin:$PATH" XDG_DATA_HOME="$afl/data"
+crates/musubi-recurrence/fuzz/run.sh 600
+'''
+keep = ["crates/musubi-recurrence/fuzz/crashes"]
+
+# Everything the timing steps run is built here, so a build error is a failure on any
+# machine and no compiler runs while a benchmark is measured.
+[[step]]
+name = "bench-build"
+group = "bench"
+modes = ["full", "nightly"]
+run = '''
+cargo build --release --locked -p musubi-syncd -p musubi-testkit --bins
+cargo bench --no-run --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches
+cargo bench --no-run --locked -p musubi-store-sqlite --features crash-points --bench acceptlog
+'''
+
+# `bench` runs the musubi-syncd binary next to it.
+[[step]]
+name = "bench-smoke"
+group = "bench"
+modes = ["full"]
+timing = true
+timeout_minutes = 20
+needs = ["bench-build"]
+run = "target/release/bench --smoke"
+
+# B8, B9 and D3 are crate benches: musubi-testkit may not depend on google, recurrence or ical.
+[[step]]
+name = "bench-smoke-crates"
+group = "bench"
+modes = ["full"]
+timing = true
+needs = ["bench-build"]
+budget_exit = 101 # a missed budget is a failed assertion
+env = { MUSUBI_BENCH_SMOKE = "1" }
+run = "cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches"
+
+# K0, K10: Z1, Z4, Z5 and the Z6 start over the accept path, small scale; report only.
+[[step]]
+name = "bench-smoke-acceptlog"
+group = "bench"
+modes = ["full"]
+timing = true
+needs = ["bench-build"]
+env = { MUSUBI_BENCH_SMOKE = "1" }
+run = "cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
+
+# K7 (6.5): full-scale benchmarks against their budgets.
+[[step]]
+name = "bench"
+group = "bench"
+modes = ["nightly"]
+timing = true
+timeout_minutes = 180
+needs = ["bench-build"]
+run = "target/release/bench"
+
+[[step]]
+name = "bench-crates"
+group = "bench"
+modes = ["nightly"]
+timing = true
+needs = ["bench-build"]
+budget_exit = 101 # a missed budget is a failed assertion
+run = "cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches"
+
+# K10: the accept path at full scale (Z1, Z4, Z5, Z6 start); report only.
+[[step]]
+name = "bench-acceptlog"
+group = "bench"
+modes = ["nightly"]
+timing = true
+needs = ["bench-build"]
+run = "cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
