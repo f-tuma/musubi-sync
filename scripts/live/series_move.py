@@ -2,7 +2,7 @@
 """Live test: what Google does with the exceptions of a series that moves.
 
 Neither Google's documentation nor an earlier measurement says it, so musubi-syncd refuses to move
-a Google series that has a changed occurrence (backlog S3b). This run answers, for a weekly series
+a Google series that has a changed occurrence, or to give it another rule (backlog S3b). This run answers, for a weekly series
 at 9:00 whose 2nd occurrence is moved to 14:00, 3rd cancelled and 4th renamed:
 
   M1  the series starts an hour later: is the 2nd still at 14:00, the 3rd cancelled, the 4th renamed?
@@ -10,6 +10,12 @@ at 9:00 whose 2nd occurrence is moved to 14:00, 3rd cancelled and 4th renamed:
   M3  the series starts a day later
   M4  the series repeats every other week: which exceptions are left?
   M5  the series is in another time zone
+  M6  the rule alone changes and still has every exception: it ends an occurrence sooner
+  M7  the same, and it goes on for longer
+  M8  the same, and its end is written as a date (`UNTIL`) instead of a number, the days unchanged
+  M9  a series that ends at its last 9:00 starts an hour later, its `UNTIL` as it was: is the last
+      occurrence lost, as the rule says?
+  M10 the same with the `UNTIL` an hour later too, as musubi-syncd writes it: are there five?
 
 Every case has its own series in the one calendar the run creates. The account check, the journal,
 the pace, the redaction, the configuration file and the cleanup are those of `t2_moves.py`; read
@@ -53,10 +59,20 @@ def instances(g: Google, label: str, cal: str, eid: str) -> list[dict[str, Any]]
     return sorted(({k: i.get(k) for k in keys} for i in items), key=lambda i: (str(i["originalStartTime"]), i["id"]))
 
 
-def series(g: Google, cal: str, name: str, eid: str) -> list[dict[str, Any]]:
+def weekly(end: str) -> dict[str, Any]:
+    return {"recurrence": [f"RRULE:FREQ=WEEKLY;{end}"]}
+
+
+def until(hour: int) -> str:
+    """The end of the weekly series at its 5th occurrence, at `hour`."""
+    at = when(28, hour).replace(tzinfo=zoneinfo.ZoneInfo(ZONE)).astimezone(datetime.timezone.utc)
+    return at.strftime("UNTIL=%Y%m%dT%H%M%SZ")
+
+
+def series(g: Google, cal: str, name: str, eid: str, end: str) -> list[dict[str, Any]]:
     """The series with its three exceptions; its occurrences, in order."""
     g.insert(f"{name}-insert", cal, eid, f"{PREFIX}{name}", 0, {
-        **times(when(0, 9)), "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=5"]})
+        **times(when(0, 9)), **weekly(end)})
     own = exceptional(instances(g, f"{name}-fresh", cal, eid), 9)
     for status in make_exceptions(g, name, cal, own):
         if status not in (200, 204):
@@ -99,15 +115,21 @@ def after(run: Run, g: Google, label: str, cal: str, eid: str, held: list[dict[s
 
 def google_run(run: Run, g: Google, _: argparse.Namespace) -> None:
     cal = g.calendar(run.state["names"][0])
-    changes: dict[str, tuple[str, dict[str, Any]]] = {
-        "hour": ("M1 an hour later", times(when(0, 10))),
-        "day": ("M3 a day later", times(when(1, 9))),
-        "rule": ("M4 every other week", {"recurrence": ["RRULE:FREQ=WEEKLY;INTERVAL=2;COUNT=5"]}),
-        "zone": ("M5 another zone", times(when(0, 9), "America/New_York")),
+    five = "COUNT=5"
+    changes: dict[str, tuple[str, str, dict[str, Any]]] = {
+        "hour": ("M1 an hour later", five, times(when(0, 10))),
+        "day": ("M3 a day later", five, times(when(1, 9))),
+        "rule": ("M4 every other week", five, weekly("INTERVAL=2;COUNT=5")),
+        "zone": ("M5 another zone", five, times(when(0, 9), "America/New_York")),
+        "fewer": ("M6 the rule ends sooner", five, weekly("COUNT=4")),
+        "more": ("M7 the rule ends later", five, weekly("COUNT=8")),
+        "until": ("M8 the same end as a date", five, weekly(until(9))),
+        "left": ("M9 an hour later, the end as it was", until(9), times(when(0, 10))),
+        "along": ("M10 an hour later, the end too", until(9), {**times(when(0, 10)), **weekly(until(10))}),
     }
-    for n, (name, (question, change)) in enumerate(changes.items()):
+    for n, (name, (question, end, change)) in enumerate(changes.items()):
         eid = f"musubit2{run.state['run']}{n}"
-        held = series(g, cal, name, eid)
+        held = series(g, cal, name, eid, end)
         ans = g.call(f"{name}-change", "PATCH", f"{g.events(cal)}/{eid}", NONE, change)
         run.note(f"{question}: answer", {"http": ans.status})
         need(ans, 200)
