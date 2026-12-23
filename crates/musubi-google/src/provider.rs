@@ -28,8 +28,9 @@ use musubi_model::provider::{
 };
 use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::{
-    AccountCx, ChangePage, CollectionRef, Cursor, EntityKind, Provider, ProviderDescriptor, Raw,
-    ReauthReason, RemoteKey, RemoteObject, SyncError, TimeWindow, Validator,
+    AccountCx, AccountId, ChangePage, CollectionRef, Cursor, EntityKind, Provider,
+    ProviderDescriptor, Raw, ReauthReason, RemoteKey, RemoteObject, StoreError, SyncError,
+    TimeWindow, Validator,
 };
 use reqwest::header::RETRY_AFTER;
 use reqwest::{RequestBuilder, Response, StatusCode, Url};
@@ -90,7 +91,7 @@ pub struct GoogleProvider {
     pub(crate) config: GoogleConfig,
     /// Used by [`PushSource::verify`], which has no [`AccountCx`].
     pub(crate) clock: Arc<dyn Clock>,
-    /// One People write or `locate` at a time per account (plan K5).
+    /// One People write or `locate` at a time per Google user (plan K5).
     pub(crate) people_locks: PeopleLocks,
 }
 
@@ -108,7 +109,14 @@ impl GoogleProvider {
     /// Installs rustls' `ring` provider as the process default if none is
     /// installed yet: reqwest is built with `rustls-no-provider` (no aws-lc-rs)
     /// and takes the process default.
-    pub fn new(config: GoogleConfig, clock: Arc<dyn Clock>) -> Result<Self, BoxError> {
+    ///
+    /// `user_of` names the Google user (`sub`) of an account: the contact
+    /// writes of all accounts of one user go out one at a time.
+    pub fn new(
+        config: GoogleConfig,
+        clock: Arc<dyn Clock>,
+        user_of: impl Fn(AccountId) -> Result<String, StoreError> + Send + Sync + 'static,
+    ) -> Result<Self, BoxError> {
         for base in [&config.api_base, &config.tasks_base, &config.people_base] {
             if base.cannot_be_a_base() {
                 return Err(format!("API base {base} cannot be a base URL").into());
@@ -124,7 +132,7 @@ impl GoogleProvider {
             http,
             config,
             clock,
-            people_locks: PeopleLocks::default(),
+            people_locks: PeopleLocks::new(Box::new(user_of)),
         })
     }
 

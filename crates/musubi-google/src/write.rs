@@ -17,7 +17,7 @@
 //! - **People:** `createContact` with the client key in `clientData`,
 //!   `updateContact` with the etag in the body and `updatePersonFields`,
 //!   `deleteContact` (no etag: compared by a `get` first). One People write
-//!   or `locate` at a time per account.
+//!   or `locate` at a time per Google user, whichever accounts are theirs.
 //!
 //! An update sends only the top-level fields that differ from the base, and
 //! `null` for a removed one: Google keeps everything else as stored. The
@@ -45,8 +45,8 @@ use musubi_model::provider::Provider;
 use musubi_model::remote::RemoteRef;
 use musubi_model::{
     AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId,
-    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, SyncError, Validator,
-    WriteOp, WriteRequest,
+    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, StoreError, SyncError,
+    Validator, WriteOp, WriteRequest,
 };
 use reqwest::header::{IF_MATCH, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
@@ -85,15 +85,38 @@ const UPDATABLE: &[&str] = &[
     "urls",
 ];
 
-/// One lock per account for People writes.
-// shortcut: per process and per AccountId, so two daemons or two tenants on one Google user can still write at once; upgrade to a lock keyed by the Google user across processes if O8's limit shows up as People errors.
-#[derive(Debug, Default)]
-pub(crate) struct PeopleLocks(Mutex<HashMap<AccountId, Arc<futures_util::lock::Mutex<()>>>>);
+/// The Google user (`sub`) an account belongs to.
+pub(crate) type UserOf = Box<dyn Fn(AccountId) -> Result<String, StoreError> + Send + Sync>;
+
+/// One lock per Google user for People writes: Google asks for one mutate
+/// request at a time per user (O8), and two tenants may connect the same one.
+/// The node is the only process on its accounts (`musubi-syncd` holds the
+/// data directory's lock), so the lock lives in memory.
+pub(crate) struct PeopleLocks {
+    user_of: UserOf,
+    locks: Mutex<HashMap<String, Arc<futures_util::lock::Mutex<()>>>>,
+}
 
 impl PeopleLocks {
-    fn of(&self, account: AccountId) -> Arc<futures_util::lock::Mutex<()>> {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(account).or_default().clone()
+    pub(crate) fn new(user_of: UserOf) -> Self {
+        Self {
+            user_of,
+            locks: Mutex::default(),
+        }
+    }
+
+    /// Waits for the lock of the account's user. An unknown user is an error,
+    /// not a write without the lock.
+    async fn hold(
+        &self,
+        account: AccountId,
+    ) -> Result<futures_util::lock::OwnedMutexGuard<()>, SyncError> {
+        let user = (self.user_of)(account).map_err(|e| SyncError::Transient(e.into()))?;
+        let lock = {
+            let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(user).or_default().clone()
+        };
+        Ok(lock.lock_owned().await)
     }
 }
 
@@ -404,8 +427,7 @@ impl ProviderWrite for GoogleProvider {
             Target::Calendar => self.apply_event(cx, req, o.collection).await,
             Target::Tasks(list) => self.apply_task(cx, req, list).await,
             Target::People => {
-                let lock = self.people_locks.of(cx.account);
-                let _held = lock.lock().await;
+                let _held = self.people_locks.hold(cx.account).await?;
                 self.apply_person(cx, req).await
             }
         }
@@ -416,8 +438,7 @@ impl ProviderWrite for GoogleProvider {
         let found = |obj: Option<RemoteObject>| obj.map_or(Located::Absent, Located::found);
         match (&req.op, o.target) {
             (WriteOp::Update { target, .. } | WriteOp::Delete { target, .. }, Target::People) => {
-                let lock = self.people_locks.of(cx.account);
-                let _held = lock.lock().await;
+                let _held = self.people_locks.hold(cx.account).await?;
                 Ok(found(self.current(cx, target.clone()).await?))
             }
             // shortcut: a series update with instances is located by the series alone, so a lost answer is resent and the resend finds its instances ours (`patch_instances`); locate the instances too if a resend ever costs more than one read each.
@@ -444,8 +465,7 @@ impl ProviderWrite for GoogleProvider {
                     .await
             }
             (WriteOp::Create { client_key, .. }, Target::People) => {
-                let lock = self.people_locks.of(cx.account);
-                let _held = lock.lock().await;
+                let _held = self.people_locks.hold(cx.account).await?;
                 self.locate_person(cx, client_key, req.sent_at).await
             }
             _ => Err(permanent("unknown write operation")),

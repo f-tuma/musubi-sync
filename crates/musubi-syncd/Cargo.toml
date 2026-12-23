@@ -57,6 +57,10 @@ name = "backup_lock"
 required-features = ["crash-points"]
 
 [[test]]
+name = "one_writer"
+required-features = ["crash-points"]
+
+[[test]]
 name = "crash_write"
 required-features = ["crash-points"]
 

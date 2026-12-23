@@ -46,7 +46,7 @@ async fn env(config: Config) -> Env {
     let mut google = GoogleConfig::new("client", SecretString::from("secret"));
     google.api_base = g.calendar_api().parse().unwrap();
     google.token_url = g.token_url().parse().unwrap();
-    let p = GoogleProvider::new(google, Arc::new(WallClock)).unwrap();
+    let p = GoogleProvider::new(google, Arc::new(WallClock), |a| Ok(a.to_string())).unwrap();
     let mut cx = account_cx(AccountId::from_u128(1), Timestamp::now());
     cx.credential = Credential::Bearer(g.access_token().into());
     cx.clock = Arc::new(WallClock);

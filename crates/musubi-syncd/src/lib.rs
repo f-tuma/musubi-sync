@@ -127,7 +127,7 @@ pub struct App {
     /// tenants, and one backup runs at a time.
     tenant_set: RwLock<()>,
     data_dir: PathBuf,
-    _lock: LockFile,
+    lock: Arc<LockFile>,
 }
 
 impl App {
@@ -140,7 +140,7 @@ impl App {
         musubi_store_sqlite::datadir::private_dir_all(&c.data_dir).map_err(data)?;
         // An existing directory keeps its mode otherwise; it holds every secret.
         musubi_store_sqlite::datadir::set_mode(&c.data_dir, 0o700).map_err(data)?;
-        let lock = lock_data_dir(&c.data_dir)?;
+        let lock = Arc::new(lock_data_dir(&c.data_dir)?);
         musubi_store_sqlite::datadir::check_start(&c.data_dir, &c.accept_log_dir()).map_err(err)?;
         let control = Arc::new(SqliteControl::open(&c.data_dir.join("control.db")).map_err(err)?);
         // The lock makes this the only node on the directory: leases left by a
@@ -166,6 +166,13 @@ impl App {
                     requests_per_minute: Some(g.requests_per_minute),
                 },
                 clock.clone(),
+                {
+                    let control = control.clone();
+                    move |a| {
+                        let account = control.account(a)?.ok_or(StoreError::NotFound)?;
+                        Ok(account.subject)
+                    }
+                },
             )
             .map_err(err)?,
         );
@@ -251,7 +258,7 @@ impl App {
             removing: tokio::sync::Mutex::default(),
             tenant_set: RwLock::default(),
             data_dir: c.data_dir.clone(),
-            _lock: lock,
+            lock,
         }))
     }
 
@@ -304,6 +311,14 @@ impl App {
             .layer(axum::middleware::map_response(json_errors))
             .layer(DefaultBodyLimit::max(BODY_LIMIT))
             .with_state(self)
+    }
+
+    /// Keeps the data directory locked until this process is gone, not only
+    /// until the node is dropped: a delivery or a store call the engine still
+    /// runs then must not meet the next node's.
+    pub fn lock_until_exit(&self) {
+        // Never dropped, so never unlocked: the kernel does it at the exit.
+        std::mem::forget(self.lock.clone());
     }
 
     /// The control store (shared with the engine).

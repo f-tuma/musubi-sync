@@ -102,6 +102,7 @@ async fn google_items_redecode_canonically_identical_with_nothing_journaled() {
                 requests_per_minute: Some(600),
             },
             Arc::new(clock.clone()),
+            |a| Ok(a.to_string()),
         )
         .expect("provider");
         Engine::new(

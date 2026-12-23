@@ -14,7 +14,8 @@ use musubi_model::write::{
 };
 use musubi_model::{
     AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId, Provider,
-    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SyncError, WriteOp, WriteRequest,
+    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, StoreError, SyncError, WriteOp,
+    WriteRequest,
 };
 use musubi_testkit::account_cx;
 use musubi_testkit::google::{Config, Endpoint, FakeGoogle, Fault};
@@ -37,6 +38,16 @@ struct Env {
     cx: AccountCx,
 }
 
+/// Accounts 1 and 2 are two tenants' accounts of one Google user, 3 is
+/// another user's; the store cannot read 4.
+fn user_of(a: AccountId) -> Result<String, StoreError> {
+    match a.as_u128() {
+        1 | 2 => Ok("ada".into()),
+        3 => Ok("bea".into()),
+        _ => Err(StoreError::NotFound),
+    }
+}
+
 async fn env() -> Env {
     let g = FakeGoogle::start(Config::default()).await.unwrap();
     let mut google = GoogleConfig::new("client", SecretString::from("secret"));
@@ -45,7 +56,7 @@ async fn env() -> Env {
     google.people_base = g.people_api().parse().unwrap();
     google.token_url = g.token_url().parse().unwrap();
     google.discover_tasks_people = true;
-    let p = GoogleProvider::new(google, Arc::new(WallClock)).unwrap();
+    let p = GoogleProvider::new(google, Arc::new(WallClock), user_of).unwrap();
     let mut cx = account_cx(AccountId::from_u128(1), Timestamp::now());
     cx.credential = Credential::Bearer(g.access_token().into());
     cx.clock = Arc::new(WallClock);
@@ -679,6 +690,52 @@ async fn people_create_update_delete() {
     );
 }
 
+/// Google counts by user (O8): two tenants may have connected the same one.
+#[tokio::test]
+async fn people_writes_of_two_accounts_of_one_user_run_one_at_a_time() {
+    let e = env().await;
+    let cx = |id| {
+        let mut cx = account_cx(AccountId::from_u128(id), Timestamp::now());
+        cx.credential = Credential::Bearer(e.g.access_token().into());
+        cx
+    };
+    let (ada, ada2, bea) = (cx(1), cx(2), cx(3));
+    let a = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
+    let b = create(EntityKind::Contact, contacts(), "b", new_contact("Bea"));
+    // The latency gives a second request room to overlap the first.
+    e.g.set_latency(Duration::from_millis(100));
+    let (x, y) = tokio::join!(e.p.apply(&ada, &a), e.p.apply(&ada2, &b));
+    applied(x.unwrap());
+    applied(y.unwrap());
+    assert_eq!(e.g.max_in_flight(), 1);
+    // Another user does not wait.
+    e.g.set_latency(Duration::ZERO);
+    e.g.hold();
+    let c = create(EntityKind::Contact, contacts(), "c", new_contact("Cyd"));
+    let d = create(EntityKind::Contact, contacts(), "d", new_contact("Dee"));
+    let both = async {
+        tokio::time::timeout(Duration::from_secs(30), e.g.reached(2))
+            .await
+            .expect("two users were serialised");
+        e.g.release();
+    };
+    let (x, y, ()) = tokio::join!(e.p.apply(&ada, &c), e.p.apply(&bea, &d), both);
+    applied(x.unwrap());
+    applied(y.unwrap());
+}
+
+/// Without the user there is no lock to take: nothing is sent.
+#[tokio::test]
+async fn a_people_write_of_an_unknown_user_is_not_sent() {
+    let e = env().await;
+    let mut cx = account_cx(AccountId::from_u128(4), Timestamp::now());
+    cx.credential = Credential::Bearer(e.g.access_token().into());
+    let req = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
+    let err = e.p.apply(&cx, &req).await.unwrap_err();
+    assert!(matches!(err, SyncError::Transient(_)), "{err:?}");
+    assert!(e.g.requests().is_empty());
+}
+
 #[tokio::test]
 async fn people_lost_create_and_visibility_delay() {
     let e = env().await;
@@ -921,6 +978,7 @@ fn capabilities_after_t13() {
     let p = GoogleProvider::new(
         GoogleConfig::new("client", SecretString::from("secret")),
         Arc::new(WallClock),
+        user_of,
     )
     .unwrap();
     assert!(p.writer().is_some());
