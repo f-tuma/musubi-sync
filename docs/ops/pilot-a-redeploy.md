@@ -36,12 +36,16 @@ same tree, `e7064ea55a6e1faabc5e25b70bdb5d08c32c1a21` (`git rev-parse "$C^{tree}
   reworked since the last dm-log-writes run (#95/#96), so that was repeated in a throwaway VM: the
   node started at every one of 2422 power loss points on ext4 (964), XFS (934) and btrfs `nodatacow` (524),
   no write seen at one point was missing at a later one, and the last state held every acknowledged
-  write. The host's data volume is on ext4. Numbers: `../research/phase3/powerloss.md`, sections 5 and 6.
+  write. The H1 variant (kill before the sync, restart, repeat, power loss) was repeated too, on the same node
+  code with the test script fixed (`4d7dbd0`): 1101 points on the three, no failure. The host's data volume
+  is on ext4. Numbers: `../research/phase3/powerloss.md`, sections 5 and 6.
 - **E3, E4**: never done; this sheet does them (3.9, section 6).
 
 ## 2. Before the day
 
-- `C` stays the commit above when `main` moves on: a newer one needs E1 and E2 again.
+- `C` does not follow `main`; only Filip changes it. A newer `C` goes into section 1, 3.1 and 3.3 and needs E1
+  and E2 again. If it changes the accept log or the outbox, E2 includes a new dm-log-writes run, not only the
+  LazyFS rounds.
 - The owner's age key exists and its public line is at hand; so is the read-only S3 key with the bucket
   policy (runbook 9.3 steps 1 and 4). Read the bucket's present policy before replacing it.
 - `backup.env` and `rclone.conf` are on the host (runbook 9.3 step 5), written in an editor with
@@ -275,8 +279,8 @@ cp -a "$b" "$KEEP/check"; versions "$KEEP/check"; rm -r "$KEEP/check"
 Check: `{"tenants":1}`; the content lists both accounts and the counts of 3.8; versions 3, 6, 3.
 
 Then Dokploy, application → **Volume Backups** → create: volume `musubi-pilot-offsite`, destination
-`Musubi`, prefix `pilot-a`, schedule `30 4 * * *`, keep latest `14`, turn off container **off**, no
-encryption of the destination. Press **Run** once, wait for its end, then:
+`Musubi`, prefix `pilot-a`, schedule `30 4 * * *`, keep latest `14`. Leave **Turn Off Container**
+unchecked and the destination without encryption. Press **Run** once, wait for its end, then:
 
 ```sh
 systemctl start musubi-pilot-backup-verify.service ; journalctl -u musubi-pilot-backup-verify -n 20
@@ -376,9 +380,10 @@ Then the switch, the third outage:
 ```sh
 cp -p "$KEEP/config.json" /etc/musubi-pilot-a/config.json
 cid=$(running)
-docker service scale --detach "$APP=0" && docker wait "$cid"
-[ -z "$(running)" ] && mkdir "$KEEP/data-new" &&
-  find "$vol" -mindepth 1 -maxdepth 1 -exec mv -t "$KEEP/data-new" {} + &&
+mkdir "$KEEP/data-new" && docker service scale --detach "$APP=0" && docker wait "$cid"
+[ -z "$(running)" ] &&
+  { [ -e "$KEEP/data-new/moved" ] ||
+    { find "$vol" -mindepth 1 -maxdepth 1 -exec mv -t "$KEEP/data-new" {} + && touch "$KEEP/data-new/moved"; }; } &&
   find "$KEEP/data-old" -mindepth 1 -maxdepth 1 -exec mv -t "$vol" {} + &&
   docker service scale "$APP=1"
 code
@@ -386,6 +391,10 @@ code
 
 Check: `docker wait` prints `0` (an error or another number only if the new node was not running properly),
 then `401`; then 3.8 with the revision `$R`. The new node's files stay in `$KEEP/data-new` for the analysis.
+
+If a move fails, the node stays at 0 with its files in two places. Do not scale it up by hand: fix the cause and
+paste the block again from `[ -z "$(running)" ]` on. It goes on where it stopped and starts the node only when all
+old files are back.
 
 Dokploy still points at `C`, and its next deploy would bring the new version back. So set the branch
 (`git push --force-with-lease origin "$R:refs/heads/deploy/pilot-a"`) and `REVISION=$R` back at once, and
@@ -513,10 +522,16 @@ Check: the first line is the acknowledgement; the write is known after the resta
 curl -sS -H @/etc/musubi-pilot-a/tenant.h "$API/v1/mutations/$(field "$a" mutation)"; echo
 e=$(field "$a" entity)
 rev=$(field "$(curl -sS -H @/etc/musubi-pilot-a/tenant.h "$API/v1/entities/$e")" rev)
-b=$(send "$n-delete" '{"kind":"contact","op":"delete","entity":"'"$e"'","base_rev":'"$rev"'}'); sleep 5; state "$(field "$b" mutation)"
+b=$(send "$n-delete" '{"kind":"contact","op":"delete","entity":"'"$e"'","base_rev":'"$rev"'}'); echo "$b"
+for _ in $(seq 72); do
+  s=$(state "$(field "$b" mutation)")
+  case $(field "$s" state) in synced|conflict|failed|cancelled) break ;; esac
+  sleep 10
+done; echo "$s"
 ```
 
-Pass: the create `synced`, exactly one contact of that name in Google in between, the delete `synced`.
+The loop ends at the delete's final state, or after about twelve minutes. Pass: the create `synced`, exactly one
+contact of that name in Google in between, the delete `synced`. Any other last state fails the drill.
 
 ## 8. What Filip has to do himself
 
