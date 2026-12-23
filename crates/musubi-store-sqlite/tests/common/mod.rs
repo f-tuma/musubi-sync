@@ -204,6 +204,19 @@ pub fn journal(
     }
 }
 
+/// An event whose raw body is `size` bytes, unique per key.
+pub fn big(key: &str, size: usize) -> ItemWrite {
+    let mut w = event(key, "1", 1);
+    let body = format!(r#"{{"id":"{key}","pad":"{}"}}"#, "x".repeat(size));
+    w.raw = Raw {
+        media_type: MediaType::Json,
+        body: body.clone().into_bytes(),
+    };
+    w.raw_hash = w.raw.hash();
+    w.canonical = Some(RawValue::from_string(r#"{"big":true}"#.into()).unwrap());
+    w
+}
+
 /// Whether every frame of the WAL whose index file is `shm` is in the
 /// database: `mxFrame` against `nBackfill` of the WAL index header.
 pub fn all_moved(shm: &std::path::Path) -> bool {
