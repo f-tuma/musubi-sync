@@ -508,6 +508,32 @@ async fn per_account_concurrency_limit_blocks_a_third_job() {
     .await;
 }
 
+/// The clock stands still, so only the end of another job of the account can
+/// bring back the jobs turned away.
+#[tokio::test]
+async fn a_free_slot_of_the_account_starts_the_next_waiting_job() {
+    let h = H::build(
+        |c| c.sync_concurrency = 4,
+        |f| {
+            let mut d = musubi_model::Provider::descriptor(&f);
+            d.limits.max_concurrency_per_account = Some(1);
+            f.with_descriptor(d)
+        },
+    );
+    for name in ["cal2", "cal3", "cal4"] {
+        h.fake.add_collection(meta(name));
+    }
+    h.fake.hold_full_reads();
+    h.engine.connect(ACCOUNT).await.unwrap();
+    let _running = h.engine.start();
+    until(|| h.fake.calls().full_reads == 1).await;
+    idle_for(Duration::from_millis(100)).await;
+    assert_eq!(h.fake.calls().full_reads, 1, "the others wait");
+
+    h.fake.release_full_reads();
+    until(|| h.fake.calls().full_reads == 4).await;
+}
+
 /// [`CanonicalCodec`] under a new mapping version.
 struct CanonicalV2;
 

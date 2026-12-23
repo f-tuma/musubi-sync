@@ -10,7 +10,7 @@
 //! Every committed page is reported to the [`CommitSink`] given at
 //! construction; the HTTP layer connects it to its change bus.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,7 +33,7 @@ use musubi_model::{
     Event, ItemId, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task,
     TenantId, TenantStore, TokenVault,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 mod accept;
 mod asof;
@@ -537,12 +537,30 @@ struct AccountRt {
     limiter: Arc<dyn Limiter>,
     /// `limits.max_concurrency_per_account` (plan 7.4); `None` without a limit.
     running: Option<Arc<Semaphore>>,
+    /// Jobs turned away because of that limit, longest wait first.
+    waiting: VecDeque<JobSpec>,
     blocked_until: Option<Timestamp>,
     unauthorized: bool,
     /// Discoveries started since the engine started.
     discoveries: u64,
     /// The start number (of `discoveries`) of the last discovery that worked.
     discovered: u64,
+}
+
+impl AccountRt {
+    /// A slot for `job` (`None` without a limit), else the job waits. Both under
+    /// the lock of the accounts: a slot given back later finds the job.
+    fn slot(&mut self, job: &JobSpec) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        self.waiting.retain(|w| w.kind != job.kind);
+        let Some(running) = &self.running else {
+            return Ok(None);
+        };
+        let slot = running.clone().try_acquire_owned();
+        if slot.is_err() {
+            self.waiting.push_back(job.clone());
+        }
+        slot.map(Some)
+    }
 }
 
 /// In-memory per-collection state: full reads ended since the last delta
