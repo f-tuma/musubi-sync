@@ -19,7 +19,7 @@ use super::TailState;
 use super::format::{
     self, Body, Crc, CrcIndex, F_WRITE_END, HEADER_LEN, Header, HeaderRead, MAX_BATCH, TAIL_MAX,
 };
-use super::segment::{Segment, create_segment};
+use super::segment::{Segment, create_segment, remove_unfinished};
 use super::{AcceptLogError, Event, Probe, SyncKind, random_id, segment_path, sync, write_once};
 
 /// A data record of the log.
@@ -477,7 +477,8 @@ pub(super) fn read(
 
 impl Found {
     /// Cuts and seals the last segment as [`read`] decided and starts the new
-    /// segment at `head + 1`, all durable.
+    /// segment at `head + 1`, all durable. Removes what a crash left of an
+    /// unfinished segment.
     pub(super) fn finish(
         self,
         dir: &Path,
@@ -504,6 +505,7 @@ impl Found {
             write_once(&f, commit, *k, probe)?;
             sync(&f, SyncKind::Seal, probe)?;
         }
+        remove_unfinished(dir)?;
         let replace = matches!(self.tail, Tail::Replace);
         let active = create_segment(dir, log_id, self.head + 1, replace, room, probe)?;
         let mut segments = self.segments;

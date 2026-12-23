@@ -133,7 +133,7 @@ Soubor `.commit` vedle segmentu není: záznam o potvrzení leží v témže sou
 | neúplný konec souboru (v mezích) | odřízne se |
 | za posledním platným záznamem jen nuly: rezerva, nebo zápis, ze kterého nic nepřežilo (v mezích) | odříznou se; poslední dávka zůstane, s `C` i bez něj |
 | záznam, který sám končí nulovými bajty, a za ním rezerva | platný; konec dat určuje délka záznamu, ne poslední nenulový bajt |
-| nedokončené založení segmentu (`.log.tmp`) | ignoruje se, další založení ho přepíše |
+| nedokončené založení segmentu (`.log.tmp`) | není to segment; recovery ho smaže, než založí nový |
 | poslední segment s utrženou nebo nulovou hlavičkou | prázdný, smaže se a založí se nový |
 | po `kill -9` ponechaný konec, který byl jen v page cache | ponechá se a `fdatasync` při zapečetění ho udělá trvalým dřív, než ho kdokoli potvrdí |
 

@@ -131,7 +131,7 @@ pub(super) fn create_segment(
         return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
     }
     let tmp = path.with_extension("log.tmp");
-    // A `.tmp` left by a crash here is overwritten.
+    // A `.tmp` left by a crash here is overwritten, or removed by the next recovery.
     let file = File::options()
         .create(true)
         .truncate(true)
@@ -154,4 +154,21 @@ pub(super) fn create_segment(
     probe.point("acceptlog-segment-created");
     sync_dir(dir, probe)?;
     Ok(seg)
+}
+
+/// Removes every `seg-<position>.log.tmp` of `dir`: a crash in [`create_segment`]
+/// left it, and after a restore no segment of that position may come again.
+/// Not synced: one that comes back in a power loss is removed the next time.
+pub(super) fn remove_unfinished(dir: &Path) -> io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name();
+        let pos = (name.to_str())
+            .and_then(|n| n.strip_prefix("seg-"))
+            .and_then(|n| n.strip_suffix(".log.tmp"));
+        if pos.is_some_and(|p| p.parse::<u64>().is_ok()) {
+            std::fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
 }

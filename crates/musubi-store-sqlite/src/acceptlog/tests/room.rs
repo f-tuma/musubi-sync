@@ -252,6 +252,94 @@ fn acceptlog_room_unfinished_segment_is_ignored() {
     assert!(!tmp.exists());
 }
 
+/// A restore starts the log at a far position, where no segment of the old
+/// name comes again: it removes the `.tmp` too, and nothing it does not know.
+/// A restore that fails leaves everything.
+#[test]
+fn acceptlog_room_unfinished_segment_goes_with_a_restore() {
+    let d = tempfile::tempdir().unwrap();
+    let restore = |dir: &Path| {
+        restore_log(&Restore {
+            dir: dir.to_owned(),
+            backup_log_head: 200,
+            applied: vec![],
+            discard_log: false,
+            now: jiff::Timestamp::now(),
+        })
+    };
+    let unfinished = |dir: &Path, pos| {
+        let tmp = segment_path(dir, pos).with_extension("log.tmp");
+        std::fs::write(&tmp, vec![0; HEADER_LEN + ROOM]).unwrap();
+        tmp
+    };
+
+    let behind = d.path().join("behind");
+    fixture().save(&behind);
+    let tmp = unfinished(&behind, 101);
+    let e = restore(&behind).unwrap_err();
+    assert!(matches!(e, AcceptLogError::LogBehindBackup { .. }), "{e}");
+    assert!(tmp.exists());
+
+    // Killed while its first segment was made.
+    let new = d.path().join("new");
+    std::fs::create_dir(&new).unwrap();
+    unfinished(&new, 1);
+    std::fs::write(new.join("other.log.tmp"), "").unwrap();
+    let r = restore(&new).unwrap().r.0;
+    assert_eq!(r, 200 + RESTORE_GAP);
+    let names: std::collections::BTreeSet<_> = std::fs::read_dir(&new)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let left = [
+        new.join(".lock"),
+        new.join("other.log.tmp"),
+        segment_path(&new, r + 1),
+    ];
+    assert_eq!(names, left.into());
+}
+
+/// A log goes to a binary from before the room and back. `room.seg` is a log
+/// with 4 KiB of room and commands 1 to 3, its writer killed. That older binary
+/// opened it, appended 4 to 6 and was killed too: `older-*.seg` are its files.
+/// Here the writer must still write `room.seg` up to the random ids, so the
+/// older binary reads the logs of today, and both logs must open.
+#[test]
+fn acceptlog_room_goes_to_an_older_binary_and_back() {
+    let with: &[u8] = include_bytes!("fixtures/room.seg");
+    let older: [(u64, &[u8]); 2] = [
+        (1, include_bytes!("fixtures/older-1.seg")),
+        (4, include_bytes!("fixtures/older-4.seg")),
+    ];
+    let d = tempfile::tempdir().unwrap();
+
+    let today = d.path().join("today");
+    let mut o = opts(&today);
+    o.room = Some(4096);
+    o.commit_idle = Duration::from_secs(3600);
+    let (log, _) = AcceptLog::open(o).unwrap();
+    for p in 1..=3 {
+        log.submit(cmd(p)).unwrap().wait().unwrap();
+    }
+    let written = segment(&today, 1);
+    log.close().unwrap();
+    for b in [with, &written] {
+        let mut s = Seg::new(1, u64::from_le_bytes(b[20..28].try_into().unwrap()));
+        s.batch(1).batch(1).batch(1);
+        s.b.resize(HEADER_LEN + 4096, 0);
+        assert!(s.b == b, "the bytes of the log changed");
+    }
+
+    for (name, files, head) in [("room", &[(1, with)][..], 3), ("older", &older, 6)] {
+        let dir = d.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        for (first, b) in files {
+            std::fs::write(segment_path(&dir, *first), b).unwrap();
+        }
+        check(&dir, Ok(head));
+    }
+}
+
 #[cfg(feature = "crash-points")]
 mod probed {
     use super::*;
