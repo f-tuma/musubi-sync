@@ -1,0 +1,26 @@
+---
+source: crates/musubi-ical/tests/series_move.rs
+expression: "changes(&base, &out)"
+---
+-DTSTART;TZID="W. Europe Standard Time":20261102T090000
+-DTEND;TZID="W. Europe Standard Time":20261102T091500
+-EXDATE;TZID="W. Europe Standard Time":20261123T090000
+-RDATE;TZID="W. Europe Standard Time":20261125T090000
+-RECURRENCE-ID;TZID="W. Europe Standard Time":20261116T090000
+-RECURRENCE-ID;TZID="W. Europe Standard Time":20261130T090000
+-DTSTART;TZID="W. Europe Standard Time":20261130T090000
+-DTEND;TZID="W. Europe Standard Time":20261130T091500
+-RECURRENCE-ID;TZID="W. Europe Standard Time":20261207T090000
+-DTSTART;TZID="W. Europe Standard Time":20261207T090000
+-DTEND;TZID="W. Europe Standard Time":20261207T091500
++DTSTART;TZID="W. Europe Standard Time":20261102T100000
++DTEND;TZID="W. Europe Standard Time":20261102T101500
++EXDATE;TZID="W. Europe Standard Time":20261123T100000
++RDATE;TZID="W. Europe Standard Time":20261125T100000
++RECURRENCE-ID;TZID="W. Europe Standard Time":20261116T100000
++RECURRENCE-ID;TZID="W. Europe Standard Time":20261130T100000
++DTSTART;TZID="W. Europe Standard Time":20261130T100000
++DTEND;TZID="W. Europe Standard Time":20261130T101500
++RECURRENCE-ID;TZID="W. Europe Standard Time":20261207T100000
++DTSTART;TZID="W. Europe Standard Time":20261207T100000
++DTEND;TZID="W. Europe Standard Time":20261207T101500

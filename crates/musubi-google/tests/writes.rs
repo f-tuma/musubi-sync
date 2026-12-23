@@ -6,8 +6,8 @@ use std::time::Duration;
 use jiff::Timestamp;
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
 use musubi_model::capability::ConditionalWrite;
-use musubi_model::provider::{Clock, Credential};
-use musubi_model::remote::RemoteRef;
+use musubi_model::provider::{Clock, Codec, Credential, Decoded};
+use musubi_model::remote::{MediaType, RemoteRef, Validator};
 use musubi_model::store::reserved_key;
 use musubi_model::write::{
     CodecWrite, ContactPatch, EventPatch, SendUpdates, TaskPatch, WriteBase,
@@ -679,6 +679,50 @@ async fn people_create_update_delete() {
     );
 }
 
+/// `updateContact` answers 400 to a second name, note or birthday, and one
+/// of the Google profile is not the contact's: only the contact's own is
+/// sent, and the profile's stays.
+#[tokio::test]
+async fn a_single_value_is_sent_without_the_profiles() {
+    let e = env().await;
+    let person = include_str!("fixtures/people/two_sources.json");
+    let person: Value = serde_json::from_str(person).unwrap();
+    let key = e.g.put_contact(person.clone());
+    let stored = e.g.contacts().pop().unwrap();
+    let base = RemoteObject::new(
+        RemoteKey(key),
+        EntityKind::Contact,
+        Validator(stored["etag"].as_str().unwrap().into()),
+        Raw {
+            media_type: MediaType::Json,
+            body: serde_json::to_vec(&stored).unwrap(),
+        },
+    );
+    let patch = json!({
+        "anniversaries": [{"kind": "birth", "date": {"year": 1990, "month": 5, "day": 8}}],
+        "notes": ["Met in Praha"],
+        "name": {"full": "Jana Malá", "components": [
+            {"kind": "given", "value": "Jana"}, {"kind": "surname", "value": "Malá"}]},
+    });
+    let patch = ContactPatch(patch.as_object().unwrap().clone());
+    let next = PeopleCodec::encode(Some(&base.raw), &patch).unwrap();
+    let o = applied(
+        e.apply(&update(EntityKind::Contact, &base, contacts(), next))
+            .await,
+    );
+    let now = body(&o);
+    for field in ["names", "biographies", "birthdays"] {
+        let all = now[field].as_array().unwrap();
+        assert_eq!(all.len(), 2, "{field}: {all:?}");
+        assert!(all.contains(&person[field][0]), "{field}: {all:?}");
+    }
+    let Decoded::Canonical(c) = PeopleCodec::decode(&o.raw) else {
+        panic!("not a contact");
+    };
+    assert_eq!(c.notes, ["Met in Praha"]);
+    assert_eq!(c.anniversaries[0].date.day, Some(8));
+}
+
 #[tokio::test]
 async fn people_lost_create_and_visibility_delay() {
     let e = env().await;
@@ -697,16 +741,37 @@ async fn people_lost_create_and_visibility_delay() {
     assert!(matches!(e.locate(&req).await, Located::Found { .. }));
 }
 
+/// Every request of a write or a `locate`, whatever the operation.
 #[tokio::test]
 async fn people_writes_run_one_at_a_time_per_account() {
     let e = env().await;
+    let contact = |k| create(EntityKind::Contact, contacts(), k, new_contact(k));
+    let changed = applied(e.apply(&contact("c")).await);
+    let deleted = applied(e.apply(&contact("d")).await);
+    let mut patch = Map::new();
+    patch.insert("nicknames".into(), json!(["Ada"]));
+    let next = PeopleCodec::encode(Some(&changed.raw), &ContactPatch(patch)).unwrap();
+    let (a, b) = (contact("a"), contact("b"));
+    let update = update(EntityKind::Contact, &changed, contacts(), next);
+    let delete = delete(EntityKind::Contact, &deleted, contacts());
     // The latency gives a second request room to overlap the first.
     e.g.set_latency(Duration::from_millis(100));
-    let a = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
-    let b = create(EntityKind::Contact, contacts(), "b", new_contact("Bea"));
-    let (x, y) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b));
-    applied(x.unwrap());
-    applied(y.unwrap());
+    let (w, x, y, z, lc, lu, ld) = tokio::join!(
+        e.p.apply(&e.cx, &a),
+        e.p.apply(&e.cx, &b),
+        e.p.apply(&e.cx, &update),
+        e.p.apply(&e.cx, &delete),
+        e.p.locate(&e.cx, &a),
+        e.p.locate(&e.cx, &update),
+        e.p.locate(&e.cx, &delete),
+    );
+    for out in [w, x, y] {
+        applied(out.unwrap());
+    }
+    assert!(is_deleted(&z.unwrap()));
+    for located in [lc, lu, ld] {
+        located.unwrap();
+    }
     assert_eq!(e.g.max_in_flight(), 1);
     // Calendar writes are not serialised: both wait in the fake at once.
     e.g.set_latency(Duration::ZERO);

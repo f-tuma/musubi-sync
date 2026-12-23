@@ -1,6 +1,6 @@
 //! The unchanged instances Google shows for a series. The testkit does not
-//! expand recurrences: it works out plain daily rules, and a request that
-//! needs any other rule is a panic, never a guess.
+//! expand recurrences: it works out plain daily rules and extra dates, and a
+//! request that needs any other line is a panic, never a guess.
 
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
@@ -71,8 +71,21 @@ fn utc(v: &str) -> Option<Zoned> {
     t.to_zoned(TimeZone::UTC).ok()
 }
 
-/// `FREQ=DAILY` with `INTERVAL`, `COUNT` and `UNTIL`: the one rule modelled.
+/// The instants of `<zone>:<YYYYMMDDTHHMMSS>,…`.
+fn zoned(v: &str) -> Option<Vec<Timestamp>> {
+    let (zone, times) = v.split_once(':')?;
+    let zone = TimeZone::get(zone).ok()?;
+    let instant = |t| {
+        let t = DateTime::strptime("%Y%m%dT%H%M%S", t).ok()?;
+        Some(t.to_zoned(zone.clone()).ok()?.timestamp())
+    };
+    times.split(',').map(instant).collect()
+}
+
+/// `FREQ=DAILY` with `INTERVAL`, `COUNT` and `UNTIL`, the one rule modelled,
+/// and the `RDATE;TZID=` lines beside it.
 struct Daily {
+    extra: Vec<Timestamp>,
     interval: i32,
     count: Option<i32>,
     until: Option<Until>,
@@ -84,16 +97,27 @@ enum Until {
 }
 
 impl Daily {
-    /// The rule of a `recurrence` array. Panics on every line and part but
-    /// those of a plain daily rule.
+    /// The rule and extra dates of a `recurrence` array. Panics on every line
+    /// and part but those of a plain daily rule and of `RDATE;TZID=`.
     fn of(recurrence: &Value) -> Self {
         let unknown = || -> ! {
-            panic!("the fake models instances of a plain FREQ=DAILY series only, not {recurrence}")
+            panic!(
+                "the fake models instances of a plain FREQ=DAILY series only, with RDATE;TZID= lines, not {recurrence}"
+            )
         };
-        let rule = match recurrence.as_array().map(Vec::as_slice) {
-            Some([one]) => one.as_str().and_then(|r| r.strip_prefix("RRULE:")),
-            _ => None,
-        };
+        let (mut rule, mut extra) = (None, Vec::new());
+        for line in recurrence.as_array().into_iter().flatten() {
+            let line = line.as_str().unwrap_or_default();
+            if let Some(r) = line.strip_prefix("RRULE:")
+                && rule.is_none()
+            {
+                rule = Some(r);
+            } else if let Some(dates) = line.strip_prefix("RDATE;TZID=").and_then(zoned) {
+                extra.extend(dates);
+            } else {
+                unknown()
+            }
+        }
         let Some(rule) = rule else { unknown() };
         let (mut daily, mut interval, mut count, mut until) = (false, 1, None, None);
         for part in rule.split(';') {
@@ -124,6 +148,7 @@ impl Daily {
             unknown();
         }
         Self {
+            extra,
             interval,
             count,
             until,
@@ -132,6 +157,10 @@ impl Daily {
 
     /// `at` is an occurrence of the series from `start`, both in its zone.
     fn has(&self, start: &Zoned, at: &Zoned) -> bool {
+        self.extra.contains(&at.timestamp()) || self.in_rule(start, at)
+    }
+
+    fn in_rule(&self, start: &Zoned, at: &Zoned) -> bool {
         let days = (at.date() - start.date()).get_days();
         // A start in a DST gap moves as `to_zoned` moves it.
         let nth = start
@@ -185,6 +214,21 @@ mod tests {
     }
 
     #[test]
+    fn an_extra_date_is_an_occurrence_beside_the_rule() {
+        let start: Zoned = "2026-03-27T02:30[Europe/Prague]".parse().unwrap();
+        let rdate = "RDATE;TZID=Europe/Prague:20260402T120000,20260403T120000";
+        let series = Daily::of(&json!(["RRULE:FREQ=DAILY;COUNT=2", rdate]));
+        let has = |at: &str| {
+            let at: Timestamp = at.parse().unwrap();
+            series.has(&start, &at.to_zoned(start.time_zone().clone()))
+        };
+        assert!(has("2026-03-28T01:30:00Z"), "the rule's");
+        assert!(has("2026-04-02T10:00:00Z"));
+        assert!(has("2026-04-03T10:00:00Z"));
+        assert!(!has("2026-04-02T00:30:00Z"), "after COUNT");
+    }
+
+    #[test]
     fn other_rules_panic() {
         for lines in [
             json!(["RRULE:FREQ=WEEKLY"]),
@@ -195,6 +239,18 @@ mod tests {
             json!(["RRULE:FREQ=DAILY;COUNT=2;UNTIL=20260328"]),
             json!(["RRULE:COUNT=3"]),
             json!(["RRULE:FREQ=DAILY", "EXDATE:20260328T013000Z"]),
+            json!(["RRULE:FREQ=DAILY", "RRULE:FREQ=DAILY"]),
+            json!([
+                "RRULE:FREQ=DAILY",
+                "RDATE;TZID=Europe/Prague:20260402T120000Z"
+            ]),
+            json!([
+                "RRULE:FREQ=DAILY",
+                "RDATE;TZID=Nowhere/Else:20260402T120000"
+            ]),
+            json!(["RRULE:FREQ=DAILY", "RDATE;VALUE=DATE:20260402"]),
+            json!(["RRULE:FREQ=DAILY", 1]),
+            json!(["RDATE;TZID=Europe/Prague:20260402T120000"]),
             json!([]),
         ] {
             let r = std::panic::catch_unwind(|| Daily::of(&lines));
