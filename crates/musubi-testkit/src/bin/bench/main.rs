@@ -9,9 +9,10 @@
 //! `bench [--smoke] [--syncd PATH] [--only B1,D2,Z1,...]`
 //!
 //! `--smoke` runs small (and of the Z benchmarks only Z1, Z2, Z4 and Z7,
-//! plan 12.1) and fails only on an order-of-magnitude miss (10× a
-//! time budget; Z2's request counts keep their limits); without it the scale and budgets are plan 6.5's. Prints a
-//! Markdown table; exits 1 when a budget (or smoke guard) is missed.
+//! plan 12.1) against the budgets times [`smoke_factor`], loose enough for a
+//! busy machine; without it the scale and budgets are plan 6.5's. Prints a
+//! Markdown table; exits 1 when a budget is missed and 3 when none is, but the
+//! disk was too slow to judge one, which `--smoke` never is.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,10 +28,13 @@ use tokio::sync::Mutex;
 
 mod cost;
 mod dav_sync;
+mod disk;
 mod resources;
 mod wire;
 mod writes;
 mod z2;
+
+use disk::Sync;
 
 /// The engine's push coalescing window (`musubi_engine::COALESCE`).
 const COALESCE: Duration = Duration::from_millis(150);
@@ -41,12 +45,26 @@ struct Opts {
     only: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Verdict {
+    Ok,
+    Missed,
+    /// The disk was too slow to judge the node: neither a pass nor a fail.
+    NotValid,
+}
+
+impl Verdict {
+    fn of(ok: bool) -> Self {
+        if ok { Self::Ok } else { Self::Missed }
+    }
+}
+
 struct Row {
     id: &'static str,
     what: String,
     value: String,
     budget: String,
-    ok: bool,
+    verdict: Verdict,
 }
 
 struct Node {
@@ -180,19 +198,49 @@ fn event(summary: &str, start: jiff::Timestamp, recurrence: Option<&str>) -> Val
     e
 }
 
-/// A time row: `limit` is the budget, ×10 in smoke mode.
+/// What a budget of plan 6.5 is multiplied by in smoke mode. Loose, because
+/// smoke judges on any machine, busy or not: under load it shows a time that
+/// about tripled, on a quiet machine only a much larger one. What the node adds
+/// to the disk has a closer limit ([`disk`]), and one sync more or less per
+/// write is counted by `crates/musubi-syncd/tests/syncs.rs`. The measurements
+/// behind each factor are in docs/plan/phase1.md 6.5.
+fn smoke_factor(id: &str) -> u32 {
+    match id {
+        // Mostly the fake's 150 ms answers and the coalescing window.
+        "B2" => 2,
+        "B1" => 4,
+        "B3" | "B3t" | "B4" => 5,
+        // Medians that wait for one to five syncs of a disk others use too.
+        "B5" | "Z2" => 10,
+        "Z7" => 20,
+        // 20 accounts share the node's fixed growth, which 10 000 hide.
+        "B7" | "B7n" => 5,
+        _ => panic!("{id} has no smoke factor"),
+    }
+}
+
+/// `budget`, times [`smoke_factor`] in smoke mode.
+fn limit(o: &Opts, id: &str, budget: Duration) -> Duration {
+    budget * if o.smoke { smoke_factor(id) } else { 1 }
+}
+
+/// A time row against its [`limit`].
 fn timed(o: &Opts, id: &'static str, what: String, value: Duration, budget: Duration) -> Row {
-    let limit = if o.smoke { budget * 10 } else { budget };
+    let limit = limit(o, id, budget);
     Row {
         id,
         what,
         value: ms(value),
         budget: format!(
             "< {}{}",
-            ms(budget),
-            if o.smoke { " (smoke guard ×10)" } else { "" }
+            ms(limit),
+            if o.smoke {
+                format!(" (smoke: budget ×{})", smoke_factor(id))
+            } else {
+                String::new()
+            }
         ),
-        ok: value < limit,
+        verdict: Verdict::of(value < limit),
     }
 }
 
@@ -253,8 +301,9 @@ async fn b1(o: &Opts) -> Vec<Row> {
     )]
 }
 
-/// Notification → SSE event, `iters` times, at `latency` per fake request.
-async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> Vec<Duration> {
+/// Notification → SSE event, `iters` times, at `latency` per fake request,
+/// and the disk's part: the commit of `main.db` that brings the event.
+async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> (Vec<Duration>, disk::Disk) {
     let fake = google::Config {
         seed: Seed {
             seed: 2,
@@ -276,8 +325,9 @@ async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> Vec<Duration>
     let mut sse = Sse::open(&n.api, &t.read).await;
     let mut last = sse.next_id().await;
     let primary = n.fake.primary();
-    let mut out = Vec::new();
+    let (mut out, mut disk) = (Vec::new(), disk::Disk::beside(&n, &[Sync::Db]));
     for i in 0..iters {
+        disk.probe();
         let t0 = Instant::now();
         n.fake
             .put_event(&primary, event(&format!("push {i}"), epoch(), None));
@@ -285,12 +335,12 @@ async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> Vec<Duration>
         out.push(t0.elapsed());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    out
+    (out, disk)
 }
 
 /// B2: notification → SSE at 150 ms per fake request.
 async fn b2(o: &Opts) -> Vec<Row> {
-    let v = push_to_sse(o, Duration::from_millis(150), if o.smoke { 5 } else { 20 }).await;
+    let (v, _) = push_to_sse(o, Duration::from_millis(150), if o.smoke { 5 } else { 20 }).await;
     let what = format!(
         "notification → SSE, 150 ms fake, worst of {} (p50 {})",
         v.len(),
@@ -308,24 +358,15 @@ async fn b2(o: &Opts) -> Vec<Row> {
 /// B5: notification → SSE with an instant fake, minus the coalescing window:
 /// the engine's own cost of one increment (the fake's own time included).
 async fn b5(o: &Opts) -> Vec<Row> {
-    // 200 so the p99 is not simply the worst sample of a noisy runner.
-    let v: Vec<_> = push_to_sse(o, Duration::ZERO, if o.smoke { 5 } else { 200 })
-        .await
-        .into_iter()
-        .map(|d| d.saturating_sub(COALESCE))
-        .collect();
+    let (v, disk) = push_to_sse(o, Duration::ZERO, 200).await;
+    let v: Vec<_> = v.iter().map(|d| d.saturating_sub(COALESCE)).collect();
     let what = format!(
-        "increment overhead (SSE time − 150 ms coalescing), p99 of {}, p50 {}",
-        v.len(),
-        ms(pct(&v, 0.5))
+        "increment overhead (SSE time − 150 ms coalescing) of {}",
+        v.len()
     );
-    vec![timed(
-        o,
-        "B5",
-        what,
-        pct(&v, 0.99),
-        Duration::from_millis(20),
-    )]
+    let mut rows = disk.judged(o, &what, &v, &[("B5", 0.99, Duration::from_millis(20))]);
+    rows.push(disk.report("B5", &v));
+    rows
 }
 
 /// `reqs` paged range queries of `days` days from `start()` with the query
@@ -372,7 +413,7 @@ async fn ranges(
 /// series.
 async fn b3_b4(o: &Opts) -> Vec<Row> {
     let (singles, series, reqs) = if o.smoke {
-        (495, 5, 50)
+        (495, 5, 200)
     } else {
         (4950, 50, 500)
     };
@@ -447,7 +488,7 @@ async fn b3_b4(o: &Opts) -> Vec<Row> {
 /// kinds and of open tasks, and the size of `main.db`.
 async fn b3t(o: &Opts) -> Vec<Row> {
     let (singles, series, recurring, undated, completed, tasks, reqs) = if o.smoke {
-        (495, 5, 50, 100, 100, 500, 50)
+        (495, 5, 50, 100, 100, 500, 200)
     } else {
         (4950, 50, 500, 1000, 1000, 5000, 500)
     };
@@ -524,7 +565,7 @@ async fn b3t(o: &Opts) -> Vec<Row> {
                     what,
                     value: ms(p99),
                     budget: "report".into(),
-                    ok: true,
+                    verdict: Verdict::Ok,
                 }
             });
         }
@@ -539,7 +580,7 @@ async fn b3t(o: &Opts) -> Vec<Row> {
         what: format!("main.db size, {data} (WAL {:.1} MB)", wal as f64 / 1e6),
         value: format!("{:.1} MB", main as f64 / 1e6),
         budget: "report".into(),
-        ok: true,
+        verdict: Verdict::Ok,
     });
     rows
 }
@@ -730,13 +771,21 @@ async fn main() {
     }
     println!("| # | measured | value | budget | |\n| --- | --- | --- | --- | --- |");
     for r in &rows {
-        let mark = if r.ok { "ok" } else { "MISSED" };
+        let mark = match r.verdict {
+            Verdict::Ok => "ok",
+            Verdict::Missed => "MISSED",
+            Verdict::NotValid => "NOT VALID",
+        };
         println!(
             "| {} | {} | {} | {} | {mark} |",
             r.id, r.what, r.value, r.budget
         );
     }
-    if rows.iter().any(|r| !r.ok) {
+    let any = |v| rows.iter().any(|r| r.verdict == v);
+    if any(Verdict::Missed) {
         std::process::exit(1);
+    }
+    if any(Verdict::NotValid) {
+        std::process::exit(3);
     }
 }

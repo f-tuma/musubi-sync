@@ -1136,6 +1136,7 @@ name = "musubi-recurrence"
 version = "0.0.0"
 dependencies = [
  "jiff",
+ "musubi-testkit",
  "proptest",
  "serde_json",
  "thiserror",
@@ -1213,6 +1214,7 @@ dependencies = [
  "quick-xml",
  "reqwest",
  "rusqlite",
+ "rustix",
  "rustls",
  "secrecy",
  "serde",
