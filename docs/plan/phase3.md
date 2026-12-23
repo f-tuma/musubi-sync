@@ -251,6 +251,7 @@ API ──► kontrola výchozí revize (zámek tenanta, krátký) ──► zap
 - **Promítnutí a `Sent`** jsou ve dvou souborech a požadavek v `Sent` se počítá z potvrzeného promítnutí. Žádná transakce oba nepokryje a souběh obou synchronizací by vyžadoval počítat požadavek z promítnutí, které ještě není potvrzené. Bezpečnost tomu nebrání: `Sent` bez promítnutí replay opraví, protože přijetí je v logu, a pozice žurnálu klienti před synchronizací nevidí (`synchronous=FULL` synchronizuje WAL dřív, než commit zpřístupní čtenářům).
 - **Stav poskytovatele a `Outcome`** nejde spojit bez změny formátu logu. Dnešní `Outcome` nový validátor nenese, takže kdyby se stal trvalým první, výpadek by nechal `synced` a příští úpravu proti staré verzi. Jedna synchronizace by stačila, kdyby `Outcome` stav poskytovatele nesl a replay ho zapsal do `main.db`, jako to dělá s přijetím.
 - **Šestý:** první zápis do `main.db` po checkpointu, který přenesl celý WAL, synchronizuje i novou hlavičku WAL (SQLite ji potřebuje proti poškození). Checkpoint běží nejvýš jednou za sekundu, takže osamocený zápis ho obvykle platí, v Z7 asi každý čtvrtý.
+- **První zápis do kolekce** navíc zařadí potvrzovací čtení (`CONFIRM_WITHIN`, 10 minut), a to je jedna synchronizace `control.db`. Další zápisy do téže kolekce ji neplatí, dokud čtení čeká.
 
 ### 4.2 Schéma
 

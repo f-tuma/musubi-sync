@@ -2,7 +2,8 @@
 //! syncs in a row on the same filesystem without the node, right before each
 //! sample. A strict budget is judged only when the disk alone leaves the node
 //! more than half of it; otherwise the row is [`Verdict::NotValid`]. Smoke
-//! judges only a median against a loose limit, on any disk.
+//! judges two medians on any disk: the time itself against a loose limit, and
+//! how much longer a sample was than the probe right before it.
 
 use std::os::unix::fs::FileExt as _;
 
@@ -17,6 +18,12 @@ pub(super) enum Sync {
     /// `HAVE_FDATASYNC`) after frames written over the WAL's old ones.
     Db,
 }
+
+/// What the median of "a sample minus its own probe" may be in smoke, as a
+/// multiple of the first budget. The disk's speed is mostly gone from it, so
+/// it is much closer to the budget than [`smoke_factor`]; the measurements are
+/// in docs/plan/phase1.md 6.5.
+const ADDED_FACTOR: u32 = 2;
 
 /// Three frames of a WAL with 4 KiB pages.
 const FRAMES: [u8; 3 * (24 + 4096)] = [7; 3 * (24 + 4096)];
@@ -63,7 +70,8 @@ impl Disk {
     }
 
     /// The rows of `node` against `budgets`: each an id, a percentile and its
-    /// time. Smoke has one row, the median against the first.
+    /// time. Smoke has two rows, both medians against the first: the time, and
+    /// what the node added to its probe.
     pub(super) fn judged(
         &self,
         o: &Opts,
@@ -77,7 +85,16 @@ impl Disk {
         };
         if o.smoke {
             let (id, _, budget) = budgets[0];
-            return vec![row(id, 0.5, budget)];
+            let (added, most) = (self.added(node, 0.5), budget * ADDED_FACTOR);
+            let verdict = Verdict::of(added < most.as_secs_f64() * 1000.0);
+            let added = Row {
+                id,
+                what: format!("{what}, a sample minus its own probe of the disk, p50"),
+                value: format!("{added:+.1} ms"),
+                budget: format!("< {}", ms(most)),
+                verdict,
+            };
+            return vec![row(id, 0.5, budget), added];
         }
         let strict = |&(id, p, budget): &(_, _, Duration)| {
             let mut row = row(id, p, budget);
@@ -90,10 +107,10 @@ impl Disk {
         budgets.iter().map(strict).collect()
     }
 
-    /// What the disk alone took, and how much longer each sample of `node` was
+    /// The `p` percentile, in ms, of how much longer each sample of `node` was
     /// than the probe right before it. Two slow moments of the disk differ, so
     /// a sample can be the shorter one.
-    pub(super) fn report(&self, id: &'static str, node: &[Duration]) -> Row {
+    fn added(&self, node: &[Duration], p: f64) -> f64 {
         assert_eq!(node.len(), self.times.len(), "a probe for each sample");
         let mut added: Vec<f64> = node
             .iter()
@@ -101,7 +118,11 @@ impl Disk {
             .map(|(n, d)| (n.as_secs_f64() - d.as_secs_f64()) * 1000.0)
             .collect();
         added.sort_by(f64::total_cmp);
-        let added = |p: f64| added[(added.len() as f64 * p).ceil() as usize - 1];
+        added[(added.len() as f64 * p).ceil() as usize - 1]
+    }
+
+    /// What the disk alone took, and what the node added to it.
+    pub(super) fn report(&self, id: &'static str, node: &[Duration]) -> Row {
         Row {
             id,
             what: format!(
@@ -113,7 +134,11 @@ impl Disk {
                 ms(pct(node, 0.5)),
                 ms(pct(node, 0.99)),
             ),
-            value: format!("p50 {:+.1} ms, p99 {:+.1} ms", added(0.5), added(0.99)),
+            value: format!(
+                "p50 {:+.1} ms, p99 {:+.1} ms",
+                self.added(node, 0.5),
+                self.added(node, 0.99)
+            ),
             budget: "report".into(),
             verdict: Verdict::Ok,
         }

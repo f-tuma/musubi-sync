@@ -199,9 +199,11 @@ fn event(summary: &str, start: jiff::Timestamp, recurrence: Option<&str>) -> Val
 }
 
 /// What a budget of plan 6.5 is multiplied by in smoke mode. Loose, because
-/// smoke judges on any machine, busy or not; a small regression shows in the
-/// exact commit counts of the engine test `cost.rs`, and in the full run. The
-/// measurements behind each factor are in docs/plan/phase1.md 6.5.
+/// smoke judges on any machine, busy or not: under load it shows a time that
+/// about tripled, on a quiet machine only a much larger one. What the node adds
+/// to the disk has a closer limit ([`disk`]), and one sync more or less per
+/// write is counted by `crates/musubi-syncd/tests/syncs.rs`. The measurements
+/// behind each factor are in docs/plan/phase1.md 6.5.
 fn smoke_factor(id: &str) -> u32 {
     match id {
         // Mostly the fake's 150 ms answers and the coalescing window.

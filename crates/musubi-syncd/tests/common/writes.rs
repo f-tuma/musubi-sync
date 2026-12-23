@@ -760,7 +760,7 @@ pub const WAIT: Duration = Duration::from_secs(60);
 
 /// The API ids of the Google and the DAV collection of `kind`, once
 /// discovered; the DAV one is at `path`.
-async fn collections(w: &World, kind: &str, path: &str) -> [String; 2] {
+pub async fn collections(w: &World, kind: &str, path: &str) -> [String; 2] {
     let mut sse = Sse::open(&w.api, &w.read).await;
     sse.until("collections of both accounts", WAIT, async || {
         let (_, v) = w
