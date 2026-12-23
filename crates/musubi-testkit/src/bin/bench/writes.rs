@@ -6,8 +6,6 @@
 //! tenant is the ignored case `z6_replay_of_a_full_overlay` of `musubi-engine`
 //! (the replay needs the engine without a provider delivering in between).
 
-use std::io::Write as _;
-
 use super::*;
 
 /// A tenant with a connected account and the id of its first collection
@@ -228,22 +226,12 @@ const QUIET: Duration = Duration::from_millis(250);
 const SYNCS: usize = 5;
 
 /// The time from `POST` to `synced` of `samples` event creates, one at a
-/// time, `QUIET` apart; and of the disk's own part right before each:
-/// [`SYNCS`] appends of a page, each synced, to a file beside the node's data.
-async fn to_synced(n: &Node, w: &Writer, samples: usize) -> (Vec<Duration>, Vec<Duration>) {
-    let path = n.dir.path().join("probe");
-    let mut probe = std::fs::File::create_new(path).expect("probe");
-    let (mut node, mut disk) = (Vec::new(), Vec::new());
+/// time, `QUIET` apart, and the disk's own part of them.
+async fn to_synced(n: &Node, w: &Writer, samples: usize) -> (Vec<Duration>, disk::Disk) {
+    let (mut node, mut disk) = (Vec::new(), disk::Disk::beside(n, SYNCS));
     for _ in 0..samples {
         tokio::time::sleep(QUIET).await;
-        let t0 = Instant::now();
-        tokio::task::block_in_place(|| {
-            for _ in 0..SYNCS {
-                probe.write_all(&[7; 4096]).expect("probe write");
-                probe.sync_data().expect("probe sync");
-            }
-        });
-        disk.push(t0.elapsed());
+        disk.probe();
         let body = create(&w.col, &format!("z{}", next()));
         node.push(synced(n, w, &body).await.0);
     }
@@ -337,10 +325,9 @@ pub(super) async fn z4(o: &Opts) -> Vec<Row> {
 }
 
 /// Z7: the node's own cost of a delivery, from `POST` to `synced` against a
-/// fake Google that answers at once. The median is always judged. The p99 is
-/// mostly the tail of the disk, so it is judged only when the disk alone needs
-/// less than half the limit for the same syncs. A p99 is not decided by one or
-/// two stalls: 20 writes are slower, in smoke 5.
+/// fake Google that answers at once, judged only on a disk fast enough for it
+/// ([`disk`]). A p99 is not decided by one or two stalls: 20 writes are slower,
+/// in smoke 5.
 pub(super) async fn z7(o: &Opts) -> Vec<Row> {
     let samples = if o.smoke { 500 } else { 2000 };
     let n = unpaced_node(o).await;
@@ -348,33 +335,13 @@ pub(super) async fn z7(o: &Opts) -> Vec<Row> {
     n.full(&w.t, Duration::from_secs(120)).await;
     let (node, disk) = to_synced(&n, &w, samples).await;
     let what = |p: &str| format!("POST → synced, instant fake, {p} of {samples}");
-    let (budget, alone) = (Duration::from_millis(20), pct(&disk, 0.99));
-    let mut tail = timed(o, "Z7", what("p99"), pct(&node, 0.99), budget);
-    let limit = budget * if o.smoke { smoke_factor("Z7") } else { 1 };
-    if alone * 2 >= limit {
-        tail.verdict = Verdict::NotValid;
-    }
-    let over = |p| ms(pct(&node, p).saturating_sub(pct(&disk, p)));
+    let judged = |id, name, p, budget| {
+        disk.judged(o, id, what(name), (&node, p), Duration::from_millis(budget))
+    };
     vec![
-        timed(
-            o,
-            "Z7 p50",
-            what("p50"),
-            pct(&node, 0.5),
-            Duration::from_millis(15),
-        ),
-        tail,
-        Row {
-            id: "Z7",
-            what: format!(
-                "the disk alone, {SYNCS} synced appends in a row: p50 {}, p99 {}; the node adds",
-                ms(pct(&disk, 0.5)),
-                ms(alone)
-            ),
-            value: format!("p50 {}, p99 {}", over(0.5), over(0.99)),
-            budget: format!("report (Z7 is judged with a disk p99 < {})", ms(limit / 2)),
-            verdict: Verdict::Ok,
-        },
+        judged("Z7 p50", "p50", 0.5, 15),
+        judged("Z7", "p99", 0.99, 20),
+        disk.report("Z7", &node),
     ]
 }
 

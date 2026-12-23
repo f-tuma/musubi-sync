@@ -267,7 +267,10 @@ class RunnerTest(unittest.TestCase):
     def test_a_step_that_could_not_judge_is_neither_passed_nor_failed(self):
         unjudged = step("unjudged", "exit 3", timing=True, invalid_exit=3)
         sha = self.commit(unjudged, step("fine", "true"))
-        self.assertEqual(self.ci()[0], 3)
+        code, out = self.ci()[:2]
+        self.assertEqual(code, 3)
+        self.assertIn("INCOMPLETE", out)
+        self.assertIn("**Not a pass, never judged: unjudged (NOT VALID)**", out)
         self.assertEqual(self.results(sha), {"unjudged": "NOT VALID", "fine": "passed"})
         sha = self.commit(unjudged, step("no_such_code", "exit 3", timing=True))
         self.assertEqual(self.ci()[0], 1)

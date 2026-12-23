@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 
 mod cost;
 mod dav_sync;
+mod disk;
 mod resources;
 mod wire;
 mod writes;
@@ -45,7 +46,7 @@ struct Opts {
 enum Verdict {
     Ok,
     Missed,
-    /// The machine was too slow to judge the node: neither a pass nor a fail.
+    /// The disk was too slow to judge the node: neither a pass nor a fail.
     NotValid,
 }
 
@@ -214,10 +215,14 @@ fn smoke_factor(id: &str) -> u32 {
     }
 }
 
-/// A time row: the limit is `budget`, times [`smoke_factor`] in smoke mode.
+/// `budget`, times [`smoke_factor`] in smoke mode.
+fn limit(o: &Opts, id: &str, budget: Duration) -> Duration {
+    budget * if o.smoke { smoke_factor(id) } else { 1 }
+}
+
+/// A time row against its [`limit`].
 fn timed(o: &Opts, id: &'static str, what: String, value: Duration, budget: Duration) -> Row {
-    let factor = if o.smoke { smoke_factor(id) } else { 1 };
-    let limit = budget * factor;
+    let limit = limit(o, id, budget);
     Row {
         id,
         what,
@@ -226,7 +231,7 @@ fn timed(o: &Opts, id: &'static str, what: String, value: Duration, budget: Dura
             "< {}{}",
             ms(limit),
             if o.smoke {
-                format!(" (smoke: budget ×{factor})")
+                format!(" (smoke: budget ×{})", smoke_factor(id))
             } else {
                 String::new()
             }
@@ -292,8 +297,9 @@ async fn b1(o: &Opts) -> Vec<Row> {
     )]
 }
 
-/// Notification → SSE event, `iters` times, at `latency` per fake request.
-async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> Vec<Duration> {
+/// Notification → SSE event, `iters` times, at `latency` per fake request,
+/// and the disk's part: the two commits of `main.db` before the event.
+async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> (Vec<Duration>, disk::Disk) {
     let fake = google::Config {
         seed: Seed {
             seed: 2,
@@ -315,8 +321,9 @@ async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> Vec<Duration>
     let mut sse = Sse::open(&n.api, &t.read).await;
     let mut last = sse.next_id().await;
     let primary = n.fake.primary();
-    let mut out = Vec::new();
+    let (mut out, mut disk) = (Vec::new(), disk::Disk::beside(&n, 2));
     for i in 0..iters {
+        disk.probe();
         let t0 = Instant::now();
         n.fake
             .put_event(&primary, event(&format!("push {i}"), epoch(), None));
@@ -324,12 +331,12 @@ async fn push_to_sse(o: &Opts, latency: Duration, iters: usize) -> Vec<Duration>
         out.push(t0.elapsed());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    out
+    (out, disk)
 }
 
 /// B2: notification → SSE at 150 ms per fake request.
 async fn b2(o: &Opts) -> Vec<Row> {
-    let v = push_to_sse(o, Duration::from_millis(150), if o.smoke { 5 } else { 20 }).await;
+    let (v, _) = push_to_sse(o, Duration::from_millis(150), if o.smoke { 5 } else { 20 }).await;
     let what = format!(
         "notification → SSE, 150 ms fake, worst of {} (p50 {})",
         v.len(),
@@ -348,23 +355,15 @@ async fn b2(o: &Opts) -> Vec<Row> {
 /// the engine's own cost of one increment (the fake's own time included).
 async fn b5(o: &Opts) -> Vec<Row> {
     // Smoke too: a nearest-rank p99 of fewer than 100 is their maximum.
-    let v: Vec<_> = push_to_sse(o, Duration::ZERO, 200)
-        .await
-        .into_iter()
-        .map(|d| d.saturating_sub(COALESCE))
-        .collect();
+    let (v, disk) = push_to_sse(o, Duration::ZERO, 200).await;
+    let v: Vec<_> = v.iter().map(|d| d.saturating_sub(COALESCE)).collect();
     let what = format!(
         "increment overhead (SSE time − 150 ms coalescing), p99 of {}, p50 {}",
         v.len(),
         ms(pct(&v, 0.5))
     );
-    vec![timed(
-        o,
-        "B5",
-        what,
-        pct(&v, 0.99),
-        Duration::from_millis(20),
-    )]
+    let p99 = disk.judged(o, "B5", what, (&v, 0.99), Duration::from_millis(20));
+    vec![p99, disk.report("B5", &v)]
 }
 
 /// `reqs` paged range queries of `days` days from `start()` with the query

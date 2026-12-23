@@ -623,6 +623,10 @@ def summary(r: dict) -> str:
             f" | {s.get('other_cpus', '')} | {s['reason']} |"
         )
     lines += ["", ", ".join(f"{k} `{v}`" for k, v in r["versions"].items())]
+    unjudged = [s for s in r["steps"] if s["result"] in (NOT_VALID, NOT_RUN)]
+    if unjudged:
+        names = ", ".join(f"{s['name']} ({s['result']})" for s in unjudged)
+        lines.insert(1, f"**Not a pass, never judged: {names}**")
     if r["problem"]:
         lines.append(f"Problem: {r['problem']}")
     return "\n".join(lines)
