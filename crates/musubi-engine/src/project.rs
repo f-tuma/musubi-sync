@@ -10,6 +10,10 @@
 //! `meta.projected` in one `main.db` transaction. A crash anywhere repeats
 //! both steps on the next open; step 1 is idempotent and step 2 skips a batch
 //! at or below the watermark.
+//!
+//! An entity with an edit on its way is never left in an older mapping:
+//! [`reapply::bring_up`] re-decodes its item first, so the delivery and an
+//! incoming page compare states of one mapping.
 
 use std::collections::HashMap;
 
@@ -30,7 +34,7 @@ use serde_json::value::RawValue;
 
 use crate::deliver::flight::InFlight;
 use crate::ingest::{self, Index};
-use crate::{Codecs, merge, overlay};
+use crate::{Codecs, merge, overlay, reapply};
 
 /// Mutations read and projected per transaction.
 const BATCH: u32 = 256;
@@ -44,7 +48,14 @@ pub(crate) fn project<T: TenantStore>(
     overlay: &overlay::Tenant,
     index: Index,
     keys: Keys<'_>,
+    codecs: reapply::CodecsOf<'_>,
 ) -> Result<(Pos, Vec<(PlacementId, CollectionId)>), StoreError> {
+    // The first projection since the start: what waits from before may be
+    // stored in the mapping of an older node.
+    if overlay.watch().borrow().is_none() {
+        let waiting = reapply::waiting(store)?;
+        reapply::bring_up(store, waiting, codecs, overlay, index)?;
+    }
     let mut due = Vec::new();
     loop {
         let ps = store.projection()?;
@@ -55,6 +66,8 @@ pub(crate) fn project<T: TenantStore>(
             overlay.projected(ps.projected.max(ps.applied));
             return Ok((ps.projected, due));
         };
+        let edited = muts.iter().map(|m| m.entity).collect();
+        reapply::bring_up(store, edited, codecs, overlay, index)?;
         let b = fold(store, tenant, &muts, index, keys)?;
         let recomputed: Vec<Pos> = muts.iter().map(|m| m.pos).collect();
         // Step 1 commits before the watermark passes these mutations, durably
@@ -749,7 +762,7 @@ impl Fold {
 }
 
 /// The stored patch of `m`; one that does not parse was not written by us.
-fn patch_of(m: &Mutation) -> Result<PatchObject, StoreError> {
+pub(crate) fn patch_of(m: &Mutation) -> Result<PatchObject, StoreError> {
     serde_json::from_str(m.patch.get())
         .map_err(|e| StoreError::Corrupt(format!("patch of mutation {}: {e}", m.pos.0)))
 }
@@ -1258,6 +1271,7 @@ mod tests {
             &overlay::Tenant::default(),
             index(),
             &derived,
+            &|_| Ok(None),
         )
         .unwrap();
         let col = t.collections().unwrap()[0].id;
@@ -1287,6 +1301,7 @@ mod tests {
             &overlay::Tenant::default(),
             index(),
             &reserved,
+            &|_| Ok(None),
         )
         .unwrap();
 
@@ -1311,6 +1326,7 @@ mod tests {
             &overlay::Tenant::default(),
             index(),
             &reserved,
+            &|_| Ok(None),
         )
         .unwrap();
         assert_eq!(crashed.result(), whole.result());

@@ -97,8 +97,15 @@ impl Judge<'_> {
         let own = get(&doc.v, path);
         let theirs = |at: &Option<Vec<String>>| get(self.theirs?, at.as_ref()?);
         let within = match (node, own) {
-            // The one place that asks the codec about a value.
-            (Tree::Whole, Some(_)) => return self.codec.walk(doc, path, name, theirs(&at), out),
+            // The one place that asks the projection about a value. What it
+            // keeps and the provider still loses a part of, `encode` refuses
+            // by its pointer when `super::body` hands it the edits as they are.
+            (Tree::Whole, Some(own)) => {
+                if !self.implied(doc, path, own) {
+                    self.codec.walk(doc, path, name, theirs(&at), out);
+                }
+                return;
+            }
             (Tree::Whole, None) => {
                 if at.is_some_and(|at| self.kept(&at, was)) {
                     out.push(name.to_owned());
@@ -108,7 +115,8 @@ impl Judge<'_> {
             (Tree::Within(m), _) => m,
         };
         let Some(own) = own else { return };
-        let beside = Beside::of(theirs(&at), own, node);
+        let there = theirs(&at);
+        let beside = Beside::of(there, own, node);
         // The items of a list by their place in it now, and those it lost.
         let items = match (was, own) {
             (Some(Value::Array(w)), Value::Array(o)) => Some((w, pairs(w, o))),
@@ -130,7 +138,26 @@ impl Judge<'_> {
                     false => None,
                 };
                 let doc = alone.as_ref().unwrap_or(doc);
-                self.visit(node, doc, &inside, &join(name, k), earlier(k), at, out);
+                let name = join(name, k);
+                let new = at.is_none().then(|| get(own, std::slice::from_ref(k)));
+                let known = out.len();
+                self.visit(node, doc, &inside, &name, earlier(k), at, out);
+                // A new item in the place of one the provider had repeats
+                // what that one says: which is the first is the provider's
+                // to say.
+                if let (Some(Some(new)), Some(Value::Array(t))) = (new, there) {
+                    let gone = beside.gone(own);
+                    let gone = gone.iter().filter_map(|i| t.get(i.parse::<usize>().ok()?));
+                    let gone: Vec<&Value> = gone.collect();
+                    let repeats = |(m, v): (&String, &Value)| {
+                        let same = gone.iter().any(|g| g.get(m) == Some(v));
+                        same.then(|| join(&name, m))
+                    };
+                    let new = new.as_object().into_iter().flatten();
+                    let repeated: Vec<String> = new.filter_map(repeats).collect();
+                    let lost = out.split_off(known).into_iter();
+                    out.extend(lost.filter(|p| !repeated.contains(p)));
+                }
                 continue;
             }
             if k == LEFT
@@ -157,6 +184,25 @@ impl Judge<'_> {
                 out.push(join(name, k));
             }
         }
+    }
+
+    /// The member `own` at `path` of `doc` is stored, though another member
+    /// leaves it no other value (alerts of its own turn the default ones
+    /// off, a day has no zone). The projection says so if it tells `own` from
+    /// what the provider has. It does not of a member that nobody can write:
+    /// that one reads the same whatever is there.
+    fn implied(&self, doc: &Doc, path: &[String], own: &Value) -> bool {
+        let ([member], Some(theirs)) = (path, self.theirs) else {
+            return false;
+        };
+        let Some(was) = get(theirs, path) else {
+            return false;
+        };
+        let told = || {
+            let d = self.codec.doc(theirs.clone());
+            d.is_some_and(|d| get(&d.projected, path) == Some(was))
+        };
+        get(&doc.projected, path) == Some(own) && (told() || self.codec.refuses(theirs, member))
     }
 
     /// The provider has the value at `at` and no write removes it: of a map
@@ -238,6 +284,20 @@ impl Codec<'_> {
         let v = merge::normal(self.kind, v)?;
         let projected = (self.wf.project)(&v)?;
         Some(Doc { v, projected })
+    }
+
+    /// The codec refuses `member` of `doc` for its value, so it is one that is
+    /// written: a member nobody can write is left out without a refusal.
+    fn refuses(&self, doc: &Value, member: &str) -> bool {
+        let Value::Object(all) = doc else {
+            return false;
+        };
+        // iCalendar writes no new item without a DTSTAMP (`super::body`).
+        let mut all = all.clone();
+        all.entry(merge::STAMP)
+            .or_insert_with(|| "1970-01-01T00:00:00Z".into());
+        let refused = (self.wf.encode)(None, &all).err();
+        refused.is_some_and(|u| u.fields.contains(&join("", member)))
     }
 
     /// Adds to `out` what the projection drops at `path` of `doc` or below,

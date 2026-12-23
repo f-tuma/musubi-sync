@@ -6,7 +6,9 @@ use musubi_model::write::Unsupported;
 use super::value::{changed, flag, ical_duration, is_utc, member, moment, plus, utc_stamp};
 use super::{CalendarEvent, CalendarTask, Form, Writable, create};
 use crate::ical::{DateTime, Duration, EventStatus, TaskProgress, Timestamp, Value, person};
-use crate::patch::{Block, Map, Res, escape, params, refuse_fields, str_of};
+use crate::patch::{
+    Block, Map, Res, escape, param_value, params, property_name, raw_value, refuse_fields, str_of,
+};
 
 /// Text member `k` as property `prop`; empty removes it.
 fn text_prop(b: &mut Block<ICalendarEntry>, new: &Map, k: &str, prop: &str) -> Res<()> {
@@ -15,7 +17,7 @@ fn text_prop(b: &mut Block<ICalendarEntry>, new: &Map, k: &str, prop: &str) -> R
 }
 
 /// The members both kinds share.
-fn edit_common(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
+fn edit_common(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) -> Res<()> {
     if changed(old, new, "title") {
         text_prop(b, new, "title", "SUMMARY")?;
     }
@@ -38,9 +40,15 @@ fn edit_common(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
             _ => return refuse_fields(vec!["locations".into()], "iCalendar has one LOCATION"),
         }
     }
-    if changed(old, new, "recurrenceRules") {
+    for (member, prop) in [
+        ("recurrenceRules", "RRULE"),
+        ("excludedRecurrenceRules", "EXRULE"),
+    ] {
+        if !changed(old, new, member) {
+            continue;
+        }
         let rules = |m: &Map| -> Vec<String> {
-            m.get("recurrenceRules")
+            m.get(member)
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
@@ -54,20 +62,17 @@ fn edit_common(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
                     .all(|c| c.is_ascii_alphanumeric() || b"=;,:+-".contains(&c))
         };
         if !n.iter().all(recur) {
-            return refuse_fields(vec!["recurrenceRules".into()], "not a recurrence rule");
+            return refuse_fields(vec![member.into()], "not a recurrence rule");
         }
-        let lines = b.all("RRULE");
+        let lines = b.all(prop);
         if lines.len() != o.len() {
-            return refuse_fields(
-                vec!["recurrenceRules".into()],
-                "RRULE lines do not match the rules",
-            );
+            return refuse_fields(vec![member.into()], "the lines do not match the rules");
         }
         for k in 0..lines.len().max(n.len()) {
             match (lines.get(k), n.get(k)) {
                 (Some(&i), Some(r)) if o.get(k) != Some(r) => b.set_value(i, r)?,
                 (Some(&i), None) => b.remove(i),
-                (None, Some(r)) => b.insert(format!("RRULE:{r}")),
+                (None, Some(r)) => b.insert(format!("{prop}:{r}")),
                 _ => {}
             }
         }
@@ -83,17 +88,92 @@ fn edit_common(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
         b.put("SEQUENCE", Some(&format!("{n}")))?;
     }
     if changed(old, new, "alerts") {
-        if old.get("alerts").is_some() {
-            // shortcut: VALARMs are only added to an item without any; upgrade when
-            // clients edit or remove alerts.
-            return refuse_fields(vec!["alerts".into()], "existing alarms are not changed");
+        alerts(b, old, new, f.alerts.as_ref())?;
+    }
+    Ok(())
+}
+
+/// `VALARM`s by key. The decoder keys an alert by the position of its
+/// component, and `project` numbers the alerts anew, so `keys` holds the
+/// keys of the item as read and as patched, each in the order of `old` and
+/// `new`: an alert the patch keeps is its own component, wherever the
+/// others go. A changed alert gets a new `TRIGGER` there (its other lines
+/// stay), a removed one loses its component, a new one is appended.
+fn alerts(
+    b: &mut Block<ICalendarEntry>,
+    old: &Map,
+    new: &Map,
+    keys: Option<&(Vec<String>, Vec<String>)>,
+) -> Res<()> {
+    let of = |m: &Map| -> Vec<Value> {
+        let mut all: Vec<(&String, &Value)> = m
+            .get("alerts")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .collect();
+        all.sort_by(|a, b| {
+            crate::ical::project::alert_order(a.0).cmp(&crate::ical::project::alert_order(b.0))
+        });
+        all.into_iter().map(|(_, v)| v.clone()).collect()
+    };
+    let (was, now) = (of(old), of(new));
+    let all = || refuse_fields(vec!["alerts".into()], "the alarms do not match the alerts");
+    let Some((old_keys, new_keys)) =
+        keys.filter(|k| k.0.len() == was.len() && k.1.len() == now.len())
+    else {
+        return all();
+    };
+    let is = |l: &str, what: &str| l.trim().eq_ignore_ascii_case(what);
+    // Every alarm component, read or not: a key is its position.
+    let mut alarms = Vec::new();
+    let mut begin = None;
+    for (i, l) in b.lines.iter().enumerate().filter(|(_, l)| !l.own) {
+        if is(&l.text, "BEGIN:VALARM") {
+            begin = Some(i);
+        } else if let (true, Some(from)) = (is(&l.text, "END:VALARM"), begin) {
+            begin = None;
+            alarms.push((from, i));
         }
-        for alarm in create::alarms(new)? {
-            b.nest(alarm);
+    }
+    for (i, key) in old_keys.iter().enumerate() {
+        let field = format!("alerts/{key}");
+        let place = key
+            .parse::<usize>()
+            .ok()
+            .and_then(|p| alarms.get(p.checked_sub(1)?));
+        let Some(&(from, to)) = place else {
+            return refuse_fields(vec![field], "the alert has no alarm component");
+        };
+        match new_keys.iter().position(|k| k == key) {
+            None => (from..=to).for_each(|k| b.remove(k)),
+            Some(j) if was[i] == now[j] => {}
+            Some(j) => {
+                // An alert is shown or mailed; another action is the alarm's own.
+                if was[i].get("action") != now[j].get("action") {
+                    return refuse_fields(vec![field], "an alarm keeps its action");
+                }
+                let lines = create::alarm(&now[j], &field)?;
+                let trigger = lines.iter().find(|l| l.starts_with("TRIGGER"));
+                let at = (from..to).find(|&k| property_name(&b.lines[k].text) == "TRIGGER");
+                let (Some(trigger), Some(at)) = (trigger, at) else {
+                    return refuse_fields(vec![field], "an alarm without a trigger");
+                };
+                b.lines[at].text.clone_from(trigger);
+            }
+        }
+    }
+    for (j, key) in new_keys.iter().enumerate() {
+        if !old_keys.contains(key) {
+            b.nest(create::alarm(&now[j], &format!("alerts/{key}"))?);
         }
     }
     Ok(())
 }
+
+/// Why an edit in place of a time is refused: the line it would change
+/// is in another zone or form than the item's.
+pub(super) const TWO_FORMS: &str = "the time lines are in another zone or form";
 
 /// A refusal of the time members marked `true`.
 fn time_fields(fields: &[(&str, bool)]) -> Res<()> {
@@ -103,7 +183,7 @@ fn time_fields(fields: &[(&str, bool)]) -> Res<()> {
             .filter(|f| f.1)
             .map(|f| f.0.to_owned())
             .collect(),
-        "changing the time zone or all-day form is not written",
+        TWO_FORMS,
     )
 }
 
@@ -120,12 +200,14 @@ impl Writable for CalendarEvent {
         "participants",
         "alerts",
         "recurrenceRules",
+        "excludedRecurrenceRules",
         "created",
         "updated",
         "sequence",
     ];
     const TEMPLATE: (&'static str, &'static [(&'static str, &'static str)]) =
         ("VEVENT", &[("start", "DTSTART")]);
+    const TIMED: &'static [&'static str] = &["DTEND", "DURATION", "EXDATE", "RDATE"];
 
     fn without_status(m: &mut Map) -> Res<()> {
         let v = serde_json::to_value(EventStatus::default())
@@ -134,8 +216,12 @@ impl Writable for CalendarEvent {
         Ok(())
     }
 
+    fn project(&self) -> (Self, musubi_model::patch::Lost) {
+        crate::ical::project::event(self)
+    }
+
     fn edit(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) -> Res<()> {
-        edit_common(b, old, new)?;
+        edit_common(b, f, old, new)?;
         if changed(old, new, "timeZone") || changed(old, new, "showWithoutTime") {
             return time_fields(&[("timeZone", true), ("showWithoutTime", true)]);
         }
@@ -154,8 +240,8 @@ impl Writable for CalendarEvent {
                 b.set_value(ds, &moment(start, date, is_utc(b.text(ds))))?;
             }
             if let Some(de) = b.first("DTEND") {
-                // shortcut: an end in another zone than the start is not moved; upgrade
-                // if a client writes such events.
+                // An end in another zone than the start is not moved in
+                // place: both lines are written anew in the item's zone.
                 if params(b.text(de)) != params(b.text(ds))
                     || is_utc(b.text(de)) != is_utc(b.text(ds))
                 {
@@ -200,62 +286,142 @@ impl Writable for CalendarEvent {
     }
 }
 
-/// `PARTSTAT` changes of existing attendees, or the organizer of an item
-/// without participants; anything else is refused.
+/// One `ATTENDEE` line per participant with a role of its own and the
+/// `ORGANIZER` line of the owner: a changed participant gets its `CN`,
+/// `ROLE`, `PARTSTAT` and `RSVP` set on its line (other parameters stay), a
+/// removed one loses its lines, a new one gets new lines.
 ///
-/// shortcut: the `PARTSTAT` of any attendee is written, the codec has no
-/// notion of the account's own address; the API layer allows a change only
-/// on the account's own ATTENDEE (plan K8, with its test).
+/// The codec has no notion of the account's own address or of who sends
+/// invitations: the API layer allows a reply only for the account's own
+/// attendee and a new attendee only where the server schedules.
 fn participants(b: &mut Block<ICalendarEntry>, old: &Map, new: &Map) -> Res<()> {
-    let empty = Map::new();
-    let of = |m: &'_ Map| {
+    let of = |m: &Map| {
         m.get("participants")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default()
     };
     let (o, n) = (of(old), of(new));
-    if let (true, [(id, p)]) = (o.is_empty(), n.iter().collect::<Vec<_>>().as_slice()) {
-        b.insert(create::organizer(id, p)?);
-        return Ok(());
+    let line_of = |b: &Block<ICalendarEntry>, prop: &str, id: &str| {
+        b.all(prop).into_iter().enumerate().find_map(|(k, i)| {
+            let key = match b.lines[i].entry.as_ref() {
+                Some(e) => person(e, || format!("attendee-{k}")).0,
+                // A line of this edit: its address as written.
+                None => {
+                    let uri = raw_value(b.text(i));
+                    match uri.split_once(':') {
+                        Some((scheme, a)) if scheme.eq_ignore_ascii_case("mailto") => {
+                            a.to_ascii_lowercase()
+                        }
+                        _ => uri.to_owned(),
+                    }
+                }
+            };
+            (key == *id).then_some(i)
+        })
+    };
+    let has =
+        |p: &Value, role: &str| p.get("roles").and_then(|r| r.get(role)) == Some(&true.into());
+    let attends = |p: &Value| {
+        ["chair", "optional", "informational", "attendee"]
+            .iter()
+            .any(|r| has(p, r))
+    };
+    // The one ORGANIZER line is freed before another participant takes it.
+    for id in o.keys() {
+        if !n.get(id).is_some_and(|p| has(p, "owner"))
+            && let Some(i) = line_of(b, "ORGANIZER", id)
+        {
+            b.remove(i);
+        }
     }
-    if !o.keys().eq(n.keys()) {
-        // shortcut: adding or removing attendees is the organizer flow of K8; upgrade there.
-        return refuse_fields(
-            vec!["participants".into()],
-            "adding or removing participants is not written",
-        );
-    }
-    let lines = b.all("ATTENDEE");
-    for (id, nv) in &n {
-        let ov = o.get(id).unwrap_or(&Value::Null);
+    let keys: std::collections::BTreeSet<&String> = o.keys().chain(n.keys()).collect();
+    for id in keys {
+        let (ov, nv) = (o.get(id), n.get(id));
         if ov == nv {
             continue;
         }
-        let field = vec![format!("participants/{id}")];
-        let rest = |v: &Value| {
-            let mut m = v.as_object().unwrap_or(&empty).clone();
-            m.remove("participationStatus");
-            m
+        let field = || vec![format!("participants/{id}")];
+        let address = |p: &Value| match p.get("email").and_then(Value::as_str) {
+            Some(e) => format!("mailto:{e}"),
+            None => id.clone(),
         };
-        if rest(ov) != rest(nv) {
-            return refuse_fields(field, "only participationStatus is written");
+        let name = |p: &Value| {
+            let cn = str_of(p.get("name"));
+            (!cn.is_empty()).then(|| cn.to_owned())
+        };
+        // ATTENDEE.
+        match (line_of(b, "ATTENDEE", id), nv.filter(|p| attends(p))) {
+            (Some(i), None) => b.remove(i),
+            (line, Some(p)) => {
+                let i = match line {
+                    Some(i) => i,
+                    None => {
+                        let text = format!("ATTENDEE:{}", address(p));
+                        match b.all("ATTENDEE").last() {
+                            Some(&l) => b.insert_after(l, text),
+                            None => b.insert(text),
+                        }
+                        let all = b.all("ATTENDEE");
+                        *all.last()
+                            .ok_or_else(|| Unsupported::new("no ATTENDEE line"))?
+                    }
+                };
+                let was = ov.filter(|_| line.is_some());
+                let differs = |k: &str| was.and_then(|w| w.get(k)) != p.get(k);
+                if was.is_some() && differs("email") {
+                    b.set_value(i, &address(p))?;
+                }
+                if differs("name") {
+                    b.set_param(i, "CN", name(p).as_deref())?;
+                }
+                if differs("roles") || was.is_none() {
+                    let role = [
+                        ("chair", "CHAIR"),
+                        ("optional", "OPT-PARTICIPANT"),
+                        ("informational", "NON-PARTICIPANT"),
+                    ]
+                    .into_iter()
+                    .find(|(r, _)| has(p, r))
+                    .map(|(_, v)| v);
+                    b.set_param(i, "ROLE", role)?;
+                }
+                if differs("participationStatus") {
+                    let status = str_of(p.get("participationStatus")).to_ascii_uppercase();
+                    let status = (!status.is_empty() && status != "NEEDS-ACTION" || was.is_some())
+                        .then_some(status);
+                    b.set_param(i, "PARTSTAT", status.as_deref())?;
+                }
+                if differs("expectReply") {
+                    let rsvp = (p.get("expectReply") == Some(&true.into())).then_some("TRUE");
+                    b.set_param(i, "RSVP", rsvp)?;
+                }
+            }
+            (None, None) => {}
         }
-        let line = lines.iter().enumerate().find(|(k, i)| {
-            b.lines[**i]
-                .entry
-                .as_ref()
-                .is_some_and(|e| person(e, || format!("attendee-{k}")).0 == *id)
-        });
-        let Some((_, &i)) = line else {
-            return refuse_fields(field, "the participant has no ATTENDEE line");
-        };
-        let status = nv
-            .get("participationStatus")
-            .and_then(Value::as_str)
-            .unwrap_or("needs-action")
-            .to_ascii_uppercase();
-        b.set_param(i, "PARTSTAT", Some(&status))?;
+        // ORGANIZER.
+        match (line_of(b, "ORGANIZER", id), nv.filter(|p| has(p, "owner"))) {
+            (Some(i), None) => b.remove(i),
+            (Some(i), Some(p)) => {
+                let was = ov.unwrap_or(&Value::Null);
+                if was.get("email") != p.get("email") {
+                    b.set_value(i, &address(p))?;
+                }
+                if was.get("name") != p.get("name") {
+                    b.set_param(i, "CN", name(p).as_deref())?;
+                }
+            }
+            (None, Some(p)) => {
+                if !b.all("ORGANIZER").is_empty() {
+                    return refuse_fields(field(), "the item has another organizer");
+                }
+                let cn = name(p)
+                    .map(|n| format!(";CN={}", param_value(&n)))
+                    .unwrap_or_default();
+                b.insert(format!("ORGANIZER{cn}:{}", address(p)));
+            }
+            (None, None) => {}
+        }
     }
     Ok(())
 }
@@ -275,6 +441,7 @@ impl Writable for CalendarTask {
         "progressUpdated",
         "percentComplete",
         "priority",
+        "relatedTo",
         "keywords",
         "alerts",
         "recurrenceRules",
@@ -284,6 +451,7 @@ impl Writable for CalendarTask {
     ];
     const TEMPLATE: (&'static str, &'static [(&'static str, &'static str)]) =
         ("VTODO", &[("start", "DTSTART"), ("due", "DUE")]);
+    const TIMED: &'static [&'static str] = &["EXDATE", "RDATE"];
 
     fn without_status(m: &mut Map) -> Res<()> {
         let v = serde_json::to_value(TaskProgress::default())
@@ -292,8 +460,12 @@ impl Writable for CalendarTask {
         Ok(())
     }
 
+    fn project(&self) -> (Self, musubi_model::patch::Lost) {
+        crate::ical::project::task(self)
+    }
+
     fn edit(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) -> Res<()> {
-        edit_common(b, old, new)?;
+        edit_common(b, f, old, new)?;
         // The first time brings its form, the last one takes it along.
         let timed = |m: &Map| m.contains_key("start") || m.contains_key("due");
         let form = ["timeZone", "showWithoutTime"];
@@ -322,8 +494,8 @@ impl Writable for CalendarTask {
                         .as_deref()
                         .is_some_and(|o| params(o) != params(b.text(i)))
                     {
-                        // shortcut: DTSTART and DUE in different zones are not edited; upgrade
-                        // if a client writes such tasks.
+                        // DTSTART and DUE in different zones are not edited in
+                        // place: both are written anew in the task's zone.
                         return time_fields(&[(k, true)]);
                     }
                     b.set_value(i, &moment(at, date, is_utc(b.text(i))))?;
@@ -334,12 +506,12 @@ impl Writable for CalendarTask {
                         None => {
                             let zone = str_of(new.get("timeZone"));
                             match create::zone_form(zone, date, k)? {
-                                // shortcut: a VTIMEZONE is generated for creates only; upgrade
-                                // if zoned times are added to timeless tasks.
+                                // A zone the body has no VTIMEZONE of: the time lines
+                                // are written anew with it.
                                 (_, _, Some(_)) => {
                                     return refuse_fields(
                                         vec![k.into(), "timeZone".into()],
-                                        "a new zone is written only on create",
+                                        "the body has no VTIMEZONE of the zone",
                                     );
                                 }
                                 (form, utc, None) => (form, utc),
@@ -374,6 +546,20 @@ impl Writable for CalendarTask {
         if changed(old, new, "priority") {
             let p = new.get("priority").and_then(Value::as_u64).unwrap_or(0);
             b.put("PRIORITY", (p > 0).then(|| format!("{p}")).as_deref())?;
+        }
+        if changed(old, new, "relatedTo") {
+            // The parent's line: a RELATED-TO without RELTYPE, or with PARENT.
+            let line = b.all("RELATED-TO").into_iter().find(|&i| {
+                let head = params(b.text(i)).to_ascii_uppercase();
+                !head.contains("RELTYPE=") || head.contains("RELTYPE=PARENT")
+            });
+            let parent = str_of(new.get("relatedTo"));
+            match (line, parent.is_empty()) {
+                (Some(i), true) => b.remove(i),
+                (Some(i), false) => b.set_value(i, &escape(parent))?,
+                (None, true) => {}
+                (None, false) => b.insert(format!("RELATED-TO:{}", escape(parent))),
+            }
         }
         if changed(old, new, "keywords") {
             let words: Vec<String> = new

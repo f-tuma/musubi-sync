@@ -149,17 +149,10 @@ impl Run {
 
     /// What of the edit from `before` to `after` the provider has not, if it
     /// has `then`; `all` as in [`unmet`].
-    fn missing(
-        &self,
-        before: &Value,
-        after: &Value,
-        then: &Value,
-        ordered: bool,
-        all: bool,
-    ) -> Vec<String> {
+    fn missing(&self, before: &Value, after: &Value, then: &Value, all: bool) -> Vec<String> {
         let mut out = unmet(before, after, then, all);
         for (list, id) in LISTS {
-            if ordered && order(list, id, after, then) != order(list, id, then, after) {
+            if order(list, id, after, then) != order(list, id, then, after) {
                 out.push(format!("{list}: the order"));
             }
         }
@@ -275,6 +268,7 @@ impl Run {
             }
             let rev = if edits.is_empty() { rev } else { self.doc(e).0 };
             let p = self.update(e, rev, sent.clone());
+            let had = self.remote(&key);
             let what = json!({ "before": before, "patch": sent });
             let acc = match self.h.engine.accept(TENANT, p, self.log.submit()).await {
                 Ok(acc) => acc,
@@ -282,7 +276,8 @@ impl Run {
                     self.seen.refused += 1;
                     // A write that drops them says which it would have lost.
                     let then = self.dropping(&key, &before, &sent);
-                    let lost = self.missing(&before, &after, &then, true, true);
+                    let mut lost = self.missing(&before, &after, &then, true);
+                    lost.extend(displaced(&had, &after, &then));
                     let real = |f: &String| {
                         let member = f.split('/').next().unwrap();
                         // Google has either alerts or the default ones: of
@@ -295,8 +290,7 @@ impl Run {
                     };
                     if fields.is_empty() || !fields.iter().all(real) {
                         return Err(TestCaseError::fail(format!(
-                            "refused {fields:?}, lost {lost:?}: {what}, had {}",
-                            self.remote(&key)
+                            "refused {fields:?}, lost {lost:?}: {what}, had {had}"
                         )));
                     }
                     continue;
@@ -311,10 +305,11 @@ impl Run {
                 )));
             }
             let then = self.remote(&key);
-            // Which entry of a vCard comes first its `PREF` says, not the
-            // order of its lines (RFC 6350, 5.3).
-            let ordered = self.t.kind != EntityKind::Contact || self.t.google;
-            let lost = self.missing(&before, &after, &then, ordered, false);
+            let mut lost = self.missing(&before, &after, &then, false);
+            // Members of the event follow an edit of another one (a day has no
+            // time of day), the roles of a guest do not.
+            let gone = displaced(&had, &after, &then).into_iter();
+            lost.extend(gone.filter(|l| l.starts_with("participants/")));
             if !lost.is_empty() {
                 return Err(TestCaseError::fail(format!(
                     "lost {lost:?}: {what}, got {then}"
@@ -352,10 +347,15 @@ fn accepted_means_delivered(t: Target, edit: impl Strategy<Value = Edit> + Clone
             edits,
             repeat,
         });
+    // The same cases each time, for a gate does not depend on luck;
+    // `PROPTEST_RNG_SEED` asks for others.
+    let rng_seed = match PropConfig::default().rng_seed {
+        RngSeed::Random => RngSeed::Fixed(5),
+        given => given,
+    };
     let config = PropConfig {
         cases: 128,
-        // The same cases each time: a gate does not depend on luck.
-        rng_seed: RngSeed::Fixed(5),
+        rng_seed,
         failure_persistence: None,
         ..PropConfig::default()
     };
@@ -450,6 +450,11 @@ fn cases_that_failed_once() {
         let guest = json!({ "email": format!("{who}@x.test"), "roles": { "attendee": true } });
         Edit::Put("participants", who, guest)
     };
+    let as_role = |role: &str| {
+        let roles = json!({ "attendee": true, role: true });
+        let guest = json!({ "email": "ann@x.test", "roles": roles });
+        Edit::Put("participants", "ann", guest)
+    };
     let alert = json!({ "trigger": { "@type": "OffsetTrigger", "offset": "-PT10M", "relativeTo": "start" }, "action": "display" });
     let lost = json!({ "address": "a@x.test", "label": "boat", "pref": 1 });
     let cases = [
@@ -465,6 +470,22 @@ fn cases_that_failed_once() {
             ],
             (1, 0),
         ),
+        // So is another number without the label: it only repeats that it
+        // is the first.
+        (
+            CONTACT,
+            true,
+            true,
+            vec![
+                Edit::Add("phones", 0, json!({ "number": "+420111111111" })),
+                Edit::Within("phones", 0, "label", json!("boat")),
+            ],
+            vec![
+                Edit::Drop("phones", 0),
+                Edit::Add("phones", 0, json!({ "number": "+420222222222", "pref": 1 })),
+            ],
+            (1, 0),
+        ),
         // Less of an item the provider never took.
         (
             CONTACT,
@@ -474,7 +495,7 @@ fn cases_that_failed_once() {
             vec![Edit::Within("emails", 0, "pref", Value::Null)],
             (1, 0),
         ),
-        // The order is refused, and not the title in its place.
+        // The order goes, and the title beside it.
         (
             CONTACT,
             false,
@@ -484,7 +505,20 @@ fn cases_that_failed_once() {
                 Edit::Move("emails", 0, 1),
                 Edit::Set("titles", json!(["Countess"])),
             ],
-            (0, 1),
+            (1, 0),
+        ),
+        // The provider has the second place under the key of the first one,
+        // which it never took.
+        (
+            EVENT,
+            false,
+            false,
+            vec![
+                Edit::Put("locations", "location", json!({ "name": "a" })),
+                Edit::Put("locations", "b", json!({ "name": "b" })),
+            ],
+            vec![Edit::Put("locations", "b", json!({ "name": "c" }))],
+            (1, 0),
         ),
         // An organizer who is a guest too stays.
         (
@@ -510,6 +544,18 @@ fn cases_that_failed_once() {
             ],
             (0, 1),
         ),
+        // An alert of its own instead of the default ones.
+        (
+            EVENT,
+            true,
+            true,
+            vec![],
+            vec![
+                Edit::Put("alerts", "1", alert.clone()),
+                Edit::Set("useDefaultAlerts", json!(false)),
+            ],
+            (1, 0),
+        ),
         // One member of a guest.
         (
             EVENT,
@@ -527,6 +573,16 @@ fn cases_that_failed_once() {
                 json!({ "attendee": true, "optional": true }),
             )],
             (1, 0),
+        ),
+        // Who is only informed is no attendee any more, though the provider
+        // said so by `optional` alone and the edit repeats it.
+        (
+            EVENT,
+            false,
+            false,
+            vec![as_role("optional")],
+            vec![Edit::Drop("participants", 0), as_role("informational")],
+            (0, 1),
         ),
         // The own reply.
         (
@@ -610,4 +666,33 @@ fn cases_that_failed_once() {
         let seen = (run.seen.accepted, run.seen.refused);
         assert_eq!(seen, answers, "case {i}");
     }
+}
+
+/// The engine takes the edit, for the write is what the projection says; the
+/// provider has another role than the one asked for, and `check` must say so.
+#[test]
+fn a_role_that_codec_and_projection_both_misname_is_lost() {
+    let guest = json!({ "email": "ann@x.test", "roles": { "attendee": true } });
+    let c = Case {
+        native: true,
+        made: vec![],
+        edits: vec![Edit::Put("participants", "ann", guest)],
+        repeat: 0,
+    };
+    let t = Target {
+        kind: EVENT,
+        google: false,
+    };
+    let rt = runtime();
+    let mut run = rt.block_on(Run::start(t));
+    rt.block_on(run.check(&c)).unwrap();
+    assert_eq!(run.seen.accepted, 1);
+
+    run.with(Codecs {
+        event_write: Some(misnames_attendees()),
+        ..t.codecs()
+    });
+    let e = rt.block_on(run.check(&c)).unwrap_err().to_string();
+    let lost = r#"lost ["participants/\"ann@x.test\"/roles/attendee: None, not Some(\"true\")"#;
+    assert!(e.contains(lost), "{e}");
 }

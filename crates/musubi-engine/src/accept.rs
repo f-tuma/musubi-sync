@@ -17,10 +17,11 @@ use musubi_model::{
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::attendee::{self, Attendance};
 use crate::edits::Change;
 use crate::overlay::{Entry, State};
 use crate::storable::Checked;
-use crate::{Engine, EngineError, Inner, attendee, blocking, edits, merge, project, storable};
+use crate::{Engine, EngineError, Inner, blocking, edits, merge, project, series, storable};
 
 /// A mutation a client asks for.
 #[derive(Debug, Clone)]
@@ -76,12 +77,16 @@ impl<S: Storage + 'static> Engine<S> {
     /// `submit`, which runs the log's idempotency check and calls the body
     /// producer only for a new key: the producer checks the base revision
     /// and that the state is still the one checked before (else it checks
-    /// again) and encodes the record. The new
-    /// mutation joins the overlay reserved; the lock is released before
-    /// waiting for the log, and the mutation shows in reads once durable.
+    /// again) and encodes the record. An edit that moves a series takes its
+    /// exceptions along ([`series::follow`]): the accepted patch names them
+    /// too. The new mutation joins the overlay reserved; the lock is released
+    /// before waiting for the log, and the mutation shows in reads once
+    /// durable.
     ///
     /// Refusals: `StaleRevision`, `UnsupportedField` (a field the canonical
-    /// form or a provider the entity is at cannot store), `NotOwnAttendee`
+    /// form or a provider the entity is at cannot store; also a move of a
+    /// series, or another rule of one, whose provider keeps its exceptions
+    /// apart, `movable`), `NotOwnAttendee`
     /// (a reply other than the account's own, [`crate::Codecs::own_address`]),
     /// `NoSchedulingChannel` (a new attendee where nobody delivers invitations),
     /// `AcceptBackpressure`
@@ -232,7 +237,7 @@ impl<S: Storage + 'static> Engine<S> {
         let (pos, due) = self
             .write(tenant, move |s| {
                 let keys = |c: &_, k, key: &_| inner.created_key(c, k, key);
-                project::project(s, tenant, &ov, index, &keys)
+                project::project(s, tenant, &ov, index, &keys, &|c| inner.codecs(c))
             })
             .await?;
         if !due.is_empty() {
@@ -416,20 +421,28 @@ fn prepare<S: Storage>(
     b: &Basis,
     p: &Proposal,
 ) -> Result<(Entry, AcceptBody), EngineError> {
-    let canonical = match p.op {
-        MutationOp::Delete if !p.patch.is_empty() => {
+    let cols: Vec<CollectionId> = b.targets.iter().map(|(c, _)| *c).collect();
+    let own = || inner.attendance(store, &cols);
+    let (patch, canonical) = match (p.op, &b.doc) {
+        (MutationOp::Update, Some(doc)) => {
+            let apart = || inner.exceptions_apart(store, &b.targets);
+            let (patch, new) = edited(p.kind, doc, &p.patch, own, apart)?;
+            (patch, Some(new))
+        }
+        (MutationOp::Delete, _) if !p.patch.is_empty() => {
             return Err(MutationError::UnsupportedField {
                 fields: p.patch.keys().cloned().collect(),
             }
             .into());
         }
-        _ => merge::apply_op(p.kind, p.op, b.doc.as_ref(), &p.patch)?,
+        _ => {
+            let new = merge::apply_op(p.kind, p.op, b.doc.as_ref(), &p.patch)?;
+            if attendee::touches(&p.patch) {
+                attendee::check(b.doc.as_ref(), new.as_ref(), &own()?)?;
+            }
+            (p.patch.clone(), new)
+        }
     };
-    if attendee::touches(&p.patch) {
-        let cols: Vec<CollectionId> = b.targets.iter().map(|(c, _)| *c).collect();
-        let own = inner.attendance(store, &cols)?;
-        attendee::check(b.doc.as_ref(), canonical.as_ref(), &own)?;
-    }
     let mut recorded = None;
     if let Some(after) = &canonical {
         let whole = |d: &CanonicalJson| parsed(p.kind, d);
@@ -442,7 +455,7 @@ fn prepare<S: Storage>(
         };
         let mut edits = match &before {
             Some(before) => edits::between(before, &state),
-            None => p.patch.keys().cloned().collect(),
+            None => patch.keys().cloned().collect(),
         };
         let both = || {
             let before = b.doc.as_ref().ok_or(StoreError::NotFound)?;
@@ -470,17 +483,17 @@ fn prepare<S: Storage>(
             let pending = pending()?;
             edits.retain(|e| !idle.contains(e) || pending.iter().any(|c| c.may_bring(e)));
         }
-        recorded = edits::recorded(p.kind, || whole(after), &p.patch, &edits, pending)?;
+        recorded = edits::recorded(p.kind, || whole(after), &patch, &edits, pending)?;
     }
-    let patch =
-        serde_json::value::to_raw_value(&p.patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
+    let raw =
+        serde_json::value::to_raw_value(&patch).map_err(|e| StoreError::Backend(Box::new(e)))?;
     Ok((
         Entry {
             pos: Pos::default(),
             kind: p.kind,
             change: Arc::new(Change {
                 op: p.op,
-                patch: p.patch.clone(),
+                patch,
                 edits: recorded.clone(),
             }),
             rev: b.rev + 1,
@@ -492,12 +505,87 @@ fn prepare<S: Storage>(
             kind: p.kind,
             op: p.op,
             base_rev: p.base_rev,
-            patch,
+            patch: raw,
             edits: recorded,
             placements: b.placements.clone(),
             at: jiff::Timestamp::now(),
         },
     ))
+}
+
+/// The patch an update of `doc` by `patch` is accepted as, and the document
+/// after it: every refusal an edit of a known revision can meet at accept.
+/// `own` and `apart` are asked only where the edit needs them.
+pub(crate) fn edited(
+    kind: EntityKind,
+    doc: &CanonicalJson,
+    patch: &PatchObject,
+    own: impl FnOnce() -> Result<Attendance, StoreError>,
+    apart: impl FnOnce() -> Result<Apart, StoreError>,
+) -> Result<(PatchObject, CanonicalJson), EngineError> {
+    movable(doc, patch, apart)?;
+    let followed = series::follow(kind, doc, patch)?;
+    let new = merge::apply_patch(kind, Some(doc), &followed)?;
+    if attendee::touches(patch) {
+        // The replies the client gives: an exception that only follows its
+        // series takes the replies it has to another key and gives none.
+        let asked = merge::apply_patch(kind, Some(doc), patch)?;
+        attendee::check(Some(doc), Some(&asked), &own()?)?;
+    }
+    Ok((followed, new))
+}
+
+/// Where the provider of a series keeps its exceptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Apart {
+    /// In the series itself.
+    No,
+    /// As objects of their own; `held`: this series has some.
+    Objects {
+        /// The series has exceptions of its own there.
+        held: bool,
+    },
+}
+
+/// Refuses an edit of when a series is (its `start`, `timeZone`,
+/// `showWithoutTime` or rules) whose provider keeps changed and cancelled
+/// occurrences as objects of their own, where it has any: what the provider
+/// makes of them when their series moves or repeats by another rule is not
+/// known, so that the user's own changes of them stay cannot be promised.
+/// Names the changed members and `recurrenceOverrides`.
+fn movable(
+    doc: &CanonicalJson,
+    patch: &PatchObject,
+    apart: impl FnOnce() -> Result<Apart, StoreError>,
+) -> Result<(), EngineError> {
+    let was = series::object(doc)?;
+    let times = ["start", "timeZone", "showWithoutTime"].into_iter();
+    let mut fields: Vec<String> = times
+        .chain(series::RULES)
+        .filter(|k| {
+            // An all-day flag that is off and an empty list are not stored.
+            let unset = |v: &Value| match v {
+                Value::Array(a) => a.is_empty(),
+                v => matches!(v, Value::Null | Value::Bool(false)),
+            };
+            let set = |v: Option<&Value>| v.filter(|v| !unset(v)).cloned();
+            patch.contains_key(*k) && set(patch.get(*k)) != set(was.get(*k))
+        })
+        .map(str::to_owned)
+        .collect();
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let held = match apart()? {
+        Apart::No => false,
+        // An override with content is on its way to become such an object.
+        Apart::Objects { held } => held || series::changed(&was),
+    };
+    if !held {
+        return Ok(());
+    }
+    fields.push(series::OVERRIDES.to_owned());
+    Err(MutationError::UnsupportedField { fields }.into())
 }
 
 /// The canonical document `doc`, defaults written out.

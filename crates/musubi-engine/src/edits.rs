@@ -102,6 +102,17 @@ fn apart(a: &Value, b: &Value) -> bool {
     from == to && a.as_secs().abs_diff(b.as_secs()) >= 60
 }
 
+/// The entries are certainly two ([`apart`]), or say by another member of
+/// [`IDENTITY`] that they are.
+fn another(a: &Value, b: &Value) -> bool {
+    let known = |e: &Value| [ADDRESS, TRIGGER].iter().any(|k| e.get(k).is_some());
+    let named = || {
+        let both = |k: &&str| a.get(*k).is_some() && b.get(*k).is_some();
+        IDENTITY.iter().any(both) && !alike(a, b)
+    };
+    apart(a, b) || (!known(a) && !known(b) && named())
+}
+
 /// A mutation as far as its change goes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Change {
@@ -503,7 +514,22 @@ fn over(node: Option<&Tree>, doc: Option<&Value>, state: Option<&Value>) -> Opti
             if !gone.is_empty() && touched.iter().any(unknown) {
                 return doc.cloned();
             }
+            // An edit inside an entry the provider has not under its key,
+            // and an entry of ours whose key another one has there: that one
+            // is what is edited, ours the provider never took.
+            let inside = |(k, n): (&String, &Tree)| {
+                let of = matches!(n, Tree::Within(_)) && o.contains_key(k);
+                of && beside.key(k).is_none()
+            };
+            let taken = touched.iter().any(inside);
+            let never = |k: &str, v: &Value| {
+                let there = s.get(k).is_some_and(|t| another(t, v));
+                taken && there && node.child(k).is_none()
+            };
             let ours = o.iter().filter_map(|(k, v)| {
+                if never(k, v) {
+                    return None;
+                }
                 let v = over(node.child(k), Some(v), at(k))?;
                 Some((k.clone(), v))
             });

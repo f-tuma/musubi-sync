@@ -1515,7 +1515,13 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(target), Some(doc)) = (target, decode(cx, o, self.index())) else {
             return false;
         };
-        storable::projection(wf, &doc).map(unstamped) == Some(unstamped(target.clone()))
+        // The target may be of a `Sent` recorded by an older version, whose
+        // codec projected otherwise: both sides under today's projection.
+        let target = match (wf.project)(&Value::Object(target.clone())) {
+            Some(Value::Object(m)) => m,
+            _ => target.clone(),
+        };
+        storable::projection(wf, &doc).map(unstamped) == Some(unstamped(target))
     }
 
     /// The provider's state `o`, an answer as `asof` says, as an incoming

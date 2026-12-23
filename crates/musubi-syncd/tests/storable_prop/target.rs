@@ -260,3 +260,35 @@ where
     }
 }
 
+/// The iCalendar codec, wrong about a role in the same way when it writes and
+/// when it projects: a plain attendee becomes an optional one. The engine
+/// compares the one with the other and cannot see it.
+fn misnames_attendees() -> WriteFn {
+    fn misname(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    if k.ends_with("roles") && *v == json!({ "attendee": true }) {
+                        *v = json!({ "optional": true });
+                    }
+                    misname(v);
+                }
+            }
+            Value::Array(l) => l.iter_mut().for_each(misname),
+            _ => {}
+        }
+    }
+    WriteFn {
+        encode: |base, patch| {
+            let mut patch = Value::Object(patch.clone());
+            misname(&mut patch);
+            let patch = patch.as_object().unwrap();
+            (WriteFn::of::<Event, IcalCodec>().encode)(base, patch)
+        },
+        project: |doc| {
+            let mut doc = (WriteFn::of::<Event, IcalCodec>().project)(doc)?;
+            misname(&mut doc);
+            Some(doc)
+        },
+    }
+}

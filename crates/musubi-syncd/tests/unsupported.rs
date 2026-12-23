@@ -260,10 +260,11 @@ async fn carddav_contacts() {
         "contact",
         json!({ "name": { "full": "Ada Lovelace" } }),
         &[(
-            json!({ "anniversaries": [{ "kind": "wedding", "date": { "year": 1835, "month": 7, "day": 8 } }] }),
+            json!({ "anniversaries": [{ "kind": "wedding", "date": { "year": 1835 } }] }),
             &["anniversaries"],
         )],
-        json!({ "nicknames": ["Countess"] }),
+        json!({ "nicknames": ["Countess"],
+                "anniversaries": [{ "kind": "wedding", "date": { "year": 1835, "month": 7, "day": 8 } }] }),
     )
     .await;
 }

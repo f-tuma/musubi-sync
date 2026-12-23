@@ -22,13 +22,17 @@
 //! [`dav`] is the in-process fake CalDAV/CardDAV server, [`radicale`] runs a
 //! local Radicale, and [`conformance`] holds the scenario format and the
 //! `Target` trait of the conformance runner (`tests/conformance.rs`).
+//! [`canonical`] generates random canonical documents for property tests
+//! and [`laws`] holds the laws a codec keeps for them.
 //! [`store`] turns tenant files back into earlier schemas for upgrade tests.
 //! [`lazyfs`] drives a LazyFS mount for the power-loss tests.
 
+pub mod canonical;
 pub mod conformance;
 pub mod dav;
 pub mod google;
 pub mod harness;
+pub mod laws;
 pub mod lazyfs;
 pub mod radicale;
 pub mod served;

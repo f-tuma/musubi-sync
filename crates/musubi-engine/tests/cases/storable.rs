@@ -19,10 +19,15 @@ fn upgrade(h: &mut H, log: &Log, wf: WriteFn) {
     h.engine.record_log(records(log, h));
 }
 
-/// The provider has no descriptions and the codec says so.
+/// The provider has no descriptions: the projection drops them, the codec
+/// writes none, and refuses nothing.
 fn no_description() -> WriteFn {
     WriteFn {
-        encode: canonical().encode,
+        encode: |base, patch| {
+            let mut patch = patch.clone();
+            patch.remove("description");
+            (canonical().encode)(base, &patch)
+        },
         project: |v| {
             let mut v = v.clone();
             v.as_object_mut()?.remove("description");
@@ -215,6 +220,82 @@ async fn an_unrecorded_mutation_of_an_unstorable_value_fails() {
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
     assert_eq!(description(&stored(&h, e)), None);
+}
+
+/// The provider has one guest, under a key of its own and without a name, and
+/// no description of the event.
+fn one_guest(v: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut v = v.clone();
+    let doc = v.as_object_mut()?;
+    doc.remove("description");
+    if let Some(guests) = doc.get_mut("participants").and_then(|p| p.as_object_mut())
+        && let Some(mut guest) = guests.remove("ours").or_else(|| guests.remove("theirs"))
+    {
+        guest.as_object_mut()?.remove("name");
+        guests.clear();
+        guests.insert("theirs".into(), guest);
+    }
+    Some(v)
+}
+
+/// Writes what [`one_guest`] leaves; if `STRICT`, the name is refused.
+fn write_guest<const STRICT: bool>(
+    base: Option<&Raw>,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Raw, musubi_model::write::Unsupported> {
+    let mut raw = (canonical().encode)(base, patch)?;
+    let v: serde_json::Value = serde_json::from_slice(&raw.body).unwrap();
+    if STRICT && v.pointer("/participants/ours/name").is_some() {
+        let mut u = musubi_model::write::Unsupported::new("no name of a guest");
+        u.fields = vec!["participants/ours/name".into()];
+        return Err(u);
+    }
+    raw.body = serde_json::to_vec(&one_guest(&v).unwrap()).unwrap();
+    Ok(raw)
+}
+
+/// An old loss beside a value that such a mutation only repeats is nothing it
+/// brings: with an unstorable one it fails, unless it changes the value.
+#[tokio::test]
+async fn an_unrecorded_mutation_brings_no_old_loss() {
+    for (reply, state) in [(false, DeliveryState::Failed), (true, DeliveryState::Synced)] {
+        // Or no event could get a guest.
+        let invites = |f: FakeProvider| {
+            let mut d = musubi_model::Provider::descriptor(&f);
+            d.scheduling.mode = musubi_model::capability::SchedulingMode::ProviderSide;
+            f.with_descriptor(d)
+        };
+        let mut h = H::build(|_| {}, invites);
+        h.put_at("a", 1);
+        h.connect_and_sync().await;
+        let (e, log) = (h.entity_of("cal1", "a"), Log::default());
+        let rev = stored(&h, e).rev;
+        let older = WriteFn { encode: write_guest::<false>, project: canonical().project };
+        upgrade(&mut h, &log, older);
+        let guest = json!({ "name": "Ann", "roles": { "attendee": true } });
+        let made = edit(e, rev, json!({ "participants": { "ours": guest } }));
+        let made = projected(&h, &log, made).await;
+        h.engine.deliver(TENANT).await.unwrap();
+        assert_eq!(states(&h, made), vec![DeliveryState::Synced]);
+        let there = |h: &H| {
+            let guest = remote(h, "a")["participants"]["theirs"].clone();
+            (guest.get("name").cloned(), guest["expectReply"].clone())
+        };
+        assert_eq!(there(&h), (None, json!(false)));
+
+        let rev = stored(&h, e).rev;
+        let p = json!({ "participants/ours/expectReply": reply, "description": "lost" });
+        let p = edit(e, rev, p);
+        let m = h.engine.accept(TENANT, p, log.submit()).await.unwrap().pos;
+        unrecorded(&log, m);
+        log.apply(&h);
+        h.engine.project(TENANT).await.unwrap();
+        let strict = WriteFn { encode: write_guest::<true>, project: one_guest };
+        upgrade(&mut h, &log, strict);
+        h.engine.deliver(TENANT).await.unwrap();
+        assert_eq!(states(&h, m), vec![state], "expectReply {reply}");
+        assert_eq!(there(&h), (None, json!(reply)));
+    }
 }
 
 /// A series can have hundreds of exceptions: a mutation that concerns none is

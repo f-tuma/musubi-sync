@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use musubi_model::patch::{self, Map};
+use musubi_model::remote::MediaType;
 use musubi_model::store::{CanonicalJson, CollectionState, Include, ItemView, MutationOp, Pos};
 use musubi_model::write::Unsupported;
 use musubi_model::{
@@ -71,7 +72,9 @@ fn value(doc: &CanonicalJson) -> Result<Value, Unsupported> {
 
 /// The content that brings the provider from `theirs` (its state and raw
 /// content, `None` if it never had the item) to `doc`, with the projection
-/// it then has; `None` if it has it already.
+/// it then has; `None` if it has it already. The codec gets what differs as
+/// `doc` has it, not its projection: it refuses a value the provider would
+/// lose a part of, naming it, and writes the projection of the rest.
 fn body(
     wf: &WriteFn,
     doc: &Value,
@@ -84,25 +87,42 @@ fn body(
         let m = project(wf, doc).ok_or_else(|| Unsupported::new(what))?;
         Ok(unstamped(m))
     };
+    let object = |doc: &Value| unstamped(doc.as_object().cloned().unwrap_or_default());
     let mut ours = projected(doc, "the entity does not project")?;
     let base = match theirs {
         Some((state, _)) => projected(state, "the item does not project")?,
         None => Map::new(),
     };
-    let mut p = patch::diff(&base, &ours);
+    let state = theirs.map(|(state, _)| object(state)).unwrap_or_default();
+    let mut edits = patch::diff(&state, &object(doc));
+    let same = base == ours;
     if theirs.is_none() {
         // The codec has no clock and iCalendar needs a DTSTAMP (K4), which
         // holds whole seconds.
         let failed = |e: String| Unsupported::new(e);
         let at = Timestamp::from_second(now.as_second()).map_err(|e| failed(e.to_string()))?;
         let at = serde_json::to_value(at).map_err(|e| failed(e.to_string()))?;
-        p.insert(merge::STAMP.into(), at.clone());
+        edits.insert(merge::STAMP.into(), at.clone());
         ours.insert(merge::STAMP.into(), at);
-    } else if p.is_empty() {
+    } else if edits.is_empty() {
         return Ok(None);
     }
-    let raw = (wf.encode)(theirs.map(|(_, raw)| raw), &p)?;
-    Ok(Some((raw, ours)))
+    let raw = (wf.encode)(theirs.map(|(_, raw)| raw), &edits)?;
+    // Edits of what the provider does not carry at all change nothing there.
+    // Equal projections alone do not say so: a value that no write can make,
+    // a zone without its rule, projects like none, and an edit removes it.
+    let written = theirs.is_none_or(|(_, theirs)| !same || !same_content(theirs, &raw));
+    Ok(written.then_some((raw, ours)))
+}
+
+/// Both have the same content; JSON whatever the order and the spaces.
+fn same_content(a: &Raw, b: &Raw) -> bool {
+    let json = |r: &Raw| serde_json::from_slice::<Value>(&r.body).ok();
+    let json = |r: &Raw| (r.media_type == MediaType::Json).then(|| json(r)).flatten();
+    match (json(a), json(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.body == b.body,
+    }
 }
 
 /// The codec's projection of `doc`, as a JSON object.
@@ -421,8 +441,9 @@ fn body_over(
 ) -> Result<Option<(Raw, Map)>, Unsupported> {
     let mut members = BTreeSet::new();
     let mut less = doc.clone();
+    let mut tried = body_beside(wf, doc, (state, raw), edits, now);
     loop {
-        let refused = match body(wf, &less, Some((state, raw)), now) {
+        let refused = match tried {
             Ok(body) => return Ok(body),
             Err(u) => u,
         };
@@ -439,7 +460,40 @@ fn body_over(
             };
         }
         less = edited(edits, doc, state, &members);
+        tried = body(wf, &less, Some((state, raw)), now);
     }
+}
+
+/// [`body`] for `doc` over `theirs`. Of what the codec refuses, a value that
+/// is none of the `edits` is an old loss (an entry of a map can carry one
+/// under a key the provider does not know): if there is nothing else, its
+/// member is written as the provider stores it.
+fn body_beside(
+    wf: &WriteFn,
+    doc: &Value,
+    theirs: (&Value, &Raw),
+    edits: &[String],
+    now: Timestamp,
+) -> Result<Option<(Raw, Map)>, Unsupported> {
+    let refused = match body(wf, doc, Some(theirs), now) {
+        Ok(body) => return Ok(body),
+        Err(u) => u,
+    };
+    let (Some(stored), Value::Object(own)) = (project(wf, doc), doc) else {
+        return Err(refused);
+    };
+    if refused.fields.is_empty() || touch(edits, &refused.fields) {
+        return Err(refused);
+    }
+    let mut own = own.clone();
+    for f in &refused.fields {
+        let member = merge::segments(f).remove(0);
+        match stored.get(&member) {
+            Some(v) => drop(own.insert(member, v.clone())),
+            None => drop(own.remove(&member)),
+        }
+    }
+    body(wf, &Value::Object(own), Some(theirs), now)
 }
 
 /// Mutations that cannot be delivered.
@@ -595,7 +649,8 @@ impl Delivery<'_> {
         let changes = |edits: &[String], doc: &Value| {
             let over = |t: &Theirs| {
                 let doc = edited(edits, doc, &t.state, &BTreeSet::new());
-                let body = body(self.wf, &doc, Some((&t.state, &t.raw)), self.now);
+                let theirs = (&t.state, &t.raw);
+                let body = body_beside(self.wf, &doc, theirs, edits, self.now);
                 !matches!(body, Ok(None))
             };
             !edits.is_empty() && self.theirs.is_none_or(over)

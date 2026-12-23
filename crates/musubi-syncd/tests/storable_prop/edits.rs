@@ -45,7 +45,7 @@ impl Edit {
                     .unwrap();
                 // An entry is itself, not one of these twice.
                 let id = |e: &Value| [e["email"].clone(), e["trigger"]["offset"].clone()];
-                let same = |e: &Value| v.get("name").is_none() && id(e) == id(v);
+                let same = |e: &Value| e == v || (v.get("name").is_none() && id(e) == id(v));
                 if !m.values().any(same) {
                     m.insert((*key).to_owned(), v.clone());
                 }
@@ -133,17 +133,19 @@ fn contact_edit() -> impl Strategy<Value = Edit> {
         1 => option::of(vec("[a-z]{1,6}", 1..3)).prop_map(|v| Edit::Set("nicknames", json!(v))),
         1 => option::of("[a-z]{1,9}").prop_map(|v| Edit::Set("notes", json!(v.map(|v| [v])))),
         1 => Just(Edit::Set("titles", json!(["Countess"]))),
-        1 => Just(Edit::Set(
-            "anniversaries",
-            json!([{ "kind": "wedding", "date": { "year": 1835, "month": 7, "day": 8 } }])
-        )),
+        // A vCard has no line for a wedding of which only the year is known.
+        3 => prop_oneof![
+            Just(json!({ "year": 1835, "month": 7, "day": 8 })),
+            Just(json!({ "year": 1835 })),
+        ]
+        .prop_map(|date| Edit::Set("anniversaries", json!([{ "kind": "wedding", "date": date }]))),
     ]
 }
 
 fn event_edit() -> impl Strategy<Value = Edit> {
-    let guest = (0..4usize, any::<bool>(), 0..4usize).prop_map(|(who, reply, role)| {
+    let guest = (0..4usize, any::<bool>(), 0..5usize).prop_map(|(who, reply, role)| {
         let who = ["ann", "bob", "cat", "dan"][who];
-        let role = ["attendee", "optional", "chair", "owner"][role];
+        let role = ["attendee", "optional", "chair", "owner", "informational"][role];
         let mut p =
             json!({ "email": format!("{who}@x.test"), "roles": { "attendee": true, role: true } });
         if reply {
@@ -265,16 +267,29 @@ fn facts(doc: &Value) -> BTreeMap<String, String> {
     out
 }
 
-/// [`facts`], as far as a provider can tell them apart: `optional` says
-/// `attendee` too, Google has one role for both.
+/// What the roles of `facts` imply: who is `optional` or `chair` is an
+/// `attendee` too, a provider has one role for both.
+fn implied(facts: &BTreeMap<String, String>) -> Vec<String> {
+    let set = facts.iter().filter(|(_, v)| *v == "true");
+    set.filter_map(|(k, _)| k.strip_suffix("/optional").or(k.strip_suffix("/chair")))
+        .map(|k| format!("{k}/attendee"))
+        .collect()
+}
+
+/// [`facts`] with what they imply: whether a provider still says one of them.
 fn told(doc: &Value) -> BTreeMap<String, String> {
     let mut out = facts(doc);
-    let optional: Vec<String> = out
-        .iter()
-        .filter(|(_, v)| *v == "true")
-        .filter_map(|(k, _)| k.strip_suffix("/optional").map(|k| format!("{k}/attendee")))
-        .collect();
-    out.retain(|k, _| !optional.contains(k));
+    let implied = implied(&out);
+    out.extend(implied.into_iter().map(|k| (k, "true".to_owned())));
+    out
+}
+
+/// [`facts`] without what they imply: equal only if a provider says the same
+/// role, so a plain `attendee` is not one who is `optional`.
+fn told_apart(doc: &Value) -> BTreeMap<String, String> {
+    let mut out = facts(doc);
+    let implied = implied(&out);
+    out.retain(|k, _| !implied.contains(k));
     out
 }
 
@@ -282,7 +297,7 @@ fn told(doc: &Value) -> BTreeMap<String, String> {
 /// with `all` also what an entry may only repeat.
 fn unmet(before: &Value, after: &Value, then: &Value, all: bool) -> Vec<String> {
     let (was, now) = (facts(before), facts(after));
-    let (want, then) = (told(after), told(then));
+    let (want, then) = (told_apart(after), told_apart(then));
     let keys: BTreeSet<&String> = was.keys().chain(now.keys()).collect();
     // An address corrected in place keeps the rest of its entry, which the
     // edit then only repeats: `pref` is the provider's.
@@ -315,6 +330,16 @@ fn unmet(before: &Value, after: &Value, then: &Value, all: bool) -> Vec<String> 
                     && (after.get("due").is_some() || whole(&now)))
         })
         .map(|k| format!("{k}: {:?}, not {:?}", then.get(k), want.get(k)))
+        .collect()
+}
+
+/// What the provider `had`, `after` keeps and `then` has no more: the one
+/// location of an iCalendar event gives way to another.
+fn displaced(had: &Value, after: &Value, then: &Value) -> Vec<String> {
+    let (had, want, then) = (told(had), told(after), told(then));
+    let kept = want.iter().filter(|(k, v)| had.get(*k) == Some(*v));
+    kept.filter(|(k, v)| then.get(*k) != Some(*v))
+        .map(|(k, v)| format!("{k}: no more {v:?}"))
         .collect()
 }
 
