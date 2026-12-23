@@ -30,7 +30,7 @@ use crate::{
 
 /// The WAL a barrier and the applier's closing leave beside the file, in bytes.
 /// Folding one in costs two syncs, so a tenant that writes little keeps its own.
-const WAL_KEPT: u64 = 256 << 10;
+pub(crate) const WAL_KEPT: u64 = 256 << 10;
 
 /// The positions an outbox records (plan 3.5 and 4.2); a missing key is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -888,14 +888,19 @@ impl Outbox {
         Ok(r?)
     }
 
+    /// The size of the WAL; `Corrupt` when the file is lost.
+    pub(crate) fn wal_len(&self) -> Result<u64, StoreError> {
+        let path = Path::new(self.c.path().unwrap_or_default());
+        crate::refuse_left_behind(path)?;
+        let wal = std::fs::metadata(crate::beside(path, "-wal")).map_err(StoreError::Io)?;
+        Ok(wal.len())
+    }
+
     /// Checkpoints and truncates a WAL over [`WAL_KEPT`]. One that a reader
     /// holds stays for the next call: the applier does not wait for it. That of
     /// a lost file stays as it is, `Corrupt`.
     pub(crate) fn fold_wal(&self) -> Result<(), StoreError> {
-        let path = Path::new(self.c.path().unwrap_or_default());
-        crate::refuse_left_behind(path)?;
-        let wal = crate::beside(path, "-wal");
-        if std::fs::metadata(wal).map_err(StoreError::Io)?.len() <= WAL_KEPT {
+        if self.wal_len()? <= WAL_KEPT {
             return Ok(());
         }
         let folded = (|| -> Result<()> {
