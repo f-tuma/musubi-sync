@@ -20,11 +20,30 @@ use super::slots::Slots;
 use super::{AcceptLogError, Fed, Record};
 use crate::SqliteControl;
 use crate::lost::LostOutboxes;
-use crate::outbox::{Outbox, OutboxMeta};
+use crate::outbox::{Outbox, OutboxMeta, WAL_KEPT};
 
-/// Closed outboxes that wait for the applier to be idle to fold their WAL; one
-/// more and the oldest is folded after the record that is being applied.
+/// Closed outboxes that wait for the applier to be idle to fold their WAL. When
+/// one more closes, the largest is folded after the record being applied if
+/// [`fold_due`]; else the one more closes as it is.
 const UNFOLDED: usize = 8;
+
+/// Records between two folds while others wait, for WALs just above
+/// [`WAL_KEPT`]; proportionally fewer for larger ones, down to one record at
+/// 4 MB, what an open outbox keeps.
+const FOLD_EVERY: u64 = 16;
+
+/// Whether folding `wal` bytes is worth holding back the records that wait: it
+/// takes as long as several of them, and folds in a row add up.
+fn fold_due(wal: u64, since_fold: u64) -> bool {
+    wal.saturating_mul(since_fold) >= WAL_KEPT * FOLD_EVERY
+}
+
+/// A closed outbox that waits, still open, for its WAL to be folded.
+pub(super) struct Unfolded {
+    tenant: TenantId,
+    outbox: Outbox,
+    wal: u64,
+}
 
 /// The most outboxes the applier has open for writing beyond
 /// [`super::AcceptorOptions::open_outboxes`]: those waiting, and the one the
@@ -46,8 +65,10 @@ pub(super) struct Applier {
     pub lost: LostOutboxes,
     pub log_dir: PathBuf,
     pub outboxes: Lru,
-    /// Out of `outboxes` with a WAL to fold first, the oldest in front.
-    pub unfolded: VecDeque<(TenantId, Outbox)>,
+    /// Out of `outboxes` with a WAL to fold first.
+    pub unfolded: Vec<Unfolded>,
+    /// Records applied since the last of `unfolded` was folded.
+    pub since_fold: u64,
     pub slots: Arc<Slots>,
     pub segs: VecDeque<Seg>,
     /// Last position fed (and applied).
@@ -78,7 +99,7 @@ impl Applier {
             let f = match next {
                 Ok(f) => f,
                 Err(TryRecvError::Empty) => {
-                    self.fold_down_to(self.unfolded.len() - 1);
+                    self.fold_largest();
                     continue;
                 }
                 Err(TryRecvError::Disconnected) => break,
@@ -140,26 +161,49 @@ impl Applier {
                 return Err(e);
             }
         }
-        self.fold_down_to(0);
+        while !self.unfolded.is_empty() {
+            self.fold_largest();
+        }
         Ok(())
     }
 
-    /// Folds and closes the oldest of `unfolded` until `n` are left.
-    fn fold_down_to(&mut self, n: usize) {
-        while self.unfolded.len() > n {
-            // Its commits are in the WAL and the log; the barrier tries again.
-            if let Some((t, o)) = self.unfolded.pop_front()
-                && let Err(e) = o.fold_wal()
-            {
-                tracing::warn!("folding the WAL of tenant {t}'s closed outbox: {e}");
-            }
+    /// Folds and closes the one of `unfolded` with the largest WAL.
+    fn fold_largest(&mut self) {
+        let sizes = self.unfolded.iter().enumerate();
+        let Some((i, _)) = sizes.max_by_key(|(_, u)| u.wal) else {
+            return;
+        };
+        let Unfolded { tenant, outbox, .. } = self.unfolded.swap_remove(i);
+        // Its commits are in the WAL and the log; the barrier tries again.
+        if let Err(e) = outbox.fold_wal() {
+            tracing::warn!("folding the WAL of tenant {tenant}'s closed outbox: {e}");
         }
+        self.since_fold = 0;
+    }
+
+    /// Closes an outbox, or lets it wait in `unfolded`.
+    fn close(&mut self, tenant: TenantId, outbox: Outbox) {
+        // An unreadable size gets the fold, which reports it.
+        let wal = outbox.wal_len().unwrap_or(u64::MAX);
+        if wal <= WAL_KEPT {
+            return;
+        }
+        let largest = self.unfolded.iter().map(|u| u.wal).fold(wal, u64::max);
+        let waiting = self.unfolded.len();
+        if waiting < UNFOLDED || (waiting == UNFOLDED && fold_due(largest, self.since_fold)) {
+            self.unfolded.push(Unfolded {
+                tenant,
+                outbox,
+                wal,
+            });
+        }
+        // Otherwise its next close or the barrier folds it.
     }
 
     /// Takes the outbox of `t` out of those waiting for a fold.
     fn take_unfolded(&mut self, t: TenantId) -> Option<Outbox> {
-        let i = self.unfolded.iter().position(|(u, _)| *u == t)?;
-        self.unfolded.remove(i).map(|(_, o)| o)
+        let i = self.unfolded.iter().position(|u| u.tenant == t)?;
+        Some(self.unfolded.swap_remove(i).outbox)
     }
 
     /// Whether `t` lost its outbox; its open handle is of the lost file and goes.
@@ -196,12 +240,8 @@ impl Applier {
                 Some(o) => o,
                 None => Outbox::open(&outbox_path(&self.tenants, t))?,
             };
-            if let Some((old, o)) = self.outboxes.put(t, o)
-                && o.wal_to_fold().unwrap_or(true)
-            {
-                // `apply` leaves room; pruning and replay come here without it.
-                self.fold_down_to(UNFOLDED);
-                self.unfolded.push_back((old, o));
+            if let Some((tenant, outbox)) = self.outboxes.put(t, o) {
+                self.close(tenant, outbox);
             }
         }
         Ok(self.outboxes.get(t))
@@ -272,7 +312,10 @@ impl Applier {
             if applied && let Some(f) = &self.on_applied {
                 f(t, recs[recs.len() - 1].pos);
             }
-            self.fold_down_to(UNFOLDED);
+            self.since_fold += recs.len() as u64;
+            if self.unfolded.len() > UNFOLDED {
+                self.fold_largest();
+            }
         }
         self.fed = last;
         Ok(())
