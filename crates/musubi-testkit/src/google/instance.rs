@@ -7,7 +7,8 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan, Zoned};
 use serde_json::{Value, json};
 
-use super::{Calendar, is_cancelled, when};
+use super::Calendar;
+use super::state::{is_cancelled, when};
 
 /// The event `id`, or for `<series id>_<original start>` without an event of
 /// its own the unchanged instance Google shows for that occurrence: the
