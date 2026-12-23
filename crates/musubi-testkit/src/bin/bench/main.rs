@@ -182,11 +182,11 @@ fn event(summary: &str, start: jiff::Timestamp, recurrence: Option<&str>) -> Val
 /// behind each factor are in docs/plan/phase1.md 6.5.
 fn smoke_factor(id: &str) -> u32 {
     match id {
-        // Little data costs less than the budget's full scale, and one stall
-        // of the disk still fits.
+        // Little data costs less than the budget's full scale. The p99 of 200
+        // (B3, B3t, B4) is not decided by one stalled request.
         "B2" | "B3" | "B3t" | "B4" | "Z2" => 1,
         // B1: one sample, and most of it is the fake's 150 ms answers.
-        // B5: p99 of 5 is the worst sample, so one stalled `fdatasync` decides it.
+        // B5: a slow `fdatasync` in more than 1 % of the samples decides its p99.
         "B1" | "B5" => 2,
         // At least three `fdatasync`s per write put the full scale's own p99 at the budget.
         "Z7" => 3,
@@ -329,8 +329,8 @@ async fn b2(o: &Opts) -> Vec<Row> {
 /// B5: notification → SSE with an instant fake, minus the coalescing window:
 /// the engine's own cost of one increment (the fake's own time included).
 async fn b5(o: &Opts) -> Vec<Row> {
-    // 200 so the p99 is not simply the worst sample of a noisy runner.
-    let v: Vec<_> = push_to_sse(o, Duration::ZERO, if o.smoke { 5 } else { 200 })
+    // Smoke too: a nearest-rank p99 of fewer than 100 is their maximum.
+    let v: Vec<_> = push_to_sse(o, Duration::ZERO, 200)
         .await
         .into_iter()
         .map(|d| d.saturating_sub(COALESCE))
@@ -393,7 +393,7 @@ async fn ranges(
 /// series.
 async fn b3_b4(o: &Opts) -> Vec<Row> {
     let (singles, series, reqs) = if o.smoke {
-        (495, 5, 50)
+        (495, 5, 200)
     } else {
         (4950, 50, 500)
     };
@@ -468,7 +468,7 @@ async fn b3_b4(o: &Opts) -> Vec<Row> {
 /// kinds and of open tasks, and the size of `main.db`.
 async fn b3t(o: &Opts) -> Vec<Row> {
     let (singles, series, recurring, undated, completed, tasks, reqs) = if o.smoke {
-        (495, 5, 50, 100, 100, 500, 50)
+        (495, 5, 50, 100, 100, 500, 200)
     } else {
         (4950, 50, 500, 1000, 1000, 5000, 500)
     };

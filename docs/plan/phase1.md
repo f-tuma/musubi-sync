@@ -504,9 +504,13 @@ Faktory malého měřítka (`smoke_factor` v `bench`). Naměřeno 23. 12. 2026 n
 | Z2 p95 | nejvýš 23,2 ms | 1,5 s | 150 ms (×1) | rezerva 6× už v rozpočtu |
 | Z2 medián | nejvýš 10,7 ms | 500 ms | 50 ms (×1) | rezerva 4,7× už v rozpočtu |
 | Z7 | 21,3 ms (p50 10,8 ms) | 200 ms | 60 ms (×3) | nejméně tři `fdatasync` na zápis; už naměřená hodnota je nad 20 ms |
-| B8 | 1,26 µs | 15 µs | 5 µs | bez faktoru, platí i pro plné měřítko; 4× naměřené |
+| B8 | 1,26 µs (jiný běh 1,42 µs) | 15 µs | 5 µs | bez faktoru, platí i pro plné měřítko; 4× naměřené |
 
-Beze změny: B9 (0,10 s, mez 0,31 s je 3× naměřené), B6 (velikost WAL nezávisí na rychlosti stroje) a počty požadavků a vláken. Plné rozpočty se nemění. Z7 ale měří 200 vzorků i v malém, takže s 21,3 ms by `--nightly` svůj rozpočet 20 ms nesplnil.
+Beze změny: B9 (0,10 s, mez 0,31 s je 3× naměřené), B6 (velikost WAL nezávisí na rychlosti stroje) a počty požadavků a vláken. Plné rozpočty se nemění.
+
+Malé měřítko zachytí zhoršení asi 3× až 7× (B3, B3t, B4, B5 a Z2 zhruba 5–7×, Z7 a B9 3×, B8 4×), ne dvojnásobné. U B1 a B2 tvoří většinu času pevné čekání, takže vlastní práce uzlu může narůst i víc, a B7 v malém měří hlavně pevný růst uzlu. Dvojnásobné zhoršení hlídají plné rozpočty (`--nightly`), a to jen tam, kde je rezerva menší než 2×. B3, B3t, B4 a B5 berou i v malém 200 vzorků jako Z7: p99 z méně než 100 je nejhorší vzorek a rozhodl by o něm jediný zásek stroje.
+
+S naměřenými 21,3 ms by Z7 v `--nightly` svůj rozpočet 20 ms nesplnilo.
 
 Přijetí zápisu (p99 pod 10 ms, během importu téhož tenanta pod 20 ms) se měří až ve fázi 3, se souborem outboxu. Odezvu Googlu změří K8.
 
