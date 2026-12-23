@@ -30,9 +30,10 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::clock::SystemClock;
 use crate::config::DavSettings;
 use crate::crypto::random;
-use crate::{ApiError, App, Caller, SystemClock};
+use crate::{ApiError, App, Caller};
 
 /// Plan 5.5: discovery on connect gives up after this long (`400 timeout`).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
