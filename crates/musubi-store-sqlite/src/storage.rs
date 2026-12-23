@@ -726,7 +726,6 @@ impl Shared {
         };
         if let Ok(true) = reset {
             self.stats.truncates.fetch_add(1, Ordering::Relaxed);
-            self.wal().reset();
             w.next_reset = (Instant::now(), 0);
         } else {
             // Busy or an error: either way back off instead of retrying every page.

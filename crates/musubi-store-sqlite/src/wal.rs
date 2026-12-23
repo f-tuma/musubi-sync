@@ -38,7 +38,8 @@ pub(crate) struct Wal {
     size: u64,
     /// Commits so far; what the file held when it was opened counts as one.
     commits: u64,
-    /// The first of `commits` known to be in the database file.
+    /// The first of `commits` known to be in the database file. A reset by the
+    /// writer does not count them: the next checkpoint finds nothing left.
     moved: u64,
     /// When the first commit not moved came, or the last checkpoint ended if later.
     since: Instant,
@@ -113,12 +114,6 @@ impl Wal {
         self.since = now;
         self.tried = Some(now);
     }
-
-    /// The writer reset the WAL: everything is moved.
-    pub(crate) fn reset(&mut self) {
-        self.moved = self.commits;
-        self.size = 0;
-    }
 }
 
 /// What the checkpointer sleeps on. A ring while it is awake is kept.
@@ -173,7 +168,6 @@ mod tests {
     #[derive(Debug, Clone, Copy)]
     enum Step {
         Commit(u64),
-        Reset,
         /// The checkpointer goes on by one step, if it is awake or its sleep ended.
         Run {
             moves_all: bool,
@@ -185,11 +179,10 @@ mod tests {
     /// Longer than the other two, as [`CHECKPOINT_AFTER`] is.
     const AFTER: Duration = Duration::from_secs(5);
 
-    const STEPS: [Step; 8] = [
+    const STEPS: [Step; 7] = [
         Commit(1),
         Commit(WAL_SOFT),
         Commit(WAL_HARD),
-        Reset,
         Run { moves_all: true },
         Run { moves_all: false },
         Pass(BUSY_EVERY),
@@ -227,12 +220,6 @@ mod tests {
                             written += 1;
                             rung |= wal.committed(now, size);
                         }
-                        // The gate keeps a reset and a PASSIVE apart.
-                        Reset if !matches!(thread, Thread::Passive(_)) => {
-                            wal.reset();
-                            moved = written;
-                        }
-                        Reset => {}
                         Pass(d) => now += d,
                         Run { moves_all } => {
                             thread = match thread {
