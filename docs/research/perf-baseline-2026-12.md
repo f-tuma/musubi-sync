@@ -291,7 +291,7 @@ Five smoke runs in a row on the loaded machine (measured; the runs shared it wit
 
 ## 7. After #138, #139 and #140
 
-Measured on 2026-12-23: "before" is `28a9952`, "after" the three changes together. Bench and machine are the same.
+Measured on 2026-12-23. "Before" is `a92817e`, whose node is that of `28a9952`; "#138" is `6732dc5`, "#138 and #139" `d32b7e0`, "all three" and "after" `a65f432`. Bench and machine are the same.
 
 **Idle node** (C1 at full size, 30 s each, load 1.5 to 6.6), CPU in ms/s:
 
@@ -315,10 +315,19 @@ Measured on 2026-12-23: "before" is `28a9952`, "after" the three changes togethe
 | Updates | 44.34, 5.85 | 3.73, 4.57 | 2.062, 0.700 | 0.419, 0.500 | 53.1, 28.9 | 18.9, 18.9 |
 | Deletes | 59.32, 5.53 | 0.65, 4.19 | 2.478, 0.669 | 0.247, 0.516 | 50.8, 21.9 | 5.6, 11.6 |
 
-- **Syncs:** the burst of creates needs 513, 0.16 per change, against 4,732 (1.5) at `de07b3d`; updates 487, deletes 523 (`strace` of the sync calls only). Creates through the API are unchanged: 10.2 syncs each over DAV, 36 through Google.
-- **DAV import, 16,000 events:** 2.58 and 2.51 s before; 2.50, 2.59, 2.59, 4.51 and 4.80 s after. The two slow runs are the two of this comparison, three others with the same binary were as fast as before. The Google import moves as much without the changes (2.86 and 5.23 s before).
+- **Syncs** (`strace` of the sync calls only): the burst of creates needs 512 to 513, 0.16 per change, against 4,732 (1.5) at `de07b3d`; updates 266 to 293 and deletes 276 to 326, about 0.1 per change. The ranges come from the clocks of the trace and of the phases, which match only to about a second. Creates through the API are unchanged: about 9 syncs each over DAV (1,810 for 200), 35 through Google (7,054 for 200).
+- **DAV import, 16,000 events:** two of the five runs with all three changes took almost twice as long, the two that alternated with runs of "before". They also sent more requests:
+
+  | Run | Seconds | `sync-collection` REPORTs |
+  | --- | --- | --- |
+  | Before, two runs | 2.58, 2.51 | 80, 80 |
+  | All three, alternating with those | 4.51, 4.80 | 102, 104 |
+  | All three, full C1 to C5 | 2.50 | 79 |
+  | All three, under `strace` | 2.59, 2.59 | 83, 84 |
+
+  **Cause** (inferred from the code and these counts): the account has four calendars and runs two jobs at once. A job without a free slot went away for exactly one second, even if a slot came free at once, and then competed with the polls of the finished calendars. The extra REPORTs are those polls. The wait is older than the three changes; #161 removes it. The Google import moves as much without the changes (2.86 and 5.23 s before).
 - The remaining rows of C3 show no clear change. Their times and p50s move between runs of the same binary: the API creates over DAV had a p50 of 75.9 and 12.7 ms before, 58.0 and 73.7 ms after.
-- **The writes of the single updates are explained:** 58 % (DAV) and 76 % (Google) of "written" are answers on sockets, 531 and 584 KiB per update. Files are 425 and 165 KiB.
+- **The writes of the single updates are explained:** 58 % (DAV) and 76 % (Google) of "written" are answers on sockets, 531 and 584 KiB per update. Files are 425 and 165 KiB. The DAV parts make 956 KiB, 4 % more than the 919 KiB written; that trace was not kept, so take the DAV shares as approximate.
 
 **Push to event** (B5, 200 pushes, budget 20 ms for the p99), every full run:
 
@@ -328,10 +337,12 @@ Measured on 2026-12-23: "before" is `28a9952`, "after" the three changes togethe
 | #138 and #139 | 5.0, 4.1, 4.4 | 14.4, 13.6, 8.4 |
 | All three | 8.4, 9.3, 9.2, 3.8, 4.2 | 20.5, 18.0, 18.2, 6.0, 20.9 |
 
-- **The p99 is not worse.** It misses its budget in four of five runs before and in two of five after.
+- **In the full runs the p99 is not worse.** It misses its budget in four of five runs before and in two of five after.
+- **One value is not explained:** a smoke run (worst of 5 pushes) with all three changes gave **2,154.2 ms** with a p50 of 28.8 ms, untraced, at a load of 17 to 21. Its raw result was not kept, so it can only be taken from the notes of that day.
+- The worst of the smoke runs that were kept: 1,007.5 ms before (11 runs), 11.9 ms with #138 and #139 (11 runs), 132.4 ms with all three (11 runs).
 - **The p50 follows the disk.** In a trace of both later states a push needs the same number of syncs (5.5 and 5.6), and a single sync takes 5 to 9 ms, changing within one run. That #140 adds nothing to the p50 is inferred from this; five runs are too few to measure it.
 
-**Memory** (RSS in MiB, C1 at full size, every run that was not swapped out):
+**Memory** (RSS in MiB, C1 at full size; left out are one run of each state that was swapped out and one of each that ended early, chapter 8):
 
 | Accounts | `de07b3d` | Before | #138 and #139 | All three |
 | --- | --- | --- | --- | --- |
@@ -339,14 +350,16 @@ Measured on 2026-12-23: "before" is `28a9952`, "after" the three changes togethe
 | 64 | 98.9 | 104.4, 98.9 | 114.1 | 112.8, 112.9 |
 | 256 | 216.6 | 139.9, 126.7 | 239.7 | 234.0, 153.1 |
 
-- **An idle node holds more memory than before: 8 to 15 MiB with 64 accounts.** It comes with #138 or #139, not with #140. The cause is not known.
+- **An idle node holds more memory than before, from 16 accounts on and growing with their number:** 2 to 6 MiB with 16, 8 to 15 MiB with 64. It comes with #138 or #139, not with #140.
+- **It is not live heap.** `heaptrack` with 64 accounts finds 63.9 MB in use before, 64.2 MB with #138 and 64.9 MB with all three, so at most 1 MB of the difference. The rest is freed memory that glibc keeps (by exclusion).
+- **What holds the heap** (all three changes): 1.0 MB with 0 accounts, 65.0 MB with 64, 61.7 MB with 256. 97 % of it are the SQLite connections of the at most 64 open tenants, about 1 MB per tenant: page caches 35 MB, lookaside 12 MB, prepared statements 11 MB, schemas 4 MB. Threads (24 to 28) and buffers per account do not matter.
 - With 256 accounts the same comparison gives 13 to 113 MiB more, but `de07b3d`, without the changes, also reached 217 MiB, so the size of the difference is open there.
 - **Restart with 256 tenants** (worst of 5) says nothing about the changes: 1.9 and 19.1 s before, 7.7 s with #138 and #139, 1.7 and 8.3 s with all three.
 
 ## 8. Open points
 
 - To run again on a quiet machine: C1 to C5 at full size on the current main. C4 was not repeated after #138 to #140.
-- Where the 8 to 15 MiB more at 64 accounts come from (chapter 7).
+- Creating a tenant answered 500 in one memory run before the changes and in one with all three, at the same time. The logs were not kept and six rounds of two nodes creating 256 tenants each did not repeat it, so the cause is not known. #162 logs the cause of such an answer and fixes a creation that answered 201 although its sync had failed.
 - Whether proposal 11 still helps a busy node is not measured.
 - Nothing here was measured on a small server. Repeat C1 to C3 on one before promising a number of accounts.
 - TLS cost and real compression ratios are unknown.
