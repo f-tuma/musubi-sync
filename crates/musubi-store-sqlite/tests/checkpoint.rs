@@ -1,5 +1,7 @@
 //! The background checkpointer: it moves every commit to `main.db` without
-//! being asked again, and leaves a WAL with nothing new alone (plan 3.2).
+//! being asked again, and leaves a WAL with nothing new alone (plan 3.2). A
+//! small one collects commits first, across a close too, because the first
+//! commit after a checkpoint of everything syncs a new WAL header.
 //!
 //! What was moved is read from the WAL index file (`main.db-shm`,
 //! <https://sqlite.org/walformat.html#the_wal_index_file_format>), so the
@@ -14,6 +16,18 @@ use common::*;
 use musubi_model::{Storage, TenantId, TenantStore};
 use musubi_store_sqlite::{SqliteStorage, SqliteTenant};
 use rusqlite::Connection;
+
+/// How long most tests leave a commit in the WAL.
+const AFTER: Duration = Duration::from_secs(1);
+/// Longer than any test.
+const LONG: Duration = Duration::from_secs(600);
+
+/// A storage that writes its WALs ahead, whatever the file system here.
+fn opened(dir: &Path, capacity: usize, after: Duration) -> SqliteStorage {
+    let s = SqliteStorage::with_checkpoint_after(dir, capacity, after).unwrap();
+    s.write_ahead_everywhere();
+    s
+}
 
 fn moved(dir: &Path, t: TenantId) -> bool {
     let shm = dir.join("tenants").join(t.to_string()).join("main.db-shm");
@@ -38,7 +52,7 @@ fn write(tn: &mut SqliteTenant, n: u32) {
 #[test]
 fn a_wal_with_nothing_new_is_left_alone() {
     let d = TempDir::new();
-    let s = SqliteStorage::new(d.path(), 64).unwrap();
+    let s = opened(d.path(), 64, AFTER);
     let mut open: Vec<_> = (1..=64)
         .map(|i| {
             let t = TenantId::from_u128(i);
@@ -77,7 +91,8 @@ fn a_wal_with_nothing_new_is_left_alone() {
 #[test]
 fn frames_a_reader_held_back_are_moved_once_it_ends() {
     let d = TempDir::new();
-    let s = storage(d.path());
+    let s = opened(d.path(), 1, AFTER);
+    s.create_tenant(TENANT).unwrap();
     let mut tn = s.open(TENANT).unwrap();
     collection(&mut tn, "a");
     let main = d
@@ -105,7 +120,8 @@ fn frames_a_reader_held_back_are_moved_once_it_ends() {
 #[test]
 fn a_wal_left_by_an_earlier_run_is_moved_after_open() {
     let d = TempDir::new();
-    let s = storage(d.path());
+    let s = opened(d.path(), 8, LONG);
+    s.create_tenant(TENANT).unwrap();
     let mut tn = s.open(TENANT).unwrap();
     collection(&mut tn, "a");
     write(&mut tn, 0);
@@ -120,7 +136,7 @@ fn a_wal_left_by_an_earlier_run_is_moved_after_open() {
         )
         .unwrap();
     }
-    let s = SqliteStorage::new(copy.path(), 2).unwrap();
+    let s = opened(copy.path(), 2, AFTER);
     // Once all of another tenant is moved the checkpointer sleeps for good.
     let other = TenantId::from_u128(99);
     s.create_tenant(other).unwrap();
@@ -131,4 +147,127 @@ fn a_wal_left_by_an_earlier_run_is_moved_after_open() {
     assert_eq!(tn.stats().unwrap().items, 1);
     assert!(!moved(copy.path(), TENANT));
     wait_moved(copy.path(), TENANT);
+}
+
+fn wal(dir: &Path) -> std::path::PathBuf {
+    dir.join(format!("tenants/{TENANT}/main.db-wal"))
+}
+
+/// The header of the WAL: each start of it over changes the checkpoint number
+/// and the salts (<https://sqlite.org/fileformat2.html#the_write_ahead_log>).
+fn header(dir: &Path) -> Vec<u8> {
+    std::fs::read(wal(dir)).unwrap()[..32].to_vec()
+}
+
+#[test]
+fn a_small_wal_collects_commits_and_is_moved_once_it_grows() {
+    let d = TempDir::new();
+    let s = opened(d.path(), 8, LONG);
+    s.create_tenant(TENANT).unwrap();
+    let mut tn = s.open(TENANT).unwrap();
+    let col = collection(&mut tn, "a");
+    let first = header(d.path());
+    for n in 0..3 {
+        // Apart as single edits are: each checkpoint between them is a header more.
+        std::thread::sleep(Duration::from_millis(1200));
+        write(&mut tn, n);
+    }
+    assert_eq!(tn.passive_checkpoints(), 0);
+    assert_eq!(header(d.path()), first, "the WAL was started over");
+
+    let items = (0..140).map(|i| big(&format!("b{i}"), 64 << 10)).collect();
+    tn.apply_page(&page(col, items)).unwrap();
+    assert!(tn.stats().unwrap().wal_bytes >= 8 << 20);
+    wait_moved(d.path(), TENANT);
+}
+
+#[test]
+fn a_small_wal_stays_at_the_close_and_the_next_open_goes_on_with_it() {
+    let d = TempDir::new();
+    let s = opened(d.path(), 8, LONG);
+    s.create_tenant(TENANT).unwrap();
+    let mut tn = s.open(TENANT).unwrap();
+    let col = collection(&mut tn, "a");
+    write(&mut tn, 0);
+    let _ = tn.stats().unwrap(); // a reader to close too
+    let first = header(d.path());
+    let open = std::fs::metadata(wal(d.path())).unwrap().len();
+    assert!(open >= 256 << 10, "{open} bytes: not written ahead");
+    drop((tn, s));
+    assert_eq!(header(d.path()), first, "the close removed the WAL");
+    let kept = std::fs::metadata(wal(d.path())).unwrap().len();
+    assert!(kept < 256 << 10, "{kept} bytes: the close kept the room");
+
+    let s = opened(d.path(), 1, LONG);
+    let mut tn = s.open(TENANT).unwrap();
+    write(&mut tn, 1);
+    assert_eq!(tn.stats().unwrap().items, 2);
+    assert_eq!(header(d.path()), first, "the WAL was started over");
+
+    // One that grew is moved by the close and removed.
+    let items = (0..8).map(|i| big(&format!("b{i}"), 64 << 10)).collect();
+    tn.apply_page(&page(col, items)).unwrap();
+    drop((tn, s));
+    assert!(!wal(d.path()).exists());
+    let s = opened(d.path(), 1, LONG);
+    assert_eq!(s.open(TENANT).unwrap().stats().unwrap().items, 10);
+}
+
+#[test]
+fn a_wal_with_everything_moved_is_removed_by_the_close() {
+    let d = TempDir::new();
+    let s = opened(d.path(), 1, AFTER);
+    s.create_tenant(TENANT).unwrap();
+    let mut tn = s.open(TENANT).unwrap();
+    collection(&mut tn, "a");
+    write(&mut tn, 0);
+    let ran = tn.passive_checkpoints();
+    wait_moved(d.path(), TENANT);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while tn.passive_checkpoints() == ran {
+        assert!(Instant::now() < deadline, "the checkpoint did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop((tn, s));
+    assert!(!wal(d.path()).exists());
+}
+
+/// Tenants closed by one thread while others open and commit to them: each
+/// close cuts the room of a WAL another may just write to.
+#[test]
+fn tenants_closed_and_written_at_once_lose_no_commit() {
+    const THREADS: usize = 4;
+    const COMMITS: usize = 150;
+    let d = TempDir::new();
+    let s = opened(d.path(), 1, LONG);
+    let tenants = [TenantId::from_u128(1), TenantId::from_u128(2)];
+    let cols = tenants.map(|t| {
+        s.create_tenant(t).unwrap();
+        collection(&mut s.open(t).unwrap(), "a")
+    });
+    std::thread::scope(|scope| {
+        for th in 0..THREADS {
+            let s = &s;
+            scope.spawn(move || {
+                for i in 0..COMMITS {
+                    let k = (th + i) % 2;
+                    let item = big(&format!("t{th}i{i}"), 20_000 + (i % 7) * 9_000);
+                    let mut tn = s.open(tenants[k]).unwrap();
+                    tn.apply_page(&page(cols[k], vec![item])).unwrap();
+                }
+            });
+        }
+    });
+    drop(s);
+    let s = opened(d.path(), 2, LONG);
+    for t in tenants {
+        let items = s.open(t).unwrap().stats().unwrap().items;
+        assert_eq!(items, (THREADS * COMMITS / 2) as u64, "{t}");
+        let main = d.path().join(format!("tenants/{t}/main.db"));
+        let ok: String = Connection::open(main)
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok", "{t}");
+    }
 }

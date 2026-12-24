@@ -212,7 +212,7 @@ fn smoke_factor(id: &str) -> u32 {
         "B2" => 2,
         "B1" => 4,
         "B3" | "B3t" | "B4" => 5,
-        // Medians that wait for one to five syncs of a disk others use too.
+        // Medians that wait for one to four syncs of a disk others use too.
         "B5" | "Z2" => 10,
         "Z7" => 20,
         // 20 accounts share the node's fixed growth, which 10 000 hide.

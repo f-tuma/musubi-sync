@@ -83,15 +83,22 @@ impl<S: Storage + 'static> Engine<S> {
             Ok(None)
         })
         .await?;
-        // An outcome shows once applied, with its reason (the applier cues a
-        // projection then, which wakes `wait_delivered`); a `Sent` at once.
+        // An outcome with a reason shows once applied (the applier cues a
+        // projection then, which wakes `wait_delivered`); `synced`, which has
+        // none, and a `Sent` at once.
         Ok(found.map(|mut m| {
             let seen = lock(&self.inner.delivery.seen);
             for d in &mut m.deliveries {
-                if let Some(Seen::Sent { .. }) = seen.get(&(tenant, pos, d.placement))
-                    && d.state == DeliveryState::Pending
-                {
-                    d.state = DeliveryState::Sent;
+                match seen.get(&(tenant, pos, d.placement)) {
+                    Some(Seen::Sent { .. }) if d.state == DeliveryState::Pending => {
+                        d.state = DeliveryState::Sent;
+                    }
+                    Some(Seen::Done(DeliveryState::Synced))
+                        if matches!(d.state, DeliveryState::Pending | DeliveryState::Sent) =>
+                    {
+                        d.state = DeliveryState::Synced;
+                    }
+                    _ => {}
                 }
                 if matches!(d.state, DeliveryState::Pending | DeliveryState::Sent)
                     && let Some(why) = self.unlisted(tenant, d)

@@ -98,9 +98,9 @@ async fn a_burst_of_notifications_costs_one_commit() {
 }
 
 /// A sync leases its job, completes it and queues the next one in
-/// `control.db`; `main.db` gets the page, and one commit more for a change.
+/// `control.db`; `main.db` gets one commit for a change and none without one.
 #[tokio::test]
-async fn a_sync_costs_four_commits_and_one_more_with_a_change() {
+async fn a_sync_costs_three_commits_and_one_more_with_a_change() {
     let (h, e, _, log) = delivering().await;
     let cost = Cost::of(&h);
     edited(&h, &log, e, "first").await;
@@ -108,11 +108,11 @@ async fn a_sync_costs_four_commits_and_one_more_with_a_change() {
 
     let before = cost.now();
     sync(&h).await;
-    assert_eq!(cost.since(before), (3, 1), "commits of control.db, main.db");
+    assert_eq!(cost.since(before), (3, 0), "commits of control.db, main.db");
 
     change_remote(&h, "a", "v7", |d| d["title"] = json!("theirs"));
     let before = cost.now();
     sync(&h).await;
     assert_eq!(title(&stored(&h, e)), "theirs");
-    assert_eq!(cost.since(before), (3, 2), "commits of control.db, main.db");
+    assert_eq!(cost.since(before), (3, 1), "commits of control.db, main.db");
 }

@@ -31,7 +31,15 @@ fn acceptlog_tail_state_names_the_row() {
     use TailState::*;
     assert_eq!(state(&|_| {}), NoCommit);
     assert_eq!(state(&|s| s.b.extend([0x5A; 333])), TornAfterBatch);
-    assert_eq!(state(&|s| s.b.extend([0; 4096])), TornAfterBatch);
+    // Zeros are room, not a torn write.
+    assert_eq!(state(&|s| s.b.extend([0; 4096])), NoCommit);
+    assert_eq!(
+        state(&|s| {
+            s.commit();
+            s.b.extend([0; 4096]);
+        }),
+        Sealed
+    );
     let torn_c = |s: &mut Seg| {
         let w = s.next_write(2);
         s.b.extend(&w[..20]);
@@ -118,6 +126,7 @@ fn acceptlog_one_sync_per_batch() {
         count(&ev, Event::Sync(SyncKind::Idle))
             + count(&ev, Event::Sync(SyncKind::Seal))
             + count(&ev, Event::Sync(SyncKind::Header))
+            + count(&ev, Event::Sync(SyncKind::Room))
     );
     for (i, e) in ev.iter().enumerate() {
         if matches!(e, Event::Acked(_)) {
@@ -194,5 +203,62 @@ fn acceptlog_short_write_stops_the_log() {
     assert_eq!(positions(&recs), [1]);
     assert!(log.events().contains(&Event::Truncate));
     assert_eq!(log.submit(cmd(2)).unwrap().wait().unwrap(), Pos(2));
+    log.close().unwrap();
+}
+
+/// Commands submitted for later wait in memory, in position order, for the
+/// next one somebody waits for, and add no sync to it. What is in the file
+/// before that is what a crash leaves: the log without them.
+#[test]
+fn acceptlog_held_commands_share_the_next_sync() {
+    let d = tempfile::tempdir().unwrap();
+    let mut o = opts(d.path());
+    o.commit_idle = std::time::Duration::from_secs(3600);
+    o.later = std::time::Duration::from_secs(3600);
+    let (log, _) = AcceptLog::open(o).unwrap();
+    log.submit(cmd(1)).unwrap().wait().unwrap();
+    assert_eq!(log.submit_later(cmd(2)).unwrap(), Pos(2));
+    assert_eq!(log.submit_later(cmd(3)).unwrap(), Pos(3));
+    assert_eq!(log.acked(), Pos(1));
+
+    let crashed = tempfile::tempdir().unwrap();
+    let segment = super::super::segment_path(d.path(), 1);
+    std::fs::copy(&segment, crashed.path().join(segment.file_name().unwrap())).unwrap();
+    let (after, recs) = AcceptLog::open(opts(crashed.path())).unwrap();
+    assert_eq!(positions(&recs), [1]);
+    assert_eq!(after.submit(cmd(9)).unwrap().wait().unwrap(), Pos(2));
+    after.close().unwrap();
+
+    assert_eq!(log.submit(cmd(4)).unwrap().wait().unwrap(), Pos(4));
+    assert_eq!(log.acked(), Pos(4));
+    let ev = log.events();
+    assert_eq!(count(&ev, Event::Sync(SyncKind::Batch)), 2, "{ev:?}");
+    assert_eq!(ev.last(), Some(&Event::Acked(3)), "{ev:?}");
+    log.close().unwrap();
+    let (log, recs) = AcceptLog::open(opts(d.path())).unwrap();
+    assert_eq!(positions(&recs), [1, 2, 3, 4]);
+    log.close().unwrap();
+}
+
+/// A held command nothing follows is written once its time comes, or at the
+/// close if that is sooner.
+#[test]
+fn acceptlog_held_command_is_written_in_time_and_at_the_close() {
+    let d = tempfile::tempdir().unwrap();
+    let mut o = opts(d.path());
+    o.later = std::time::Duration::from_secs(3600);
+    let (log, _) = AcceptLog::open(o).unwrap();
+    log.submit(cmd(1)).unwrap().wait().unwrap();
+    let start = std::time::Instant::now();
+    let by = start + std::time::Duration::from_millis(50);
+    // Its ticket is the signal that it is durable; a caller of
+    // `submit_later` gets none.
+    let held = log.send(cmd(2), Some(by)).unwrap();
+    assert_eq!(held.wait().unwrap(), Pos(2));
+    assert!(std::time::Instant::now() >= by, "held until its time");
+    assert_eq!(log.submit_later(cmd(3)).unwrap(), Pos(3));
+    log.close().unwrap();
+    let (log, recs) = AcceptLog::open(opts(d.path())).unwrap();
+    assert_eq!(positions(&recs), [1, 2, 3]);
     log.close().unwrap();
 }

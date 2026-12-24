@@ -627,8 +627,19 @@ pub(super) async fn c4(o: &Opts) -> Vec<Row> {
     }
     l.connect(1).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let size = |n: &Node| files(n).get("main.db").copied().unwrap_or(0);
-    let (rss, db) = (l.n.proc_status("VmRSS:"), size(&l.n));
+    let main = l.n.dir.path().join("data/tenants");
+    let main = rusqlite::Connection::open(main.join(&l.accounts[0].id).join("main.db"));
+    let main = main.expect("main.db");
+    // Its pages with those still in the WAL, which stay there for minutes.
+    let size = || -> i64 {
+        main.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |r| r.get(0),
+        )
+        .expect("size of main.db")
+    };
+    let (rss, db) = (l.n.proc_status("VmRSS:"), size());
     let from = Usage::now(&l.n);
     l.wire.take();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -642,7 +653,7 @@ pub(super) async fn c4(o: &Opts) -> Vec<Row> {
         }
         Cost::since(&l.n, Some(&l.wire), start, "C4", &format!("round {round}"));
     }
-    // The last changes, and the checkpointer's once a second.
+    // The last changes.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let c = Cost::since(&l.n, None, from, "C4", "all");
     let updates = rounds * per;
@@ -650,9 +661,9 @@ pub(super) async fn c4(o: &Opts) -> Vec<Row> {
     row.what = format!(
         "{}; main.db +{:.2} KiB per update ({} → {} KiB), RSS {:.1} → {:.1} MiB",
         row.what,
-        (size(&l.n) - db) as f64 / 1024.0 / updates as f64,
+        (size() - db) as f64 / 1024.0 / updates as f64,
         db / 1024,
-        size(&l.n) / 1024,
+        size() / 1024,
         rss as f64 / 1024.0,
         l.n.proc_status("VmRSS:") as f64 / 1024.0,
     );

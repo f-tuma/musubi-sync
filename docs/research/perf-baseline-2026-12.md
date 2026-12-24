@@ -191,6 +191,7 @@ In order of gain against effort and risk. The numbers are names and stay as firs
 
 **3. Quiet poll in fewer commits**
 - Goal: a poll that found nothing writes nothing to `main.db` and costs one synced commit in `control.db`.
+- Status: the first step is done, and a delta that brings a change stores `synced_at` in the commit of its last page. Not measured again with C2.
 - Change, first step: when a page brings no change and the same cursor, and no full read is active, skip its commit. Keep `synced_at` in `CollectionRt` and store it with the next real write. The API reads it from there, else it would show an old time.
 - Change, second step: `ControlStore::complete_and_enqueue(job, next)` in one transaction.
 - Done means: C2 with sync-token at 2 syncs per poll after the first step and 1 after the second.
