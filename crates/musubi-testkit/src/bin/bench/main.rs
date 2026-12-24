@@ -4,7 +4,8 @@
 //! release `musubi-syncd` binary as a child process over the fake Google or
 //! DAV server, measured from the client side (HTTP over loopback included).
 //! B8/B9 and D3 are crate benches (`musubi-google`, `musubi-recurrence`,
-//! `musubi-ical`). The resource costs C1–C5 (`cost.rs`) run only when named.
+//! `musubi-ical`). W1–W3 (`counts.rs`) are counts with the same size and
+//! limits in both modes. The resource costs C1–C5 (`cost.rs`) run only when named.
 //!
 //! `bench [--smoke] [--syncd PATH] [--only B1,D2,Z1,...]`
 //!
@@ -27,6 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 mod cost;
+mod counts;
 mod dav_sync;
 mod disk;
 mod resources;
@@ -753,6 +755,15 @@ async fn main() {
     }
     if want("Z8") {
         rows.extend(writes::z8(&o).await);
+    }
+    if want("W1") {
+        rows.extend(counts::w1(&o).await);
+    }
+    if want("W2") {
+        rows.extend(counts::w2(&o).await);
+    }
+    if want("W3") {
+        rows.extend(counts::w3(&o).await);
     }
     if want("C1") {
         rows.extend(cost::c1(&o).await);
