@@ -265,6 +265,9 @@ pub trait TenantStore: Send {
     /// - `p.last` on a page of the active read sets
     ///   [`CollectionState::read_complete`].
     ///
+    /// A page that changes nothing (no object, the stored cursor, no active
+    /// read, no error to clear) writes nothing to the disk.
+    ///
     /// `NotFound` if the collection does not exist.
     fn apply_page(&mut self, p: &PageWrite) -> Result<Seq, StoreError>;
 
@@ -773,7 +776,8 @@ pub struct CollectionStatus {
     pub coverage: Coverage,
     /// Last error, cleared on success.
     pub error: Option<CollectionError>,
-    /// End of the last successful read of any pass (proposal 3.1).
+    /// End of the last successful read of any pass (proposal 3.1). Older than
+    /// that if the reads since found nothing: see [`PageWrite::synced_at`].
     pub synced_at: Option<Timestamp>,
     /// End of the last finished full read.
     pub full_read_at: Option<Timestamp>,
@@ -831,6 +835,12 @@ pub struct PageWrite {
     pub last: bool,
     /// New cursor, stored in the same transaction. `None` keeps the stored one.
     pub cursor: Option<Cursor>,
+    /// Set on the page that ends a delta: the sync worked at this time. Stored
+    /// as [`CollectionStatus::synced_at`] with the page, which also clears
+    /// [`CollectionStatus::error`], so the state never tells of rows that are
+    /// not there. A page that has nothing else to write does not store the
+    /// time.
+    pub synced_at: Option<Timestamp>,
     /// New or changed objects.
     pub upserts: Vec<ItemWrite>,
     /// Keys received with an unchanged validator or raw hash: nothing is written

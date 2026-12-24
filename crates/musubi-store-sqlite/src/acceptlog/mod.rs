@@ -46,9 +46,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use musubi_model::TenantId;
 use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind, Pos};
+use musubi_model::{Chain, TenantId};
 
 use crate::LockFile;
 use crate::outbox::OutboxStep;
@@ -58,6 +58,7 @@ pub use accept::Hold;
 pub use accept::{
     Accepted, Acceptor, AcceptorOptions, Clock, DEDUP_WINDOW, HoldAt, OPEN_OUTBOXES, OnApplied,
 };
+pub use applier::WAITING_OUTBOXES;
 use format::MAX_BATCH_BYTES;
 pub use recover::Record;
 use recover::Recovered;
@@ -742,7 +743,7 @@ impl AcceptLog {
 impl Drop for AcceptLog {
     fn drop(&mut self) {
         if let Err(e) = self.stop() {
-            tracing::error!("closing the accept log: {e}");
+            tracing::error!("closing the accept log: {}", Chain(&e));
         }
     }
 }

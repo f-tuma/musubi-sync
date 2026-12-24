@@ -73,7 +73,7 @@ use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, Task
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::control::{ApiKeyHash, Scope};
 use musubi_model::provider::Provider as _;
-use musubi_model::{Contact, Event, Task};
+use musubi_model::{Chain, Contact, Event, Task};
 use musubi_model::{ControlStore, Seq, Storage, StoreError, TenantId};
 use musubi_store_sqlite::acceptlog::Acceptor;
 use musubi_store_sqlite::{LockFile, SqliteControl, SqliteStorage};
@@ -223,7 +223,7 @@ impl App {
                         created_key: Some(musubi_google::created_key),
                         exceptions: Some(musubi_google::exceptions),
                         own_address: Some(musubi_google::own_address),
-                        master: Some(musubi_google::master),
+                        excerpt: Some(musubi_google::excerpt),
                     },
                 )
                 .with(dav.clone(), dav_codecs())
@@ -438,7 +438,7 @@ fn dav_codecs() -> Codecs {
         // discovered, so no CalDAV reply is written yet; store it per account
         // when CalDAV RSVP is verified live (T14).
         own_address: None,
-        master: Some(musubi_ical::master),
+        excerpt: Some(musubi_ical::excerpt),
     }
 }
 
@@ -616,7 +616,7 @@ impl From<StoreError> for ApiError {
                 "tenant_too_new",
                 e.to_string(),
             ),
-            e => Self::internal(&e),
+            e => Self::internal(&Chain(&e)),
         }
     }
 }

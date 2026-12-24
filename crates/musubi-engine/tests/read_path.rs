@@ -25,6 +25,7 @@ include!("cases/storable.rs");
 include!("cases/contacts.rs");
 include!("cases/f1_stale_page.rs");
 include!("cases/f1_versions.rs");
+include!("cases/cost.rs");
 include!("cases/f1_orders.rs");
 include!("cases/k9.rs");
 include!("cases/store_errors.rs");

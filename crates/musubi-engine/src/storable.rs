@@ -52,17 +52,21 @@ impl Theirs {
         }
     }
 
-    /// The item without the exceptions of its series, which are not read.
-    /// `None` if the codec cannot tell them apart, or the whole does not
-    /// decode.
-    fn master(item: &ItemView, codecs: &Codecs) -> Option<Self> {
+    /// The item with only the exceptions `kept` of its series; the others are
+    /// not read. `None` if the codec cannot tell them apart, or the whole does
+    /// not decode.
+    fn excerpt(item: &ItemView, codecs: &Codecs, kept: &BTreeSet<String>) -> Option<Self> {
         item.observed.as_ref()?;
-        let raw = (codecs.master?)(item.raw.as_ref()?)?;
+        let at: Result<_, _> = kept.iter().map(|k| k.parse()).collect();
+        let raw = (codecs.excerpt?)(item.raw.as_ref()?, &at.ok()?)?;
         let item = ItemView {
             raw: Some(raw),
             ..item.clone()
         };
-        Theirs::of(&item, codecs).ok()?
+        let theirs = Theirs::of(&item, codecs).ok()??;
+        // The codec may leave others near them.
+        let state = keeping(&theirs.state, |k| kept.contains(k));
+        Some(Theirs { state, ..theirs })
     }
 }
 
@@ -149,9 +153,9 @@ pub(crate) struct Checked<'a> {
     /// The entity before it (`None` for a create) and after it.
     pub before: Option<&'a Value>,
     pub after: &'a Value,
-    /// Both states whole, if `before` and `after` leave out the exceptions
-    /// of a series because the mutation does not touch them.
-    pub whole: Option<Whole<'a>>,
+    /// If `before` and `after` leave out exceptions of a series because the
+    /// mutation does not touch them.
+    pub lean: Option<Lean<'a>>,
     /// What it changes, as pointers into `after`.
     pub edits: &'a [String],
     /// The collections the entity is in, each with its item (`None` until
@@ -159,8 +163,14 @@ pub(crate) struct Checked<'a> {
     pub targets: &'a [(CollectionId, Option<ItemId>)],
 }
 
-/// The states before and after a mutation.
-pub(crate) type Whole<'a> = &'a dyn Fn() -> Result<(Value, Value), StoreError>;
+/// What a [`Checked`] leaves out.
+#[derive(Clone, Copy)]
+pub(crate) struct Lean<'a> {
+    /// The exceptions it has.
+    pub kept: &'a BTreeSet<String>,
+    /// The states before and after the mutation, whole.
+    pub whole: &'a dyn Fn() -> Result<(Value, Value), StoreError>,
+}
 
 /// Refuses a mutation some target of which cannot store an edit of it,
 /// naming the edits. What the entity holds besides is not judged. A
@@ -216,17 +226,17 @@ pub(crate) fn check<S: Storage>(
             None => None,
         };
         let stored = view.as_ref().filter(|i| !i.validator.0.is_empty());
-        let judged = match (stored, m.whole) {
+        let judged = match (stored, m.lean) {
             (None, _) => refused(&wf, m, &names, None),
             (Some(item), None) => over(&wf, m, &names, item, &codecs),
-            (Some(item), Some(whole)) => match Theirs::master(item, &codecs) {
+            (Some(item), Some(lean)) => match Theirs::excerpt(item, &codecs, lean.kept) {
                 Some(theirs) => refused(&wf, m, &names, Some(&theirs)),
                 None => {
-                    let (before, after) = whole()?;
+                    let (before, after) = (lean.whole)()?;
                     let m = Checked {
                         before: Some(&before),
                         after: &after,
-                        whole: None,
+                        lean: None,
                         ..*m
                     };
                     over(&wf, &m, &names, item, &codecs)

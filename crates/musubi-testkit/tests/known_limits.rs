@@ -31,7 +31,6 @@ const ALLOWED: &[(&str, &[&str])] = &[
     (
         "S7",
         &[
-            "shortcut: a fixed guard at ~10× the first measurement",
             "shortcut: the follow-up delta after a full read journals",
             "shortcut: the follow-up delta after a full read journals",
         ],
