@@ -351,6 +351,15 @@ fn scheduled(p: &dyn Provider, col: &CollectionState) -> bool {
 }
 
 impl<S: Storage> Engine<S> {
+    /// When a read of `col` last worked: the stored time, or a newer one of
+    /// this process that had nothing to write with it.
+    pub fn synced_at(&self, col: &CollectionState) -> Option<Timestamp> {
+        let map = self.inner.collections.lock();
+        let map = map.unwrap_or_else(|e| e.into_inner());
+        let seen = map.get(&col.id).and_then(|rt| rt.synced_at);
+        col.status.synced_at.max(seen)
+    }
+
     /// The channel of the participants of events in `col` (plan 5.5, proposal
     /// 14.6): `provider` where its provider delivers invitations, else
     /// `none`. Phase 3 has no local participants.
@@ -572,6 +581,9 @@ struct CollectionRt {
     /// finished one. The stored cursor may be of the middle of one, which it
     /// only resumes.
     listed_to: Option<Option<Cursor>>,
+    /// End of the last delta that worked. Newer than the stored
+    /// `CollectionStatus::synced_at` while deltas find nothing to write.
+    synced_at: Option<Timestamp>,
 }
 
 /// The guard of [`Engine::account_writes`].

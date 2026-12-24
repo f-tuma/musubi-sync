@@ -29,6 +29,9 @@ const TRY: Duration = Duration::from_millis(50);
 /// A page of `main.db` with its header in the WAL.
 const FRAME: i64 = 24 + 4096;
 
+/// Read connections the store pools per tenant (`IDLE_READERS` in its storage.rs).
+const IDLE_READERS: usize = 4;
+
 /// Syncs by the file they stored.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Syncs {
@@ -354,7 +357,7 @@ async fn a_write_costs_exactly_its_syncs() {
         "{outbox_wal:?}"
     );
     // The writer of the outbox and each pooled reader of `main.db`, once.
-    assert!(dirs <= 5, "{dirs} syncs of the directory");
+    assert!(dirs <= 1 + IDLE_READERS, "{dirs} syncs of the directory");
 
     let cal = n.w.fake.primary();
     for title in ["theirs", "theirs again"] {
@@ -379,12 +382,12 @@ async fn a_write_costs_exactly_its_syncs() {
         let s = n.cost().await;
         println!("a change at Google: {s:?}");
         // `control.db`: the push queues a sync, which queues the next poll and
-        // ends. `main.db`: the page and the state of the collection.
+        // ends. `main.db`: the page with the state of the collection.
         assert_eq!(
             (s.log, s.outbox_wal.len(), s.outbox_db, s.control_wal),
             (0, 0, 0, 3),
             "{s:?}"
         );
-        check_main(&s, 2, took);
+        check_main(&s, 1, took);
     }
 }
