@@ -315,7 +315,8 @@ fn the_zeros_of_a_wal_are_told_from_its_frames() {
     let len = || std::fs::metadata(&wal).unwrap().len();
     let first = len();
     let (mut was, mut zeros, mut frames) = (first, 0, 0);
-    for i in 0..90 {
+    // Short of 8 MiB, from which the WAL is moved between two commits and cut.
+    for i in 0..45 {
         // Every tenth is longer than the room, the first with little of it.
         let size = if i % 10 == 0 { 300 << 10 } else { 40 << 10 };
         tn.apply_page(&page(col, vec![big(&format!("b{i}"), size)]))
