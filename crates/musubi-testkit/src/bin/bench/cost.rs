@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use musubi_testkit::radicale::Radicale;
-use musubi_testkit::wal::zeros_ahead;
+use musubi_testkit::wal::{between_writes, zeros_ahead};
 
 use super::wire::{Sum, Wire};
 use super::writes::{Writer, collection, create, next, synced};
@@ -49,17 +49,19 @@ pub(super) fn field(text: &str, field: &str) -> u64 {
 /// Readings of [`settled`] before it gives up.
 const READINGS: usize = 100;
 
-/// The first `value` read between two equal `lengths`, and those lengths;
-/// `None` with the last value if they differed in all [`READINGS`].
+/// The first `value` read between two equal `lengths` that are `whole`, and
+/// those lengths; `None` with the last value if none of [`READINGS`] was so. A
+/// write stopped mid-way leaves equal lengths too, with its bytes in no counter.
 fn settled<L: PartialEq, V>(
     mut lengths: impl FnMut() -> L,
+    whole: impl Fn(&L) -> bool,
     mut value: impl FnMut() -> V,
 ) -> (Option<L>, V) {
     let mut before = lengths();
     for left in (0..READINGS).rev() {
         let v = value();
         let after = lengths();
-        if after == before {
+        if after == before && whole(&after) {
             return (Some(after), v);
         }
         if left == 0 {
@@ -77,7 +79,8 @@ impl Usage {
             wals.retain(|p, _| p.ends_with("main.db-wal"));
             wals
         };
-        let (wals, io) = settled(wals, || proc_file(n, "io"));
+        let whole = |wals: &BTreeMap<_, u64>| wals.values().all(|len| between_writes(*len));
+        let (wals, io) = settled(wals, whole, || proc_file(n, "io"));
         let stat = proc_file(n, "stat");
         // Fields after the parenthesised name; utime and stime are 14 and 15.
         let (_, rest) = stat.rsplit_once(") ").expect("stat");
@@ -123,7 +126,7 @@ fn zeros(n: &Node, from: &Usage, to: &Usage) -> Result<f64, &'static str> {
         return Ok(0.0);
     }
     let (Some(from), Some(to)) = (&from.wals, &to.wals) else {
-        return Err("cannot compare: a WAL grew at every reading");
+        return Err("cannot compare: a WAL was being written at every reading");
     };
     let mut sum = 0;
     for (path, len) in to {
@@ -780,7 +783,7 @@ pub(super) async fn c5(o: &Opts) -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
-    use super::{READINGS, settled};
+    use super::{READINGS, between_writes, settled};
     use std::cell::Cell;
 
     /// A WAL that grows while the counter is read is read again, so its zeros
@@ -791,6 +794,7 @@ mod tests {
         let mut left = 3;
         let got = settled(
             || len.get(),
+            |_| true,
             || {
                 if left > 0 {
                     left -= 1;
@@ -803,10 +807,33 @@ mod tests {
         assert_eq!(got, (Some(30), 30));
     }
 
+    /// Zeros stopped mid-way stand still in the length and are not yet in the
+    /// counter.
+    #[test]
+    fn a_reading_with_a_partial_length_is_not_taken() {
+        const MIB: u64 = 1 << 20;
+        let (len, wrote) = (Cell::new(MIB + MIB / 2), Cell::new(0));
+        let mut left = 3;
+        let got = settled(
+            || len.get(),
+            |len| between_writes(*len),
+            || {
+                if left > 0 {
+                    left -= 1;
+                } else {
+                    len.set(2 * MIB);
+                    wrote.set(MIB);
+                }
+                wrote.get()
+            },
+        );
+        assert_eq!(got, (Some(2 * MIB), MIB));
+    }
+
     #[test]
     fn a_wal_that_always_grows_gives_no_lengths() {
         let len = Cell::new(0);
-        let (lengths, _) = settled(|| len.get(), || len.set(len.get() + 1));
+        let (lengths, _) = settled(|| len.get(), |_| true, || len.set(len.get() + 1));
         assert_eq!((lengths, len.get()), (None, READINGS));
     }
 }

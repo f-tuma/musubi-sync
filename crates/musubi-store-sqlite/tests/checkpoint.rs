@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use musubi_model::{Storage, TenantId, TenantStore};
 use musubi_store_sqlite::{SqliteStorage, SqliteTenant};
-use musubi_testkit::wal::zeros_ahead;
+use musubi_testkit::wal::{between_writes, zeros_ahead};
 use rusqlite::Connection;
 
 /// How long most tests leave a commit in the WAL.
@@ -322,6 +322,7 @@ fn the_zeros_of_a_wal_are_told_from_its_frames() {
         tn.apply_page(&page(col, vec![big(&format!("b{i}"), size)]))
             .unwrap();
         let one = zeros_ahead(&wal, was, len()).unwrap().expect("one commit");
+        assert!(between_writes(len()), "{} bytes after a commit", len());
         let grown = len() - was;
         if was >= 4 << 20 {
             assert_eq!(one, 0, "zeros past 4 MiB");
