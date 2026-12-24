@@ -15,8 +15,8 @@ pub(super) enum Sync {
     /// Of the accept log: `fdatasync` after a write over what the file already
     /// holds, as the segment has room behind its records on ext4 and XFS.
     Log,
-    /// Of a commit in `main.db`: `fsync` (the bundled SQLite is built without
-    /// `HAVE_FDATASYNC`) after frames written over the WAL's old ones.
+    /// Of a commit in `main.db`: `fdatasync` after frames written over what the
+    /// WAL file already holds.
     Db,
 }
 
@@ -67,7 +67,7 @@ impl Disk {
                     }
                     Sync::Db => {
                         self.wal.write_all_at(&FRAMES, 32).expect("probe write");
-                        self.wal.sync_all().expect("probe sync");
+                        self.wal.sync_data().expect("probe sync");
                     }
                 }
             }

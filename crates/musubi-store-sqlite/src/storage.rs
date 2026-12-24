@@ -1,14 +1,16 @@
 //! [`SqliteStorage`]: tenant files, the LRU of open tenants, the checkpointer
 //! and backups.
 //!
-//! Checkpoints (phase-0 condition 4, measured in `docs/research/phase0/storage.md`):
-//! a background thread runs `PASSIVE` on the WALs of open tenants that hold a
-//! commit not yet in `main.db`, every 50 ms from 8 MB and once a second below
-//! (see [`crate::wal`]); while there is none it sleeps. Resetting the WAL
-//! (`TRUNCATE`) is the writer's job, after a commit that left the WAL at 64 MB or
-//! more: it already owns the write lock between its transactions, a separate
-//! thread would be starved by a busy writer. The reset waits for readers at most
-//! 10 ms; if they are still there it backs off for 1 s or 32 MB of WAL growth.
+//! Checkpoints (phase-0 condition 4, measured in
+//! `docs/research/phase0/storage.md`): a background thread runs `PASSIVE` on
+//! the WALs of open tenants that hold a commit not yet in `main.db`, every 50
+//! ms from 8 MB and below that ten minutes after the first such commit, or
+//! after the open that found one (see [`crate::wal`]); while there is none it
+//! sleeps. Resetting the WAL (`TRUNCATE`) is the writer's job, after a commit
+//! that left the WAL at 64 MB or more: it already owns the write lock between
+//! its transactions, a separate thread would be starved by a busy writer. The
+//! reset waits for readers at most 10 ms; if they are still there it backs off
+//! for 1 s or 32 MB of WAL growth.
 //!
 //! Waiting for readers alone does not work under steady read load: overlapping
 //! readers keep the WAL read marks share-locked at old frames, so SQLite can
@@ -29,12 +31,15 @@ use musubi_model::error::StoreError;
 use musubi_model::id::{Seq, TenantId};
 use musubi_model::store::{BackupInfo, Storage};
 use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
 use crate::lost::{LostOutboxes, never_had_outbox, projected};
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
-use crate::wal::{Bell, Wal, wal_hard};
+use crate::wal::{
+    Bell, CHECKPOINT_AFTER, Wal, cut_to_frames, gains_from_ahead, wal_end, wal_hard, write_ahead,
+};
 use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, connect_new, sync_dir};
 
 const CKPT_WAIT: Duration = Duration::from_millis(10);
@@ -61,6 +66,9 @@ struct Inner {
     open: Mutex<Open>,
     /// What the checkpointer sleeps on.
     bell: Arc<Bell>,
+    checkpoint_after: Duration,
+    /// Set only by the tests' `write_ahead_everywhere`, false without it.
+    ahead_everywhere: AtomicBool,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
     lost: LostOutboxes,
 }
@@ -79,6 +87,16 @@ impl SqliteStorage {
     /// Opens the data directory `dir` (created if missing), keeping at most
     /// `capacity` tenants open (at least 1), and starts the background checkpointer.
     pub fn new(dir: &Path, capacity: usize) -> Result<Self, StoreError> {
+        Self::with_checkpoint_after(dir, capacity, CHECKPOINT_AFTER)
+    }
+
+    /// [`Self::new`] whose small WALs are moved to the database file `after`
+    /// their first commit that is not there, instead of ten minutes.
+    pub fn with_checkpoint_after(
+        dir: &Path,
+        capacity: usize,
+        after: Duration,
+    ) -> Result<Self, StoreError> {
         let tenants = dir.join("tenants");
         fs::create_dir_all(&tenants).map_err(StoreError::Io)?;
         // Tenants whose creation or deletion was interrupted, and outboxes
@@ -97,6 +115,8 @@ impl SqliteStorage {
             capacity: capacity.max(1),
             open: Mutex::default(),
             bell: Arc::default(),
+            checkpoint_after: after,
+            ahead_everywhere: AtomicBool::new(false),
             outbox_writer: Arc::default(),
             lost: LostOutboxes::default(),
         });
@@ -134,6 +154,14 @@ impl SqliteStorage {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(w);
     }
+
+    /// Tenants opened from now on write their WAL ahead on every file system,
+    /// not only where it saves a flush: for the tests of it, which run on any.
+    /// The node has no such switch.
+    #[cfg(feature = "crash-points")]
+    pub fn write_ahead_everywhere(&self) {
+        self.inner.ahead_everywhere.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for SqliteStorage {
@@ -164,7 +192,12 @@ impl Inner {
             None => {
                 // Opening may migrate: not under the lock every tenant's open takes.
                 drop(o);
-                let opened = Arc::new(Shared::open(&self.dir(t), self.bell.clone())?);
+                let opened = Arc::new(Shared::open(
+                    &self.dir(t),
+                    self.bell.clone(),
+                    self.checkpoint_after,
+                    self.ahead_everywhere.load(Ordering::Relaxed),
+                )?);
                 o = self.open_mut();
                 // A concurrent open of the same tenant may have won; keep one writer.
                 match o.live.get(&t).and_then(Weak::upgrade) {
@@ -184,6 +217,8 @@ impl Inner {
             *used = tick;
             return Ok(shared);
         }
+        // Closed after the lock: that may checkpoint, and every open takes it.
+        let mut evicted = None;
         if o.lru.len() >= self.capacity
             && let Some(oldest) = o
                 .lru
@@ -191,10 +226,12 @@ impl Inner {
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(k, _)| *k)
         {
-            o.lru.remove(&oldest);
+            evicted = o.lru.remove(&oldest);
         }
         o.lru.insert(t, (shared.clone(), tick));
         o.live.retain(|_, w| w.strong_count() > 0);
+        drop(o);
+        drop(evicted);
         Ok(shared)
     }
 
@@ -524,6 +561,9 @@ struct Writer {
     conn: Connection,
     /// No reset before this instant unless the WAL reaches this size.
     next_reset: (Instant, u64),
+    /// Whether the WAL is written ahead: not where nothing is gained, nor
+    /// after it failed once.
+    ahead: bool,
 }
 
 /// Checkpoint metrics since the tenant was opened (phase-0 condition 8).
@@ -541,7 +581,12 @@ pub(crate) struct Stats {
 impl Shared {
     /// Opens and, if older, migrates a tenant file. A newer file is
     /// `SchemaTooNew` before any pragma or write touches it.
-    fn open(dir: &Path, bell: Arc<Bell>) -> Result<Self> {
+    fn open(
+        dir: &Path,
+        bell: Arc<Bell>,
+        checkpoint_after: Duration,
+        ahead_everywhere: bool,
+    ) -> Result<Self> {
         let main = dir.join("main.db");
         if !main.exists() {
             return Err(StoreError::NotFound.into());
@@ -560,16 +605,18 @@ impl Shared {
         let mut conn = connect(&main, "FULL", TENANT_AUTOCHECKPOINT)?;
         migrate(&mut conn, MAIN_MIGRATIONS)?;
         let wal_path = dir.join("main.db-wal");
-        let size = fs::metadata(&wal_path).map_or(0, |m| m.len());
+        let size = wal_end(&conn)?;
+        let ahead = ahead_everywhere || gains_from_ahead(dir)?;
         Ok(Self {
             dir: dir.to_owned(),
             main,
             wal_path,
-            wal: Mutex::new(Wal::found(Instant::now(), size)),
+            wal: Mutex::new(Wal::found(Instant::now(), size, checkpoint_after)),
             bell,
             writer: Mutex::new(Writer {
                 conn,
                 next_reset: (Instant::now(), 0),
+                ahead,
             }),
             readers: Mutex::default(),
             outbox: Mutex::default(),
@@ -646,7 +693,12 @@ impl Shared {
             tx.commit()?;
             Ok(r)
         })()?;
-        let size = self.wal_size();
+        let len = self.wal_size();
+        // The page is committed, so nothing below fails it.
+        let size = wal_end(&w.conn).unwrap_or_else(|e| {
+            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL taken for full");
+            len
+        });
         if self.wal().committed(Instant::now(), size) {
             // The commit is in the WAL and the checkpointer does not know.
             #[cfg(feature = "crash-points")]
@@ -654,10 +706,16 @@ impl Shared {
             self.bell.ring();
         }
         if size >= wal_hard() && (Instant::now() >= w.next_reset.0 || size >= w.next_reset.1) {
-            // The page is committed; a failed reset only delays the next one.
+            // A failed reset only delays the next one.
             if let Err(e) = self.truncate(&mut w, size) {
                 tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL reset failed");
             }
+        } else if w.ahead
+            && let Err(e) = write_ahead(&self.wal_path, len, size)
+        {
+            // Without room ahead the next commits are only slower.
+            w.ahead = false;
+            tracing::warn!(error = %e, dir = %self.dir.display(), "WAL not written ahead");
         }
         Ok(r)
     }
@@ -748,6 +806,31 @@ impl Shared {
             && let Some(e) = e
         {
             tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL checkpoint failed");
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if !self.wal().kept_at_close() {
+            return;
+        }
+        // The last connection to close decides, so each is told.
+        let writer = self.writer.get_mut().unwrap_or_else(|p| p.into_inner());
+        // Whoever holds the lock has the tenant open, and cuts the file at its own close.
+        let cut = writer
+            .conn
+            .busy_timeout(Duration::ZERO)
+            .map_err(Error::from)
+            .and_then(|()| cut_to_frames(&writer.conn, &self.wal_path));
+        if let Err(e) = cut {
+            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL not cut at close");
+        }
+        let readers = self.readers.get_mut().unwrap_or_else(|p| p.into_inner());
+        for c in std::iter::once(&writer.conn).chain(readers.iter()) {
+            if let Err(e) = c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true) {
+                tracing::warn!(error = %e, dir = %self.dir.display(), "closing checkpoints the WAL");
+            }
         }
     }
 }

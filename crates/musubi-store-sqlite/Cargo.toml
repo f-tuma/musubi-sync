@@ -40,6 +40,16 @@ name = "restore_crash"
 required-features = ["crash-points"]
 
 [[test]]
+name = "checkpoint"
+# Writes the WAL ahead on every file system.
+required-features = ["crash-points"]
+
+[[test]]
+name = "crash"
+# kill -9 in the middle of `apply_page`, with the WAL written ahead and without.
+required-features = ["crash-points"]
+
+[[test]]
 name = "checkpoint_crash"
 # kill -9 at the crash points of the background checkpointer.
 required-features = ["crash-points"]

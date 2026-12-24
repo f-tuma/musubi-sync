@@ -12,12 +12,10 @@ use std::time::{Duration, Instant};
 use common::*;
 use jiff::tz::TimeZone;
 use musubi_model::journal::ChangeTarget;
-use musubi_model::remote::MediaType;
-use musubi_model::store::{ItemWrite, RangeQuery};
-use musubi_model::{EntityKind, Raw, Seq, Storage, StoreError, TenantId, TenantStore, TimeWindow};
+use musubi_model::store::RangeQuery;
+use musubi_model::{EntityKind, Seq, Storage, StoreError, TenantId, TenantStore, TimeWindow};
 use musubi_store_sqlite::SqliteStorage;
 use rusqlite::Connection;
-use serde_json::value::RawValue;
 
 fn main_db(dir: &Path, t: TenantId) -> std::path::PathBuf {
     dir.join("tenants").join(t.to_string()).join("main.db")
@@ -36,19 +34,6 @@ fn all(limit: u32) -> RangeQuery {
     }
 }
 
-/// An event whose raw body is `size` bytes, unique per key.
-fn big(key: &str, size: usize) -> ItemWrite {
-    let mut w = event(key, "1", 1);
-    let body = format!(r#"{{"id":"{key}","pad":"{}"}}"#, "x".repeat(size));
-    w.raw = Raw {
-        media_type: MediaType::Json,
-        body: body.clone().into_bytes(),
-    };
-    w.raw_hash = w.raw.hash();
-    w.canonical = Some(RawValue::from_string(r#"{"big":true}"#.into()).unwrap());
-    w
-}
-
 #[test]
 fn sqlite_is_built_without_memstatus() {
     let c = Connection::open_in_memory().unwrap();
@@ -59,6 +44,14 @@ fn sqlite_is_built_without_memstatus() {
         .map(Result::unwrap)
         .collect();
     assert!(opts.iter().any(|o| o == "DEFAULT_MEMSTATUS=0"), "{opts:?}");
+}
+
+/// Not in `PRAGMA compile_options`; Cargo gives this test the variable that
+/// built the bundled SQLite.
+#[test]
+fn sqlite_is_built_with_fdatasync() {
+    let flags = env!("LIBSQLITE3_FLAGS");
+    assert!(flags.split(' ').any(|f| f == "-DHAVE_FDATASYNC"), "{flags}");
 }
 
 #[test]

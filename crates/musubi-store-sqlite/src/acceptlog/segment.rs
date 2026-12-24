@@ -7,10 +7,9 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::Instant;
 
-use rustix::fs::{FsWord, statfs};
-
 use super::format::{self, Crc, HEADER_LEN, Header, TAIL_MAX};
 use super::{AcceptLogError, Probe, SyncKind, random_id, segment_path, sync, sync_dir, write_once};
+use crate::wal::gains_from_ahead;
 
 /// Zeros the active segment gets behind its last record on ext4 and XFS: a
 /// write that overwrites them waits for one flush of the disk, one that makes
@@ -23,12 +22,7 @@ const _: () = assert!(ROOM + format::C_LEN as u64 <= TAIL_MAX as u64);
 /// file systems measured to overwrite in place get any: btrfs writes to a new
 /// place and flushes twice either way.
 pub(super) fn room_on(dir: &Path) -> io::Result<u64> {
-    const EXT4: FsWord = 0xEF53;
-    const XFS: FsWord = 0x5846_5342;
-    Ok(match statfs(dir)?.f_type {
-        EXT4 | XFS => ROOM,
-        _ => 0,
-    })
+    Ok(if gains_from_ahead(dir)? { ROOM } else { 0 })
 }
 
 pub(super) struct Segment {

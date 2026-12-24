@@ -246,16 +246,15 @@ async fn a_redirect_during_sync_requires_reauthorisation_and_reconnect_resumes()
     );
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
-    until("reauth_required", async || {
-        (account(&n, &t, &id).await["state"] == "reauth_required").then_some(())
+    // The engine marks the account before the collections.
+    until("endpoint_moved", async || {
+        let moved = collections(&n, &t)
+            .await
+            .iter()
+            .any(|c| c["error"]["message"] == "endpoint_moved");
+        (moved && account(&n, &t, &id).await["state"] == "reauth_required").then_some(())
     })
     .await;
-    let errors: Vec<String> = collections(&n, &t)
-        .await
-        .iter()
-        .filter_map(|c| c["error"]["message"].as_str().map(str::to_owned))
-        .collect();
-    assert!(errors.iter().any(|e| e == "endpoint_moved"), "{errors:?}");
     assert_eq!(outside(&d), 0);
 
     // The user confirms the password again: the same account, active.

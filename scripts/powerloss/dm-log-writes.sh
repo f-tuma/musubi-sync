@@ -31,6 +31,11 @@
 # loss is the last point before `h1`: there every accept acknowledged so
 # far, the repeats included, must be in. The replay and its other checks are
 # the same.
+#
+# WAL=1 checks the commits of main.db instead, which can end in a flush without
+# a FUA write: a child marks the log after each commit that returned
+# (`wal::powerloss_wal_child`), and at each mark the tenant opens and has every
+# commit up to it.
 set -euo pipefail
 
 fs=${1:?usage: dm-log-writes.sh <ext4|xfs|btrfs> <powerloss test binary> <replay-log>}
@@ -39,6 +44,7 @@ replay=$(realpath "${3:?replay-log}")
 KILL_AT=${KILL_AT:-60}
 END_AT=${END_AT:-200}
 H1=${H1:-0}
+WAL=${WAL:-0}
 [ "$(id -u)" = 0 ] || { echo "dm-log-writes: run as root in a VM" >&2; exit 1; }
 
 work=$(mktemp -d /tmp/musubi-dmlog.XXXXXX)
@@ -68,6 +74,29 @@ dmsetup create musubi-log --table "0 $(blockdev --getsz "$data") log-writes $dat
 dev=/dev/mapper/musubi-log
 "mkfs.$fs" "${mkfs_opts[@]}" "$dev"
 mount "${mount_opts[@]}" "$dev" "$mnt"
+
+if [ "$WAL" = 1 ]; then
+  MUSUBI_PL_WAL_DIR=$mnt/wal MUSUBI_PL_MARK=musubi-log \
+    "$exe" wal::powerloss_wal_child --ignored --exact --nocapture --test-threads=1 | tee "$work/wal"
+  commits=$(grep -o 'commits=[0-9]*' "$work/wal" | tail -n 1 | cut -d= -f2)
+  umount "$mnt"
+  dmsetup remove musubi-log
+  for ((n = 1; n <= commits; n++)); do
+    "$replay" --log "$log" --replay "$rdev" --end-mark "c$n"
+    cp "$work/replay.img" "$work/check.img"
+    cdev=$(losetup -f --show "$work/check.img")
+    mount "${mount_opts[@]}" "$cdev" "$mnt"
+    MUSUBI_PL_WAL_CHECK=$mnt/wal MUSUBI_PL_WAL_COMMITS=$n \
+      "$exe" wal::powerloss_wal_step --ignored --exact --test-threads=1 >"$work/step" 2>&1 &&
+      grep -q '1 passed' "$work/step" ||
+      { echo "dm-log-writes: commit $n:" >&2; cat "$work/step" >&2; exit 1; }
+    umount "$mnt"
+    losetup -d "$cdev"
+  done
+  [ "${commits:-0}" -gt 0 ] || { echo "dm-log-writes: no commit" >&2; exit 1; }
+  echo "dm-log-writes: ok fs=$fs commits=$commits"
+  exit 0
+fi
 
 MUSUBI_PL_SETUP=$mnt/node "$exe" powerloss_step --ignored --exact --test-threads=1 >/dev/null
 sync
