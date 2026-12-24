@@ -162,7 +162,7 @@ server gains CPU by leaving them out. Measured under a full load of changes, wit
 
 | | CPU | Largest anonymous memory |
 | --- | --- | --- |
-| 2 cores | 8 % less | 110 MiB instead of 94 |
+| 2 cores | 7 % less | 110 MiB instead of 94 |
 | 20 cores | 14 % less | 191 MiB instead of 93 |
 
 The p99 latency was the same. Without them the memory also grows as closed tenants are opened again:
