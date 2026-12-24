@@ -541,6 +541,10 @@ struct AccountRt {
     /// The reconnect revision ([`Engine::account_writes`]) at which the last
     /// job was refused as `Unauthorized`; `None` after one that worked.
     unauthorized: Option<u64>,
+    /// The reconnect revision at which the account's collections got (or are
+    /// getting) the reason of its mark `ReauthRequired`: until a reconnect no
+    /// job that still runs replaces it.
+    refused: Option<u64>,
     /// Held while a discovery stores the collections it found and while a
     /// refused account gets its reason on each of them and then its mark: no
     /// collection is added to a marked account without the reason.

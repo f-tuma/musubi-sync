@@ -413,12 +413,14 @@ async fn missing_calendar_is_deleted_only_by_a_complete_discovery() {
     h.engine.run_until_idle().await.unwrap();
     assert!(!h.collection("cal2").unwrap().gone);
     assert_eq!(h.live("cal2", &["x"]), ["x"]);
+    assert_eq!(account_error(&h), Some(("second page failed".into(), false)));
 
     let cal2 = h.col("cal2");
     let x = h.entity_of("cal2", "x");
     h.advance(h.config.rediscover_every + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
     assert!(h.collection("cal2").is_none(), "purged");
+    assert_eq!(account_error(&h), None);
     assert_eq!(h.entity_changes(ChangeOp::Deleted), [x]);
     assert!(
         h.journal()

@@ -255,6 +255,11 @@ async fn a_redirect_during_sync_requires_reauthorisation_and_reconnect_resumes()
     })
     .await;
     assert_eq!(outside(&d), 0);
+    let v = account(&n, &t, &id).await;
+    let error = &v["error"];
+    assert_eq!(error["message"], "endpoint_moved", "{v}");
+    assert_eq!(error["permanent"], true, "{v}");
+    assert!(error["at"].is_string(), "{v}");
 
     // The user confirms the password again: the same account, active.
     let mut body = generic(&d, "secret");
@@ -266,6 +271,7 @@ async fn a_redirect_during_sync_requires_reauthorisation_and_reconnect_resumes()
         (&json!(id), &json!("active")),
         "{v}"
     );
+    assert_eq!(v["error"], Value::Null, "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -27,6 +27,7 @@ use musubi_model::id::{AccountId, CollectionId, TenantId};
 use musubi_model::kind::EntityKind;
 use musubi_model::provider::{ChannelId, Endpoint, Subscription};
 use musubi_model::remote::CollectionRef;
+use musubi_model::store::CollectionError;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
@@ -211,7 +212,8 @@ impl SqliteControl {
 
     /// Stores a sign-in in one transaction: the account, its `tokens`, its
     /// `endpoint` (`None` keeps the stored one) and `discovery`, the job that
-    /// starts or resumes the account's reads.
+    /// starts or resumes the account's reads. The account's error
+    /// goes.
     pub fn sign_in(
         &self,
         a: &AccountRecord,
@@ -226,7 +228,9 @@ impl SqliteControl {
         let (_, lane) = self.write(|c| {
             upsert_account(c, a)?;
             found(c.execute(
-                "UPDATE accounts SET tokens = ?2, endpoint = coalesce(?3, endpoint) WHERE id = ?1",
+                "UPDATE accounts SET tokens = ?2, endpoint = coalesce(?3, endpoint),
+                   err_message = NULL, err_at = NULL, err_permanent = NULL
+                 WHERE id = ?1",
                 params![a.id.to_bytes(), tokens.0, endpoint],
             )?)?;
             enqueue(c, discovery)
@@ -675,6 +679,46 @@ impl ControlStore for SqliteControl {
                 .map(|j| serde_json::from_str(&j))
                 .transpose()?
                 .unwrap_or_default())
+        })
+    }
+
+    fn set_account_error(
+        &self,
+        id: AccountId,
+        e: Option<&CollectionError>,
+    ) -> Result<(), StoreError> {
+        self.write(|c| {
+            found(c.execute(
+                "UPDATE accounts SET err_message = ?2, err_at = ?3, err_permanent = ?4
+                 WHERE id = ?1",
+                params![
+                    id.to_bytes(),
+                    e.map(|e| &e.message),
+                    e.map(|e| us(e.at)),
+                    e.map(|e| e.permanent)
+                ],
+            )?)
+        })
+    }
+
+    fn account_error(&self, id: AccountId) -> Result<Option<CollectionError>, StoreError> {
+        self.read(|c| {
+            let row: (Option<String>, Option<i64>, Option<bool>) = c
+                .prepare_cached(
+                    "SELECT err_message, err_at, err_permanent FROM accounts WHERE id = ?1",
+                )?
+                .query_row([id.to_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            match row {
+                (None, None, None) => Ok(None),
+                (Some(message), Some(at), Some(permanent)) => Ok(Some(CollectionError {
+                    message,
+                    at: ts(at)?,
+                    permanent,
+                })),
+                _ => Err(StoreError::Corrupt("half an account error".into()).into()),
+            }
         })
     }
 

@@ -16,8 +16,8 @@ use musubi_model::control::{AccountRecord, AccountState, ApiKeyHash, Scope};
 use musubi_model::placement::Delivery;
 use musubi_model::remote::{MediaType, RemoteKey};
 use musubi_model::store::{
-    CollectionState, Coverage, EntityView, Include, ItemView, OCCURRENCE_KINDS, Pos, RangeCursor,
-    RangeQuery,
+    CollectionError, CollectionState, Coverage, EntityView, Include, ItemView, OCCURRENCE_KINDS,
+    Pos, RangeCursor, RangeQuery,
 };
 use musubi_model::{
     AccountId, CollectionId, ControlStore, EntityId, EntityKind, ItemId, Seq, Storage, TenantId,
@@ -70,6 +70,7 @@ pub(crate) fn account_view(a: &App, rec: &AccountRecord) -> Result<Value, ApiErr
     let mut v = json!({
         "id": rec.id, "provider": rec.provider, "subject": rec.subject, "state": rec.state,
         "missing": a.control.missing(rec.id)?,
+        "error": a.control.account_error(rec.id)?.as_ref().map(error_json),
     });
     if v["missing"] != json!([]) {
         // Plan 6.1: the way to grant the missing kinds.
@@ -155,10 +156,12 @@ fn collection_json(c: &CollectionState, channel: Option<Channel>) -> Value {
         "coverage": coverage,
         "synced_at": s.synced_at,
         "full_read_at": s.full_read_at,
-        "error": s.error.as_ref().map(|e| json!({
-            "message": e.message, "at": e.at, "permanent": e.permanent,
-        })),
+        "error": s.error.as_ref().map(error_json),
     })
+}
+
+fn error_json(e: &CollectionError) -> Value {
+    json!({ "message": e.message, "at": e.at, "permanent": e.permanent })
 }
 
 #[derive(Deserialize)]

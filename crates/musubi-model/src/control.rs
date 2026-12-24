@@ -28,6 +28,7 @@ use crate::error::StoreError;
 use crate::id::{AccountId, CollectionId, TenantId};
 use crate::kind::EntityKind;
 use crate::provider::{ChannelId, Clock, Endpoint, Subscription};
+use crate::store::CollectionError;
 
 /// Called with a lane that may have a job leasable earlier than
 /// [`ControlStore::next_due`] last said. Runs on the thread that committed the
@@ -121,6 +122,20 @@ pub trait ControlStore: Send + Sync {
     /// The kinds last stored by [`ControlStore::set_missing`]; empty if none.
     /// `NotFound` if the account is absent.
     fn missing(&self, id: AccountId) -> Result<Vec<EntityKind>, StoreError>;
+
+    /// Replaces the error of the account itself: why its last discovery
+    /// failed or broke off, or why it needs a new sign-in; `None` after a discovery that
+    /// worked.
+    /// `NotFound` if the account is absent.
+    fn set_account_error(
+        &self,
+        id: AccountId,
+        e: Option<&CollectionError>,
+    ) -> Result<(), StoreError>;
+
+    /// The error last stored by [`ControlStore::set_account_error`].
+    /// `NotFound` if the account is absent.
+    fn account_error(&self, id: AccountId) -> Result<Option<CollectionError>, StoreError>;
 
     /// Stores a pending OAuth sign-in under the hash of its `state` parameter
     /// and deletes expired ones. `AlreadyExists` on a hash collision.

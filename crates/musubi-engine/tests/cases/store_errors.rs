@@ -412,4 +412,102 @@ async fn a_collection_found_while_the_account_is_marked_has_the_reason() {
         let error = c.status.error.map(|e| e.message);
         assert_eq!(error.as_deref(), Some("endpoint_moved"), "{:?}", c.remote.remote);
     }
+    assert_eq!(account_error(&h), Some(("endpoint_moved".into(), true)));
+}
+
+/// The message on `cal1`, if it has an error.
+fn shown(h: &H) -> Option<String> {
+    let error = h.collection("cal1").unwrap().status.error;
+    error.map(|e| e.message)
+}
+
+/// The account's own error: its message and whether it is permanent.
+fn account_error(h: &H) -> Option<(String, bool)> {
+    let error = h.control.account_error(ACCOUNT).unwrap();
+    error.map(|e| (e.message, e.permanent))
+}
+
+/// The account gets its mark while a sync of `cal1` still waits for the
+/// provider; the sync then ends, with `failure` if there is one.
+async fn a_sync_over_the_mark(failure: Option<SyncError>) -> H {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    settle(&h).await;
+    let run = || {
+        let engine = h.engine.clone();
+        tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
+    };
+    // Two pages: the first is held, the second fails.
+    for (key, hour) in [("b", 2), ("c", 3), ("d", 4)] {
+        h.put_at(key, hour);
+    }
+    h.fake.hold(Op::Page);
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    let sync = run();
+    h.fake.reached(Op::Page, 1).await;
+
+    let reason = ReauthReason::EndpointMoved;
+    h.fake.fail(Op::Discover, SyncError::ReauthRequired { reason });
+    h.engine.connect(ACCOUNT).await.unwrap();
+    let discovery = run();
+    let state = || h.control.account(ACCOUNT).unwrap().unwrap().state;
+    until(|| state() == AccountState::ReauthRequired).await;
+    if let Some(e) = failure {
+        h.fake.fail(Op::Page, e);
+    }
+    h.fake.release(Op::Page);
+    sync.await.unwrap();
+    discovery.await.unwrap();
+    h
+}
+
+#[tokio::test]
+async fn a_sync_that_ends_after_the_mark_keeps_the_reason() {
+    let h = a_sync_over_the_mark(None).await;
+    let keys = ["a", "b", "c", "d"];
+    assert_eq!(h.live("cal1", &keys), keys, "what it read is stored");
+    assert_eq!(shown(&h).as_deref(), Some("endpoint_moved"));
+    assert_eq!(account_error(&h), Some(("endpoint_moved".into(), true)));
+
+    // The reads after a new sign-in clear it.
+    let mut rec = h.control.account(ACCOUNT).unwrap().unwrap();
+    rec.state = AccountState::Active;
+    h.engine.account_writes().reconnected(ACCOUNT);
+    h.control.upsert_account(&rec).unwrap();
+    h.engine.connect(ACCOUNT).await.unwrap();
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!((shown(&h), account_error(&h)), (None, None));
+}
+
+#[tokio::test]
+async fn a_sync_that_fails_after_the_mark_keeps_the_reason() {
+    for late in [SyncError::Permanent("gone".into()), SyncError::Transient("down".into())] {
+        let h = a_sync_over_the_mark(Some(late)).await;
+        assert!(h.live("cal1", &["b", "c", "d"]).len() < 3, "the second page failed");
+        assert_eq!(shown(&h).as_deref(), Some("endpoint_moved"));
+    }
+}
+
+/// No collection shows how a discovery ended: the account does.
+#[tokio::test]
+async fn an_account_shows_the_permanent_error_of_its_discovery_until_one_works() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    assert_eq!(account_error(&h), None);
+
+    h.fake.fail(Op::Discover, SyncError::Permanent("no such home".into()));
+    h.engine.connect(ACCOUNT).await.unwrap();
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(account_error(&h), Some(("no such home".into(), true)));
+    let state = h.control.account(ACCOUNT).unwrap().unwrap().state;
+    assert_eq!(state, AccountState::Active);
+
+    // The regular discovery still comes.
+    let discovered = h.fake.calls().discover;
+    h.advance(h.config.rediscover_every);
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.fake.calls().discover, discovered + 1);
+    assert_eq!(account_error(&h), None);
 }

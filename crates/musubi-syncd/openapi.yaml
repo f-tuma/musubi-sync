@@ -871,6 +871,18 @@ components:
         subject: { type: string }
         state: { $ref: "#/components/schemas/AccountState" }
         hint: { type: string, description: "`icloud` in `reauth_required` after a rejected password: create a new app-specific password" }
+        error:
+          type: [object, "null"]
+          description: |
+            Why the last discovery (the listing of the account's collections)
+            failed or broke off; `null` after one that worked. Collections already known
+            keep syncing, and a `permanent` error is retried only by the next
+            regular discovery. In `reauth_required`: why the account needs a
+            new sign-in (`endpoint_moved`, `rejected`).
+          properties:
+            message: { type: string }
+            at: { type: string, format: date-time }
+            permanent: { type: boolean }
     Collection:
       type: object
       properties:
