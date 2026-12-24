@@ -32,10 +32,7 @@ label, and the build fails without it.
   by `10001:10001`.
 - **Environment** (optional): `MUSUBI_LOG` (`error` … `trace`, default `info`),
   `SENTRY_DSN`, `SENTRY_ENVIRONMENT`. The image sets `MALLOC_ARENA_MAX=2`
-  and `MALLOC_MMAP_THRESHOLD_=32768` so that the memory of closed tenants goes back
-  to the system; set both as well when the node runs without the image: without
-  them it grows over the polls that open closed tenants again, on a machine with
-  many cores to several times its size.
+  and `MALLOC_MMAP_THRESHOLD_=32768`, see [Memory or CPU](#memory-or-cpu).
 
 Minimal config for the container (see `config.rs` for the rest):
 
@@ -156,3 +153,20 @@ not start. Do not delete those files: with the original file put back they belon
 file cannot be put back, either restore, or give up the tenant's undelivered changes with a one-off
 container and the node stopped: `accept-outbox-loss --config /etc/musubi-syncd/config.json --tenant
 <id>` (`docs/ops/pilot-a.md` section 9.4).
+
+## Memory or CPU
+
+`MALLOC_ARENA_MAX=2` and `MALLOC_MMAP_THRESHOLD_=32768` give the memory of closed tenants back to the
+system. They suit a small server; set both as well when the node runs without the image. A large
+server gains CPU by leaving them out. Measured under a full load of changes, without them:
+
+| | CPU | Largest anonymous memory |
+| --- | --- | --- |
+| 2 cores | 8 % less | 110 MiB instead of 94 |
+| 20 cores | 14 % less | 191 MiB instead of 93 |
+
+The p99 latency was the same. Without them the memory also grows as closed tenants are opened again:
+on 20 cores 64 accounts went from 50 to 203 MiB in 5 rounds of polls, and were still growing.
+
+To leave them out, name both without a value and do not have them set in the calling shell:
+`docker run -e MALLOC_ARENA_MAX -e MALLOC_MMAP_THRESHOLD_ ...`.
