@@ -133,7 +133,7 @@ impl Cost {
             ),
             value: format!("{:.3} ms CPU", per(self.cpu_ms)),
             budget: "report".into(),
-            ok: true,
+            verdict: Verdict::Ok,
         }
     }
 }
@@ -403,7 +403,7 @@ pub(super) async fn c1(o: &Opts) -> Vec<Row> {
             ),
             value: format!("{:.2} ms CPU/s", c.cpu_ms / c.secs),
             budget: "report".into(),
-            ok: true,
+            verdict: Verdict::Ok,
         });
     }
     let cfg = l.n.dir.path().join("config.json");
@@ -423,7 +423,7 @@ pub(super) async fn c1(o: &Opts) -> Vec<Row> {
         ),
         value: ms(pct(&runs, 1.0)),
         budget: "report".into(),
-        ok: true,
+        verdict: Verdict::Ok,
     });
     rows
 }

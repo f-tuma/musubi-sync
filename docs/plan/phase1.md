@@ -450,7 +450,7 @@ Viz K3. Je to jediný „poskytovatel" v CI. Scénáře jsou jazykově neutráln
 
 ### 6.5 Benchmarky
 
-Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešnému serveru s nastavitelnou odezvou. Na sdílených runnerech GitHubu jsou čísla hlučná, proto PR hlídá jen řádové regrese v malém měřítku a plné rozpočty běží v noci a na vyhrazeném stroji.
+Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešnému serveru s nastavitelnou odezvou. Běží na vývojovém stroji přes `scripts/ci.sh`: plný běh hlídá malé měřítko, `--nightly` plné rozpočty.
 
 | # | Cíl (kapitola 5.1) | Jak | Rozpočet |
 | --- | --- | --- | --- |
@@ -467,7 +467,7 @@ Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešném
 
 Provedení (K7):
 
-- `bench` spouští sestavenou binárku `musubi-syncd` (vedle sebe, nebo `--syncd`) jako podproces a falešný server v sobě; `--only B1,B3` vybere část. `--smoke` běží v malém měřítku a hlídá řádově: selže až nad desetinásobkem rozpočtu. Plné rozpočty hlídá noc.
+- `bench` spouští sestavenou binárku `musubi-syncd` (vedle sebe, nebo `--syncd`) jako podproces a falešný server v sobě; `--only B1,B3` vybere část. `--smoke` běží v malém měřítku a hlídá volné meze z tabulky níže. Plné rozpočty hlídá `--nightly`.
 - B3 nepoužívá seed falešného serveru (ten soustředí události do ±30 dní), ale vlastního tenanta: 4 950 jednotlivých událostí rozložených do ±2,5 roku a 50 otevřených týdenních sérií.
 - B8 a B9 jsou benchmarky crates (`cargo bench -p musubi-google -p musubi-recurrence --benches`, `MUSUBI_BENCH_SMOKE=1` pro malé měřítko), protože `musubi-testkit` nesmí záviset na `musubi-google` ani `musubi-recurrence`. B9 používá syntetickou sadu (denní, týdenní, měsíční a roční pravidla ve třech zónách a plovoucí čas), ne korpus fáze 0, a hlídá horní mez fáze 0.
 
@@ -490,6 +490,38 @@ Výsledky (K7, plný běh na nečinném stroji, 20 jader, release):
 - **B7 a vlákna:** dřív měl každý tenant vlastní vlákno zapisovače navždy, pak do `Config::writer_idle` (30 s) bez práce. Teď zapisovač vlastní vlákno nemá (kap. 9, bod 6): zápisy běží ve sdíleném blokovacím poolu tokio a nečinný zapisovač po `writer_idle` jen zavře svůj handle (test: zapisovač zavřený a znovu otevřený nic neztratí). Vlákna nerostou s počtem účtů ve spánku ani v normálních mezích: pracovní vlákna runtime (počet jader) a blokovací pool tokio (strop 512, nečinné vlákno končí po 10 s), který naplní jen souběžná práce, tedy úlohy pruhů (`sync_concurrency` + `background_concurrency`) a API. `bench` selže nad 128 vlákny v kterémkoli okamžiku běhu B7 i B7n nebo nad 512 KiB RSS na účet. Navazující práce: připojení 10 000 účtů trvalo 377 s (úplné čtení po jednom), měřit znovu s K8.
 - **Noční B5 a B7 (listopad 2026):** B5 na CI občas naměřilo p99 125–158 ms při p50 3,5 ms. Jediný fsync s `FULL` na cestě od push notifikace k SSE mimo 150 ms koalescenčního okna, které B5 odečítá, byl pronájem úlohy (`lease_due`) v `control.db` (zařazení úlohy webhookem je také `FULL`, ale leží uvnitř okna) a jeho ocas na disku runneru je přesně tahle odlehlá hodnota (lokálně na btrfs zastávky 11–77 ms jen mezi probuzením pruhu a pronájmem, na tmpfs žádné). Pronájem se teď zapisuje s `NORMAL` (kap. 3.1), rozpočet zůstává 20 ms. B7 jednou našlo 1 116 vláken zapisovače: účty v běhu nespaly, jen byly v normálním režimu, takže People (bez push) se poprvé dotázalo asi 480 s po připojení, zatímco připojení 10 000 účtů trvá na CI 400–750 s, a zápis každého dotazu probudí zapisovač tenanta na `writer_idle`. B7 proto dává spící meze místo normálních, stejně jako D2.
 - **Úklid WAL napříč tenanty:** sdílené vlákno checkpointů zdrží PASSIVE ostatních tenantů o 0,3–0,5 s za pomalý `TRUNCATE`. V B2 a B3 (jeden tenant) se to neprojeví; dopad na čtenáře během importu ukazuje B6.
+
+**Malé měřítko dá verdikt i na vytíženém stroji.** Časy v něm mají volné meze (rozpočet krát `smoke_factor` v `bench`) a u časů, které čekají na disk, se soudí jen mediány. Krok `bench-smoke` proto nečeká na volný stroj a končí vždy splněno, nebo nesplněno. Krok `bench-smoke-crates` (B8, B9, D3) má meze blízko naměřených hodnot, a proto soudí čas procesoru vlastního vlákna (`CLOCK_THREAD_CPUTIME_ID`), do kterého se čekání na procesor nepočítá; čas na hodinách jen vypíše. Meze zůstaly stejné. Na jádře sdíleném se čtyřmi dalšími vytíženými procesy trvaly B8 a B9 na hodinách pětkrát déle (6,4 µs a 0,51 s, obojí nad mezí), jejich čas procesoru se nezměnil (1,27 µs a 0,10 s). Přísné rozpočty soudí jen `--nightly`.
+
+Co která kontrola zachytí:
+
+- **Volná mez** zachytí pod zátěží zhruba trojnásobné zpomalení, v klidu až mnohem větší (poslední sloupec tabulky proti naměřeným hodnotám).
+- **Vzorek minus vlastní měření disku** (Z7 a B5, medián, mez dvojnásobek rozpočtu: 30 a 40 ms) z velké části nezávisí na tom, jak rychlý je disk zrovna teď. Při zátěži 11 až 30 dal v Z7 beze změny 6,7 až 15,0 ms, s úklidem WAL outboxu v každém zápisu 37,4 a 43,7 ms, takže takové zpomalení zachytí. S jednou synchronizací navíc dal 16,5 a 23,8 ms, a tu od šumu nerozliší.
+- **Jednu synchronizaci navíc** zachytí jen přesný počet: test `crates/musubi-syncd/tests/syncs.rs` pustí skutečný uzel a spočítá na úrovni systémových volání každý `fsync` a `fdatasync` zápisu a změny z Googlu, zvlášť pro log přijetí, `main.db`, outbox a `control.db`, i po checkpointu. Na rychlosti stroje nezávisí. Obě úpravy z předchozího bodu v něm padají.
+
+„V klidu" je z 23. 12. 2026, Intel Core Ultra 7 265K, jádra 0–7, btrfs na disku bez PLP; ostatní procesy braly 0,13 CPU. „Pod zátěží" je horší ze dvou běhů téhož dne při zátěži 15 až 21, kdy běžely tři části `bench --smoke` najednou a jeden sync trval kolem 16 ms.
+
+| # | V klidu | Pod zátěží | Mez v malém |
+| --- | --- | --- | --- |
+| B1, jediný vzorek | 884 ms | 1 079 ms | 4 s (×4) |
+| B2 | 307 ms | 342 ms | 1 s (×2) |
+| B3, B3t (`kind=event`), B4 | nejvýš 1,1 ms | 1,3 ms | 50 ms (×5) |
+| B5, medián | 10,5 ms | 21,4 ms | 200 ms (×10) |
+| B7, B7n | 1 498 KiB na účet | 1 591 KiB | 2 560 KiB (×5: pevný růst uzlu se dělí 20 účty místo 10 000) |
+| Z2, medián | 10,7 ms | 169,4 ms | 500 ms (×10) |
+| Z7, medián | 10,8 ms | 90,4 ms | 300 ms (×20) |
+| B8 | 1,26 a 1,42 µs | 1,49 µs | 5 µs, platí i pro plné měřítko |
+| B9 | 0,10 s | 0,14 s | 0,31 s |
+
+B6 (velikost WAL) a počty požadavků a vláken na rychlosti stroje nezávisí. B3, B3t a B4 berou i v malém 200 vzorků, protože p99 z méně než 100 je nejhorší vzorek.
+
+**Plný běh soudí v Z7 a B5 uzel, ne disk.** Zápis v Z7 čeká na pět synchronizací za sebou (přijetí, promítnutí, `Sent`, stav poskytovatele, výsledek; po checkpointu `main.db` ještě na šestou, viz `phase3.md` 4.1), inkrement v B5 na jednu (commit, který změnu přinese; druhý commit synchronizace přijde až po události), takže oba časy určuje hlavně disk. Těsně před každým vzorkem se proto změří samotný disk se stejným sledem synchronizací ve stejném souborovém systému: za zápis do logu přídavek 4 KiB a `fdatasync`, za commit v `main.db` přepis tří rámců WAL a `fsync` (přibalené SQLite je přeložené bez `HAVE_FDATASYNC`).
+
+- Rozpočty jsou v Z7 p50 pod 15 ms a p99 pod 20 ms z 2 000 zápisů, v B5 p99 pod 20 ms z 200.
+- Každý se posuzuje, jen když je tentýž percentil samotného disku pod polovinou meze (u p50 v Z7 pod 7,5 ms). Jinak je výsledek NOT VALID: ani splněno, ani nesplněno. Souhrn `scripts/ci.sh` takový krok jmenuje hned pod výsledkem a běh kvůli němu není zelený.
+- Hlásí se i, o kolik byl každý vzorek delší než měření disku těsně před ním. Dvě chvíle disku se liší, takže jednotlivý rozdíl může být i záporný a jeho p99 určují hlavně zásahy disku; o uzlu vypovídá p50.
+
+První plný běh Z7 (23. 12. 2026, `heavy --measure`) padl na pomalý disk: samotný disk p50 43,5 ms a p99 98,0 ms, Z7 p50 58,0 ms a p99 127,1 ms, takže je celý NOT VALID.
 
 Přijetí zápisu (p99 pod 10 ms, během importu téhož tenanta pod 20 ms) se měří až ve fázi 3, se souborem outboxu. Odezvu Googlu změří K8.
 
