@@ -386,7 +386,8 @@ fn after_write(
     }
 }
 
-/// The stored object from a write response, keyed by `id` or `resourceName`.
+/// The stored object from a write response, keyed by `id` or `resourceName`;
+/// an occurrence that is an event of its own names its series.
 fn stored(kind: EntityKind, body: &[u8]) -> Result<RemoteObject, SyncError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -394,6 +395,7 @@ fn stored(kind: EntityKind, body: &[u8]) -> Result<RemoteObject, SyncError> {
         id: Option<String>,
         resource_name: Option<String>,
         etag: Option<String>,
+        recurring_event_id: Option<String>,
     }
     let raw: Box<RawValue> =
         serde_json::from_slice(body).map_err(|e| permanent(format!("write response: {e}")))?;
@@ -404,7 +406,9 @@ fn stored(kind: EntityKind, body: &[u8]) -> Result<RemoteObject, SyncError> {
         _ => meta.id,
     }
     .ok_or_else(|| permanent("write response without a key"))?;
-    Ok(raw_object(&raw, &key, kind, meta.etag.as_deref()))
+    let mut object = raw_object(&raw, &key, kind, meta.etag.as_deref());
+    object.master = meta.recurring_event_id.map(RemoteKey);
+    Ok(object)
 }
 
 /// A `2xx` write answer: the stored object, or `Uncertain` when the body does
@@ -1123,6 +1127,17 @@ mod tests {
     use futures_util::FutureExt as _;
 
     use super::*;
+
+    /// Without it the answer to a write of a changed occurrence takes the
+    /// event out of its series, which then shows the occurrence too.
+    #[test]
+    fn a_written_occurrence_keeps_its_series() {
+        let body = br#"{"id":"m_20261109T080000Z","etag":"\"2\"","recurringEventId":"m"}"#;
+        let o = stored(EntityKind::Event, body).unwrap();
+        assert_eq!(o.master, Some(RemoteKey("m".into())));
+        let o = stored(EntityKind::Event, br#"{"id":"m"}"#).unwrap();
+        assert_eq!(o.master, None);
+    }
 
     /// One tenant has a queue of writes: the user's other tenant goes after
     /// the one that is out, not after the queue.
