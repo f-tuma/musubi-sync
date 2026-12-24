@@ -1,5 +1,5 @@
 //! The writer thread of the accept log: group commit, held commands, idle
-//! flush and rotation (docs/plan/phase3.md 3.1).
+//! flush, room behind the records and rotation (docs/plan/phase3.md 3.1).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,10 +7,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::format::{self, F_BATCH_END, F_WRITE_END, MAX_BATCH, MAX_BATCH_BYTES};
-use super::recover::{self, Segment};
+use super::segment::{Segment, create_segment};
 use musubi_model::store::Pos;
 
-use super::{AcceptLogError, Event, Fed, Options, Record, Req, Shared, SyncKind, sync, write_once};
+use super::{AcceptLogError, Event, Fed, Options, Record, Req, Shared, SyncKind, sync};
 
 /// The last complete batch of the active segment.
 #[derive(Debug, Clone, Copy)]
@@ -25,11 +25,19 @@ enum Wake {
     Command(Req),
     /// `commit_idle` passed after a batch.
     Idle,
+    /// [`ROOM_IDLE`] passed and the room gets short.
+    Room,
     /// A held command must be written now.
     Due,
     /// The log is closed and the queue empty.
     Closed,
 }
+
+/// How long no command came before room is added. A command that comes during
+/// it waits for its sync, so it is not added in the short pauses of a client
+/// that sends one write after another; half of the room is left to find a
+/// longer one.
+const ROOM_IDLE: Duration = Duration::from_millis(100);
 
 pub(super) struct Writer {
     shared: Arc<Shared>,
@@ -45,12 +53,15 @@ pub(super) struct Writer {
     segment_bytes: u64,
     segment_age: Duration,
     commit_idle: Duration,
+    /// Zeros kept behind the records; 0 for none.
+    room: u64,
 }
 
 impl Writer {
     pub(super) fn new(
         shared: Arc<Shared>,
         seg: Segment,
+        room: u64,
         next: u64,
         feed: Option<Sender<Fed>>,
         o: &Options,
@@ -67,6 +78,7 @@ impl Writer {
             segment_bytes: o.segment_bytes,
             segment_age: o.segment_age,
             commit_idle: o.commit_idle,
+            room,
         }
     }
 
@@ -84,7 +96,13 @@ impl Writer {
                     Wake::Command(r) => batch.push(r),
                     Wake::Idle => {
                         self.shared.probe.point("acceptlog-idle-flush");
-                        if let Err(e) = self.write_commit(SyncKind::Idle) {
+                        if let Err(e) = self.idle_flush() {
+                            return Err(self.fail(e, &mut batch));
+                        }
+                        continue;
+                    }
+                    Wake::Room => {
+                        if let Err(e) = self.add_room() {
                             return Err(self.fail(e, &mut batch));
                         }
                         continue;
@@ -115,9 +133,7 @@ impl Writer {
                 break;
             }
         }
-        if self.pending_c
-            && let Err(e) = self.write_commit(SyncKind::Seal)
-        {
+        if let Err(e) = self.seal() {
             return Err(self.fail(e, &mut []));
         }
         Ok(())
@@ -126,7 +142,11 @@ impl Writer {
     /// Waits for the next thing to do while `held`, the oldest command
     /// submitted for later, is not in the file.
     fn wait(&self, rx: &Receiver<Req>, held: Option<&Req>) -> Wake {
-        let idle = self.pending_c.then_some(self.commit_idle);
+        let idle = if self.pending_c {
+            Some(self.commit_idle)
+        } else {
+            (self.seg.room_short() && self.seg.len < self.segment_bytes).then_some(ROOM_IDLE)
+        };
         let due = held
             .and_then(|r| r.write_by)
             .map(|t| t.saturating_duration_since(Instant::now()));
@@ -141,7 +161,11 @@ impl Writer {
             Ok(r) => Wake::Command(r),
             Err(RecvTimeoutError::Disconnected) => Wake::Closed,
             Err(RecvTimeoutError::Timeout) if idle.is_some_and(|i| due.is_none_or(|d| i <= d)) => {
-                Wake::Idle
+                if self.pending_c {
+                    Wake::Idle
+                } else {
+                    Wake::Room
+                }
             }
             Err(RecvTimeoutError::Timeout) => Wake::Due,
         }
@@ -250,9 +274,7 @@ impl Writer {
         let crc = seed.update(&buf[start..]).finish();
         let probe = &self.shared.probe;
         probe.point("acceptlog-before-write");
-        write_once(&mut self.seg.file, &buf, probe)?;
-        self.seg.w += 1;
-        self.seg.len += buf.len() as u64;
+        self.seg.append(&buf, probe)?;
         probe.point("acceptlog-after-write");
         sync(&self.seg.file, SyncKind::Batch, probe)?;
         probe.point("acceptlog-after-sync");
@@ -265,8 +287,8 @@ impl Writer {
         Ok(())
     }
 
-    /// Writes `C(last_batch)` on its own and syncs it.
-    fn write_commit(&mut self, kind: SyncKind) -> Result<(), AcceptLogError> {
+    /// Writes `C(last_batch)` on its own, as a write of its own.
+    fn append_commit(&mut self) -> Result<(), AcceptLogError> {
         let b = self.last_batch.expect("commit of a batch");
         let mut buf = Vec::with_capacity(format::C_LEN);
         format::encode_commit(
@@ -278,23 +300,47 @@ impl Writer {
             b.last,
             b.crc,
         );
-        let probe = &self.shared.probe;
-        write_once(&mut self.seg.file, &buf, probe)?;
-        self.seg.w += 1;
-        self.seg.len += buf.len() as u64;
-        sync(&self.seg.file, kind, probe)?;
+        self.seg.append(&buf, &self.shared.probe)?;
         self.pending_c = false;
+        Ok(())
+    }
+
+    /// Writes `C(last_batch)` after an idle time and syncs it.
+    fn idle_flush(&mut self) -> Result<(), AcceptLogError> {
+        self.append_commit()?;
+        sync(&self.seg.file, SyncKind::Idle, &self.shared.probe)?;
+        Ok(())
+    }
+
+    /// Adds room behind the records, with a sync of its own, so no command
+    /// waits for the zeros in the sync of its batch.
+    fn add_room(&mut self) -> Result<(), AcceptLogError> {
+        let probe = &self.shared.probe;
+        if self.seg.add_room(probe)? {
+            probe.point("acceptlog-room-written");
+            sync(&self.seg.file, SyncKind::Room, probe)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the segment with `C` of its last batch, without the room behind it.
+    fn seal(&mut self) -> Result<(), AcceptLogError> {
+        let commit = self.pending_c;
+        if commit {
+            self.append_commit()?;
+        }
+        if self.seg.cut_room()? || commit {
+            sync(&self.seg.file, SyncKind::Seal, &self.shared.probe)?;
+        }
         Ok(())
     }
 
     /// Seals the segment and starts the next one (plan 3.1).
     fn rotate(&mut self) -> Result<(), AcceptLogError> {
-        if self.pending_c {
-            self.write_commit(SyncKind::Seal)?;
-        }
-        self.shared.probe.point("acceptlog-rotate-sealed");
-        self.seg =
-            recover::create_segment(&self.dir, self.log_id, self.next, false, &self.shared.probe)?;
+        self.seal()?;
+        let probe = &self.shared.probe;
+        probe.point("acceptlog-rotate-sealed");
+        self.seg = create_segment(&self.dir, self.log_id, self.next, false, self.room, probe)?;
         self.last_batch = None;
         self.feed(Fed::Rotated(self.next))
     }

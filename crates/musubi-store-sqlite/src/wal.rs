@@ -45,15 +45,14 @@ pub(crate) const CHECKPOINT_AFTER: Duration = Duration::from_secs(600);
 /// fewer bytes than this after the last frame and the file gets longer.
 const ROOM: u64 = 128 << 10;
 
-/// `statfs(2)` of the file systems on which [`write_ahead`] was measured to
-/// save a flush.
+/// `statfs(2)` of the file systems on which writing over zeros was measured to
+/// save a flush, here and in the accept log. Any other gets none.
 const EXT4: FsWord = 0xEF53;
 const XFS: FsWord = 0x5846_5342;
 
 /// Whether the file system of `dir` is one of them.
-pub(crate) fn gains_from_ahead(dir: &Path) -> Result<bool> {
-    let fs = statfs(dir).map_err(io::Error::from)?;
-    Ok(matches!(fs.f_type, EXT4 | XFS))
+pub(crate) fn gains_from_ahead(dir: &Path) -> io::Result<bool> {
+    Ok(matches!(statfs(dir)?.f_type, EXT4 | XFS))
 }
 
 /// Where the frames of the WAL of `c` end, 0 without any: the file is longer

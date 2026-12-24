@@ -114,6 +114,8 @@ Plan disk space for these files:
   or a reader holds the file at that moment, the file keeps its size (up to about 4 MB) until the next
   time the outbox is closed or the accept log rotates (hourly, sooner after 64 MB).
 - An open outbox that is written a lot keeps about 4 MB until the rotation.
+- On ext4 and XFS the accept log keeps up to 1 MB of zeros behind its last record while the node runs.
+  They are cut off when it stops, after a kill at the next start.
 
 Measured for the outboxes with 512 tenants and 64 open outboxes: at most 148 MB when all write in
 turn, and 357 MB when 64 of them write a lot. A higher `open_outboxes` allows about 4 MB for each busy

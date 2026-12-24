@@ -12,7 +12,8 @@ use super::*;
 /// One sync the node waits for.
 #[derive(Clone, Copy)]
 pub(super) enum Sync {
-    /// Of the accept log: `fdatasync` after an append.
+    /// Of the accept log: `fdatasync` after a write over what the file already
+    /// holds, as the segment has room behind its records on ext4 and XFS.
     Log,
     /// Of a commit in `main.db`: `fdatasync` after frames written over what the
     /// WAL file already holds.
@@ -37,12 +38,18 @@ pub(super) struct Disk {
 }
 
 impl Disk {
-    /// For samples of `n` that wait for `syncs` one after another.
+    /// For samples of `n` that wait for `syncs` one after another. The files
+    /// already hold what a probe writes over, so the first one is like the rest.
     pub(super) fn beside(n: &Node, syncs: &[Sync]) -> Self {
-        let file = |name| std::fs::File::create_new(n.dir.path().join(name)).expect("probe");
+        let file = |name, len| {
+            let f = std::fs::File::create_new(n.dir.path().join(name)).expect("probe");
+            f.write_all_at(&vec![0; len], 0).expect("probe fill");
+            f.sync_all().expect("probe fill sync");
+            f
+        };
         Self {
-            log: file("probe-log"),
-            wal: file("probe-wal"),
+            log: file("probe-log", 4096),
+            wal: file("probe-wal", 32 + FRAMES.len()),
             syncs: syncs.to_vec(),
             times: Vec::new(),
         }
@@ -55,8 +62,7 @@ impl Disk {
             for s in &self.syncs {
                 match s {
                     Sync::Log => {
-                        let end = self.log.metadata().expect("probe size").len();
-                        self.log.write_all_at(&[7; 4096], end).expect("probe write");
+                        self.log.write_all_at(&[7; 4096], 0).expect("probe write");
                         self.log.sync_data().expect("probe sync");
                     }
                     Sync::Db => {
