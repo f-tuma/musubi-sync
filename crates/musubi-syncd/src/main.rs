@@ -117,6 +117,19 @@ async fn serve(c: Config) -> Result<(), String> {
         .await
         .map_err(|e| format!("{}: {e}", c.listen))?;
     let stop = stop_signal()?;
+    // The bench takes the zeros of the WAL out of W1–W3 (docs/plan/phase1.md 6.5).
+    // The accept log may lie on another file system.
+    for (what, dir) in [
+        ("WAL of main.db", &c.data_dir),
+        ("accept log", &c.accept_log_dir()),
+    ] {
+        let ahead = musubi_store_sqlite::gains_from_ahead(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        eprintln!(
+            "musubi-syncd: {what} written ahead: {ahead} ({})",
+            dir.display()
+        );
+    }
     eprintln!("musubi-syncd: listening on {}", c.listen);
     let (stopping, mut stopped) = tokio::sync::watch::channel(false);
     let server = axum::serve(listener, app.router()).with_graceful_shutdown(async move {

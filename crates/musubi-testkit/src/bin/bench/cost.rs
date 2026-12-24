@@ -11,14 +11,14 @@
 use std::collections::BTreeMap;
 
 use musubi_testkit::radicale::Radicale;
+use musubi_testkit::wal::{between_writes, zeros_ahead};
 
 use super::wire::{Sum, Wire};
 use super::writes::{Writer, collection, create, next, synced};
 use super::*;
 
 /// The node's counters at one moment.
-#[derive(Clone, Copy)]
-struct Usage {
+pub(super) struct Usage {
     at: Instant,
     /// Seconds since boot.
     boot: f64,
@@ -26,6 +26,9 @@ struct Usage {
     /// Bytes handed to `write`, `writev` and `pwrite`: files, thread wake-ups
     /// and vectored socket writes, but not `send`.
     wrote: u64,
+    /// Length of the WAL of each `main.db`, the same before and after `wrote`
+    /// was read, so zeros are in both or in neither. `None` if they never were.
+    wals: Option<BTreeMap<PathBuf, u64>>,
     /// Bytes the kernel sent to the block device for the node.
     disk: u64,
 }
@@ -43,8 +46,41 @@ pub(super) fn field(text: &str, field: &str) -> u64 {
         .expect(field)
 }
 
+/// Readings of [`settled`] before it gives up.
+const READINGS: usize = 100;
+
+/// The first `value` read between two equal `lengths` that are `whole`, and
+/// those lengths; `None` with the last value if none of [`READINGS`] was so. A
+/// write stopped mid-way leaves equal lengths too, with its bytes in no counter.
+fn settled<L: PartialEq, V>(
+    mut lengths: impl FnMut() -> L,
+    whole: impl Fn(&L) -> bool,
+    mut value: impl FnMut() -> V,
+) -> (Option<L>, V) {
+    let mut before = lengths();
+    for left in (0..READINGS).rev() {
+        let v = value();
+        let after = lengths();
+        if after == before && whole(&after) {
+            return (Some(after), v);
+        }
+        if left == 0 {
+            return (None, v);
+        }
+        before = after;
+    }
+    unreachable!("the last reading returns")
+}
+
 impl Usage {
-    fn now(n: &Node) -> Self {
+    pub(super) fn now(n: &Node) -> Self {
+        let wals = || {
+            let mut wals = paths(n);
+            wals.retain(|p, _| p.ends_with("main.db-wal"));
+            wals
+        };
+        let whole = |wals: &BTreeMap<_, u64>| wals.values().all(|len| between_writes(*len));
+        let (wals, io) = settled(wals, whole, || proc_file(n, "io"));
         let stat = proc_file(n, "stat");
         // Fields after the parenthesised name; utime and stime are 14 and 15.
         let (_, rest) = stat.rsplit_once(") ").expect("stat");
@@ -54,7 +90,6 @@ impl Usage {
             .take(2)
             .map(|v| v.parse::<u64>().expect("ticks"))
             .sum();
-        let io = proc_file(n, "io");
         let up = std::fs::read_to_string("/proc/uptime").expect("uptime");
         Self {
             at: Instant::now(),
@@ -66,6 +101,7 @@ impl Usage {
             // USER_HZ is 100 on every Linux ABI Rust supports.
             cpu_ms: ticks * 10,
             wrote: field(&io, "wchar:"),
+            wals,
             disk: field(&io, "write_bytes:"),
         }
     }
@@ -78,18 +114,42 @@ pub(super) struct Cost {
     pub(super) wrote: f64,
     disk: f64,
     net: BTreeMap<String, Sum>,
+    /// The part of `wrote` that is zeros written ahead of the WAL of `main.db`,
+    /// or why it is not known.
+    zeros: Result<f64, &'static str>,
+}
+
+/// The zeros the node wrote ahead of its WALs between the two moments.
+fn zeros(n: &Node, from: &Usage, to: &Usage) -> Result<f64, &'static str> {
+    let ahead = n.daemon.writes_wal_ahead();
+    if !ahead.ok_or("cannot compare: the node does not say whether it writes zeros ahead")? {
+        return Ok(0.0);
+    }
+    let (Some(from), Some(to)) = (&from.wals, &to.wals) else {
+        return Err("cannot compare: a WAL was being written at every reading");
+    };
+    let mut sum = 0;
+    for (path, len) in to {
+        let was = from.get(path).copied().unwrap_or(0);
+        sum += zeros_ahead(path, was, *len)
+            .expect("WAL")
+            .ok_or("cannot compare: zeros written ahead not told from frames")?;
+    }
+    Ok(sum as f64)
 }
 
 impl Cost {
     /// The cost since `from`, logged under `id` and `phase`.
-    fn since(n: &Node, wire: Option<&Wire>, from: Usage, id: &str, phase: &str) -> Self {
+    pub(super) fn since(n: &Node, wire: Option<&Wire>, from: Usage, id: &str, phase: &str) -> Self {
         let to = Usage::now(n);
+        let more = |to: u64, from: u64| to.checked_sub(from).expect("a counter went back") as f64;
         let c = Self {
             secs: (to.at - from.at).as_secs_f64(),
-            cpu_ms: (to.cpu_ms - from.cpu_ms) as f64,
-            wrote: (to.wrote - from.wrote) as f64,
-            disk: (to.disk - from.disk) as f64,
+            cpu_ms: more(to.cpu_ms, from.cpu_ms),
+            wrote: more(to.wrote, from.wrote),
+            disk: more(to.disk, from.disk),
             net: wire.map(Wire::take).unwrap_or_default(),
+            zeros: zeros(n, &from, &to),
         };
         let net: Value = c
             .net
@@ -102,12 +162,21 @@ impl Cost {
             "{}",
             json!({
                 "id": id, "phase": phase, "boot": [from.boot, to.boot], "secs": c.secs,
-                "cpu_ms": c.cpu_ms, "wrote": c.wrote, "disk": c.disk, "net": net,
+                "cpu_ms": c.cpu_ms, "wrote": c.wrote, "zeros": c.zeros.ok(), "disk": c.disk, "net": net,
                 "rss_kib": field(&mem, "VmRSS:"), "anon_kib": field(&mem, "RssAnon:"),
                 "files": files(n),
             })
         );
         c
+    }
+
+    /// Bytes written without the zeros, or why they are not known. The zeros
+    /// come in steps that double the file, so a phase has all of a step or
+    /// none of it.
+    pub(super) fn commits(&self) -> Result<f64, &'static str> {
+        let commits = self.wrote - self.zeros?;
+        assert!(commits >= 0.0, "{commits} bytes written without the zeros");
+        Ok(commits)
     }
 
     pub(super) fn total(&self) -> Sum {
@@ -141,6 +210,16 @@ impl Cost {
 /// Bytes of the data directory by file name, summed over the tenants.
 fn files(n: &Node) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();
+    for (path, len) in paths(n) {
+        let name = path.file_name().expect("a file").to_string_lossy();
+        *out.entry(name.into_owned()).or_default() += len;
+    }
+    out
+}
+
+/// Bytes of each file of the data directory.
+fn paths(n: &Node) -> BTreeMap<PathBuf, u64> {
+    let mut out = BTreeMap::new();
     let mut dirs = vec![n.dir.path().join("data")];
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).expect("data dir").flatten() {
@@ -149,8 +228,7 @@ fn files(n: &Node) -> BTreeMap<String, u64> {
             if m.is_dir() {
                 dirs.push(e.path());
             } else {
-                *out.entry(e.file_name().to_string_lossy().into_owned())
-                    .or_default() += m.len();
+                out.insert(e.path(), m.len());
             }
         }
     }
@@ -171,6 +249,14 @@ pub(super) struct Load {
     remote: Remote,
     pub(super) cols: Vec<String>,
     accounts: Vec<Tenant>,
+}
+
+/// The fakes and the node stop one after the other, so the node may still
+/// call a provider that is gone.
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.wire.stop();
+    }
 }
 
 /// The node's configuration with every bound of the interest-free level at
@@ -476,6 +562,7 @@ pub(super) async fn polls(
     let mut c = l.quiet(id, name, secs).await;
     c.cpu_ms -= idle.cpu_ms;
     c.wrote -= idle.wrote;
+    c.zeros = c.zeros.and_then(|z| Ok(z - idle.zeros?));
     c.disk -= idle.disk;
     // Each poll of the one collection is one request of its cheapest kind.
     let first = c
@@ -692,4 +779,61 @@ pub(super) async fn c5(o: &Opts) -> Vec<Row> {
     let r = Remote::Radicale(Box::new(Radicale::start().await));
     let l = dav_load(o, r, s.cols, s.objects, 5.0).await;
     operations("C5", "Radicale", l, &s).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{READINGS, between_writes, settled};
+    use std::cell::Cell;
+
+    /// A WAL that grows while the counter is read is read again, so its zeros
+    /// are in both numbers.
+    #[test]
+    fn a_reading_during_growth_is_not_taken() {
+        let (len, wrote) = (Cell::new(0), Cell::new(0));
+        let mut left = 3;
+        let got = settled(
+            || len.get(),
+            |_| true,
+            || {
+                if left > 0 {
+                    left -= 1;
+                    len.set(len.get() + 10);
+                    wrote.set(wrote.get() + 10);
+                }
+                wrote.get()
+            },
+        );
+        assert_eq!(got, (Some(30), 30));
+    }
+
+    /// Zeros stopped mid-way stand still in the length and are not yet in the
+    /// counter.
+    #[test]
+    fn a_reading_with_a_partial_length_is_not_taken() {
+        const MIB: u64 = 1 << 20;
+        let (len, wrote) = (Cell::new(MIB + MIB / 2), Cell::new(0));
+        let mut left = 3;
+        let got = settled(
+            || len.get(),
+            |len| between_writes(*len),
+            || {
+                if left > 0 {
+                    left -= 1;
+                } else {
+                    len.set(2 * MIB);
+                    wrote.set(MIB);
+                }
+                wrote.get()
+            },
+        );
+        assert_eq!(got, (Some(2 * MIB), MIB));
+    }
+
+    #[test]
+    fn a_wal_that_always_grows_gives_no_lengths() {
+        let len = Cell::new(0);
+        let (lengths, _) = settled(|| len.get(), |_| true, || len.set(len.get() + 1));
+        assert_eq!((lengths, len.get()), (None, READINGS));
+    }
 }

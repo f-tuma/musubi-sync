@@ -467,7 +467,7 @@ Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešném
 | B9 | rekurence | 10 000 sérií v okně 2026–2031 (fáze 0: 2,2–3,1 s) | hlídat regresi |
 | W1 | uzel v klidu | 0 a 2 spící účty, 10 s: v kolika sekundách se některé vlákno probudilo (`voluntary_ctxt_switches`), zapsané bajty a CPU | nejvýš 5 sekund z 10, 0,1 KiB/s a 5 ms CPU/s |
 | W2 | cena dotazu | dotaz na nezměněnou kolekci 20 událostí, nejlevnější (`sync-token`) a nejdražší (bez ETagu) odpověď serveru | 64 a 95 KiB zapsaných na dotaz, 1 a 2,5 požadavku |
-| W3 | cena změny | 2 účty nad falešným Googlem: dávka 50 vytvoření, úprav a smazání, 20 úprav po jedné | nejvýš jedno čtení na účet a okno `COALESCE`, v dávce 4,5 KiB zapsaných na změnu a 1 KiB za každé čtení, 160 KiB na jednotlivou změnu |
+| W3 | cena změny | 2 účty nad falešným Googlem: dávka 50 vytvoření, úprav a smazání, 20 úprav po jedné | nejvýš jedno čtení na účet a okno `COALESCE`, v dávce 4,5 KiB zapsaných na změnu a 1 KiB za každé čtení, 125 KiB na jednotlivou změnu; nuly psané před WAL se nepočítají |
 
 Provedení (K7):
 
@@ -521,18 +521,21 @@ Co která kontrola zachytí:
 
 B6 (velikost WAL) a počty požadavků a vláken na rychlosti stroje nezávisí. B3, B3t a B4 berou i v malém 200 vzorků, protože p99 z méně než 100 je nejhorší vzorek.
 
-**W1 až W3 jsou počty, ne časy** (`counts.rs`): v malém i plném běhu mají stejnou velikost i meze. Naměřeno 23. 12. 2026: osm běhů najednou při zátěži kolem 24, uzel s #155 (ladicí sestavení), a jeden běh s uzlem před #138 a #139 (`a92817e`), který mezemi neprojde.
+**W1 až W3 jsou počty, ne časy** (`counts.rs`): v malém i plném běhu mají stejnou velikost i meze. Naměřeno 24. 12. 2026, ostré sestavení, jádro 7.3.9; vedle něj týž uzel bez #166. Všechno v klidu. btrfs: dva běhy. ext4 a XFS: vývojové sestavení, čtyři běhy a bez #166 tři, ve virtuálním stroji se čtyřmi CPU, na obrazu 2 GiB přes smyčkové zařízení. Sloupec bez #166 je rozsah přes všechny tři.
 
-| | Osm běhů | Před #138 a #139 | Mez |
-| --- | --- | --- | --- |
-| W1, 0 a 2 účty, sekund s probuzením z 10 | 2 a 2–3 | 10 a 10 | 5 |
-| W1, zapsané KiB/s | 0,00 | 0,27 a 0,22 | 0,1 |
-| W1, CPU ms/s | 0–1 | 9 a 9 | 5 |
-| W2, zapsané KiB na dotaz, `sync-token` a bez ETagu | 58,0–60,7 a 83,8–86,3 | 58,9 a 87,0 | 64 a 95 |
-| W2, požadavků na dotaz | 1,00 a 1,97–2,00 | 1,00 a 2,00 | 1 a 2,5 |
-| W3, čtení kalendářů v dávce: vytvoření, úpravy, smazání | 2, 2, 6–17 | 18, 29, 22 | podle délky dávky |
-| W3, zapsané KiB na změnu v dávce: vytvoření, úpravy, smazání | 4,2–4,5, 4,1–4,5, 8,1–17,3 | 26,2, 32,1, 26,3 | 4,5 + počet čtení |
-| W3, zapsané KiB na jednotlivou úpravu | 142–145 | 137 | 160 |
+| | btrfs | ext4 | XFS | Bez #166 | Mez |
+| --- | --- | --- | --- | --- | --- |
+| W1, sekundy z 10, v nichž uzel běžel | 2 | 2 | 2 | 2 | 5 |
+| W2 se sync tokenem, KiB na dotaz | 52,9–53,4 | 52,9 | 52,9 | 56,7–57,0 | 64 |
+| W2 bez ETagu, KiB na dotaz | 77,1–78,3 | 78,0–78,3 | 78,0–78,3 | 78,3–80,0 | 95 |
+| W3 dávka vytvoření, KiB na změnu | 4,4–4,6 | 4,5–4,9 | 4,2–4,6 | 4,2–4,7 | 6,5 při dvou čteních |
+| W3 dávka úprav, KiB na změnu | 3,2–3,6 | 3,2–3,4 | 2,8–3,5 | 3,4–4,6 | 6,5 při dvou čteních |
+| W3 dávka smazání, KiB na změnu | 3,3–3,4 | 2,6–4,5 | 2,8–4,5 | 2,7–4,6 | 6,5 při dvou čteních |
+| W3 jednotlivá úprava, KiB | 115,1–115,5 | 110,6–115,5 | 114,7–115,5 | 138,4–144,1 | 125 |
+
+Meze platí na všech třech souborových systémech. Na ext4 a XFS píše uzel před WAL `main.db` a log přijatých zápisů nuly (`phase3.md` 3.1), podle téže funkce (`gains_from_ahead`), jejíž výsledek při startu vypíše pro adresář dat i pro adresář toho logu, protože ten může ležet jinde. Bench odečte nuly před WAL. Kolik jich bylo, zjistí z commitů v souboru a z pravidla uzlu (`wal.rs` v `musubi-testkit`): po commitu, za kterým zbývá méně než 128 KiB, se soubor doplní na mocninu dvou, nejvýš na 4 MiB. Zbytek prodloužení jsou rámce a ty se neodečítají nikdy. Délky WAL se na začátku i na konci fáze čtou před `wchar` i po něm a platí, jen když se shodují a každá je 0, konec rámce nebo krok růstu; jiná délka je zápis nul zastavený uprostřed. Shodu s uzlem hlídá `tests/checkpoint.rs` v `musubi-store-sqlite`. Log přijatých zápisů ve W1 až W3 neroste, neodečítá se z něj nic. Když uzel řádek nevypíše (starší sestavení) nebo se nuly od rámců rozlišit nedají nebo se délky neustálí, jsou řádky se zapsanými bajty NOT VALID a ostatní se posoudí. Nuly přicházejí po skocích, které soubor zdvojnásobí, takže fáze má celý skok, nebo žádný, a mez nad součtem by hlídala jen to, kam skok padl. S nulami vychází na ext4 a XFS dotaz bez ETagu na 104–105 KiB, změna v dávce vytvoření na 9,3–10,0 a jednotlivá úprava na 187–195 KiB, s #166 i bez něj.
+
+Mez jednotlivé úpravy leží mezi uzlem s #166 a bez něj a pustí navíc dva zápisy 4 KiB. Dvacet úprav se měří jako jedna fáze: commity `control.db`, které doběhnou až po oznámení změny, by jinak nepatřily k žádné. Ve W2 a v dávkách se obě sestavení liší jen o málo, jejich meze proto #166 nehlídají. Když zápisů právem přibude, mez se posune podle nového měření.
 
 Časovač, který uzel budí každou sekundu, dá ve W1 10 sekund z 10 a mezí neprojde (vyzkoušeno na checkpointeru). Sekundy se počítají místo probuzení proto, že jednorázová událost na zatíženém stroji probudí všechna vlákna naráz a počet probuzení pak přeroste i mez, která by časovač chytila. Dávka se na pomalejším stroji rozdělí do více čtení a každé stojí asi 1 KiB na změnu, proto mez dávky počítá s čteními, která opravdu proběhla, a ta mají vlastní strop.
 
