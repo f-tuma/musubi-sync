@@ -352,10 +352,11 @@ impl App {
         &self.google
     }
 
-    /// `500 tenant_damaged`, naming the state, for a tenant refused for its
-    /// lost outbox. Not logged here: the storage did once, when it found it.
+    /// `500`, naming the state, for a tenant the storage refuses:
+    /// `tenant_damaged` for its lost outbox, `tenant_too_new` for the `main.db`
+    /// of a newer binary. Not logged here: the storage did once, when it found it.
     fn usable(&self, tenant: TenantId) -> Result<(), ApiError> {
-        self.storage.check_outbox(tenant).map_err(|e| match e {
+        self.storage.check_tenant(tenant).map_err(|e| match e {
             StoreError::Corrupt(why) => {
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "tenant_damaged", why)
             }
@@ -363,13 +364,20 @@ impl App {
         })
     }
 
-    /// The tenants with a store on disk that are not refused ([`App::usable`]).
+    /// The tenants with a store on disk that are not refused ([`App::usable`]),
+    /// each looked at, so a refused one is logged by the first call.
     pub fn tenants(&self) -> Result<Vec<TenantId>, String> {
         let dir = self.data_dir.join("tenants");
         let mut all = musubi_store_sqlite::datadir::tenant_dirs(&dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         // Another error is left to the use of the tenant.
-        all.retain(|&t| !matches!(self.storage.check_outbox(t), Err(StoreError::Corrupt(_))));
+        all.retain(|&t| {
+            let too_new = matches!(
+                self.storage.probe_tenant(t),
+                Err(StoreError::SchemaTooNew { .. })
+            );
+            !too_new && !matches!(self.storage.check_tenant(t), Err(StoreError::Corrupt(_)))
+        });
         Ok(all)
     }
 
@@ -602,6 +610,12 @@ impl From<StoreError> for ApiError {
             StoreError::Busy => {
                 Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "store busy, retry")
             }
+            // Logged by the storage, once for the tenant.
+            e @ StoreError::SchemaTooNew { .. } => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tenant_too_new",
+                e.to_string(),
+            ),
             e => Self::internal(&Chain(&e)),
         }
     }

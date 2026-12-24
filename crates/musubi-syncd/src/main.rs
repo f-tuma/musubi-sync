@@ -96,15 +96,16 @@ async fn serve(c: Config) -> Result<(), String> {
     let app = App::open(&c)?;
     app.lock_until_exit();
     app.engine().catch_up().await.map_err(|e| e.to_string())?;
-    let queued = app.engine().queue_maintain(app.tenants()?).await;
+    let tenants = app.tenants()?;
+    let queued = app.engine().queue_maintain(tenants.clone()).await;
     queued.map_err(|e| e.to_string())?;
     // The scheduler runs until this handle drops at shutdown.
     let _engine = app.engine().start();
     // Stored items decoded by an older codec or schema; runs once, in the background.
-    let _redecode = app.engine().start_redecode(app.tenants()?);
+    let _redecode = app.engine().start_redecode(tenants.clone());
     // Deliveries of accepted mutations; each tenant's replay resumes its own.
     let _delivery = app.engine().start_delivery();
-    let (replay, tenants) = (app.clone(), app.tenants()?);
+    let replay = app.clone();
     tokio::spawn(async move {
         for t in tenants {
             if let Err(e) = replay.engine().replay(t).await {

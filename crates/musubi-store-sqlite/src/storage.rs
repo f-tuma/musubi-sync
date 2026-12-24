@@ -79,6 +79,9 @@ struct Inner {
     ahead_everywhere: AtomicBool,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
     lost: LostOutboxes,
+    /// The tenants found with a `main.db` of a newer binary since the start:
+    /// the schema version found.
+    too_new: Mutex<HashMap<TenantId, u32>>,
 }
 
 /// Open tenants. `lru` holds the cached ones with the time of their last open;
@@ -164,6 +167,7 @@ impl SqliteStorage {
             ahead_everywhere: AtomicBool::new(false),
             outbox_writer: Arc::default(),
             lost: LostOutboxes::default(),
+            too_new: Mutex::default(),
         });
         let bg = inner.clone();
         let checkpointer = std::thread::Builder::new()
@@ -182,9 +186,19 @@ impl SqliteStorage {
         self.inner.lost.clone()
     }
 
-    /// `Corrupt` when tenant `t` is refused for a lost outbox, as opening it is.
-    pub fn check_outbox(&self, t: TenantId) -> Result<(), StoreError> {
-        self.inner.lost.check(t, &self.inner.dir(t))
+    /// The error of a tenant this storage refuses until the node restarts:
+    /// `Corrupt` for a lost outbox, `SchemaTooNew` once its `main.db` was found
+    /// to be a newer binary's (by [`SqliteStorage::probe_tenant`] or an open).
+    pub fn check_tenant(&self, t: TenantId) -> Result<(), StoreError> {
+        self.inner.check(t)
+    }
+
+    /// [`SqliteStorage::check_tenant`] after reading the version of the
+    /// tenant's `main.db`, without changing the file.
+    pub fn probe_tenant(&self, t: TenantId) -> Result<(), StoreError> {
+        self.inner.check(t)?;
+        let found = probe_version(&self.inner.dir(t).join("main.db"))?;
+        Ok(self.inner.supported(t, found)?)
     }
 
     /// Projection step 1 of every tenant, open handles included, goes through `w`,
@@ -218,6 +232,13 @@ impl Drop for SqliteStorage {
     }
 }
 
+fn schema_too_new(found: u32) -> StoreError {
+    StoreError::SchemaTooNew {
+        found,
+        supported: MAIN_VERSION,
+    }
+}
+
 impl Inner {
     fn dir(&self, t: TenantId) -> PathBuf {
         self.tenants.join(t.to_string())
@@ -227,9 +248,35 @@ impl Inner {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn too_new(&self) -> MutexGuard<'_, HashMap<TenantId, u32>> {
+        self.too_new.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// See [`SqliteStorage::check_tenant`].
+    fn check(&self, t: TenantId) -> Result<(), StoreError> {
+        self.lost.check(t, &self.dir(t))?;
+        match self.too_new().get(&t) {
+            Some(&found) => Err(schema_too_new(found)),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses tenant `t` from now on if `found`, the version of its `main.db`,
+    /// is a newer binary's; logged (and reported) once.
+    fn supported(&self, t: TenantId, found: u32) -> Result<()> {
+        if found <= MAIN_VERSION {
+            return Ok(());
+        }
+        let e = schema_too_new(found);
+        if self.too_new().insert(t, found).is_none() {
+            tracing::error!(tenant = %t, error = %format!("main.db: {e}"), "tenant not opened");
+        }
+        Err(e.into())
+    }
+
     fn open(&self, t: TenantId) -> Result<Arc<Shared>> {
         // A cached tenant too: its outbox may go under a running node.
-        self.lost.check(t, &self.dir(t))?;
+        self.check(t)?;
         let mut o = self.open_mut();
         // Every cached tenant is also live.
         let shared = match o.live.get(&t).and_then(Weak::upgrade) {
@@ -239,8 +286,11 @@ impl Inner {
                 // Opening may migrate: not under the lock every tenant's open takes.
                 drop(o);
                 let since = known.and_then(|w| lock_wal(&w).waiting_since());
+                let dir = self.dir(t);
+                // Before any pragma or write touches a newer file.
+                self.supported(t, probe_version(&dir.join("main.db"))?)?;
                 let opened = Arc::new(Shared::open(
-                    &self.dir(t),
+                    &dir,
                     self.bell.clone(),
                     since.unwrap_or_else(Instant::now),
                     self.checkpoint_after,
@@ -654,9 +704,9 @@ fn lock_wal(wal: &Mutex<Wal>) -> MutexGuard<'_, Wal> {
 }
 
 impl Shared {
-    /// Opens and, if older, migrates a tenant file. A newer file is
-    /// `SchemaTooNew` before any pragma or write touches it. What its WAL holds
-    /// waits for a checkpoint since `since`.
+    /// Opens and, if older, migrates a tenant file. The caller has checked
+    /// that it is not newer ([`Inner::supported`]). What its WAL holds waits
+    /// for a checkpoint since `since`.
     fn open(
         dir: &Path,
         bell: Arc<Bell>,
@@ -667,14 +717,6 @@ impl Shared {
         let main = dir.join("main.db");
         if !main.exists() {
             return Err(StoreError::NotFound.into());
-        }
-        let found = probe_version(&main)?;
-        if found > MAIN_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found,
-                supported: MAIN_VERSION,
-            }
-            .into());
         }
         // FULL: SQLite syncs the WAL before readers see a commit, so nothing a
         // client saw (ids, journal seqs, entities its writes name) is lost to
