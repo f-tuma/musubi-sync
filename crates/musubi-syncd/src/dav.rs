@@ -211,21 +211,14 @@ pub(crate) async fn connect(
             // A running job of the account stores no account field over these.
             let mut writes = a.engine.account_writes();
             writes.reconnected(rec.id);
-            a.control.upsert_account(&rec)?;
-            a.control.write_tokens(
-                rec.id,
-                &a.sealer
-                    .seal_basic(rec.tenant, rec.id, &username, &password),
-            )?;
-            a.control.set_endpoint(rec.id, &found)?;
+            let tokens = a
+                .sealer
+                .seal_basic(rec.tenant, rec.id, &username, &password);
+            let discovery = a.engine.discovery(&rec);
+            a.control.sign_in(&rec, &tokens, Some(&found), &discovery)?;
             Ok(rec)
         })
         .await?;
-    // Discovers a new account (`connecting` → `active`) or rediscovers a reconnected one.
-    app.engine
-        .connect(rec.id)
-        .await
-        .map_err(|e| ApiError::internal(&e))?;
     let view = app.run(move |a| crate::read::account_view(a, &rec)).await?;
     Ok(Json(view))
 }

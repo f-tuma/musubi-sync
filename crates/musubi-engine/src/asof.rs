@@ -356,11 +356,16 @@ impl<S: Storage + 'static> Engine<S> {
         for _ in 0..=ASKS {
             let now = self.now();
             let (ov, flight) = (self.inner.overlays.of(tenant), self.in_flight(tenant));
+            let refused = self.refused(col.account);
             let (page, over, ask) = self
                 .write(tenant, move |s| {
                     let ask = judge(s, &mut w, &asof, now)?;
                     if !ask.is_empty() {
                         return Ok((Err(w), asof, ask));
+                    }
+                    // The end of a delta clears the error in this same write.
+                    if refused() {
+                        w.synced_at = None;
                     }
                     let done = project::commit_page(s, &mut w, &codecs, &ov, &flight, now, index)?;
                     Ok((Ok((done, next_check(&w))), asof, ask))

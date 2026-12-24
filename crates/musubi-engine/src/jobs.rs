@@ -247,7 +247,7 @@ impl<S: Storage + 'static> Engine<S> {
         };
         let outcome = match res {
             Ok(()) => {
-                self.with_rt(&rec, |rt| rt.unauthorized = false);
+                self.with_rt(&rec, |rt| rt.unauthorized = None);
                 self.account_answers(rec.tenant, account);
                 if let Work::Sync(c) = work {
                     self.with_col(c, |r| r.rediscovered = None);
@@ -309,16 +309,18 @@ impl<S: Storage + 'static> Engine<S> {
             // `Unauthorized` right after a refresh may be a provider hiccup:
             // one counted retry before the user is asked to sign in again.
             EngineError::Sync(SyncError::Unauthorized)
-                if !self.with_rt(rec, |rt| std::mem::replace(&mut rt.unauthorized, true)) =>
+                if self.with_rt(rec, |rt| rt.unauthorized.replace(rev)) != Some(rev) =>
             {
-                self.record_error(rec.tenant, col, e.to_string(), false)
+                self.record_error(&job.spec, rev, e.to_string(), false)
                     .await;
                 self.retry(job, e)
             }
             EngineError::Sync(SyncError::ReauthRequired { .. } | SyncError::Unauthorized) => {
-                self.with_rt(rec, |rt| rt.unauthorized = false);
                 match self.require_reauth(rec, rev, &e).await {
-                    Ok(()) => Outcome::Done,
+                    Ok(()) => {
+                        self.with_rt(rec, |rt| rt.unauthorized = None);
+                        Outcome::Done
+                    }
                     Err(e) => self.retry(job, e),
                 }
             }
@@ -333,8 +335,12 @@ impl<S: Storage + 'static> Engine<S> {
             // Not retried until a discovery finds the kind authorised again.
             EngineError::Sync(SyncError::MissingScope { kind }) => {
                 tracing::warn!(collection = ?col, %kind, "missing permission; rediscovering");
-                self.record_error(rec.tenant, col, MISSING_SCOPE.into(), true)
-                    .await;
+                if let Err(e) = self
+                    .set_error(&job.spec, rev, MISSING_SCOPE.into(), true)
+                    .await
+                {
+                    return self.retry(job, e);
+                }
                 match self
                     .enqueue(discover_job(rec.tenant, rec.id, self.now()))
                     .await
@@ -367,7 +373,7 @@ impl<S: Storage + 'static> Engine<S> {
                     // transient error until the ask expires.
                     Some((at, n)) if after(at, REDISCOVER_QUIET) > now && worked > n => {
                         tracing::warn!(collection = ?col, "collection still moved after a rediscovery");
-                        self.record_error(rec.tenant, col, e.to_string(), false)
+                        self.record_error(&job.spec, rev, e.to_string(), false)
                             .await;
                         self.retry(job, e)
                     }
@@ -385,12 +391,23 @@ impl<S: Storage + 'static> Engine<S> {
             }
             EngineError::Sync(SyncError::Permanent(err)) => {
                 tracing::warn!(job = job.id.0, collection = ?col, error = %err, "permanent provider error");
-                self.record_error(rec.tenant, col, err.to_string(), true)
-                    .await;
-                Outcome::Done
+                let recorded = self.set_error(&job.spec, rev, err.to_string(), true).await;
+                // The regular discovery goes on: nothing else lists the
+                // account again, or finds that the error is gone.
+                let next = match (recorded, work) {
+                    (Ok(()), Work::Discover) => {
+                        let due = after(self.now(), self.inner.config.rediscover_every);
+                        self.enqueue(discover_job(rec.tenant, rec.id, due)).await
+                    }
+                    (r, _) => r,
+                };
+                match next {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => self.retry(job, e),
+                }
             }
             e => {
-                self.record_error(rec.tenant, col, e.to_string(), false)
+                self.record_error(&job.spec, rev, e.to_string(), false)
                     .await;
                 self.retry(job, e)
             }
@@ -404,18 +421,35 @@ impl<S: Storage + 'static> Engine<S> {
     ///
     /// A marked account runs no job that could make up for a reason not
     /// recorded, so it is marked last: after an error or a crash before that
-    /// the caller runs again, and a read that works clears the reason.
+    /// the caller runs again, and a read that works clears the reason. Once it
+    /// is marked, a read that still ran does not ([`Engine::set_status`]).
     pub(crate) async fn require_reauth(
         &self,
         rec: &AccountRecord,
         rev: u64,
         e: &EngineError,
     ) -> Result<(), EngineError> {
-        let id = rec.id;
-        let cols = self.collections(rec.tenant).await?;
-        if self.revision(id) != rev {
+        let listing = self.rt(rec).listing;
+        let _listing = listing.lock().await;
+        if self.revision(rec.id) != rev {
             return Ok(());
         }
+        self.with_rt(rec, |rt| rt.refused = Some(rev));
+        let marked = self.mark_refused(rec, rev, e).await;
+        if marked.is_err() {
+            self.with_rt(rec, |rt| rt.refused = None);
+        }
+        marked
+    }
+
+    /// The writes of [`Engine::require_reauth`].
+    async fn mark_refused(
+        &self,
+        rec: &AccountRecord,
+        rev: u64,
+        e: &EngineError,
+    ) -> Result<(), EngineError> {
+        let id = rec.id;
         // The reason's stable name (`endpoint_moved`, `rejected`) on every
         // collection of the account, also when a discovery raised it.
         let code = match e {
@@ -425,23 +459,37 @@ impl<S: Storage + 'static> Engine<S> {
             _ => None,
         }
         .unwrap_or_else(|| "rejected".into());
-        // A `missing_scope` marker stays: it keeps the collection's
-        // retry guard over the reconnect.
-        for c in cols.iter().filter(|c| {
-            c.account == rec.id
-                && !c.gone
-                && c.status
-                    .error
-                    .as_ref()
-                    .is_none_or(|e| e.message != MISSING_SCOPE)
-        }) {
-            self.set_error(rec.tenant, c.id, code.clone(), true).await?;
-        }
+        let reason = self.error(code, true);
+        // One transaction, as `listing` is held; none for the next refused job
+        // of the account. A `missing_scope` marker stays: it keeps the
+        // collection's retry guard over the reconnect.
+        let new = reason.clone();
+        self.write(rec.tenant, move |s| {
+            let lacks = |c: &CollectionState| match &c.status.error {
+                Some(has) => {
+                    has.message != MISSING_SCOPE
+                        && (&has.message, has.permanent) != (&new.message, new.permanent)
+                }
+                None => true,
+            };
+            let cols: Vec<_> = s
+                .collections()?
+                .iter()
+                .filter(|c| c.account == id && !c.gone && lacks(c))
+                .map(|c| c.id)
+                .collect();
+            if cols.is_empty() {
+                return Ok(());
+            }
+            s.set_collection_errors(&cols, &new)
+        })
+        .await?;
         // A reconnect since the job started wins (it queued a discovery, whose
         // reads clear the reason); a running removal stays `Removing`.
         let marked = self.write_account(id, rev, move |c, _| {
             let state = c.account(id)?.map(|r| r.state);
             if matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
+                c.set_account_error(id, Some(&reason))?;
                 c.set_account_state(id, AccountState::ReauthRequired)?;
             }
             Ok(())
@@ -452,14 +500,13 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(())
     }
 
-    /// A job that panicked: recorded on its collection and retried with
-    /// backoff like any failure.
+    /// A job that panicked: recorded and retried with backoff like any failure.
     pub(crate) async fn panicked(&self, job: &Job, message: String) -> Outcome {
-        let col = match &job.spec.kind {
-            JobKind::Sync { collection, .. } => Some(*collection),
-            _ => None,
+        let rev = match &job.spec.kind {
+            JobKind::Discover { account } => self.revision(*account),
+            _ => 0,
         };
-        self.record_error(job.spec.tenant, col, message.clone(), false)
+        self.record_error(&job.spec, rev, message.clone(), false)
             .await;
         self.retry(job, message)
     }
@@ -473,35 +520,76 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
-    pub(crate) async fn record_error(
-        &self,
-        tenant: TenantId,
-        col: Option<CollectionId>,
-        message: String,
-        permanent: bool,
-    ) {
-        let Some(col) = col else { return };
-        if let Err(e) = self.set_error(tenant, col, message, permanent).await {
-            tracing::warn!(collection = %col, error = %e, "recording sync error failed");
+    async fn record_error(&self, job: &JobSpec, rev: u64, message: String, permanent: bool) {
+        if let Err(e) = self.set_error(job, rev, message, permanent).await {
+            tracing::warn!(kind = ?job.kind, error = %e, "recording sync error failed");
         }
     }
 
+    /// Records an error of `job`, started at revision `rev`, where a person
+    /// sees it: on the collection of a sync, on the account of a discovery
+    /// (unless it was reconnected since). Other jobs have no such place. A
+    /// caller that then gives up the job runs it again after an error of this:
+    /// nothing else would record it.
     async fn set_error(
         &self,
-        tenant: TenantId,
-        col: CollectionId,
+        job: &JobSpec,
+        rev: u64,
         message: String,
         permanent: bool,
     ) -> Result<(), EngineError> {
-        let at = self.now();
-        self.set_status(tenant, col, move |s| {
-            s.error = Some(CollectionError {
-                message,
-                at,
-                permanent,
-            });
+        let e = self.error(message, permanent);
+        match job.kind {
+            JobKind::Sync {
+                account,
+                collection,
+            } => {
+                self.set_status(job.tenant, account, collection, |s| s.error = Some(e))
+                    .await
+            }
+            JobKind::Discover { account } => self.discovery_error(account, rev, Some(e)).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Stores how a discovery started at revision `rev` ended. An account that
+    /// needs a new sign-in keeps the reason of that.
+    async fn discovery_error(
+        &self,
+        account: AccountId,
+        rev: u64,
+        e: Option<CollectionError>,
+    ) -> Result<(), EngineError> {
+        self.write_account(account, rev, move |c, _| {
+            let state = c.account(account)?.map(|r| r.state);
+            if state == Some(AccountState::ReauthRequired) || c.account_error(account)? == e {
+                return Ok(());
+            }
+            c.set_account_error(account, e.as_ref())
         })
         .await
+        .map(drop)
+    }
+
+    fn error(&self, message: String, permanent: bool) -> CollectionError {
+        CollectionError {
+            message,
+            at: self.now(),
+            permanent,
+        }
+    }
+
+    /// Marks `col` as lacking its permission: no sync and no delivery of it
+    /// is tried until a discovery finds the kind authorised again.
+    pub(crate) async fn set_missing_scope(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        col: CollectionId,
+    ) -> Result<(), EngineError> {
+        let e = self.error(MISSING_SCOPE.into(), true);
+        self.set_status(tenant, account, col, |s| s.error = Some(e))
+            .await
     }
 
     /// The account's provider context with its stored endpoint. OAuth:
@@ -654,7 +742,9 @@ impl<S: Storage + 'static> Engine<S> {
                     .map(|n| Arc::new(Semaphore::new(n.max(1) as usize))),
                 waiting: VecDeque::new(),
                 blocked_until: None,
-                unauthorized: false,
+                unauthorized: None,
+                refused: None,
+                listing: Arc::default(),
                 discoveries: 0,
                 discovered: 0,
             }
@@ -672,6 +762,7 @@ impl<S: Storage + 'static> Engine<S> {
         // `missing`: the kinds without permission after this round. `keep`:
         // the kinds whose stored collections stay although the listing lacks
         // them (plan 3.5). `skipped`: a kind was not listed this round.
+        let mut broke_off = None;
         let (mut collections, complete, missing, keep, skipped, endpoint) =
             match cx.provider.discover(cx).await {
                 Ok(d) => {
@@ -693,12 +784,16 @@ impl<S: Storage + 'static> Engine<S> {
                 // is not gone, and no missing permission is cleared.
                 Err(SyncError::PartialDiscovery { found, source }) => {
                     tracing::warn!(%account, error = %source, "partial discovery");
+                    broke_off = Some(self.error(source.to_string(), false));
                     (found, false, was_missing.clone(), Vec::new(), true, None)
                 }
                 Err(e) => return Err(e.into()),
             };
         // Under the account lock the state cannot become `Removing` meanwhile:
-        // `remove_account` waits for it.
+        // `remove_account` waits for it. Under `listing` it cannot become
+        // `ReauthRequired` until the collections and how it ended are stored.
+        let listing = self.rt(rec).listing;
+        let listing = listing.lock().await;
         let state = self.account(account).await?.map(|r| r.state);
         if !matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
             return Ok(());
@@ -735,6 +830,8 @@ impl<S: Storage + 'static> Engine<S> {
             let kinds = missing.clone();
             self.ctl(move |c| c.set_missing(account, &kinds)).await?;
         }
+        self.discovery_error(account, cx.rev, broke_off).await?;
+        drop(listing);
         self.with_rt(rec, |rt| rt.discovered = rt.discovered.max(number));
         let mut cols: Vec<_> = self
             .collections(tenant)
@@ -780,7 +877,8 @@ impl<S: Storage + 'static> Engine<S> {
                 continue;
             }
             if scoped.is_some() {
-                self.set_status(tenant, col.id, |s| s.error = None).await?;
+                self.set_status(tenant, account, col.id, |s| s.error = None)
+                    .await?;
             }
             self.enqueue(sync_job(tenant, account, col.id, Lane::Sync, now))
                 .await?;
@@ -1069,8 +1167,10 @@ impl<S: Storage + 'static> Engine<S> {
         };
         self.read_pass(tenant, cx, col, None, Start::Window(w), None)
             .await?;
-        self.set_status(tenant, col.id, move |s| s.coverage = Coverage::Window(w))
-            .await
+        self.set_status(tenant, col.account, col.id, move |s| {
+            s.coverage = Coverage::Window(w)
+        })
+        .await
     }
 
     /// A full read from scratch under a new read id.
@@ -1435,7 +1535,7 @@ impl<S: Storage + 'static> Engine<S> {
         });
         // A delta has no error to store: `full_reads` is 0 after it.
         if ended != Ended::Delta {
-            self.set_status(rec.tenant, col.id, move |s| {
+            self.set_status(rec.tenant, rec.id, col.id, move |s| {
                 if full {
                     s.coverage = Coverage::Full;
                     s.full_read_at = Some(now);
@@ -1750,12 +1850,31 @@ impl<S: Storage + 'static> Engine<S> {
             .await
     }
 
+    /// Whether, once called, `account` has the reason of its mark
+    /// `ReauthRequired` on its collections and was not reconnected since. Asked
+    /// inside a write of `main.db`: a reason written later then wins, and one
+    /// written before is seen.
+    pub(crate) fn refused(&self, account: AccountId) -> impl Fn() -> bool + Send + 'static {
+        let (rev, inner) = (self.revision(account), self.inner.clone());
+        move || {
+            let map = inner.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            let refused = map.get(&account).and_then(|rt| rt.refused);
+            refused.is_some_and(|r| r >= rev)
+        }
+    }
+
+    /// Changes the status of a collection of `account`. A refused account
+    /// keeps the stored error, which says why it needs a new sign-in; only the
+    /// `missing_scope` marker replaces it, as [`Engine::require_reauth`] keeps
+    /// that one.
     async fn set_status(
         &self,
         tenant: TenantId,
+        account: AccountId,
         id: CollectionId,
         f: impl FnOnce(&mut CollectionStatus) + Send + 'static,
     ) -> Result<(), EngineError> {
+        let refused = self.refused(account);
         let seen = self.with_col(id, |rt| rt.synced_at);
         self.write(tenant, move |s| {
             let Some(col) = s.collections()?.into_iter().find(|c| c.id == id) else {
@@ -1763,7 +1882,15 @@ impl<S: Storage + 'static> Engine<S> {
             };
             let mut status = col.status;
             status.synced_at = status.synced_at.max(seen);
+            let stored = status.error.clone();
             f(&mut status);
+            let marker = status
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message == MISSING_SCOPE);
+            if !marker && refused() {
+                status.error = stored;
+            }
             s.set_collection_state(id, &status)
         })
         .await

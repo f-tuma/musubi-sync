@@ -11,6 +11,7 @@ use musubi_model::control::{
     JobSpec, Lane, OAuthPending, OAuthStateHash, Scope, SealedTokens,
 };
 use musubi_model::provider::{ChannelId, Endpoint, Subscription};
+use musubi_model::store::CollectionError;
 use musubi_model::{
     AccountId, CollectionId, CollectionRef, ControlStore, EntityKind, StoreError, TenantId,
 };
@@ -656,7 +657,7 @@ fn phase1_control_db_migrates_to_the_last_version() {
         assert_eq!(c.endpoint(A1).unwrap(), None);
         assert!(c.missing(A1).unwrap().is_empty());
         drop(c);
-        assert_eq!(schema_version(&path), 3);
+        assert_eq!(schema_version(&path), 4);
     }
     let lease: i64 = rusqlite::Connection::open(&path)
         .unwrap()
@@ -666,13 +667,13 @@ fn phase1_control_db_migrates_to_the_last_version() {
 
     let fresh = d.path().join("fresh.db");
     drop(SqliteControl::open(&fresh).unwrap());
-    assert_eq!(schema_version(&fresh), 3);
+    assert_eq!(schema_version(&fresh), 4);
 }
 
 /// docs/plan/phase3.md 3.4: a version-2 file (phase 2) gets the tombstone
 /// column; its tenants stay live and keep their accounts.
 #[test]
-fn version_2_control_db_migrates_to_version_3() {
+fn version_2_control_db_migrates_to_the_current_version() {
     let d = TempDir::new();
     let path = d.path().join("control.db");
     {
@@ -689,9 +690,10 @@ fn version_2_control_db_migrates_to_version_3() {
         .unwrap();
     }
     let c = SqliteControl::open(&path).unwrap();
-    assert_eq!(schema_version(&path), 3);
+    assert_eq!(schema_version(&path), 4);
     assert!(c.tombstones().unwrap().is_empty());
     assert_eq!(c.accounts(T1).unwrap().len(), 1);
+    assert_eq!(c.account_error(A1).unwrap(), None);
     assert_eq!(c.accept_log().unwrap(), (None, 0));
     c.delete_tenant(T1).unwrap();
     assert_eq!(c.tombstones().unwrap(), [T1]);
@@ -702,7 +704,7 @@ fn musubi_store_sqlite_v2_schema(c: &mut rusqlite::Connection) {
     let fresh = TempDir::new();
     let p = fresh.path().join("v3.db");
     drop(SqliteControl::open(&p).unwrap());
-    // Everything of version 3 but its one new column.
+    // Everything of today but the columns added since.
     let v3: Vec<String> = rusqlite::Connection::open(&p)
         .unwrap()
         .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")
@@ -713,8 +715,16 @@ fn musubi_store_sqlite_v2_schema(c: &mut rusqlite::Connection) {
         .unwrap();
     let tx = c.transaction().unwrap();
     for sql in v3 {
-        tx.execute(&sql.replace(", deleted_at INTEGER", ""), [])
-            .unwrap();
+        let mut sql = sql;
+        for added in [
+            ", deleted_at INTEGER",
+            ", err_message TEXT",
+            ", err_at INTEGER",
+            ", err_permanent INTEGER",
+        ] {
+            sql = sql.replace(added, "");
+        }
+        tx.execute(&sql, []).unwrap();
     }
     tx.execute_batch("INSERT INTO meta VALUES ('schema', 2), ('lease', 0)")
         .unwrap();
@@ -728,7 +738,7 @@ fn newer_control_db_is_refused_untouched() {
     drop(SqliteControl::open(&path).unwrap());
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 4 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
             .unwrap();
         c.pragma_update(None, "journal_mode", "DELETE").unwrap();
     }
@@ -736,8 +746,8 @@ fn newer_control_db_is_refused_untouched() {
     assert!(matches!(
         SqliteControl::open(&path),
         Err(StoreError::SchemaTooNew {
-            found: 4,
-            supported: 3
+            found: 5,
+            supported: 4
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -755,25 +765,25 @@ fn newer_wal_control_db_is_refused_untouched() {
     // A newer binary that closed cleanly: WAL mode, no -wal or -shm left.
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 4 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
             .unwrap();
     }
     assert!(!wal.exists() && !shm.exists());
     let before = std::fs::read(&path).unwrap();
     assert!(matches!(
         SqliteControl::open(&path),
-        Err(StoreError::SchemaTooNew { found: 4, .. })
+        Err(StoreError::SchemaTooNew { found: 5, .. })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
     assert!(!wal.exists() && !shm.exists(), "no -wal or -shm left");
 
-    // A newer binary killed mid-run: version 5 lives only in the -wal frames.
+    // A newer binary killed mid-run: version 6 lives only in the -wal frames.
     let crashed = d.path().join("crashed.db");
     let crashed_wal = crashed.with_extension("db-wal");
     {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 6 WHERE k = 'schema'", [])
             .unwrap();
         std::fs::copy(&path, &crashed).unwrap();
         std::fs::copy(&wal, &crashed_wal).unwrap();
@@ -782,7 +792,7 @@ fn newer_wal_control_db_is_refused_untouched() {
     let before_wal = std::fs::read(&crashed_wal).unwrap();
     assert!(matches!(
         SqliteControl::open(&crashed),
-        Err(StoreError::SchemaTooNew { found: 5, .. })
+        Err(StoreError::SchemaTooNew { found: 6, .. })
     ));
     assert_eq!(std::fs::read(&crashed).unwrap(), before, "no checkpoint");
     assert_eq!(std::fs::read(&crashed_wal).unwrap(), before_wal);
@@ -814,9 +824,81 @@ fn endpoint_and_missing_round_trip() {
     for r in [
         c.set_endpoint(A2, &Endpoint::new("x", serde_json::Value::Null)),
         c.set_missing(A2, &[]),
+        c.set_account_error(A2, None),
         c.endpoint(A2).map(drop),
         c.missing(A2).map(drop),
+        c.account_error(A2).map(drop),
     ] {
         assert!(matches!(r, Err(StoreError::NotFound)));
     }
+}
+
+#[test]
+fn an_account_error_is_kept_until_it_is_replaced_or_a_new_sign_in() {
+    let (d, c) = open();
+    c.upsert_account(&account(A1, "s1")).unwrap();
+    assert_eq!(c.account_error(A1).unwrap(), None);
+    let e = |message: &str, permanent| CollectionError {
+        message: message.into(),
+        at: t(7),
+        permanent,
+    };
+    for error in [Some(e("down", false)), Some(e("gone", true)), None] {
+        c.set_account_error(A1, error.as_ref()).unwrap();
+        assert_eq!(c.account_error(A1).unwrap(), error);
+    }
+    // Other writes of the account leave it.
+    c.set_account_error(A1, Some(&e("gone", true))).unwrap();
+    c.upsert_account(&account(A1, "s1")).unwrap();
+    assert_eq!(c.account_error(A1).unwrap(), Some(e("gone", true)));
+
+    let discovery = job(JobKind::Discover { account: A1 }, 0, 5, Some("discover"));
+    c.sign_in(&account(A1, "s1"), &SealedTokens(vec![1]), None, &discovery)
+        .unwrap();
+    assert_eq!(c.account_error(A1).unwrap(), None);
+
+    let db = rusqlite::Connection::open(d.path().join("control.db")).unwrap();
+    db.execute("UPDATE accounts SET err_message = 'half'", [])
+        .unwrap();
+    assert!(matches!(c.account_error(A1), Err(StoreError::Corrupt(_))));
+}
+
+#[test]
+fn a_sign_in_is_stored_whole_with_its_discovery() {
+    let (d, c) = open();
+    let discovery = job(JobKind::Discover { account: A1 }, 0, 5, Some("discover"));
+    let e = Endpoint::new("https://dav.example/", serde_json::Value::Null);
+    let first = SealedTokens(vec![1]);
+    c.sign_in(&account(A1, "s1"), &first, Some(&e), &discovery)
+        .unwrap();
+    // One that fails at its last write, the job, leaves the stored one.
+    let mut refused = account(A1, "s2");
+    refused.state = AccountState::Active;
+    let another = JobSpec {
+        dedup: None,
+        ..discovery.clone()
+    };
+    let db = rusqlite::Connection::open(d.path().join("control.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_job BEFORE INSERT ON jobs
+         BEGIN SELECT RAISE(ABORT, 'disk trouble'); END",
+    )
+    .unwrap();
+    let other = Endpoint::new("https://other.example/", serde_json::Value::Null);
+    let second = SealedTokens(vec![2]);
+    c.sign_in(&refused, &second, Some(&other), &another)
+        .unwrap_err();
+    assert_eq!(c.account(A1).unwrap(), Some(account(A1, "s1")));
+    assert_eq!(c.read_tokens(A1).unwrap(), Some(first));
+    assert_eq!(c.endpoint(A1).unwrap(), Some(e.clone()));
+    db.execute_batch("DROP TRIGGER no_job").unwrap();
+
+    // A repeated one keeps the endpoint it does not name, and one discovery.
+    c.sign_in(&account(A1, "s1"), &second, None, &discovery)
+        .unwrap();
+    assert_eq!(c.read_tokens(A1).unwrap(), Some(second));
+    assert_eq!(c.endpoint(A1).unwrap(), Some(e));
+    let jobs = c.lease_due(Lane::Sync, t(5), 10, LEASE).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].spec, discovery);
 }

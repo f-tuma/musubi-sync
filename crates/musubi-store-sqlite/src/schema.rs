@@ -240,7 +240,7 @@ pub(crate) fn migrate(c: &mut Connection, steps: &[&str]) -> Result<()> {
 
 /// `CONTROL_MIGRATIONS[i]` takes a `control.db` from version `i` to `i + 1`
 /// (docs/plan/phase2.md 4.3). Version 1 is the phase-1 schema.
-pub(crate) const CONTROL_MIGRATIONS: &[&str] = &[CONTROL, CONTROL_V2, CONTROL_V3];
+pub(crate) const CONTROL_MIGRATIONS: &[&str] = &[CONTROL, CONTROL_V2, CONTROL_V3, CONTROL_V4];
 
 /// Version 2: the account's discovered endpoint (JSON [`musubi_model::provider::Endpoint`])
 /// and the kinds it has no permission for (JSON array of entity kinds).
@@ -254,6 +254,14 @@ ALTER TABLE accounts ADD COLUMN missing TEXT;
 /// tenant's records.
 const CONTROL_V3: &str = r#"
 ALTER TABLE tenants ADD COLUMN deleted_at INTEGER;
+"#;
+
+/// Version 4: the account's own error (`ControlStore::set_account_error`), all
+/// three NULL without one.
+const CONTROL_V4: &str = r#"
+ALTER TABLE accounts ADD COLUMN err_message TEXT;
+ALTER TABLE accounts ADD COLUMN err_at INTEGER;
+ALTER TABLE accounts ADD COLUMN err_permanent INTEGER;
 "#;
 
 /// `OUTBOX_MIGRATIONS[i]` takes a tenant's `outbox.db` from version `i` to `i + 1`.

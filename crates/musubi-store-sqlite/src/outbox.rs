@@ -308,7 +308,7 @@ enum Move {
 ///
 /// - `Sent` from `pending`, `sent` (a resend after `Conflict` or a 'nothing
 ///   there' from `locate`), `uncertain` (a resend the app chose) and `failed`
-///   (revived by a new login or consent: `Engine::connect`, plan 5.2).
+///   (revived by a new login or consent: its discovery, plan 5.2).
 /// - An outcome from `sent` and `uncertain`; from `pending` only `failed`
 ///   (refused before anything was sent: `reauth_required`, `missing_scope`,
 ///   a gone collection). Any other outcome of a `pending` delivery needs a

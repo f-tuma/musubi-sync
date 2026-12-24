@@ -248,8 +248,14 @@ impl H {
         self.clock.advance(SignedDuration::try_from(d).unwrap());
     }
 
+    /// Queues the discovery that a sign-in of the account queues.
+    fn connect(&self) {
+        let rec = self.control.account(ACCOUNT).unwrap().unwrap();
+        self.control.enqueue(&self.engine.discovery(&rec)).unwrap();
+    }
+
     async fn connect_and_sync(&self) {
-        self.engine.connect(ACCOUNT).await.unwrap();
+        self.connect();
         self.engine.run_until_idle().await.unwrap();
     }
 

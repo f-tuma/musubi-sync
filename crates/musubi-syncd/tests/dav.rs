@@ -255,6 +255,11 @@ async fn a_redirect_during_sync_requires_reauthorisation_and_reconnect_resumes()
     })
     .await;
     assert_eq!(outside(&d), 0);
+    let v = account(&n, &t, &id).await;
+    let error = &v["error"];
+    assert_eq!(error["message"], "endpoint_moved", "{v}");
+    assert_eq!(error["permanent"], true, "{v}");
+    assert!(error["at"].is_string(), "{v}");
 
     // The user confirms the password again: the same account, active.
     let mut body = generic(&d, "secret");
@@ -266,6 +271,7 @@ async fn a_redirect_during_sync_requires_reauthorisation_and_reconnect_resumes()
         (&json!(id), &json!("active")),
         "{v}"
     );
+    assert_eq!(v["error"], Value::Null, "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -366,7 +372,11 @@ async fn reconnect_during_discovery(n: &Node, t: &Tenant, d: &FakeDav, id: &str,
     let before = d.count("PROPFIND");
     d.fail(Req::Method("PROPFIND"), Fault::Delay(HOLD), 1);
     let account: AccountId = id.parse().expect("id");
-    n.app.engine().connect(account).await.expect("connect");
+    let control = n.app.control();
+    let rec = control.account(account).expect("read").expect("account");
+    control
+        .enqueue(&n.app.engine().discovery(&rec))
+        .expect("queue");
     let app = n.app.clone();
     let run = tokio::spawn(async move { run_jobs(app.engine()).await });
     until("the held discovery", async || {

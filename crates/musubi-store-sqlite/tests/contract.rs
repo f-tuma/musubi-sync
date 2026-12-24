@@ -976,6 +976,40 @@ fn collection_status_round_trips() {
 }
 
 #[test]
+fn collection_errors_are_set_together_or_not_at_all() {
+    let (_d, _s, mut t) = setup();
+    let cols = [collection(&mut t, "a"), collection(&mut t, "b")];
+    let mut want = CollectionStatus {
+        coverage: Coverage::Full,
+        error: None,
+        synced_at: Some(common::t(2)),
+        full_read_at: Some(common::t(1)),
+    };
+    for col in cols {
+        t.set_collection_state(col, &want).unwrap();
+    }
+    let stored = |t: &dyn TenantStore| -> Vec<_> {
+        let all = t.collections().unwrap();
+        all.into_iter().map(|c| c.status).collect()
+    };
+    let e = CollectionError {
+        message: "endpoint_moved".into(),
+        at: common::t(3),
+        permanent: true,
+    };
+    let absent = musubi_model::CollectionId::from_u128(1);
+    assert!(matches!(
+        t.set_collection_errors(&[cols[0], absent], &e),
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(stored(&t), [want.clone(), want.clone()]);
+
+    t.set_collection_errors(&cols, &e).unwrap();
+    want.error = Some(e);
+    assert_eq!(stored(&t), [want.clone(), want]);
+}
+
+#[test]
 fn changes_are_paged() {
     let (_d, _s, mut t) = setup();
     let col = collection(&mut t, "cal");
