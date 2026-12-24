@@ -89,4 +89,7 @@ pub enum Field {
     /// The note: `DESCRIPTION`, vCard `NOTE`, Google `description`/`notes`,
     /// People `biographies`.
     Note,
+    /// The own attendee's reply to a meeting (the value is `accepted`,
+    /// `tentative` or `declined`); the other attendees keep theirs.
+    Reply,
 }

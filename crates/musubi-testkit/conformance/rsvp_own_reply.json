@@ -1,6 +1,6 @@
 {
   "name": "rsvp_own_reply",
-  "description": "The invitee answers through the write API: only its own attendee's reply changes at the provider, conditionally, and the echo leaves the node unchanged.",
+  "description": "The invitee answers through the write API: only its own attendee's reply changes at the provider and the echo leaves the node unchanged. The write is conditional: a reply the provider changed first (412) wins as a conflict.",
   "kinds": ["event"],
   "skip": {
     "dav-generic": "the node knows no own address on CalDAV yet (S9), so it cannot tell the own attendee and refuses the reply as not_own_attendee",
@@ -15,6 +15,9 @@
     {"op": "expect", "mutations": {"m": {"state": "synced"}}, "remote": [{"ref": "m", "attendees": {"{me}": "accepted", "ann@example.test": "accepted"}}], "conflicts": {"m": 0}, "converged": true},
     {"op": "write", "action": "update", "ref": "m", "patch": {"participants/{me}/participationStatus": "tentative"}},
     {"op": "expect", "mutations": {"m": {"state": "synced"}}, "remote": [{"ref": "m", "attendees": {"{me}": "tentative", "ann@example.test": "accepted"}}], "conflicts": {"m": 0}, "converged": true},
-    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}},
+    {"op": "inject", "fault": {"type": "stale_validator", "kind": "event", "field": "reply", "value": "declined"}, "times": 1},
+    {"op": "write", "action": "update", "ref": "m", "patch": {"participants/{me}/participationStatus": "accepted"}},
+    {"op": "expect", "mutations": {"m": {"state": "conflict"}}, "remote": [{"ref": "m", "attendees": {"{me}": "declined", "ann@example.test": "accepted"}}], "conflicts": {"m": 1}, "converged": true}
   ]
 }
