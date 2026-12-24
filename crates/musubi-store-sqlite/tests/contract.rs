@@ -654,9 +654,10 @@ fn exceptions_of_lists_live_exceptions_of_the_masters() {
         let master = RemoteKey(master.into());
         t.exception_at(col, &master, common::t(hour)).unwrap()
     };
-    assert_eq!(at("s", 25), Some(entity("s_1")));
-    assert_eq!(at("s", 49), Some(entity("s_2")));
-    assert_eq!(at("u", 25), Some(entity("u_1")));
+    assert_eq!(at("s", 25), Some((entity("s_1"), None)));
+    let (id, deleted) = at("s", 49).unwrap();
+    assert_eq!((id, deleted.is_some()), (entity("s_2"), true));
+    assert_eq!(at("u", 25), Some((entity("u_1"), None)));
     assert_eq!((at("s", 1), at("u", 49)), (None, None));
 }
 

@@ -1277,17 +1277,20 @@ impl TenantStore for SqliteTenant {
         col: CollectionId,
         master: &RemoteKey,
         at: Timestamp,
-    ) -> Result<Option<EntityId>, StoreError> {
+    ) -> Result<Option<(EntityId, Option<Timestamp>)>, StoreError> {
         Ok(self.shared.read(|c| {
-            let id = c
+            let found = c
                 .prepare_cached(
-                    "SELECT entity FROM items
+                    "SELECT entity, deleted_at FROM items
                      WHERE collection = ?1 AND uid = ?2 AND recurrence_id = ?3 AND key <> ?2
                      ORDER BY tombstone, deleted_at DESC LIMIT 1",
                 )?
-                .query_row(params![col.to_bytes(), master.0, us(at)], |r| r.get(0))
+                .query_row(params![col.to_bytes(), master.0, us(at)], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .optional()?;
-            Ok(id.map(EntityId::from_bytes))
+            let found = found.map(|(id, at)| Ok((EntityId::from_bytes(id), opt_ts(at)?)));
+            found.transpose()
         })?)
     }
 

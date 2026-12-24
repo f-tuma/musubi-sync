@@ -574,7 +574,7 @@ pub(crate) fn text<'a>(patch: &'a PatchObject, name: &str) -> Option<&'a str> {
 
 /// The event's series: an override moves through `start` and changes its
 /// length through `duration`.
-fn event_series(ev: &CalendarEvent, zone: Option<TimeZone>) -> Series {
+pub(crate) fn event_series(ev: &CalendarEvent, zone: Option<TimeZone>) -> Series {
     series(
         ev.start,
         zone,

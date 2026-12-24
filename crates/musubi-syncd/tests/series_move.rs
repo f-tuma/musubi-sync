@@ -562,30 +562,57 @@ async fn a_refused_occurrence_is_named_and_never_reported_synced() {
     assert_eq!(titles(&w).await, want);
 }
 
-/// Restores our version of the only conflict of the series `id`, twice with
-/// one key as a client that lost the answer does: the first answer. The
-/// second one is that the conflict is closed, and none is left.
+/// The open conflicts of the series `id`.
+async fn conflicts(w: &World, id: &str) -> Vec<Value> {
+    let v = get(&w.api, &w.read, &format!("/v1/conflicts?entity={id}")).await;
+    v["conflicts"].as_array().expect("conflicts").clone()
+}
+
+/// Asks to restore our version of the conflict `row`, always with one key.
+async fn ask(w: &World, row: &Value) -> (u16, Value) {
+    let cid = row["id"].as_str().expect("id");
+    let url = format!("{}/v1/conflicts/{cid}/resolve", w.api.base);
+    let sent = w.api.http.post(url).bearer_auth(&w.admin);
+    let sent = sent.header("Idempotency-Key", "restore");
+    let sent = sent.json(&json!({ "action": "restore" })).send().await;
+    let sent = sent.expect("send");
+    let s = sent.status().as_u16();
+    // Whoever is told to retry is told when.
+    assert_eq!(sent.headers().contains_key("Retry-After"), s == 503);
+    (s, sent.json().await.expect("json"))
+}
+
+/// Restores our version of the only conflict of the series `id`, twice as a
+/// client that lost the answer does: the first answer. The second one is that
+/// the conflict is closed, and none is left.
 async fn resolved(w: &World, id: &str) -> (u16, Value) {
-    let list = format!("/v1/conflicts?entity={id}");
-    let v = get(&w.api, &w.read, &list).await;
-    let rows = v["conflicts"].as_array().expect("conflicts");
-    assert_eq!(rows.len(), 1, "{v}");
-    let cid = rows[0]["id"].as_str().expect("id").to_owned();
-    let send = async || {
-        let url = format!("{}/v1/conflicts/{cid}/resolve", w.api.base);
-        let sent = w.api.http.post(url).bearer_auth(&w.admin);
-        let sent = sent.header("Idempotency-Key", "restore");
-        let sent = sent.json(&json!({ "action": "restore" })).send().await;
-        let sent = sent.expect("send");
-        let s = sent.status().as_u16();
-        (s, sent.json::<Value>().await.expect("json"))
-    };
-    let first = send().await;
-    let (s, v) = send().await;
+    let rows = conflicts(w, id).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let first = ask(w, &rows[0]).await;
+    let (s, v) = ask(w, &rows[0]).await;
     assert_eq!((s, &v["error"]), (409, &json!("resolved")), "{v}");
-    let v = get(&w.api, &w.read, &list).await;
-    assert_eq!(v["conflicts"], json!([]), "{v}");
+    assert_eq!(conflicts(w, id).await, [json!(null); 0]);
     first
+}
+
+/// The restore has to wait, however often it is asked for, and the conflict
+/// keeps our version.
+async fn waits(w: &World, id: &str) {
+    let rows = conflicts(w, id).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["ours"]["title"], "Demo", "{rows:?}");
+    for _ in 0..2 {
+        let (s, v) = ask(w, &rows[0]).await;
+        assert_eq!((s, &v["error"]), (503, &json!("busy")), "{v}");
+        assert_eq!(conflicts(w, id).await, rows);
+    }
+}
+
+/// Nothing can bring our version back: one answer says so and ends the
+/// conflict.
+async fn is_lost(w: &World, id: &str) {
+    let (s, v) = resolved(w, id).await;
+    assert_eq!((s, &v["error"]), (422, &json!("not_restorable")), "{v}");
 }
 
 /// [`resolved`], and what it accepted reaches Google with no new conflict.
@@ -600,8 +627,7 @@ async fn restore(w: &World, id: &str) {
     })
     .await;
     assert_eq!(v["state"], "synced", "{v}");
-    let v = get(&w.api, &w.read, &format!("/v1/conflicts?entity={id}")).await;
-    assert_eq!(v["conflicts"], json!([]), "{v}");
+    assert_eq!(conflicts(w, id).await, [json!(null); 0]);
 }
 
 /// The standup whose occurrence of 23 November is an event of Google that
@@ -648,22 +674,18 @@ async fn deleted(w: &World) {
     let mut all = v["occurrences"].as_array().expect("occurrences").iter();
     let own = all.find(|o| o["canonical"]["title"] == "Theirs");
     let own = &own.expect("their occurrence")["entity"];
-    let path = format!("/v1/entities/{}", own.as_str().expect("entity"));
-    let e = get(&w.api, &w.read, &path).await;
-    let body = json!({ "op": "delete", "kind": "event", "entity": own, "base_rev": e["rev"],
+    delete(w, own.as_str().expect("entity")).await;
+}
+
+async fn delete(w: &World, id: &str) {
+    let e = get(&w.api, &w.read, &format!("/v1/entities/{id}")).await;
+    let body = json!({ "op": "delete", "kind": "event", "entity": id, "base_rev": e["rev"],
         "patch": {} });
     let (s, v) = post(&w.api, &w.admin, "delete", &body).await;
     assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
 }
 
 const WITHOUT_23RD: [&str; 4] = ["Daily", "Review", "Daily", "Daily"];
-
-/// Nobody can bring the occurrence back: one answer says so, and the
-/// deletion stands.
-async fn stays_deleted(w: &World, id: &str) {
-    let (s, v) = resolved(w, id).await;
-    assert_eq!((s, &v["error"]), (422, &json!("not_restorable")), "{v}");
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn our_version_of_an_occurrence_deleted_here_is_restored() {
@@ -675,29 +697,60 @@ async fn our_version_of_an_occurrence_deleted_here_is_restored() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restore_during_the_deletion_of_the_occurrence_ends_the_conflict() {
+async fn a_restore_during_the_deletion_of_the_occurrence_works_after_it() {
     let (w, id) = lost_to(|e| e["summary"] = json!("Theirs")).await;
     w.fake.hold_next(google::Endpoint::EventsDelete, 1);
     tokio::join!(deleted(&w), async {
         w.fake.holding(1).await;
-        stays_deleted(&w, &id).await;
+        waits(&w, &id).await;
         w.fake.release_next();
     });
-    assert_eq!(titles(&w).await, WITHOUT_23RD);
+    comes_back(&w, &id).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_deleted_occurrence_that_cannot_be_read_back_is_not_restored() {
+async fn a_deleted_occurrence_that_cannot_be_read_back_is_restored_after_a_sync() {
     let (w, id) = lost_to(|e| e["summary"] = json!("Theirs")).await;
     let refused = google::Fault::insufficient_permissions();
     w.fake.fail(google::Endpoint::EventsGet, refused, u32::MAX);
     deleted(&w).await;
-    stays_deleted(&w, &id).await;
+    waits(&w, &id).await;
     w.fake.clear_faults();
     until("the cancelled occurrence of a sync", async || {
         (titles(&w).await == WITHOUT_23RD).then_some(())
     })
     .await;
+    comes_back(&w, &id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn our_version_is_lost_once_the_series_is_deleted() {
+    let (w, id) = lost_to(|e| e["summary"] = json!("Theirs")).await;
+    w.fake.hold_next(google::Endpoint::EventsDelete, 1);
+    tokio::join!(delete(&w, &id), async {
+        w.fake.holding(1).await;
+        waits(&w, &id).await;
+        w.fake.release_next();
+    });
+    is_lost(&w, &id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn our_version_is_lost_once_the_series_ends_before_the_occurrence() {
+    let (w, id) = lost_to(|e| e["summary"] = json!("Theirs")).await;
+    deleted(&w).await;
+    let cal = w.fake.primary();
+    let held = w.fake.snapshot(&cal);
+    let series = held.values().find(|e| e.get("recurrence").is_some());
+    let mut series = series.expect("the series").clone();
+    series["recurrence"] = json!(["RRULE:FREQ=DAILY;INTERVAL=7;COUNT=3"]);
+    w.fake.put_event(&cal, series);
+    w.fake.clear_faults();
+    until("the shorter series", async || {
+        (titles(&w).await == ["Daily", "Review", "Daily"]).then_some(())
+    })
+    .await;
+    is_lost(&w, &id).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

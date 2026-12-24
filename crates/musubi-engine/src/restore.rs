@@ -2,16 +2,19 @@
 //! (docs/plan/phase3.md 5.2). An occurrence the provider keeps as an object of
 //! its own is an entity of its own: its version goes there.
 
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
 use musubi_model::event::PatchObject;
 use musubi_model::patch::Map;
 use musubi_model::store::{ConflictRow, EntityView, Include, MutationOp};
-use musubi_model::{CalendarEvent, EntityId, EntityKind, Storage, StoreError, TenantId};
-use musubi_model::{MutationError, TenantStore};
+use musubi_model::{CalendarEvent, CollectionId, EntityId, EntityKind, MutationError, Storage};
+use musubi_model::{StoreError, TenantId, TenantStore};
+use musubi_recurrence::expand;
 use serde_json::Value;
 
-use crate::accept::Proposal;
+use crate::accept::{PLACEMENTS, Proposal};
 use crate::series::{OVERRIDES, object};
-use crate::{Engine, EngineError, ingest, merge};
+use crate::{Engine, EngineError, blocking, ingest, merge};
 
 /// What a restored occurrence has of its series but for its override: what a
 /// person sets on an event. The rest is the provider's or, as the
@@ -32,72 +35,126 @@ const OWN: &[&str] = &[
     "useDefaultAlerts",
 ];
 
+/// What a restore of the losing value of a conflict comes to.
+#[derive(Debug)]
+pub enum Restoring {
+    /// This edit brings it back.
+    Edit(Proposal),
+    /// Not known yet: a deletion is on its way to the provider, or nothing
+    /// was read since it got there. The same restore works, or turns out to
+    /// be [`Restoring::Never`], once it is known.
+    Later,
+    /// The entity is deleted, or its series no longer has the occurrence.
+    Never,
+}
+
+/// An occurrence that the provider has or had as an object of its own.
+struct Own {
+    entity: EntityId,
+    /// When the provider's object went, if it did.
+    deleted: Option<Timestamp>,
+    collection: CollectionId,
+}
+
 impl<S: Storage + 'static> Engine<S> {
-    /// The edit that brings back `ours` of the conflict `row`, over what the
-    /// entity it goes to is now: the entity of the conflict or, for an
-    /// occurrence that is an event of its own by now, that event.
-    /// `None` when the entity it goes to is deleted: an edit of the series
-    /// would only meet the deletion at the provider, as a conflict again.
+    /// How to bring back `ours` of the conflict `row`, over what the entity
+    /// it goes to is now: the entity of the conflict or, for an occurrence
+    /// that is an event of its own by now, that event.
     pub async fn restoring(
         &self,
         tenant: TenantId,
         row: &ConflictRow,
-    ) -> Result<Option<Proposal>, EngineError> {
+    ) -> Result<Restoring, EngineError> {
         let ours = match &row.ours {
             Some(v) => serde_json::from_str(v.get()).map_err(corrupt)?,
             None => Value::Null,
         };
-        let Some((entity, doc)) = self.live(tenant, row.entity).await? else {
-            return Ok(None);
+        let (entity, settled) = self.settled(tenant, row.entity).await?;
+        let Some(entity) = entity else {
+            return Ok(Restoring::Never);
+        };
+        let Some(doc) = live(&entity)? else {
+            return Ok(match entity.tombstone && settled {
+                true => Restoring::Never,
+                false => Restoring::Later,
+            });
         };
         let path = merge::segments(&row.field);
         if let (EntityKind::Event, [first, rid, rest @ ..]) = (entity.kind, path.as_slice())
             && first == OVERRIDES
-            && let Some(own) = self.occurrence(tenant, row, &entity, rid).await?
         {
-            let Some((own, now)) = self.live(tenant, own).await? else {
-                return Ok(None);
-            };
-            let (op, patch) = apart(doc, rid, rest, ours, &now)?;
-            return Ok(Some(proposal(&own, op, patch)));
+            let (series, zone, at) = day(&entity, rid)?;
+            if let Some(own) = self.occurrence(tenant, row, &entity, at).await? {
+                let now = self.entity(tenant, own.entity).await?;
+                let now = now.map(|e| Ok::<_, EngineError>((live(&e)?, e)));
+                let now = now.transpose()?.and_then(|(doc, e)| Some((e, doc?)));
+                if now.as_ref().is_none_or(|(_, doc)| cancelled(doc))
+                    && !has(&series, zone, rid, at)?
+                {
+                    let gone = settled && (now.is_some() || own.deleted.is_some());
+                    return Ok(match gone {
+                        true => Restoring::Never,
+                        false => Restoring::Later,
+                    });
+                }
+                if let Some((own, now)) = now {
+                    let (op, patch) = apart(doc, rid, rest, ours, &now)?;
+                    return Ok(Restoring::Edit(proposal(&own, op, patch)));
+                }
+                let synced = self.read_at(tenant, own.collection).await?;
+                if !dropped(own.deleted, synced) {
+                    return Ok(Restoring::Later);
+                }
+            }
         }
         let patch = placed(&doc, &path, ours);
-        Ok(Some(proposal(&entity, MutationOp::Update, patch)))
+        Ok(Restoring::Edit(proposal(
+            &entity,
+            MutationOp::Update,
+            patch,
+        )))
     }
 
-    /// The entity `id` and its document, unless it is deleted.
-    async fn live(
+    /// The entity `id`, and whether no edit of it waits for the provider,
+    /// whose refusal would change it back.
+    async fn settled(
         &self,
         tenant: TenantId,
         id: EntityId,
-    ) -> Result<Option<(EntityView, Map)>, EngineError> {
-        let e = self.entity(tenant, id).await?.filter(|e| !e.tombstone);
-        let Some(e) = e else {
-            return Ok(None);
-        };
-        let doc = e.canonical.as_ref().map(object).transpose()?;
-        Ok(doc.map(|doc| (e, doc)))
+    ) -> Result<(Option<EntityView>, bool), EngineError> {
+        self.replay(tenant).await?;
+        let ov = self.inner.overlays.of(tenant);
+        let storage = self.inner.storage.clone();
+        blocking(move || {
+            let st = ov.lock();
+            let s = storage.open(tenant)?;
+            // Before the entity: an edit that ends in between is in it.
+            let settled = st.last(id).is_none() && s.outstanding(id)?.is_empty();
+            Ok((st.view(tenant, id, s.entity(id, PLACEMENTS)?), settled))
+        })
+        .await
     }
 
-    /// The entity of the occurrence `rid` of `series` where the conflict `row`
-    /// is, if the provider has or had it as an object of its own.
+    /// When a read of the collection `id` last worked.
+    async fn read_at(
+        &self,
+        tenant: TenantId,
+        id: CollectionId,
+    ) -> Result<Option<Timestamp>, EngineError> {
+        let all = self.read(tenant, |s| s.collections()).await?;
+        let col = all.iter().find(|c| c.id == id);
+        Ok(col.and_then(|c| self.synced_at(c)))
+    }
+
+    /// The occurrence `at` of `series` where the conflict `row` is, if the
+    /// provider has or had it as an object of its own.
     async fn occurrence(
         &self,
         tenant: TenantId,
         row: &ConflictRow,
         series: &EntityView,
-        rid: &str,
-    ) -> Result<Option<EntityId>, EngineError> {
-        let Some(doc) = &series.canonical else {
-            return Ok(None);
-        };
-        let ev: CalendarEvent = serde_json::from_str(doc.get()).map_err(corrupt)?;
-        let bad = |e: String| StoreError::Corrupt(format!("the occurrence {rid}: {e}"));
-        let zone = ingest::zone(ev.time_zone.as_deref(), &ev.time_zones)
-            .map_err(|e| bad(e.to_string()))?;
-        let at = rid.parse().map_err(|e: jiff::Error| bad(e.to_string()))?;
-        let at =
-            musubi_recurrence::recurrence_id(at, zone.as_ref()).map_err(|e| bad(e.to_string()))?;
+        at: Timestamp,
+    ) -> Result<Option<Own>, EngineError> {
         let mine = |p: &musubi_model::PlacementId| row.placement.is_none_or(|r| r == *p);
         let items = series.placements.iter().filter(|p| mine(&p.id));
         let items: Vec<_> = items.map(|p| p.item).collect();
@@ -106,14 +163,78 @@ impl<S: Storage + 'static> Engine<S> {
                 let Some(master) = s.item(item, Include::default())? else {
                     continue;
                 };
-                if let Some(own) = s.exception_at(master.collection, &master.key, at)? {
-                    return Ok(Some(own));
+                let collection = master.collection;
+                if let Some((entity, deleted)) = s.exception_at(collection, &master.key, at)? {
+                    return Ok(Some(Own {
+                        entity,
+                        deleted,
+                        collection,
+                    }));
                 }
             }
             Ok(None)
         })
         .await
     }
+}
+
+/// The document of `e`, unless it is deleted or cannot be decoded.
+fn live(e: &EntityView) -> Result<Option<Map>, MutationError> {
+    let doc = e.canonical.as_ref().filter(|_| !e.tombstone);
+    doc.map(object).transpose()
+}
+
+fn cancelled(doc: &Map) -> bool {
+    doc.get("status").and_then(Value::as_str) == Some("cancelled")
+}
+
+/// Whether the provider keeps nothing of an occurrence whose object went at
+/// `deleted`: it keeps a cancelled one, which a read that ended since, at
+/// `synced`, would have brought. The occurrence is the series' again.
+fn dropped(deleted: Option<Timestamp>, synced: Option<Timestamp>) -> bool {
+    deleted.zip(synced).is_some_and(|(d, s)| s >= d)
+}
+
+/// The series `e` with its zone, and the identity of its occurrence `rid`.
+fn day(
+    e: &EntityView,
+    rid: &str,
+) -> Result<(CalendarEvent, Option<TimeZone>, Timestamp), EngineError> {
+    let bad = |e: String| StoreError::Corrupt(format!("the occurrence {rid}: {e}"));
+    let doc = e
+        .canonical
+        .as_ref()
+        .ok_or_else(|| bad("no series".into()))?;
+    let ev: CalendarEvent = serde_json::from_str(doc.get()).map_err(corrupt)?;
+    let zone =
+        ingest::zone(ev.time_zone.as_deref(), &ev.time_zones).map_err(|e| bad(e.to_string()))?;
+    let at = rid.parse().map_err(|e: jiff::Error| bad(e.to_string()))?;
+    let at = musubi_recurrence::recurrence_id(at, zone.as_ref()).map_err(|e| bad(e.to_string()))?;
+    Ok((ev, zone, at))
+}
+
+/// Whether `ev` has the occurrence `rid`, which is `at`, by its rules or as a
+/// date of its own.
+fn has(
+    ev: &CalendarEvent,
+    zone: Option<TimeZone>,
+    rid: &str,
+    at: Timestamp,
+) -> Result<bool, MutationError> {
+    let mut series = ingest::event_series(ev, zone);
+    // Those are occurrences whatever the rules say, wherever they moved.
+    let mut named = ev.recurrence_overrides.iter();
+    if let Some((_, o)) = named.find(|(k, _)| k.to_string() == rid) {
+        return Ok(o.get("excluded") != Some(&Value::Bool(true)));
+    }
+    series.overrides.clear();
+    let after = at.checked_add(1.second()).unwrap_or(Timestamp::MAX);
+    let all = expand(&series, at..after, usize::MAX);
+    // Not to be told from a rule this cannot follow: nothing is decided.
+    let all = all.map_err(|_| MutationError::UnsupportedField {
+        fields: vec![OVERRIDES.to_owned()],
+    })?;
+    Ok(all.iter().any(|i| i.recurrence_id == at))
 }
 
 /// The edit that brings `ours`, at `rest` of the override `rid` of `series`,
@@ -128,7 +249,7 @@ fn apart(
     let patch = match (rest, ours) {
         ([], v) if v.get("excluded") == Some(&Value::Bool(true)) => {
             // Deleted already: Google keeps such an occurrence, cancelled.
-            if now.get("status").and_then(Value::as_str) == Some("cancelled") {
+            if cancelled(now) {
                 return Ok((MutationOp::Update, PatchObject::new()));
             }
             return Ok((MutationOp::Delete, PatchObject::new()));
@@ -212,6 +333,44 @@ mod tests {
 
     fn map(v: Value) -> Map {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn an_occurrence_is_one_of_the_rule_or_a_date_of_its_own() {
+        let ev: CalendarEvent = serde_json::from_value(json!({
+            "uid": "s", "title": "S", "start": "2026-11-02T09:00:00", "timeZone": "Etc/UTC",
+            "duration": "PT30M", "recurrenceRules": ["FREQ=WEEKLY;COUNT=3"],
+            "recurrenceOverrides": {
+                "2026-11-09T09:00:00": { "excluded": true },
+                "2026-11-16T09:00:00": { "start": "2026-12-24T09:00:00" },
+                "2026-11-20T09:00:00": {},
+            },
+        }))
+        .unwrap();
+        let has = |rid: &str| {
+            let at = musubi_recurrence::recurrence_id(rid.parse().unwrap(), Some(&TimeZone::UTC));
+            has(&ev, Some(TimeZone::UTC), rid, at.unwrap()).unwrap()
+        };
+        for (rid, want) in [
+            ("2026-11-02T09:00:00", true),
+            ("2026-11-09T09:00:00", false),
+            ("2026-11-16T09:00:00", true),
+            ("2026-11-20T09:00:00", true),
+            ("2026-11-23T09:00:00", false),
+            ("2026-11-02T09:00:01", false),
+        ] {
+            assert_eq!(has(rid), want, "{rid}");
+        }
+    }
+
+    #[test]
+    fn only_a_read_since_the_deletion_shows_that_nothing_is_kept() {
+        let t = |s| Some(Timestamp::from_second(s).unwrap());
+        assert!(dropped(t(5), t(6)));
+        assert!(!dropped(t(5), t(4)));
+        assert!(!dropped(t(5), None));
+        // The deletion has not reached the provider.
+        assert!(!dropped(None, t(6)));
     }
 
     #[test]

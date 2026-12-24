@@ -9,8 +9,8 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use musubi_engine::{
-    Body, Durable, EngineError, MutationStatus, Proposal, Resolve, Resolved, Submitted, candidates,
-    deleted_candidates,
+    Body, Durable, EngineError, MutationStatus, Proposal, Resolve, Resolved, Restoring, Submitted,
+    candidates, deleted_candidates,
 };
 use musubi_model::control::Scope;
 use musubi_model::event::PatchObject;
@@ -604,17 +604,29 @@ pub(crate) async fn resolve_conflict(
                 "the conflict is about the whole entity; write it anew",
             ));
         }
-        let p = app.engine.restoring(tenant, &row).await?;
-        let Some(p) = p else {
-            // Nothing brings it back, now or later: the conflict ends here.
-            if !app.engine.resolve_conflict(tenant, cid).await? {
-                return Err(closed());
+        let p = match app.engine.restoring(tenant, &row).await? {
+            Restoring::Edit(p) => p,
+            // The conflict keeps our version for the same request later.
+            Restoring::Later => {
+                return Err(ApiError {
+                    retry_after: Some(1),
+                    ..ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "busy",
+                        "what the provider has after a deletion is not known yet; the conflict stays open, retry",
+                    )
+                });
             }
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "not_restorable",
-                "what the conflict is about was deleted; the conflict is closed",
-            ));
+            Restoring::Never => {
+                if !app.engine.resolve_conflict(tenant, cid).await? {
+                    return Err(closed());
+                }
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "not_restorable",
+                    "what the conflict is about no longer exists; the conflict is closed",
+                ));
+            }
         };
         let hash = sha256(format!("conflict {cid} restore").as_bytes());
         let (pos, _) = accept(&app, tenant, key, hash, p).await?;

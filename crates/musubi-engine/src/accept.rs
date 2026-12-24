@@ -299,7 +299,7 @@ impl<S: Storage + 'static> Engine<S> {
 /// Suggested wait after `ProjectionLagging`.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 
-const PLACEMENTS: Include = Include {
+pub(crate) const PLACEMENTS: Include = Include {
     placements: true,
     raw: false,
 };
