@@ -16,7 +16,7 @@ Binárka `bench` zakládá uzly v `tempfile::tempdir()`, tedy v `$TMPDIR`. Na to
 ```
 cargo build --release --locked -p musubi-syncd -p musubi-testkit --bins
 TMPDIR=<adresář na disku> target/release/bench --only Z1,Z2,Z3,Z4,Z7,Z8   # --smoke: malé, Z3 a Z8 vynechá
-cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog   # MUSUBI_BENCH_SMOKE=1: desetina
+cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog   # MUSUBI_BENCH_SMOKE=1: desetina; na konci -- fold: jen zkracování WAL zavřených outboxů, jinak se nepouští
 cargo test -p musubi-engine --release --locked --test read_path z6 -- --ignored --nocapture
 cargo test -p musubi-store-sqlite --release --locked --lib z6_worst_tail_scan -- --nocapture
 ```
