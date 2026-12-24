@@ -223,6 +223,11 @@ fn items(
     ] {
         info.tombstones += c.execute(&sql, params![cut, unsettled.entities, after, end])? as u64;
     }
+    // Nothing is left to hand an occurrence over from.
+    c.execute(
+        "DELETE FROM pending_exceptions WHERE placement NOT IN (SELECT id FROM placements)",
+        [],
+    )?;
     Ok(())
 }
 

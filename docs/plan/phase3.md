@@ -323,6 +323,8 @@ Klíč v `mutations_idem` je obsazený, dokud mutace není vyřízená (každé 
 
 `MAIN_V7` přidá tabulku `settled_deliveries(mutation, placement, sent_at)` s klíčem `(mutation, placement)`: doručení, která poskytovatel potvrdil a jejichž `Outcome` outbox ještě nemusí mít (kapitola 4.1).
 
+`MAIN_V8` přidá tabulku `pending_exceptions(placement, occurrence, key, entity, mutation, wanted, state)` s klíčem `(placement, occurrence)`: změněné výskyty série, ze kterých náš zápis dělá u poskytovatele samostatné objekty a které ještě nejsou předané ([s3b.md](s3b.md)).
+
 ### 4.3 Operace úložiště
 
 Šest operací z plánu fáze 1 (kapitola 3.3) se upřesní na tvar s logem. Do `TenantStore` (rozhraní uvnitř workspace, mimo kontrakt adaptéru) přibude:

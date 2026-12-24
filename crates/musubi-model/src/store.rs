@@ -136,6 +136,14 @@ pub trait TenantStore: Send {
         masters: &[RemoteKey],
     ) -> Result<Vec<(RemoteKey, RemoteKey)>, StoreError>;
 
+    /// The [`PendingException`]s of the placements in `col`, by placement and
+    /// occurrence. `Corrupt` for a row in a state this version does not know.
+    fn pending_exceptions(&self, col: CollectionId) -> Result<Vec<PendingException>, StoreError>;
+
+    /// Writes `w` in one transaction, for exceptions that change without a
+    /// page of the provider ([`PageWrite::exceptions`]).
+    fn write_exceptions(&mut self, w: &[ExceptionWrite]) -> Result<(), StoreError>;
+
     /// The live items of `col` that are exceptions of a series that is not live
     /// there: its master is tombstoned or was never stored. In key order,
     /// without raw content; provisional items are left out.
@@ -868,6 +876,58 @@ pub struct PageWrite {
     /// New [`Versions`] of items, matched by key once the upserts and
     /// removals are written. An unknown key is ignored.
     pub versions: Vec<(RemoteKey, Versions)>,
+    /// Changes of the pending exceptions the page settles, written with it.
+    pub exceptions: Vec<ExceptionWrite>,
+}
+
+/// A changed occurrence of a series that a write of ours makes an object of its
+/// own at a provider that keeps exceptions apart. Recorded before that write,
+/// it tells which object at the provider the occurrence becomes, until the
+/// object is an item here and the occurrence has left the series.
+#[derive(Debug, Clone)]
+pub struct PendingException {
+    /// The placement of the series.
+    pub placement: PlacementId,
+    /// The entity of the series.
+    pub entity: EntityId,
+    /// The last mutation the write carries: later ones are not in `wanted`.
+    pub mutation: Pos,
+    /// The member of `recurrenceOverrides` the object takes over.
+    pub occurrence: String,
+    /// The provider's key of the object, in the collection of the placement.
+    pub key: RemoteKey,
+    /// The content the provider is to hold there, in the form the codec of the
+    /// provider compares. Whole, so that it holds whatever becomes of the series.
+    pub wanted: CanonicalJson,
+    /// How far it got.
+    pub state: ExceptionState,
+}
+
+/// How far a [`PendingException`] got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExceptionState {
+    /// The write may have reached the provider.
+    Sent,
+    /// The provider confirmed the write; the object is no item here yet.
+    Written,
+    /// The object is an item here and the occurrence left the series, while
+    /// `mutation` may still be replayed over the provider's state.
+    Handed,
+}
+
+/// A change of the pending exceptions.
+#[derive(Debug, Clone)]
+pub enum ExceptionWrite {
+    /// Stores the row, over one of the same placement and occurrence.
+    Put(PendingException),
+    /// Removes the row of `occurrence`; none is fine.
+    Remove {
+        /// The placement of the series.
+        placement: PlacementId,
+        /// The member of `recurrenceOverrides`.
+        occurrence: String,
+    },
 }
 
 /// What is known of the versions an item went through at the provider, kept

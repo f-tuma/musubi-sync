@@ -5,7 +5,7 @@ use std::path::Path;
 /// Turns a tenant's `main.db` into the `MAIN_V4` file a binary before risk
 /// R10's fix had: no `conflict_mutations`, so no conflict row names the
 /// mutations it settles (docs/plan/phase3.md R10), no item versions, no
-/// confirmed deliveries, schema 4.
+/// confirmed deliveries, no pending exceptions, schema 4.
 /// The next open migrates it to the last version.
 ///
 /// # Panics
@@ -13,7 +13,8 @@ use std::path::Path;
 fn downgrade_to_main_v4(main_db: &Path) {
     let c = rusqlite::Connection::open(main_db).expect("open main.db");
     c.execute_batch(
-        "DROP TABLE settled_deliveries;
+        "DROP TABLE pending_exceptions;
+         DROP TABLE settled_deliveries;
          DROP INDEX items_check;
          ALTER TABLE items DROP COLUMN check_at;
          ALTER TABLE items DROP COLUMN versions;
