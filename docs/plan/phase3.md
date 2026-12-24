@@ -80,9 +80,10 @@ Soubor `.commit` vedle segmentu není: záznam o potvrzení leží v témže sou
 - **Pořadí zápisů (jeden zapisovač, sekvenčně):** zápis `W(N+1)` = `C(N)` + záznamy dávky N+1 v jednom volání `write`, potom jeden `fdatasync`. Záznam o potvrzení dávky N tak pokryje `fdatasync` dávky N+1 a na dávku připadá **jeden** `fdatasync`, stejně jako ve spiku. První dávka segmentu před sebou žádné `C` nemá.
 - **Potvrzení se nemění:** odpověď na dávku N odchází po `fdatasync`, který dávku N udělá trvalou (pokrývá `W(N)`). Potvrzení na záznam o potvrzení nečeká. Záznam slouží jen obnově, aby rozlišila „potvrzená dávka je poškozená" od „nepotvrzený konec je utržený" (kapitola 3.2).
 - **Nečinné vyprázdnění:** když po potvrzení dávky N nepřijde během okna skupiny (`commit_idle`, výchozí 1 ms **(neověřeno, K0 ho nastaví podle Z4)**) žádný příkaz, zapisovač zapíše samostatné `C(N)` jako vlastní zápis a zavolá `fdatasync`. Na cestě potvrzení dávky N to není. Příkaz, který přijde během tohoto `fdatasync`, na něj počká nejvýš jednou. Platí to jen pro řídký provoz a Z4 to měří. Když příkaz přijde dřív, než se samostatné `C(N)` zapíše, odejde `C(N)` s jeho dávkou.
+- **Příkaz, na který nikdo nečeká** (`submit_later`): zapisovač ho drží v paměti s rezervovanou pozicí a zapíše ho v dávce s nejbližším příkazem, na který někdo čeká, nejpozději za 1 s (`LATER`) a při zavření logu. Pozice v logu na sebe dál navazují a nic s vyšší pozicí se nezapíše dřív, takže potvrzený příkaz dokazuje i všechny držené před ním. Výpadek nebo `kill -9` držený příkaz ztratí, proto ho volající smí použít jen tam, kde totéž dokazuje jiný trvalý záznam (kapitola 4.1). Formát ani obnova se nemění: příkaz, který se nezapsal, v logu nezanechá stopu a jeho pozice nebyla potvrzená ani aplikovaná. Aplikátor ho dostane až po `fdatasync`, takže prořezávání, záloha ani přidělování úloh nestojí na záznamu, který na disku není.
 - **Zapečetění segmentu při rotaci:** samostatné `C` poslední dávky a `fdatasync`, teprve potom nový segment (hlavička, `fdatasync`, `fsync` adresáře). Prázdný segment se nerotuje (kapitola 3.3), takže každý segment kromě posledního obsahuje aspoň jednu dávku a končí platným `C` své poslední dávky.
 - **Chyba zápisu je fatální:** chyba `write` (včetně krátkého zápisu, `ENOSPC`, `EIO`) i chyba `fdatasync` za běhu nejsou opakovatelné. Uzel přestane přijímat a skončí, nepotvrzené dávky dostanou chybu. Opakovaný zápis po chybě by nechal v souboru smetí, za kterým by ležely pozdější platné zápisy, a příští obnova by falešně zastavila start. Po restartu obnova utržený konec odřízne (kapitola 3.2). Opakovaný `fsync` po chybě nic nezaručuje (po vzoru PostgreSQL po „fsyncgate") **(neověřeno pro btrfs, ext4 i XFS; chování kernelu po chybě zápisu se mezi verzemi liší)**.
-- Pod souvislou zátěží je počet `fdatasync` roven počtu dávek, k tomu jen nečinná vyprázdnění a zapečetění při rotaci. Test v K0 to hlídá počítadlem (kapitola 12.2, Z4).
+- Pod souvislou zátěží je počet `fdatasync` roven počtu dávek, k tomu jen nečinná vyprázdnění a zapečetění při rotaci. Držený příkaz přidá vlastní `fdatasync` jen tehdy, když za 1 s nepřijde žádný jiný. Test v K0 to hlídá počítadlem (kapitola 12.2, Z4).
 
 ### 3.2 Obnova při startu (selhává zavřeně)
 
@@ -228,29 +229,36 @@ API ──► kontrola výchozí revize (zámek tenanta, krátký) ──► zap
                          zapisovatel tenanta: promítnutí krok 1 (nová doručení přes zapisovatele outboxu)
                                           krok 2 (main.db: revize, žurnál, umístění, meta.projected)
                                                                                                     ▼
-                         doručovací pracovník: Sent přes log ──► adaptér ──► Outcome přes log
+                         doručovací pracovník: Sent přes log ──► adaptér
+                                                                                                    ▼
+                         main.db: stav poskytovatele + značka potvrzeného doručení ──► klient vidí synced
+                                                                                                    ▼
+                                          Outcome přes log s další synchronizací, nejpozději za 1 s
 ```
 
 - **Kontrola výchozí revize** (kapitola 3.5 návrhu, bod 2) musí zahrnout i nepromítnuté mutace. Tenant má krátký zámek přijetí: v něm přečte `rev` entity z `main.db`, porovná s posledním přijatým stavem entity v překryvu, zařadí záznam do zapisovače logu (tím je v překryvu jako „rezervovaný") a zámek pustí. Záplata se skládá a posuzuje (kapitola 5.4) mimo zámek, nad stavem přečteným pod ním; když se entita mezitím změnila, posoudí se znovu už pod zámkem. Na `fdatasync` se pod zámkem **nečeká**, takže group commit přes tenanty zůstává. Dvě přijetí téže entity se stejnou výchozí revizí tak nemůžou projít obě.
 - **Id mutace = pozice v logu.** Je globální, rostoucí a nikdy se znovu nepoužije, ani po rotaci (podmínka 4 v kapitole 4.3 návrhu). `outbox.db` ji ukládá jako primární klíč `mutations.pos`.
 - **Vytvoření:** id umístění se odvodí deterministicky z (tenant, pozice mutace, cílová kolekce) jako 128bitová hodnota. Vzdálené id z něj: Google událost = base32hex id umístění (26 znaků, `ClientIdRule` Googlu), DAV = `<kolekce>/<id umístění>.ics|.vcf`. Doručení vytvoření s rezervovaným vzdáleným klíčem je už v záznamu `Accept`, takže přežije výpadek s logem.
 - **Prozatímní položka:** `placements.item` je dnes `NOT NULL UNIQUE`. Promítnutí vytvoření založí položku s rezervovaným klíčem, prázdným validátorem a naším zakódovaným tělem jako surovou vrstvou (`items.provisional = 1`, `MAIN_V4`). Ozvěna z delty pak najde položku podle `(collection, key)` a jen ji doplní; žádné párování navíc.
-- **`Sent` a `Outcome` jdou přes accept log** (stejně jako ve spiku: příkazy `Sent` a `Result`), ne přes samostatný `synchronous=FULL` zápis do `outbox.db`. Tím mají stejnou trvanlivost jako přijetí a sdílejí group commit.
+- **`Sent` a `Outcome` jdou přes accept log** (stejně jako ve spiku: příkazy `Sent` a `Result`), ne přes samostatný `synchronous=FULL` zápis do `outbox.db`. Tím mají stejnou trvanlivost jako přijetí a sdílejí group commit. Jediný záznam, na který se nečeká, je `Outcome` `synced` doručení se značkou v `main.db` (níže).
 - **Doručení odvozená z promítnutí** (krok 1) ve fázi 3 nevznikají: bez pravidel (fáze 5) a bez více umístění (fáze 4) má každá mutace nejvýš jedno umístění, známé už při přijetí. Krok 1 se implementuje (insert-or-ignore podle `(mutace, umístění)`, přednost existujících doručení, rušení čekajících mimo nový výpočet), aby byl tvar replaye hotový a testovaný, ale ve fázi 3 jen přepočítá to, co už v outboxu je. **Pozor pro fázi 5:** odvozená doručení zapsaná se `synchronous=NORMAL` by se při výpadku napájení mohla ztratit, zatímco vodoznak v `main.db` přežije. Fáze 5 je musí poslat přes log nebo bariérou trvanlivosti (riziko R10).
 
-**Proč pět synchronizací za sebou a žádná společná.** Co po výpadku napájení zbude, podle posledního dokončeného:
+**Proč čtyři synchronizace za sebou a žádná společná.** Co po výpadku napájení zbude, podle posledního dokončeného:
 
 | Po | Zbude | Restart |
 | --- | --- | --- |
 | 1. přijetí (log) | mutace, doručení `pending` | promítne a pošle |
 | 2. promítnutí (`main.db`) | navíc promítnutá entita a její pozice v žurnálu | pošle |
 | 3. `Sent` (log) | navíc přesný požadavek, jehož výsledek není známý | `locate`, nikdy slepé odeslání |
-| 4. stav poskytovatele (`main.db`) | navíc nový validátor, doručení zůstává `Sent` | `locate`, pak `Outcome` |
-| 5. `Outcome` (log) | vše | nic |
+| 4. stav poskytovatele a značka (`main.db`) | navíc nový validátor a důkaz `synced`; klient `synced` vidí až teď | nic neposílá ani nehledá, jen doplní `Outcome` |
+| `Outcome` (log), nečeká se na něj | navíc konec doručení v outboxu | nic |
 
 - **Promítnutí a `Sent`** jsou ve dvou souborech a požadavek v `Sent` se počítá z potvrzeného promítnutí. Žádná transakce oba nepokryje a souběh obou synchronizací by vyžadoval počítat požadavek z promítnutí, které ještě není potvrzené. Bezpečnost tomu nebrání: `Sent` bez promítnutí replay opraví, protože přijetí je v logu, a pozice žurnálu klienti před synchronizací nevidí (`synchronous=FULL` synchronizuje WAL dřív, než commit zpřístupní čtenářům).
-- **Stav poskytovatele a `Outcome`** nejde spojit bez změny formátu logu. Dnešní `Outcome` nový validátor nenese, takže kdyby se stal trvalým první, výpadek by nechal `synced` a příští úpravu proti staré verzi. Jedna synchronizace by stačila, kdyby `Outcome` stav poskytovatele nesl a replay ho zapsal do `main.db`, jako to dělá s přijetím.
-- **Šestý:** první zápis do `main.db` po checkpointu, který přenesl celý WAL, synchronizuje i novou hlavičku WAL (SQLite ji potřebuje proti poškození). Malý WAL se přesouvá až 10 minut po prvním nepřeneseném commitu nebo od 8 MB (`phase1.md` 6.5), takže osamocený zápis ho neplatí; platí ho první zápis po takovém checkpointu, a po zavření tenanta, které WAL nad 256 KiB přesunulo.
+- **Stav poskytovatele a výsledek `synced`** sdílejí jednu synchronizaci. Transakce, která do `main.db` zapíše odpověď poskytovatele, zapíše i značku do `settled_deliveries` (`MAIN_V7`), takže po výpadku existuje buď obojí, nebo nic. Značka platí pro jedno odeslání jednoho doručení: jmenuje pozici mutace (nikdy se nepoužije znovu), umístění a `sent_at` záznamu `Sent`, na který poskytovatel odpověděl. Čte se jen proti řádku outboxu ve stavu `sent` se stejným `sent_at`; jiný zápis, jiné odeslání téže mutace ani pozdější čtení téhož objektu od poskytovatele doručení neukončí.
+- **Stavy výsledku `synced`.** *Bez značky* je doručení `sent` a po restartu následuje `locate`. *Se značkou a bez `Outcome` v outboxu* je `synced` pro klienta i pracovníka, ale prořezávání ho dál bere jako nevyřízené a klíč idempotence drží. *S `Outcome` v outboxu* je vyřízené a značku smaže příští zápis značky. Když se `Outcome` ztratí, pracovník ho při příštím průchodu zapíše znovu (`unrecorded`), bez dotazu na poskytovatele.
+- **`failed`, `conflict`, `uncertain`** a `synced` bez odpovědi na konkrétní `Sent` značku nemají: na jejich `Outcome` se čeká jako dřív a klient je vidí až po synchronizaci logu.
+- **Cesta zpět:** formát logu se nezměnil. Starší binárka odmítne `main.db` se schématem 7 (`SchemaTooNew`), takže návrat znamená obnovu ze zálohy pořízené před povýšením.
+- **Pátý:** první zápis do `main.db` po checkpointu, který přenesl celý WAL, synchronizuje i novou hlavičku WAL (SQLite ji potřebuje proti poškození). Malý WAL se přesouvá až 10 minut po prvním nepřeneseném commitu nebo od 8 MB (`phase1.md` 6.5), takže osamocený zápis ho neplatí; platí ho první zápis po takovém checkpointu, a po zavření tenanta, které WAL nad 256 KiB přesunulo.
 - **První zápis do kolekce** navíc zařadí potvrzovací čtení (`CONFIRM_WITHIN`, 10 minut), a to je jedna synchronizace `control.db`. Další zápisy do téže kolekce ji neplatí, dokud čtení čeká.
 
 ### 4.2 Schéma
@@ -296,6 +304,8 @@ Klíč v `mutations_idem` je obsazený, dokud mutace není vyřízená (každé 
 
 `MAIN_V4` (migrace `MAIN_V3` → `MAIN_V4` s daty, test jako u `MAIN_V3` ve fázi 2, `main_v3_migration_redecodes_tasks_once_offline` v `musubi-engine/tests/cases/k12.rs`): `meta.projected` (v `MAIN_V1` jen rezervovaný) začne žít; `items.provisional`; `placements.delivered_hash` (hash kanonického průmětu, který poskytovatel naposledy potvrdil; základ pro třícestné sloučení); tabulka `conflicts(id, entity, placement, field, ours, theirs, base, at, resolved)`. Přesné sloupce zafixuje K1 proti `crates/musubi-store-sqlite/src/schema.rs`.
 
+`MAIN_V7` přidá tabulku `settled_deliveries(mutation, placement, sent_at)` s klíčem `(mutation, placement)`: doručení, která poskytovatel potvrdil a jejichž `Outcome` outbox ještě nemusí mít (kapitola 4.1).
+
 ### 4.3 Operace úložiště
 
 Šest operací z plánu fáze 1 (kapitola 3.3) se upřesní na tvar s logem. Do `TenantStore` (rozhraní uvnitř workspace, mimo kontrakt adaptéru) přibude:
@@ -303,6 +313,7 @@ Klíč v `mutations_idem` je obsazený, dokud mutace není vyřízená (každé 
 | Operace | Soubor | Kdo volá |
 | --- | --- | --- |
 | `AcceptLog::submit(tenant, cmd) -> Ticket` (rezervace pozice) a `Ticket::wait() -> Pos` (po `fdatasync`, který dávku pokryl) | log | API (přijetí), doručovací pracovník (`Sent`, `Outcome`) |
+| `AcceptLog::submit_later(cmd) -> Pos` (`Acceptor::record_later`): nečeká na synchronizaci (kapitola 3.1) | log | doručovací pracovník, jen `Outcome` `synced` doručení se značkou |
 | `apply_log(&[(Pos, Cmd)])` | `outbox.db` | jen aplikátor; posune `meta.applied` (K0: `Accept`; K3: `Sent`, `Outcome`) |
 | `durability_barrier() -> Pos` | `outbox.db` | rotace logu |
 | `unprojected(after, limit)` | `outbox.db` (čtení) | zapisovatel tenanta |
@@ -310,6 +321,7 @@ Klíč v `mutations_idem` je obsazený, dokud mutace není vyřízená (každé 
 | `project(&ProjectionWrite)` | `main.db` | zapisovatel tenanta; revize, žurnál, umístění, `meta.projected` v jedné transakci |
 | `due_deliveries(limit)` | `outbox.db` (čtení) | doručovací pracovník; jen mutace pod `meta.projected` |
 | `sent_deliveries(kind)` | `outbox.db` (čtení, index `deliveries_due`) | doručovací pracovník; hledá vytvoření bez odpovědi (kapitola 5.2) |
+| `unrecorded()` | `main.db` a `outbox.db` (čtení) | doručovací pracovník; doručení se značkou, jejichž `Outcome` v outboxu chybí |
 | `idem_lookup(key)` | `outbox.db` (čtení) | zapisovač logu |
 | `mark_restored(dir, r, lost_keys)` | kopie `outbox.db` při obnově (chybějící je chyba) | `musubi-syncd restore` (kapitola 3.5) |
 
@@ -492,7 +504,8 @@ Ověření po každém kole (stejné pro obě varianty):
 - pro každý stav: který řádek tabulky z kapitoly 3.2 nastal (počet podle řádků do zprávy). Zvlášť se ověří: poslední potvrzená dávka bez `C` zůstane, utržené `C(N)` na začátku posledního zápisu dávku N neodstraní a potvrzená dávka se nikdy neodřízne. Kdyby se některý z těchto bodů nepotvrdil, platí náhradní návrh se dvěma `fdatasync` z kapitoly 3.2 a rozhodne vlastník;
 - **varianta „kill, restart, opakování, výpadek" (H1):** `kill -9` po `write` a před `fdatasync`, restart, klient zopakuje požadavky se stejnými klíči a dostane potvrzení, potom `clear-cache` (LazyFS) nebo stav bez posledního flushe (`dm-log-writes`). Každé takto potvrzené přijetí musí přežít;
 - obnova ze zálohy po výpadku (kapitola 3.5): po úspěšném `restore` se značka `meta.restored_at_pos` najít musí, a když `restore` nedoběhl, nesmí zbýt částečně zapsaná značka;
-- `Sent` bez `Outcome` vede po restartu na `uncertain`, nikdy na nové odeslání (proti falešnému Googlu počítadlo vytvoření);
+- `Sent` bez `Outcome` a bez značky v `main.db` vede po restartu na `uncertain`, nikdy na nové odeslání (proti falešnému Googlu počítadlo vytvoření); se značkou zůstane `synced` a poskytovatel nedostane žádný dotaz na objekt;
+- `Outcome`, na který se nečekalo, po výpadku je, nebo není; je-li po něm potvrzený jiný příkaz, je vždy;
 - `main.db` se `synchronous=FULL`: co klient viděl (id entity, pořadové číslo žurnálu, entita potvrzeného zápisu), výpadek napájení nevezme zpět; `outbox.db` se `synchronous=NORMAL`: ztracené transakce dorovná replay; `meta.projected` nikdy není nad `meta.applied` po replayi.
 
 Výsledek se zapíše do `docs/research/phase3/powerloss.md` s výslovným rozsahem: který nástroj, která FS, kolik stavů. **Rozhodnuto 29. 11. 2026:** když LazyFS na hostovaném runneru nepoběží, stačí ruční běh `dm-log-writes` ve VM s výsledkem zapsaným v `powerloss.md`. Nightly job se pak vypne a kritérium K2 stojí na ručním běhu. Vlastní runner s rootem je odložený (kapitola 11.2).

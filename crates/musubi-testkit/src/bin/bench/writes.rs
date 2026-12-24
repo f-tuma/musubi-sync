@@ -222,8 +222,8 @@ pub(super) async fn z1(o: &Opts) -> Vec<Row> {
 const QUIET: Duration = Duration::from_millis(250);
 
 /// The syncs a delivered write waits for one after another: the accept, its
-/// projection, `Sent`, the provider's answer and the outcome.
-const SYNCS: [Sync; 5] = [Sync::Log, Sync::Db, Sync::Log, Sync::Db, Sync::Log];
+/// projection, `Sent` and the provider's answer.
+const SYNCS: [Sync; 4] = [Sync::Log, Sync::Db, Sync::Log, Sync::Db];
 
 /// The time from `POST` to `synced` of `samples` event creates, one at a
 /// time, `QUIET` apart, and the disk's own part of them.

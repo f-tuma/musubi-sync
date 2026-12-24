@@ -396,7 +396,16 @@ pub trait TenantStore: Send {
     /// Deliveries in state `pending`, `sent` or `uncertain` whose mutation is
     /// at or below the projection watermark, at most `limit` (reads
     /// `outbox.db`). Called by the delivery worker.
+    ///
+    /// A `sent` delivery whose [`Settled`] is in `main.db` has ended `synced`,
+    /// here and in every read of deliveries below, also while its `Outcome`
+    /// is not in the outbox.
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError>;
+
+    /// The deliveries whose [`Settled`] is in `main.db` and whose `Outcome` is
+    /// not in the outbox, in position order: the delivery worker records it,
+    /// so that the outbox can prune them.
+    fn unrecorded(&self) -> Result<Vec<(Pos, PlacementId)>, StoreError>;
 
     /// Every delivery in state `sent` of an entity of `kind`, in position
     /// order (reads `outbox.db`): what may have reached the provider without
@@ -591,6 +600,20 @@ pub struct PlacementWrite {
     pub delivered_hash: Option<RawHash>,
     /// New delivery state of the placement.
     pub delivery: Option<Delivery>,
+    /// The deliveries to this placement the provider's answer confirms.
+    pub settled: Vec<Settled>,
+}
+
+/// A delivery the provider confirmed, stored in the transaction of the state
+/// it answered with ([`PlacementWrite::settled`]). Durable with that state, it
+/// proves the delivery `synced` before the `Outcome` in the accept log is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settled {
+    /// The mutation; its position is never used again.
+    pub mutation: Pos,
+    /// [`SentBody::sent_at`] of the send the provider answered, so that it
+    /// proves nothing about another one.
+    pub sent_at: Timestamp,
 }
 
 /// A provider's state of an item ([`PlacementWrite::stored`]).

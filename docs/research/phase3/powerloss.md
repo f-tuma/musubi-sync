@@ -62,6 +62,11 @@ Předtím čtyři lokální běhy po 200 kolech před rebase (první bez `restor
 
 **Opakování pro nasazovaný commit pilotu A** (2026-12-23, `e7fdabd`; od `028b7dd` na `main` se liší jen testem `crates/musubi-testkit/tests/google_server/push.rs`; `scripts/ci.sh --nightly --only powerloss`, 318 s): **200 kol úložiště i 200 kol celého uzlu bez nálezu.** Úložiště: 6638 přijetí, 4177 odeslaných, 2100 `synced`, 0 `hung`. Celý uzel: 549 potvrzených vytvoření, 55 ztracených odesláno znovu, všech 7 bodů pádu.
 
+**Opakování po sloučení výsledku a stavu doručení do jednoho čekaného flushe** (#165, 2026-12-23, jádro 7.3.9, `run.sh <lazyfs> 30`): **30 kol úložiště i 30 kol celého uzlu bez nálezu.** Změna zapisuje `Outcome` bez vlastního čekání (plán 4.1).
+
+- Úložiště: 9 `torn`, 8 `clear`, 8 `kill`, 3 `acks`, 2 `restore`, 0 `hung`; 909 přijetí, 546 `Sent`, 259 `Outcome`, H1 zopakoval 10 přijetí.
+- Celý uzel (kapitola 5a): 10 `held`, 8 `acks`, 5 `lost`, 5 `seen`, 2 `done`; 83 potvrzených vytvoření, 6 bez odpovědi, všech 5 ztracených odesláno znovu.
+
 Tabulka níže je z původního běhu.
 
 ### Stavy podle řádků tabulky 3.2
@@ -103,6 +108,7 @@ K10, položky 4 a 5 Hotovo: test výše končí u outboxu a promítnutí, nevid�
 | --- | --- | --- |
 | `held` | falešný Google provede vložení a odpověď zadrží (`hold_answers`); `kill -9` + `clear-cache` | žádné nové vložení události (počítadlo `POST …/events` falešného serveru), událost u Googlu právě jednou, stav `synced`: `Sent` bez `Outcome` se nikdy neposílá znovu, řeší se přes `locate` |
 | `lost` | Google požadavek zadrží, po výpadku ho zahodí bez provedení (`drop_held`, 503) | `locate` nic nenajde, právě jedno nové vložení, událost u Googlu právě jednou, stav `synced` |
+| `done` | klient dostal `synced` a `Outcome` ještě čeká na další synchronizaci logu; `kill -9` + `clear-cache` ho ztratí | stav `synced` podle značky v `main.db` (plán 4.1); Google nedostane ani nové vložení, ani dotaz na událost |
 | `acks` | vytváření do bodu pádu (`MUSUBI_CRASH_AT`, 7 bodů logu, aplikátoru a promítnutí) nebo do n potvrzení; pak výpadek | každé dosud potvrzené vytvoření (ze všech kol) skončí `synced` s právě jednou událostí u Googlu |
 
 Po každém startu `meta.projected` (`main.db`) ≤ `meta.applied` (`outbox.db`, `Outbox::read_meta`). Stav jiný než `synced` u potvrzené mutace test shodí: Google tu nic neodmítá a id události je rezervovaný klíč, takže `locate` vždy rozhodne (`uncertain` je chyba).
@@ -157,6 +163,14 @@ Výslovně podle K2: **potvrzená dávka se neodřízla** (každý bod viděl v�
 | XFS | výchozí | 934 | 141 | 747 | 130 | 57 | 0 | 0 | 150 s |
 | btrfs | `nodatacow` | 524 | 172 | 379 | 87 | 58 | 0 | 0 | 72 s |
 
+**Opakování pro #165** (2026-12-23, jádro 7.3.9, výchozí `KILL_AT=60` a `END_AT=200`): **na všech třech FS bez nálezu** v žádném z 2314 bodů. Stav konce v posledním stavu byl na všech FS `NoCommit`.
+
+| FS | mount | FUA bodů | potvrzených přijetí | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | `TornHeader` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 918 | 148 | 777 | 42 | 95 | 4 | 0 | 130 s |
+| XFS | výchozí | 912 | 152 | 783 | 40 | 83 | 4 | 2 | 192 s |
+| btrfs | `nodatacow` | 484 | 177 | 386 | 25 | 73 | 0 | 0 | 124 s |
+
 ### Varianta H1
 
 `H1=1 scripts/powerloss/dm-log-writes.sh …` pustí místo dvou potomků variantu „kill, restart, opakování, výpadek" z kapitoly 9 plánu, stejně jako kolo `kill` v `acceptlog-after-write` u LazyFS (kapitola 5). První potomek jen přijímá (`MUSUBI_PL_ACCEPTS_ONLY`, žádné `Sent` ani `Outcome`, viz Opravy skriptu 4) do `acceptlog-after-write:$KILL_AT` (po `write`, před `fdatasync`) a dostane `kill -9`. Druhý potomek, `h1::powerloss_repeat_child`, nastartuje nad konec logu v page cache, z výstupu prvního vezme každý klíč, který má `try` a nemá `acked`, a zopakuje ho se stejným klíčem jako klient. Každou odpověď vypíše jako `acked` a řádkem `repeat … new|duplicate` řekne, zda start klíč našel v konci logu. Pak dostane `kill -9` a skript zapíše značku `h1`. Výpadek je poslední FUA bod před `h1`: stav bez všeho, co po posledním flushi nebylo trvalé. V tom bodě `powerloss_step` kromě obvyklých kontrol vyžaduje každé dosud potvrzené přijetí, opakovaná včetně. Skript selže, když žádné opakování nebylo `duplicate` (pak H1 neproběhla) nebo před `h1` není žádný FUA bod. Přehrání ostatních bodů a kontrola posledního stavu zůstaly beze změny.
@@ -188,6 +202,14 @@ Při `kill -9` v `acceptlog-after-write` zůstane bez odpovědi jen dávka, kter
 | ext4 | 904 | 137 | 348 | 63 |
 | XFS | 834 | 143 | 324 | 65 |
 | btrfs `nodatacow` | 457 | 162 | 165 | 65 |
+
+**Opakování pro #165** (2026-12-23, jádro 7.3.9, `H1=1`, výchozí `KILL_AT=60`): **na všech třech FS bez nálezu.**
+
+| FS | mount | FUA bodů | potvrzených přijetí | z toho opakovaných (`duplicate`) | bod výpadku (záznam, stav konce) | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 320 | 64 | 1 (1) | 3701, `NoBatch` | 232 | 47 | 39 | 2 | 73 s |
+| XFS | výchozí | 308 | 71 | 2 (1) | 1573, `NoCommit` | 235 | 38 | 35 | 0 | 64 s |
+| btrfs | `nodatacow` | 164 | 62 | 1 (1) | 4260, `NoBatch` | 122 | 22 | 20 | 0 | 26 s |
 
 ### Varianta WAL=1
 

@@ -1,19 +1,50 @@
 //! What a delivery leaves in `main.db`: the provider's state of the item and
 //! the projection it was sent, before its outcome goes to the accept log.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use musubi_model::patch;
 use musubi_model::placement::Delivery;
 use musubi_model::store::{
-    DeliveryState, Include, PlacementWrite, Pos, ProjectionWrite, StoredObject,
+    CanonicalJson, Cmd, CmdKind, DeliveryState, DueDelivery, Include, OutcomeBody, PlacementWrite,
+    Pos, ProjectionWrite, Settled, StoredObject,
 };
 use musubi_model::{
     PlacementId, RemoteObject, Storage, StoreError, TenantId, TenantStore, Validator,
 };
 
-use super::{BATCH, Step, Stored, Target, echo, version};
+use serde_json::Value;
+
+use super::{BATCH, Seen, Step, Stored, Target, echo, lock, version};
 use crate::asof::written;
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, blocking, ingest};
+
+/// When a record the engine appends must be durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durable {
+    /// Before the append returns.
+    Now,
+    /// With the log's next sync: only for the `Outcome` of a delivery whose
+    /// [`Settled`] `main.db` has, which proves it alone after a power loss.
+    Later,
+}
+
+/// Appends a `Sent` or `Outcome` record to the accept log and returns once it
+/// is as [`Durable`] as asked (`Acceptor::record` and `Acceptor::record_later`
+/// of `musubi-store-sqlite`). Blocking.
+pub type RecordLog = Arc<dyn Fn(Cmd, Durable) -> Result<Pos, EngineError> + Send + Sync>;
+
+/// Whether this process recorded the outcome of the delivery.
+pub(super) fn outcome_seen(
+    seen: &HashMap<(TenantId, Pos, PlacementId), Seen>,
+    tenant: TenantId,
+    mutation: Pos,
+    p: PlacementId,
+) -> bool {
+    matches!(seen.get(&(tenant, mutation, p)), Some(Seen::Done(_)))
+}
 
 impl<S: Storage + 'static> Engine<S> {
     /// Records the delivery: the provider's state of the item (`object`, or
@@ -35,8 +66,10 @@ impl<S: Storage + 'static> Engine<S> {
         let answer = object
             .as_ref()
             .map(|o| (o.key.clone(), o.validator.clone()));
+        let confirmed = self.confirms(tenant, p, &t.rows);
+        let settled = Some(confirmed.clone());
         let done = self
-            .store_state(tenant, p, t, object, gone, target, cx, true, None)
+            .store_state(tenant, p, t, object, gone, target, cx, settled, None)
             .await?;
         match done {
             Stored::Yes => {}
@@ -49,14 +82,27 @@ impl<S: Storage + 'static> Engine<S> {
                 return self.answered(tenant, p, t, key, made).await;
             }
         }
-        self.settle(tenant, p, &t.rows, DeliveryState::Synced, None)
-            .await?;
+        for r in &t.rows {
+            if confirmed.iter().any(|s| s.mutation == r.mutation) {
+                self.confirmed(tenant, r.mutation, p).await?;
+            } else {
+                self.settle(
+                    tenant,
+                    p,
+                    std::slice::from_ref(r),
+                    DeliveryState::Synced,
+                    None,
+                )
+                .await?;
+            }
+        }
         Ok(Step::Done)
     }
 
-    /// [`Engine::delivered`]'s record of the provider's state. `synced` lets it
-    /// mark the placement synced when no other mutation waits for it;
-    /// without, its delivery state stays as it is. `known` is the version of
+    /// [`Engine::delivered`]'s record of the provider's state. `settled`: the
+    /// provider has all of `t.rows`, those named there by an answer to their
+    /// `Sent`; the placement is marked synced when no other mutation waits for
+    /// it. `None`: its delivery state stays as it is. `known` is the version of
     /// the item at the object's key that the caller has taken in; `None`:
     /// the object's own.
     #[allow(clippy::too_many_arguments)]
@@ -69,7 +115,7 @@ impl<S: Storage + 'static> Engine<S> {
         gone: bool,
         target: Option<&patch::Map>,
         cx: &Cx,
-        synced: bool,
+        settled: Option<Vec<Settled>>,
         known: Option<Validator>,
     ) -> Result<Stored, EngineError> {
         let stored = match object {
@@ -145,7 +191,7 @@ impl<S: Storage + 'static> Engine<S> {
                     return Ok((Stored::Echo, None));
                 }
                 // Synced unless newer mutations wait for the placement.
-                let done = synced
+                let done = settled.is_some()
                     && !s
                         .due_deliveries(BATCH)?
                         .iter()
@@ -169,6 +215,7 @@ impl<S: Storage + 'static> Engine<S> {
                         versions,
                         delivered_hash: hash,
                         delivery: done.then_some(Delivery::Synced),
+                        settled: settled.unwrap_or_default(),
                     }],
                 };
                 s.project(&w).map(|_| (Stored::Yes, check))
@@ -178,5 +225,145 @@ impl<S: Storage + 'static> Engine<S> {
             self.check_at(tenant, cx, col, at).await?;
         }
         Ok(done)
+    }
+
+    /// The rows of `rows` whose recorded `Sent` the provider has now answered.
+    /// Not one it is known not to have got a write for: nothing proves that
+    /// one but its outcome.
+    fn confirms(&self, tenant: TenantId, p: PlacementId, rows: &[DueDelivery]) -> Vec<Settled> {
+        let seen = lock(&self.inner.delivery.seen);
+        let sent_at = |r: &DueDelivery| match seen.get(&(tenant, r.mutation, p)) {
+            Some(Seen::Sent { write, .. }) => write.as_ref().map(|w| w.req.sent_at),
+            Some(Seen::Done(_)) => None,
+            None if r.state == DeliveryState::Sent => r.sent_at,
+            None => None,
+        };
+        rows.iter()
+            .filter_map(|r| {
+                Some(Settled {
+                    mutation: r.mutation,
+                    sent_at: sent_at(r)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Records `synced` for deliveries to `p` that `main.db` confirms and a
+    /// crash left without their `Outcome`. Nothing is asked of the provider.
+    /// The caller holds `p` busy.
+    pub(super) async fn record_confirmed(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+    ) -> Result<(), EngineError> {
+        for (m, q) in self.read(tenant, |s| s.unrecorded()).await? {
+            if q == p && !outcome_seen(&lock(&self.inner.delivery.seen), tenant, m, p) {
+                self.confirmed(tenant, m, p).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records `synced` for a delivery `main.db` has the [`Settled`] of.
+    async fn confirmed(
+        &self,
+        tenant: TenantId,
+        mutation: Pos,
+        placement: PlacementId,
+    ) -> Result<(), EngineError> {
+        let body = OutcomeBody {
+            mutation,
+            placement,
+            state: DeliveryState::Synced,
+            outcome: None,
+        };
+        self.outcome(tenant, body, Durable::Later).await
+    }
+
+    async fn outcome(
+        &self,
+        tenant: TenantId,
+        o: OutcomeBody,
+        durable: Durable,
+    ) -> Result<(), EngineError> {
+        let cmd = Cmd {
+            tenant,
+            kind: CmdKind::Outcome,
+            body: o.encode()?,
+        };
+        self.record(cmd, durable).await?;
+        lock(&self.inner.delivery.seen)
+            .insert((tenant, o.mutation, o.placement), Seen::Done(o.state));
+        self.inner.delivery.settled.notify_waiters();
+        Ok(())
+    }
+
+    /// Records the outcome `state` of `rows`. A pending row (a refusal
+    /// before sending) may only fail.
+    pub(super) async fn settle(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        rows: &[DueDelivery],
+        state: DeliveryState,
+        outcome: Option<Value>,
+    ) -> Result<(), EngineError> {
+        let outcome: Option<CanonicalJson> =
+            outcome.and_then(|v| serde_json::value::to_raw_value(&v).ok());
+        for r in rows {
+            let recorded = matches!(
+                lock(&self.inner.delivery.seen).get(&(tenant, r.mutation, p)),
+                Some(Seen::Sent { .. })
+            );
+            if !recorded && r.state != DeliveryState::Sent && state != DeliveryState::Failed {
+                self.sent(tenant, p, std::slice::from_ref(r), None)
+                    .await?
+                    .map_err(|why| StoreError::Backend(why.into()))?;
+            }
+            let body = OutcomeBody {
+                mutation: r.mutation,
+                placement: p,
+                state,
+                outcome: outcome.clone(),
+            };
+            self.outcome(tenant, body, Durable::Now).await?;
+        }
+        Ok(())
+    }
+
+    /// Sets the placement's delivery state in `main.db` (journalled).
+    pub(super) async fn mark(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        d: Delivery,
+    ) -> Result<(), EngineError> {
+        self.write(tenant, move |s| {
+            s.project(&ProjectionWrite {
+                through: None,
+                entities: Vec::new(),
+                conflicts: Vec::new(),
+                placements: vec![PlacementWrite {
+                    placement: p,
+                    stored: None,
+                    gone: false,
+                    versions: None,
+                    delivered_hash: None,
+                    delivery: Some(d),
+                    settled: Vec::new(),
+                }],
+            })
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn record(&self, cmd: Cmd, durable: Durable) -> Result<Pos, EngineError> {
+        let log = self
+            .inner
+            .delivery
+            .log()
+            .ok_or_else(|| StoreError::Backend("delivery without a record log".into()))?;
+        blocking(move || log(cmd, durable)).await
     }
 }

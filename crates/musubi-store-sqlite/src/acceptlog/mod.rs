@@ -12,9 +12,13 @@
 //! serves recovery only ([`recover`]); no acknowledgement waits for it. When no
 //! command arrives within `commit_idle` after a batch, `C` is written on its own
 //! (idle flush). A full or old segment is sealed with its `C` and followed by a
-//! new one. Any `write` (a short one included) or `fdatasync` error is fatal:
-//! the log stops accepting and every unacknowledged command gets an error,
-//! because a retried write would leave garbage behind later valid writes.
+//! new one. A command submitted for later ([`AcceptLog::submit_later`]) stays
+//! in memory with its position reserved: it is written and synced with the next
+//! command somebody waits for, after `later` at the latest, and at the close.
+//! Nothing after it is written before it. Any `write` (a short one included) or
+//! `fdatasync` error is fatal: the log stops accepting and every unacknowledged
+//! command gets an error, because a retried write would leave garbage behind
+//! later valid writes.
 
 mod accept;
 mod applier;
@@ -36,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use musubi_model::TenantId;
 use musubi_model::error::StoreError;
@@ -66,6 +70,10 @@ pub const SEGMENT_AGE: Duration = Duration::from_secs(3600);
 /// Default group window before an idle flush (plan 3.1).
 // shortcut: 1 ms is the plan's unmeasured default; Z4 sets it from measurements.
 pub const COMMIT_IDLE: Duration = Duration::from_millis(1);
+/// Default longest time a command submitted for later is held in memory. It
+/// spans the gap between the writes of a busy node, and keeps what waits for
+/// the log's end (dropped tombstones, pruning) from waiting long.
+pub const LATER: Duration = Duration::from_secs(1);
 
 /// Why the accept log stopped a start or a command. Every variant but
 /// [`AcceptLogError::TooLarge`] means the log is not usable as it is.
@@ -243,6 +251,8 @@ pub struct Options {
     pub segment_age: Duration,
     /// Idle time after a batch before its commit record is written on its own.
     pub commit_idle: Duration,
+    /// Longest time a command submitted for later is held in memory.
+    pub later: Duration,
     /// Injected failures (tests).
     #[cfg(feature = "crash-points")]
     pub inject: Inject,
@@ -258,6 +268,7 @@ impl Options {
             segment_bytes: SEGMENT_BYTES,
             segment_age: SEGMENT_AGE,
             commit_idle: COMMIT_IDLE,
+            later: LATER,
             #[cfg(feature = "crash-points")]
             inject: Inject::default(),
         }
@@ -435,6 +446,8 @@ fn sync_dir(dir: &Path, probe: &Probe) -> io::Result<()> {
 /// logs a close error.
 pub struct AcceptLog {
     shared: Arc<Shared>,
+    /// [`Options::later`].
+    later: Duration,
     writer: Option<JoinHandle<Result<(), AcceptLogError>>>,
     _lock: LockFile,
 }
@@ -462,6 +475,9 @@ struct Req {
     pos: u64,
     cmd: Cmd,
     size: usize,
+    /// `None` for a command its caller waits for; otherwise it may be held
+    /// until then.
+    write_by: Option<Instant>,
     reply: SyncSender<Result<(), String>>,
 }
 
@@ -574,6 +590,7 @@ impl Opening {
         Ok((
             AcceptLog {
                 shared,
+                later: o.later,
                 writer: Some(writer),
                 _lock: lock,
             },
@@ -586,6 +603,18 @@ impl AcceptLog {
     /// Hands `cmd` to the writer and reserves its position. Positions follow
     /// the order of `submit` calls.
     pub fn submit(&self, cmd: Cmd) -> Result<Ticket, AcceptLogError> {
+        self.send(cmd, None)
+    }
+
+    /// As [`submit`](Self::submit) for a command nothing waits for: it becomes
+    /// durable with the next one that is waited for, after [`Options::later`]
+    /// or at the close, whichever comes first. A crash before that loses it, so
+    /// the caller must hold durable proof of what it says elsewhere.
+    pub fn submit_later(&self, cmd: Cmd) -> Result<Pos, AcceptLogError> {
+        Ok(self.send(cmd, Some(Instant::now() + self.later))?.pos())
+    }
+
+    fn send(&self, cmd: Cmd, write_by: Option<Instant>) -> Result<Ticket, AcceptLogError> {
         let size = format::data_len(&cmd);
         let key_ok = match &cmd.kind {
             CmdKind::Accept { idem_key, .. } => idem_key.len() <= usize::from(u16::MAX),
@@ -605,6 +634,7 @@ impl AcceptLog {
                 pos,
                 cmd,
                 size,
+                write_by,
                 reply,
             })
             .is_ok()

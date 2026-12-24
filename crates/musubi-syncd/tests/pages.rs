@@ -260,8 +260,8 @@ async fn a_commit_rewrites_only_pages_of_what_changed() {
     n.theirs("theirs", 10).await;
 
     // A mutation is two commits: its projection, with the position in the
-    // accept log in `meta`, and the provider's answer.
-    let answer = format!("{JOURNAL} {BODY} items_check placements");
+    // accept log in `meta`, and the provider's answer with its mark.
+    let answer = format!("{JOURNAL} {BODY} items_check placements settled_deliveries");
     let title = || Some(json!({ "title": "renamed" }));
     let p = n.create(&dav, "dav@musubi.test").await;
     let created = format!(
@@ -279,7 +279,7 @@ async fn a_commit_rewrites_only_pages_of_what_changed() {
     check("time", &p, &[&moved, &answer]);
     let p = n.change(&dav, "delete", None).await;
     let deleted = format!("{JOURNAL} {OCCURRENCES} meta entities entities_kind placements");
-    let gone = format!("{JOURNAL} items items_check placements");
+    let gone = format!("{JOURNAL} items items_check placements settled_deliveries");
     check("delete", &p, &[&deleted, &gone]);
 
     // The echo of our own write brings only a cursor and what is known of the
