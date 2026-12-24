@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+mod apart;
 mod candidates;
 mod echo;
 pub(crate) mod flight;
@@ -803,9 +804,10 @@ impl<S: Storage + 'static> Engine<S> {
             // first, as after `apply`.
             let mut sub = t.with(live);
             sub.replaced = Some(replaced);
-            if let Some(step) = self.hand_over(r, cx, &sent.req, &sub).await? {
-                return Ok(Some(step));
-            }
+            let sub = match self.hand_over(r, cx, &sent.req, sub).await? {
+                Ok(sub) => sub,
+                Err(step) => return Ok(Some(step)),
+            };
             let target = sent.target.as_ref();
             let step = self
                 .delivered(tenant, p, &sub, object, gone, target, cx)
@@ -849,6 +851,12 @@ impl<S: Storage + 'static> Engine<S> {
                 return Ok(if rest.is_empty() { step } else { Step::Done });
             }
         };
+        if let Some(step) = self
+            .earlier(r, &mut cx, req.as_ref().map(|(req, _)| req))
+            .await?
+        {
+            return Ok(step);
+        }
         let Some((req, target)) = req else {
             // Nothing the provider does not have: settled without a write.
             let gone = t.entity.tombstone;
@@ -935,7 +943,7 @@ impl<S: Storage + 'static> Engine<S> {
                     Rejection::Other(m) => ("rejected", Some(m)),
                     _ => ("rejected", None),
                 };
-                self.reject(tenant, p, t, reason, msg).await
+                self.on_rejected(r, &mut cx, reason, msg).await
             }
             // The write may have gone through: find out, never apply again.
             ApplyOutcome::Uncertain | _ => {
@@ -945,10 +953,12 @@ impl<S: Storage + 'static> Engine<S> {
                     .await;
                 match self.locate(r, &mut cx, &sent).await {
                     Ok(Resume::Applied(obj)) => {
-                        if let Some(step) = self.hand_over(r, &mut cx, &sent.req, t).await? {
-                            return Ok(step);
-                        }
-                        self.delivered(tenant, p, t, obj, false, target, &cx).await
+                        let rows = t.with(t.rows.clone());
+                        let t = match self.hand_over(r, &mut cx, &sent.req, rows).await? {
+                            Ok(t) => t,
+                            Err(step) => return Ok(step),
+                        };
+                        self.delivered(tenant, p, &t, obj, false, target, &cx).await
                     }
                     Ok(Resume::Deleted) => {
                         self.delivered(tenant, p, t, None, true, None, &cx).await
@@ -985,9 +995,13 @@ impl<S: Storage + 'static> Engine<S> {
         if matches!(sent.req.op, WriteOp::Delete { .. }) {
             return self.delivered(tenant, p, t, None, true, None, cx).await;
         }
-        if let Some(step) = self.hand_over(r, cx, &sent.req, t).await? {
-            return Ok(step);
-        }
+        let t = &match self
+            .hand_over(r, cx, &sent.req, t.with(t.rows.clone()))
+            .await?
+        {
+            Ok(t) => t,
+            Err(step) => return Ok(step),
+        };
         let object = match object {
             Some(o) if !refetch => o,
             _ => {
@@ -1090,9 +1104,10 @@ impl<S: Storage + 'static> Engine<S> {
     /// `resolve_unsure` the live ones). They are recorded as written first
     /// ([`exceptions::written`]): one the provider does not show yet, or that
     /// a read failing for good (`Permanent`, logged) cannot bring, stays in
-    /// the series until a page brings it, and holds no delivery. `None` once
-    /// all that were read are handed over; else the step the rows take. Any
-    /// other failed read goes the way of an error of `locate`
+    /// the series until a page brings it, and holds no delivery. Once all that
+    /// were read are handed over, `t` without the rows that lost their
+    /// occurrence to a page during the write ([`Engine::superseded`]); else
+    /// the step the rows take. Any other failed read goes the way of an error of `locate`
     /// (`locate_error`, one token refresh first). While an edit of the series
     /// is not projected, the rows wait `sent`, and `resolve_unsure` comes
     /// back here with the write the accept log keeps.
@@ -1101,18 +1116,20 @@ impl<S: Storage + 'static> Engine<S> {
         r: &Ready<'_>,
         cx: &mut Cx,
         req: &WriteRequest,
-        t: &Target,
-    ) -> Result<Option<Step>, EngineError> {
+        t: Target,
+    ) -> Result<Result<Target, Step>, EngineError> {
         let list = cx.codecs.exceptions.map(|x| (x.of)(req));
         let list = list.unwrap_or_default();
         let last = t.rows.iter().map(|x| x.mutation).max();
         let Some(m) = last.filter(|_| !list.is_empty()) else {
-            return Ok(None);
+            return Ok(Ok(t));
         };
         let (tenant, p, id, e) = (r.tenant, r.p, r.col.id, r.t.entity.id);
         let codecs = cx.codecs;
-        let (keys, known) = self
+        let rows: Vec<Pos> = t.rows.iter().map(|x| x.mutation).collect();
+        let (keys, known, lost) = self
             .write(tenant, move |s| {
+                let lost = s.conflicted(&rows)?;
                 let rows = exceptions::rows(s, id, &codecs)?;
                 let left = exceptions::written(&rows, p, e, m, &list);
                 let keys: Vec<RemoteKey> = left.iter().map(|x| x.key.clone()).collect();
@@ -1121,30 +1138,26 @@ impl<S: Storage + 'static> Engine<S> {
                     s.write_exceptions(&left)?;
                 }
                 let known = s.items_by_remote(id, &keys)?;
-                Ok((keys, known))
+                Ok((keys, known, lost))
             })
             .await?;
+        // Confirmed now, no occurrence is lost to a page any more.
+        let t = self.superseded(tenant, p, &t, &lost).await?;
         if keys.is_empty() {
-            return Ok(None);
+            return Ok(Ok(t));
         }
-        let asof = AsOf::known(&known);
         let objects = match self.read_applied(r, cx, asof::refs(r.col, keys)).await {
             Ok(v) => v,
             Err(EngineError::Sync(SyncError::Permanent(m))) => {
                 tracing::warn!(%tenant, placement = %p, error = %m, "the exceptions of an applied write cannot be read; they stay in the series until a sync lists them");
-                return Ok(None);
+                return Ok(Ok(t));
             }
-            Err(e) => return self.locate_error(r, t, e).await.map(Some),
+            Err(e) => return self.locate_error(r, &t, e).await.map(Err),
         };
-        if objects.is_empty() {
-            return Ok(None);
-        }
-        let index = self.index();
-        let (upserts, unchanged) =
-            blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
-        let w = page(id, upserts, unchanged, Vec::new());
-        let done = self.try_commit_page(tenant, cx, r.col, w, asof).await?;
-        Ok(done.is_none().then_some(Step::Wait))
+        Ok(match self.take_over(r, cx, objects, known).await? {
+            true => Ok(t),
+            false => Err(Step::Wait),
+        })
     }
 
     /// Reads `refs` after a write the provider applied, refreshing the token
@@ -1225,7 +1238,14 @@ impl<S: Storage + 'static> Engine<S> {
                 }
             },
         };
+        // An occurrence that someone made an exception of its own.
+        let exception = current.as_ref().map(|o| o.key.clone());
+        let exception = exception.filter(|k| *k != r.item.key);
         let stale = match current {
+            Some(o) if exception.is_some() => {
+                let any = AsOf::default();
+                self.incoming(tenant, cx, r.col, o, any).await?
+            }
             Some(o) => self.incoming(tenant, cx, r.col, o, since(r.item)).await?,
             None => {
                 let asof = since(r.item);
@@ -1247,6 +1267,9 @@ impl<S: Storage + 'static> Engine<S> {
             self.settle(tenant, p, &lost, DeliveryState::Conflict, Some(o))
                 .await?;
             return Ok(Step::Done);
+        }
+        if let Some(key) = exception {
+            return self.taken(r, vec![key]).await;
         }
         // Refused over the version that is still stored: what we read lags
         // behind the refusal, and a round now would only repeat it.

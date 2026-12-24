@@ -7,16 +7,18 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use jiff::Timestamp;
+use musubi_model::event::PatchObject;
 use musubi_model::store::{
-    CanonicalJson, ExceptionState, ExceptionWrite, Include, Mutation, PageWrite, PendingException,
-    PlacementView, Pos,
+    CanonicalJson, ConflictRow, ExceptionState, ExceptionWrite, Include, Mutation, PageWrite,
+    PendingException, PlacementView, Pos,
 };
 use musubi_model::write::WriteRequest;
 use musubi_model::{CollectionId, EntityId, PlacementId, Raw, RemoteKey, StoreError, TenantStore};
 use serde_json::Value;
 
 use crate::series::OVERRIDES;
-use crate::{Codecs, asof, overlay};
+use crate::{Codecs, asof, merge, overlay};
 
 /// How a provider keeps the changed occurrences of a series apart
 /// ([`Codecs::exceptions`]).
@@ -83,11 +85,8 @@ pub(crate) fn written(
     list: &[Exception],
 ) -> Vec<PendingException> {
     let handed = |e: &Exception| {
-        rows.iter().any(|x| {
-            x.placement == placement
-                && x.state == ExceptionState::Handed
-                && x.occurrence == e.occurrence
-        })
+        let of = |x: &&PendingException| x.placement == placement && away(x);
+        rows.iter().filter(of).any(|x| x.occurrence == e.occurrence)
     };
     let left = list.iter().filter(|e| !handed(e));
     left.map(|e| row(placement, entity, mutation, e, ExceptionState::Written))
@@ -112,6 +111,20 @@ fn row(
     }
 }
 
+/// Whether the provider may have an object of `x` that is not in `next`, the
+/// exceptions of the write to go out, with the same content.
+pub(crate) fn open(x: &PendingException, next: &[Exception]) -> bool {
+    let same = |e: &Exception| {
+        (&e.occurrence, &e.key) == (&x.occurrence, &x.key) && e.wanted.get() == x.wanted.get()
+    };
+    !away(x) && !next.iter().any(same)
+}
+
+/// Whether the occurrence left the series.
+fn away(x: &PendingException) -> bool {
+    matches!(x.state, ExceptionState::Handed | ExceptionState::Lost)
+}
+
 fn remove(x: &PendingException) -> ExceptionWrite {
     ExceptionWrite::Remove {
         placement: x.placement,
@@ -132,8 +145,9 @@ pub(crate) fn rows<T: TenantStore>(
 }
 
 /// The occurrences of `rows` the page `w` takes over, by series: it has their
-/// object, and the provider confirmed our write of it or the object holds
-/// what we sent.
+/// object, and the provider confirmed our write of it, the object holds what
+/// we sent, or it has someone else's content while a mutation the write
+/// carried is still on its way ([`foreign`]).
 pub(crate) fn due<T: TenantStore>(
     s: &T,
     w: &PageWrite,
@@ -153,11 +167,14 @@ pub(crate) fn due<T: TenantStore>(
         let new = w.upserts.iter().find(|u| u.key == x.key);
         let new = new.filter(|u| u.canonical.is_some());
         let there = match x.state {
-            ExceptionState::Sent => new.is_some_and(|u| (ex.holds)(&u.raw, &x.wanted)),
+            ExceptionState::Sent => match new {
+                Some(u) => (ex.holds)(&u.raw, &x.wanted) || carried(x, &s.outstanding(x.entity)?),
+                None => false,
+            },
             ExceptionState::Written => {
                 new.is_some() || stored.iter().any(|i| i.key == x.key && !i.tombstone)
             }
-            ExceptionState::Handed => false,
+            ExceptionState::Handed | ExceptionState::Lost => false,
         };
         if there {
             out.entry(x.entity).or_default().push(x.clone());
@@ -172,6 +189,24 @@ pub(crate) fn due<T: TenantStore>(
         }
     }
     Ok(out)
+}
+
+/// The rows of `due` ([`due`]) whose object in the page `w` is not what we
+/// sent, though the provider never confirmed our write: an edit made there,
+/// which stands. Ours of the occurrence is a conflict.
+pub(crate) fn foreign(
+    due: &[PendingException],
+    w: &PageWrite,
+    codecs: &Codecs,
+) -> Vec<PendingException> {
+    let Some(ex) = codecs.exceptions else {
+        return Vec::new();
+    };
+    let theirs = |x: &&PendingException| {
+        let new = w.upserts.iter().find(|u| u.key == x.key);
+        x.state == ExceptionState::Sent && new.is_some_and(|u| !(ex.holds)(&u.raw, &x.wanted))
+    };
+    due.iter().filter(theirs).cloned().collect()
 }
 
 /// The last mutation of a series in `due` that is accepted but not projected:
@@ -199,12 +234,21 @@ pub(crate) fn split(w: &mut PageWrite, rows: &[PendingException]) -> PageWrite {
 }
 
 /// The changes of `rows` once their occurrences left the series with the
-/// mutations `outs` of it outstanding: a row stays, [`ExceptionState::Handed`],
-/// as long as one of them may put the occurrence back ([`strip`]).
-pub(crate) fn hand(rows: &[PendingException], outs: &[Mutation]) -> Vec<ExceptionWrite> {
+/// mutations `outs` of it outstanding: a row stays, [`ExceptionState::Handed`]
+/// or, among `foreign`, [`ExceptionState::Lost`], as long as one of them may
+/// put the occurrence back ([`strip`]).
+pub(crate) fn hand(
+    rows: &[PendingException],
+    foreign: &[PendingException],
+    outs: &[Mutation],
+) -> Vec<ExceptionWrite> {
+    let lost = |x: &PendingException| foreign.iter().any(|f| f.occurrence == x.occurrence);
     let after = |x: &PendingException| match carried(x, outs) {
         true => ExceptionWrite::Put(PendingException {
-            state: ExceptionState::Handed,
+            state: match lost(x) {
+                true => ExceptionState::Lost,
+                false => ExceptionState::Handed,
+            },
             ..x.clone()
         }),
         false => remove(x),
@@ -248,10 +292,66 @@ pub(crate) fn handed<T: TenantStore>(
         let rows = s.pending_exceptions(p.collection)?.into_iter();
         out.extend(rows.filter(|x| {
             let of = (x.placement, x.entity) == (p.id, entity);
-            of && x.state == ExceptionState::Handed && carried(x, outs)
+            of && away(x) && carried(x, outs)
         }));
     }
     Ok(out)
+}
+
+/// Whether `patch`, of a mutation of the series, sets the occurrence of `x`.
+pub(crate) fn touches(patch: &PatchObject, x: &PendingException) -> bool {
+    patch.keys().any(|k| match merge::segments(k).as_slice() {
+        [first] => first == OVERRIDES,
+        [first, rid, ..] => first == OVERRIDES && *rid == x.occurrence,
+        [] => false,
+    })
+}
+
+/// Whether the series `before` and `after` differ in nothing but the
+/// occurrences of `rows`.
+pub(crate) fn only(
+    before: Option<&CanonicalJson>,
+    after: Option<CanonicalJson>,
+    rows: &[PendingException],
+) -> Result<bool, StoreError> {
+    let bare = |mut doc: Option<CanonicalJson>| {
+        strip(&mut doc, rows)?;
+        let doc = doc.map(|d| serde_json::from_str::<Value>(d.get()));
+        doc.transpose().map_err(corrupt)
+    };
+    Ok(merge::same(&bare(before.cloned())?, &bare(after)?))
+}
+
+/// The conflict of the occurrence of `x` in the series `ours` with its object
+/// in the page `w`, which settles the deliveries of `mutations`.
+pub(crate) fn conflict(
+    x: &PendingException,
+    ours: Option<&CanonicalJson>,
+    w: &PageWrite,
+    now: Timestamp,
+    mutations: &[Pos],
+) -> Result<ConflictRow, StoreError> {
+    let value = |d: Option<&CanonicalJson>| {
+        let v = d.map(|d| serde_json::from_str::<Value>(d.get()));
+        v.transpose().map_err(corrupt)
+    };
+    let new = w.upserts.iter().find(|u| u.key == x.key);
+    let ours = value(ours)?;
+    let ours = ours
+        .as_ref()
+        .and_then(|d| d.get(OVERRIDES)?.get(&x.occurrence));
+    let rid = x.occurrence.replace('~', "~0").replace('/', "~1");
+    let lost = merge::Lost {
+        field: format!("{OVERRIDES}/{rid}"),
+        ours: ours.cloned(),
+        theirs: value(new.and_then(|u| u.canonical.as_ref()))?,
+        base: None,
+    };
+    Ok(lost.row(x.entity, Some(x.placement), now, mutations))
+}
+
+fn corrupt(e: serde_json::Error) -> StoreError {
+    StoreError::Corrupt(format!("a series: {e}"))
 }
 
 /// The series `doc` without the occurrences of `rows`.
@@ -262,7 +362,6 @@ pub(crate) fn strip(
     let Some(raw) = doc.as_ref().filter(|_| !rows.is_empty()) else {
         return Ok(());
     };
-    let corrupt = |e: serde_json::Error| StoreError::Corrupt(format!("a series: {e}"));
     let mut v: Value = serde_json::from_str(raw.get()).map_err(corrupt)?;
     let Some(d) = v.as_object_mut() else {
         return Ok(());

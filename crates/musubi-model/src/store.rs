@@ -914,6 +914,9 @@ pub enum ExceptionState {
     /// The object is an item here and the occurrence left the series, while
     /// `mutation` may still be replayed over the provider's state.
     Handed,
+    /// As `Handed`, but the object has someone else's content: ours of the
+    /// occurrence is a conflict.
+    Lost,
 }
 
 /// A change of the pending exceptions.

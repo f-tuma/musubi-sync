@@ -11,10 +11,6 @@ use std::path::Path;
 /// named, so a marker may move with its code.
 const ALLOWED: &[(&str, &[&str])] = &[
     (
-        "S3b",
-        &["shortcut: our own earlier write of the instance, applied"],
-    ),
-    (
         "S5b",
         &[
             "shortcut: an item of exceptions only (an invitation to",

@@ -275,13 +275,52 @@ pub(crate) fn changes(old: &Map<String, Value>, new: &Map<String, Value>) -> Map
 
 /// One changed occurrence of an event body ([`INSTANCES`]).
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Instance {
     /// Suffix of the instance event id.
     id: String,
+    /// The original start of the occurrence, as `recurrenceOverrides` has it.
+    recurrence_id: String,
     patch: Map<String, Value>,
     /// Comparable views of the occurrence, unchanged and changed.
     before: Map<String, Value>,
     after: Map<String, Value>,
+}
+
+/// What Google holds of an [`Instance`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// The occurrence as the series has it.
+    Unchanged,
+    /// What we write.
+    Ours,
+    /// Anything else: changed or cancelled by someone, or nothing.
+    Changed,
+}
+
+impl Instance {
+    fn seen(&self, now: Option<&RemoteObject>) -> Seen {
+        let now = now.and_then(|o| object(&o.raw).ok());
+        match now.and_then(|m| content(&m)) {
+            Some(c) if c == self.after => Seen::Ours,
+            Some(c) if c == self.before => Seen::Unchanged,
+            _ => Seen::Changed,
+        }
+    }
+
+    /// `out`, a refusal naming the occurrence.
+    fn named(&self, out: ApplyOutcome) -> ApplyOutcome {
+        match out {
+            ApplyOutcome::Rejected {
+                rejection: Rejection::Other(why),
+                ..
+            } => ApplyOutcome::rejected(Rejection::Other(format!(
+                "occurrence {}: {why}",
+                self.recurrence_id
+            ))),
+            out => out,
+        }
+    }
 }
 
 /// The occurrences the series update `req` makes events of their own
@@ -794,11 +833,10 @@ impl GoogleProvider {
     /// only while it is no exception yet: the instance as `events.get` gives
     /// it (Google has one for every occurrence, changed or not) must still
     /// be the unchanged occurrence, or already ours (a resend). Anything
-    /// else is never written over: a `Conflict` when the series moved past
-    /// `validator` (the merge computes the occurrence anew), else someone's
-    /// exception, which no resend changes: `Rejected`. The `If-Match` is the
-    /// instance read's etag. `Ok(wrote)` once all are applied; else the
-    /// outcome of the delivery.
+    /// else is never written over ([`Self::instance_conflict`]). The
+    /// `If-Match` is the instance read's etag. A refusal names the
+    /// occurrence. `Ok(wrote)` once all are applied; else the outcome of the
+    /// delivery.
     async fn patch_instances(
         &self,
         cx: &AccountCx,
@@ -810,48 +848,72 @@ impl GoogleProvider {
         let col = &series.collection;
         let mut wrote = false;
         for i in instances.iter().filter(|i| !i.patch.is_empty()) {
-            let key = RemoteKey(format!("{}_{}", series.key.0, i.id));
             let at = RemoteRef {
                 collection: col.clone(),
-                key: key.clone(),
+                key: RemoteKey(format!("{}_{}", series.key.0, i.id)),
             };
-            let now = match self.current(cx, at).await {
+            let now = match self.current(cx, at.clone()).await {
                 Ok(now) => now,
                 Err(e) => return after_write(Err(e), wrote).map(Err),
             };
-            let seen = now
-                .as_ref()
-                .and_then(|o| object(&o.raw).ok())
-                .and_then(|m| content(&m));
-            if seen.as_ref() == Some(&i.after) {
+            let seen = i.seen(now.as_ref());
+            if seen == Seen::Ours {
                 continue;
             }
-            let (Some(now), true) = (now, seen.as_ref() == Some(&i.before)) else {
-                let out = match self.current(cx, series.clone()).await {
-                    // shortcut: our own earlier write of the instance, applied but never handed over (`deliver::hand_over` returned false) and changed at Google since, is refused here too, reporting a write that applied as rejected; a `Conflict` would resend forever over the unchanged series, so tell it apart only once such a hand-over failure is seen.
-                    Ok(Some(s)) if s.validator == *validator => ApplyOutcome::rejected(
-                        Rejection::Other("the occurrence is an exception on Google".into()),
-                    ),
-                    Ok(s) => ApplyOutcome::conflict(s),
-                    Err(e) => return after_write(Err(e), wrote).map(Err),
-                };
-                return after_write(Ok(out), wrote).map(Err);
+            let (Some(now), Seen::Unchanged) = (&now, seen) else {
+                let out = self.instance_conflict(cx, series, validator, i, now).await;
+                return after_write(out, wrote).map(Err);
             };
-            let mut url = self.url(&["calendars", &col.0, "events", &key.0]);
+            let mut url = self.url(&["calendars", &col.0, "events", &at.key.0]);
             url.query_pairs_mut()
                 .append_pair("sendUpdates", send_updates(req));
             let rb = self
                 .request(Method::PATCH, url, Some(&i.patch))
                 .header(IF_MATCH, &now.validator.0);
-            let out = self
+            let mut out = self
                 .finish_update(cx, rb, EntityKind::Event, "events.patch")
                 .await;
-            match after_write(out, wrote)? {
+            if matches!(out, Ok(ApplyOutcome::Conflict { .. })) {
+                // It changed since the read above.
+                out = match self.current(cx, at).await {
+                    Ok(now) if i.seen(now.as_ref()) == Seen::Changed => {
+                        self.instance_conflict(cx, series, validator, i, now).await
+                    }
+                    Ok(_) => out,
+                    Err(e) => Err(e),
+                };
+            }
+            match after_write(out.map(|out| i.named(out)), wrote)? {
                 ApplyOutcome::Applied { .. } => wrote = true,
                 out => return Ok(Err(out)),
             }
         }
         Ok(Ok(wrote))
+    }
+
+    /// The outcome for the occurrence `i` that Google holds as `now`, neither
+    /// unchanged nor ours: a `Conflict` with the series when that moved past
+    /// `validator` (the merge computes the occurrence anew), else with the
+    /// occurrence's own event, under its own key (someone changed or
+    /// cancelled it: the engine takes it over from the series). `Rejected`
+    /// when Google has no such occurrence.
+    async fn instance_conflict(
+        &self,
+        cx: &AccountCx,
+        series: &RemoteRef,
+        validator: &Validator,
+        i: &Instance,
+        now: Option<RemoteObject>,
+    ) -> Result<ApplyOutcome, SyncError> {
+        Ok(match self.current(cx, series.clone()).await? {
+            Some(s) if s.validator == *validator => match now {
+                Some(now) => ApplyOutcome::conflict(Some(now)),
+                None => i.named(ApplyOutcome::rejected(Rejection::Other(
+                    "Google has no such occurrence".into(),
+                ))),
+            },
+            s => ApplyOutcome::conflict(s),
+        })
     }
 
     /// Calendar and Tasks `patch` with `If-Match`.
