@@ -27,8 +27,11 @@ pub use ical::IcalCodec;
 pub use patch::diff;
 pub use vcard::VCardCodec;
 
-use musubi_model::EntityKind;
+use std::collections::BTreeSet;
+
+use jiff::civil::DateTime;
 use musubi_model::remote::{MediaType, Raw};
+use musubi_model::{EntityKind, series};
 
 /// The kind of one CalDAV or CardDAV resource, found by scanning its content
 /// lines without parsing the object.
@@ -110,22 +113,23 @@ fn unfold(line: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The content of a calendar resource with its series alone: without the
-/// components of changed occurrences and without the added and excluded ones.
-/// `None` if nothing else is in it, or a component changes more than its own
-/// occurrence.
-pub fn master(raw: &Raw) -> Option<Raw> {
+/// The content of a calendar resource with its series and, of the changed,
+/// added and excluded occurrences, only those that may be one of `at`
+/// ([`series::near`]). `None` if it has no series, or a component changes
+/// more than its own occurrence.
+pub fn excerpt(raw: &Raw, at: &BTreeSet<DateTime>) -> Option<Raw> {
     if raw.media_type != MediaType::Calendar {
         return None;
     }
     let mut out: Vec<u8> = Vec::with_capacity(raw.body.len());
     // Where the item that is open starts in `out`, the depth inside it, and
-    // whether it is an exception.
-    let mut item: Option<(usize, u32, bool)> = None;
+    // what it is.
+    let mut item: Option<(usize, u32, Component)> = None;
     let mut found = false;
     for l in folded(&raw.body) {
         let line = unfold(l);
-        let (name, value) = split(&line);
+        let line = line.trim_ascii_end();
+        let (name, value) = split(line);
         let is = |n: &str| name.eq_ignore_ascii_case(n.as_bytes());
         let of = |v: &[u8]| {
             [&b"VEVENT"[..], b"VTODO"]
@@ -133,26 +137,42 @@ pub fn master(raw: &Raw) -> Option<Raw> {
                 .any(|k| v.eq_ignore_ascii_case(k))
         };
         match &mut item {
-            None if is("BEGIN") && of(value) => item = Some((out.len(), 0, false)),
+            None if is("BEGIN") && of(value) => {
+                item = Some((out.len(), 0, Component::Series));
+            }
             Some((_, depth, _)) if is("BEGIN") => *depth += 1,
             Some((_, depth, _)) if is("END") && *depth > 0 => *depth -= 1,
-            Some((start, _, exception)) if is("END") => {
-                let (start, exception) = (*start, *exception);
+            Some((start, _, component)) if is("END") => {
+                let (start, component) = (*start, *component);
                 item = None;
-                if exception {
-                    out.truncate(start);
-                    continue;
+                match component {
+                    Component::Series => found = true,
+                    Component::Kept => {}
+                    Component::Dropped => {
+                        out.truncate(start);
+                        continue;
+                    }
                 }
-                found = true;
             }
-            Some((_, 0, exception)) if is("RECURRENCE-ID") => {
+            Some((_, 0, component)) if is("RECURRENCE-ID") => {
                 let head = line[..line.len() - value.len()].to_ascii_uppercase();
                 if head.windows(6).any(|w| w == b"RANGE=") {
                     return None;
                 }
-                *exception = true;
+                *component = match series::near(&String::from_utf8_lossy(value), at) {
+                    true => Component::Kept,
+                    false => Component::Dropped,
+                };
             }
-            Some((_, 0, _)) if is("EXDATE") || is("RDATE") => continue,
+            Some((_, 0, _)) if is("EXDATE") || is("RDATE") => {
+                let dates = series::dates_near(&String::from_utf8_lossy(value), at);
+                if let Some(dates) = dates {
+                    out.extend_from_slice(&line[..line.len() - value.len()]);
+                    out.extend_from_slice(dates.as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                }
+                continue;
+            }
             _ => {}
         }
         out.extend_from_slice(l);
@@ -161,6 +181,15 @@ pub fn master(raw: &Raw) -> Option<Raw> {
         media_type: raw.media_type,
         body: out,
     })
+}
+
+/// What a component of a calendar resource is to its [`excerpt`].
+#[derive(Clone, Copy)]
+enum Component {
+    Series,
+    /// An exception that is in it, and one that is not.
+    Kept,
+    Dropped,
 }
 
 /// Property name (without parameters) and value, trimmed. The value starts
@@ -184,7 +213,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn master_is_the_series_without_its_exceptions() {
+    fn an_excerpt_has_the_exceptions_near_its_times() {
         let raw = |body: String| Raw {
             media_type: MediaType::Calendar,
             body: body.into_bytes(),
@@ -203,10 +232,22 @@ mod tests {
         let one = changed("RECURRENCE-ID;TZID=Europe/Prague:20260102T100000");
         let dates = "EXDATE;TZID=Europe/Prague:20260103T100000,\n 20260104T100000\nRDATE:20260105T100000Z\n";
         let whole = cal(&format!("{one}{}{one}", series(dates)));
-        assert_eq!(master(&whole), Some(cal(&series(""))));
-        assert_eq!(master(&cal(&one)), None);
+        let near = |raw: &Raw, at: &[&str]| {
+            let at = at.iter().map(|k| k.parse().unwrap()).collect();
+            excerpt(raw, &at)
+        };
+        assert_eq!(near(&whole, &[]), Some(cal(&series(""))));
+        // One day less than another zone could make it.
+        let dates = "EXDATE;TZID=Europe/Prague:20260103T100000\n";
+        let some = cal(&format!("{one}{}{one}", series(dates)));
+        assert_eq!(near(&whole, &["2026-01-01T09:00:00"]), Some(some));
+        let dates = "EXDATE;TZID=Europe/Prague:20260104T100000\nRDATE:20260105T100000Z\n";
+        let some = cal(&series(dates));
+        assert_eq!(near(&whole, &["2026-01-06T09:00:00"]), Some(some));
+        assert_eq!(near(&cal(&one), &[]), None);
+        assert_eq!(near(&cal(&one), &["2026-01-02T10:00:00"]), None);
         let following = changed("RECURRENCE-ID;RANGE=THISANDFUTURE:20260102T100000Z");
-        assert_eq!(master(&cal(&format!("{}{following}", series("")))), None);
+        assert_eq!(near(&cal(&format!("{}{following}", series(""))), &[]), None);
     }
 
     fn kind(media_type: MediaType, body: &str) -> Option<EntityKind> {

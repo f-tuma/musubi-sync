@@ -175,6 +175,7 @@ pub fn page(col: CollectionId, upserts: Vec<ItemWrite>) -> PageWrite {
         read: None,
         last: false,
         cursor: None,
+        synced_at: None,
         upserts,
         unchanged: Vec::new(),
         removals: Vec::new(),
@@ -202,6 +203,19 @@ pub fn journal(
             return all;
         }
     }
+}
+
+/// An event whose raw body is `size` bytes, unique per key.
+pub fn big(key: &str, size: usize) -> ItemWrite {
+    let mut w = event(key, "1", 1);
+    let body = format!(r#"{{"id":"{key}","pad":"{}"}}"#, "x".repeat(size));
+    w.raw = Raw {
+        media_type: MediaType::Json,
+        body: body.clone().into_bytes(),
+    };
+    w.raw_hash = w.raw.hash();
+    w.canonical = Some(RawValue::from_string(r#"{"big":true}"#.into()).unwrap());
+    w
 }
 
 /// Whether every frame of the WAL whose index file is `shm` is in the

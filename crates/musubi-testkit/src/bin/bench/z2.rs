@@ -298,22 +298,15 @@ fn rows(o: &Opts, t: &Target<'_>, samples: &[(Op, Sample)]) -> Vec<Row> {
         ms(pct(&total, 0.5)),
         ms(pct(&total, 0.95))
     );
-    let mut rows = vec![
-        timed(
-            o,
-            "Z2",
-            format!("{what}, p95 of {}", overhead.len()),
-            pct(&overhead, 0.95),
-            P95,
-        ),
-        timed(
-            o,
-            "Z2",
-            format!("{what}, median of {}", overhead.len()),
-            pct(&overhead, 0.5),
-            P50,
-        ),
-    ];
+    let row = |name: &str, p, budget| {
+        let what = format!("{what}, {name} of {}", overhead.len());
+        timed(o, "Z2", what, pct(&overhead, p), budget)
+    };
+    let mut rows = vec![row("median", 0.5, P50)];
+    // In smoke the p95 is the worst sample, which one stall of the disk decides.
+    if !o.smoke {
+        rows.push(row("p95", 0.95, P95));
+    }
     for op in [Op::Create, Op::Update, Op::Delete] {
         let worst = samples
             .iter()
@@ -334,7 +327,7 @@ fn rows(o: &Opts, t: &Target<'_>, samples: &[(Op, Sample)]) -> Vec<Row> {
             ),
             value: worst.len().to_string(),
             budget: format!("≤ {limit}"),
-            ok: worst.len() <= limit,
+            verdict: Verdict::of(worst.len() <= limit),
         });
     }
     rows

@@ -224,7 +224,7 @@ fn every_combination_of_the_outbox_files() {
             continue;
         }
         assert!(refused(&s.open(A).err().unwrap()), "{kept:?}");
-        assert!(refused(&s.check_outbox(A).unwrap_err()), "{kept:?}");
+        assert!(refused(&s.check_tenant(A).unwrap_err()), "{kept:?}");
         assert!(matches!(s.create_tenant(A), Err(StoreError::AlreadyExists)));
         let copy = d.path().join("copy");
         std::fs::create_dir(&copy).unwrap();

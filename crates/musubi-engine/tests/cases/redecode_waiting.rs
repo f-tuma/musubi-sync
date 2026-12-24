@@ -72,12 +72,12 @@ fn record(h: &H, log: &Log, e: EntityId, m: Pos, state: DeliveryState, reason: &
         state,
         outcome: Some(serde_json::value::to_raw_value(&json!({ "reason": reason })).unwrap()),
     };
-    records(log, h)(Cmd {
+    let cmd = Cmd {
         tenant: TENANT,
         kind: CmdKind::Outcome,
         body: body.encode().unwrap(),
-    })
-    .unwrap();
+    };
+    records(log, h)(cmd, musubi_engine::Durable::Now).unwrap();
 }
 
 /// The edit is delivered once, and only its title is a change of ours.

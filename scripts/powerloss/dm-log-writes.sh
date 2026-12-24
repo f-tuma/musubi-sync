@@ -13,12 +13,14 @@
 # The workload: the node starts, accepts until crash point
 # acceptlog-after-sync:$KILL_AT, kill -9, starts again (recovery over the
 # page-cache tail), accepts until acceptlog-after-sync:$END_AT, kill -9. Every
-# write reaches a dm-log-writes device. Then the log is replayed to every FUA
-# write (every fdatasync of the log and the WAL ends in one), and at each the
-# filesystem is mounted, the node starts and is checked (`powerloss_step`):
+# write reaches a dm-log-writes device. An accept that was answered leaves the
+# mark a<position>: a batch written over the room of the log can end in a flush
+# without a FUA write. Then the log is replayed to every FUA write (every
+# fdatasync of a file that grew ends in one) and to every such mark, and at each
+# the filesystem is mounted, the node starts and is checked (`powerloss_step`):
 # the start does not stop, no key or position twice, a mutation found at one
-# point is found at every later one, and at the last point every acknowledged
-# accept is in.
+# point is found at every later one, at a mark every accept acknowledged up to
+# its position is in, and at the last point every acknowledged accept.
 #
 # H1=1 runs the plan's "kill, restart, repeat, power loss" instead: the first
 # child accepts only (no `Sent` or `Outcome`, so any write holds an accept)
@@ -26,9 +28,14 @@
 # `fdatasync`), the second (`h1::powerloss_repeat_child`) starts over the
 # page-cache tail, repeats every key the first one got no answer for with the
 # same key, prints the answers and gets kill -9; then the mark `h1`. The power
-# loss is the last FUA point before `h1`: there every accept acknowledged so
+# loss is the last point before `h1`: there every accept acknowledged so
 # far, the repeats included, must be in. The replay and its other checks are
 # the same.
+#
+# WAL=1 checks the commits of main.db instead, which can end in a flush without
+# a FUA write: a child marks the log after each commit that returned
+# (`wal::powerloss_wal_child`), and at each mark the tenant opens and has every
+# commit up to it.
 set -euo pipefail
 
 fs=${1:?usage: dm-log-writes.sh <ext4|xfs|btrfs> <powerloss test binary> <replay-log>}
@@ -37,6 +44,7 @@ replay=$(realpath "${3:?replay-log}")
 KILL_AT=${KILL_AT:-60}
 END_AT=${END_AT:-200}
 H1=${H1:-0}
+WAL=${WAL:-0}
 [ "$(id -u)" = 0 ] || { echo "dm-log-writes: run as root in a VM" >&2; exit 1; }
 
 work=$(mktemp -d /tmp/musubi-dmlog.XXXXXX)
@@ -67,6 +75,29 @@ dev=/dev/mapper/musubi-log
 "mkfs.$fs" "${mkfs_opts[@]}" "$dev"
 mount "${mount_opts[@]}" "$dev" "$mnt"
 
+if [ "$WAL" = 1 ]; then
+  MUSUBI_PL_WAL_DIR=$mnt/wal MUSUBI_PL_MARK=musubi-log \
+    "$exe" wal::powerloss_wal_child --ignored --exact --nocapture --test-threads=1 | tee "$work/wal"
+  commits=$(grep -o 'commits=[0-9]*' "$work/wal" | tail -n 1 | cut -d= -f2)
+  umount "$mnt"
+  dmsetup remove musubi-log
+  for ((n = 1; n <= commits; n++)); do
+    "$replay" --log "$log" --replay "$rdev" --end-mark "c$n"
+    cp "$work/replay.img" "$work/check.img"
+    cdev=$(losetup -f --show "$work/check.img")
+    mount "${mount_opts[@]}" "$cdev" "$mnt"
+    MUSUBI_PL_WAL_CHECK=$mnt/wal MUSUBI_PL_WAL_COMMITS=$n \
+      "$exe" wal::powerloss_wal_step --ignored --exact --test-threads=1 >"$work/step" 2>&1 &&
+      grep -q '1 passed' "$work/step" ||
+      { echo "dm-log-writes: commit $n:" >&2; cat "$work/step" >&2; exit 1; }
+    umount "$mnt"
+    losetup -d "$cdev"
+  done
+  [ "${commits:-0}" -gt 0 ] || { echo "dm-log-writes: no commit" >&2; exit 1; }
+  echo "dm-log-writes: ok fs=$fs commits=$commits"
+  exit 0
+fi
+
 MUSUBI_PL_SETUP=$mnt/node "$exe" powerloss_step --ignored --exact --test-threads=1 >/dev/null
 sync
 # The node is set up before any fault, as in the LazyFS test: the replay
@@ -81,7 +112,7 @@ child() {
   local round=$1 test=$2 stop=$3
   shift 3
   mkfifo "$work/err$round"
-  env MUSUBI_PL_DIR="$mnt/node" MUSUBI_PL_ROUND="$round" "$@" \
+  env MUSUBI_PL_DIR="$mnt/node" MUSUBI_PL_ROUND="$round" MUSUBI_PL_MARK=musubi-log "$@" \
     "$exe" "$test" --ignored --exact --nocapture --test-threads=1 \
     >"$work/acked$round" 2>"$work/err$round" &
   local pid=$! line stopped=
@@ -110,7 +141,7 @@ umount "$mnt"
 dmsetup message musubi-log 0 mark end
 dmsetup remove musubi-log
 
-# Replay to every FUA write after the setup; check a copy, so the check's own
+# Replay to every point after the setup; check a copy, so the check's own
 # writes never reach the next replay.
 "$replay" --log "$log" --replay "$rdev" --end-mark setup
 end=$("$replay" --log "$log" --find --end-mark end | cut -d@ -f1)
@@ -121,20 +152,29 @@ while next=$("$replay" --log "$log" --find --next-fua --start-entry "$((cur + 1)
   fuas+=("$next")
   cur=$next
 done
-# H1: the power loss is the last FUA point before the mark `h1`.
+declare -A to=() # The acknowledged position at the entry of its mark.
+while read -r pos; do
+  e=$("$replay" --log "$log" --find --end-mark "a$pos" | cut -d@ -f1)
+  [ -n "$e" ] || { echo "dm-log-writes: no mark of the accept at $pos" >&2; exit 1; }
+  to[$e]=$pos
+done < <(grep -oE 'acked [^ ]+ [^ ]+ [0-9]+$' "$work/acked" | cut -d' ' -f4)
+[ "${#to[@]}" -gt 0 ] || { echo "dm-log-writes: no acknowledged accept" >&2; exit 1; }
+mapfile -t at < <(printf '%s\n' "${fuas[@]}" "${!to[@]}" | sort -nu)
+# H1: the power loss is the last point before the mark `h1`.
 h1_at=
 if [ "$H1" = 1 ]; then
   h1=$("$replay" --log "$log" --find --end-mark h1 | cut -d@ -f1)
-  for e in "${fuas[@]}"; do [ "$e" -lt "$h1" ] && h1_at=$e; done
-  [ -n "$h1_at" ] || { echo "dm-log-writes: no FUA point before the mark h1" >&2; exit 1; }
+  for e in "${at[@]}"; do [ "$e" -lt "$h1" ] && h1_at=$e; done
+  [ -n "$h1_at" ] || { echo "dm-log-writes: no point before the mark h1" >&2; exit 1; }
 fi
 points=0
-for next in "${fuas[@]}"; do
+for next in "${at[@]}"; do
   "$replay" --log "$log" --replay "$rdev" --limit "$((next + 1))"
   cp "$work/replay.img" "$work/check.img"
   cdev=$(losetup -f --show "$work/check.img")
   mount "${mount_opts[@]}" "$cdev" "$mnt"
   acked=()
+  [ -z "${to[$next]:-}" ] || acked=(MUSUBI_PL_ACKED="$work/acked" MUSUBI_PL_ACKED_TO="${to[$next]}")
   [ "$next" = "$h1_at" ] && acked=(MUSUBI_PL_ACKED="$work/acked")
   env MUSUBI_PL_CHECK="$mnt/node" MUSUBI_PL_FOUND="$work/found" "${acked[@]}" \
     "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep -o 'powerloss-step:.*' |
@@ -149,8 +189,8 @@ mount "${mount_opts[@]}" "$rdev" "$mnt"
 MUSUBI_PL_CHECK=$mnt/node MUSUBI_PL_FOUND=$work/found MUSUBI_PL_ACKED=$work/acked \
   "$exe" powerloss_step --ignored --exact --nocapture --test-threads=1 | grep -o 'powerloss-step:.*'
 umount "$mnt"
-[ "$points" -gt 0 ] || { echo "dm-log-writes: no FUA point replayed" >&2; exit 1; }
-echo "dm-log-writes: ok fs=$fs points=$points acked=$(grep -c 'acked ' "$work/acked")"
+[ "${#fuas[@]}" -gt 0 ] || { echo "dm-log-writes: no FUA point replayed" >&2; exit 1; }
+echo "dm-log-writes: ok fs=$fs points=$points fua=${#fuas[@]} acked=$(grep -c 'acked ' "$work/acked")"
 if [ "$H1" = 1 ]; then
   echo "dm-log-writes: h1 repeated=$(grep -c 'acked ' "$work/acked1")" \
     "duplicates=$(grep -c 'repeat .* duplicate$' "$work/acked1")" \
