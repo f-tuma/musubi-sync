@@ -246,7 +246,6 @@ async fn a_redirect_during_sync_requires_reauthorisation_and_reconnect_resumes()
     );
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
-    // The engine marks the account before the collections.
     until("endpoint_moved", async || {
         let moved = collections(&n, &t)
             .await
@@ -1336,7 +1335,6 @@ async fn a_rejected_icloud_password_asks_for_a_new_app_specific_password() {
     d.set_password("changed");
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
-    // The engine marks the account before it records the reason.
     let v = until("rejected", async || {
         let rejected = collections(&n, &t)
             .await
@@ -1367,7 +1365,6 @@ async fn a_rejected_icloud_password_asks_for_a_new_app_specific_password() {
     );
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
-    // The engine marks the account before the collections.
     let v = until("endpoint_moved", async || {
         let moved = collections(&n, &t)
             .await

@@ -199,6 +199,19 @@ async fn reauth_marks_the_account_only_with_its_reason_on_the_collections() {
     assert_eq!(state(), AccountState::Active, "the job runs again");
 
     main.execute("UPDATE collections SET meta = ?1", [meta]).unwrap();
+
+    // The reason cannot be written.
+    main.execute_batch(
+        "CREATE TRIGGER no_reason BEFORE UPDATE OF err_message ON collections
+         BEGIN SELECT RAISE(ABORT, 'disk trouble'); END",
+    )
+    .unwrap();
+    refuse();
+    h.advance(Duration::from_secs(60));
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(state(), AccountState::Active, "the job runs again");
+
+    main.execute_batch("DROP TRIGGER no_reason").unwrap();
     refuse();
     h.advance(Duration::from_secs(60));
     h.engine.run_until_idle().await.unwrap();

@@ -10,12 +10,17 @@
 //!   provider ends with exactly one object for the entity, every object
 //!   behind a placement.
 //!
+//! An account whose sign-in the provider refuses is marked in `control.db` and
+//! has the reason in `main.db`: a kill at either side of the mark loses neither
+//! (crash points `account-state` and `account-state-committed`).
+//!
 //! Run: `cargo test -p musubi-syncd --features crash-points --release --test crash_replay`.
 
 mod common;
 
 use std::time::Duration;
 
+use common::until;
 use common::whole::check_store;
 use common::writes::{Target, Writes, meta};
 use musubi_model::EntityId;
@@ -103,6 +108,45 @@ async fn replay_runs_first_after_a_crash_between_the_steps_google() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replay_runs_first_after_a_crash_between_the_steps_dav() {
     replay(Target::Dav).await;
+}
+
+/// The DAV password changes and the node is killed at crash point `at`, before
+/// or after it marks the account: the restarted node has the account marked
+/// and the reason on each of its collections.
+async fn refused_sign_in(at: &str) {
+    let mut ws = Writes::start(&[]).await;
+    ws.w.serve(&[("MUSUBI_CRASH_AT", at.into())]);
+    ws.dav.set_password("changed");
+    let mark = format!("{CRASH_MARK}{at}");
+    let seen = tokio::task::block_in_place(|| ws.w.node().wait_line(&mark, POINT));
+    assert!(seen.is_some(), "not refused:\n{}", ws.w.node().tail(40));
+    ws.w.kill();
+
+    ws.w.serve(&[]);
+    until("the account marked with its reason", async || {
+        let v = ws.get("/v1/collections").await;
+        let all = v["collections"].as_array().expect("collections");
+        let calendar = all.iter().find(|c| c["id"] == ws.dav_col.as_str());
+        let account = &calendar.expect("the DAV calendar")["account"];
+        let path = format!("/v1/accounts/{}", account.as_str().expect("account"));
+        let marked = ws.get(&path).await["state"] == "reauth_required";
+        let own: Vec<_> = all.iter().filter(|c| c["account"] == *account).collect();
+        assert_eq!(own.len(), 2, "the calendar and the address book: {v}");
+        let named = own.iter().all(|c| c["error"]["message"] == "rejected");
+        (marked && named).then_some(())
+    })
+    .await;
+    check_store(&ws.w);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_sign_in_keeps_its_reason_after_a_kill_before_the_mark() {
+    refused_sign_in("account-state").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_sign_in_keeps_its_reason_after_a_kill_after_the_mark() {
+    refused_sign_in("account-state-committed").await;
 }
 
 /// The variant where a rule changes between step 1 and the replay, so the
