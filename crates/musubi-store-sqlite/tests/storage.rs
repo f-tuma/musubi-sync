@@ -155,6 +155,36 @@ fn lru_closes_least_recently_used_tenant() {
     println!("reopen of an evicted tenant: {:?}", start.elapsed());
 }
 
+/// An unused tenant holds no file, so no connection either; a handle keeps its
+/// tenant open for as long as it lives, and the close loses nothing.
+#[test]
+fn an_idle_tenant_is_closed_and_a_held_one_is_not() {
+    let d = TempDir::new();
+    let s = SqliteStorage::with_tenant_idle(d.path(), 64, Duration::from_millis(50)).unwrap();
+    let ts: Vec<_> = (1..=2).map(TenantId::from_u128).collect();
+    for t_ in &ts {
+        s.create_tenant(*t_).unwrap();
+    }
+    let mut held = s.open(ts[0]).unwrap();
+    let mut idle = s.open(ts[1]).unwrap();
+    let col = collection(&mut idle, "a");
+    idle.apply_page(&page(col, vec![event("e", "1", 1)]))
+        .unwrap();
+    drop(idle);
+    let files = main_db(d.path(), ts[1]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while fds(&files) > 0 {
+        assert!(Instant::now() < deadline, "the idle tenant stays open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        fds(&main_db(d.path(), ts[0])) > 0,
+        "closed under its handle"
+    );
+    collection(&mut held, "a");
+    assert_eq!(s.open(ts[1]).unwrap().stats().unwrap().items, 1);
+}
+
 #[test]
 fn hot_backup_restores_the_snapshot() {
     let d = TempDir::new();
