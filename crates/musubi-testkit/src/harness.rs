@@ -76,7 +76,8 @@ struct Log {
     closed: bool,
 }
 
-/// A child process whose stderr is collected; killed (SIGKILL) on drop.
+/// A child process whose stderr is collected; killed (SIGKILL) on drop. A drop
+/// by a panic prints the end of its log: a failed request says only "internal".
 pub struct Daemon {
     child: Child,
     log: Arc<(Mutex<Log>, Condvar)>,
@@ -206,6 +207,19 @@ fn wait_any(log: &(Mutex<Log>, Condvar), needles: &[&str], timeout: Duration) ->
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.kill();
+        if std::thread::panicking() {
+            // Killed, so the reader comes to the end of the log.
+            if let Ok(log) = self.log.0.lock()
+                && let Ok(log) = self.log.1.wait_while(log, |l| !l.closed)
+            {
+                let from = log.lines.len().saturating_sub(40);
+                eprintln!(
+                    "log of process {}:\n{}",
+                    self.pid(),
+                    log.lines[from..].join("\n")
+                );
+            }
+        }
     }
 }
 

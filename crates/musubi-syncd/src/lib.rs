@@ -73,7 +73,7 @@ use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, Task
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::control::{ApiKeyHash, Scope};
 use musubi_model::provider::Provider as _;
-use musubi_model::{Contact, Event, Task};
+use musubi_model::{Chain, Contact, Event, Task};
 use musubi_model::{ControlStore, Seq, Storage, StoreError, TenantId};
 use musubi_store_sqlite::acceptlog::Acceptor;
 use musubi_store_sqlite::{LockFile, SqliteControl, SqliteStorage};
@@ -602,7 +602,7 @@ impl From<StoreError> for ApiError {
             StoreError::Busy => {
                 Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "store busy, retry")
             }
-            e => Self::internal(&e),
+            e => Self::internal(&Chain(&e)),
         }
     }
 }

@@ -27,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use musubi_model::Chain;
 use musubi_model::error::StoreError;
 use musubi_model::id::{Seq, TenantId};
 use musubi_model::store::{BackupInfo, Storage};
@@ -772,7 +773,7 @@ impl Shared {
         let len = self.wal_size();
         // The page is committed, so nothing below fails it.
         let size = wal_end(&w.conn).unwrap_or_else(|e| {
-            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL taken for full");
+            tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL taken for full");
             len
         });
         if self.wal().committed(Instant::now(), size) {
@@ -784,7 +785,7 @@ impl Shared {
         if size >= wal_hard() && (Instant::now() >= w.next_reset.0 || size >= w.next_reset.1) {
             // A failed reset only delays the next one.
             if let Err(e) = self.truncate(&mut w, size) {
-                tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL reset failed");
+                tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL reset failed");
             }
         } else if w.ahead
             && let Err(e) = write_ahead(&self.wal_path, len, size)
@@ -880,7 +881,7 @@ impl Shared {
         if !failing.swap(e.is_some(), Ordering::Relaxed)
             && let Some(e) = e
         {
-            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL checkpoint failed");
+            tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL checkpoint failed");
         }
     }
 }
@@ -899,7 +900,7 @@ impl Drop for Shared {
             .map_err(Error::from)
             .and_then(|()| cut_to_frames(&writer.conn, &self.wal_path));
         if let Err(e) = cut {
-            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL not cut at close");
+            tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL not cut at close");
         }
         let readers = self.readers.get_mut().unwrap_or_else(|p| p.into_inner());
         for c in std::iter::once(&writer.conn).chain(readers.iter()) {

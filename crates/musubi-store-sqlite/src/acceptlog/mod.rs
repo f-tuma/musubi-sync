@@ -46,9 +46,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use musubi_model::TenantId;
 use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind, Pos};
+use musubi_model::{Chain, TenantId};
 
 use crate::LockFile;
 use crate::outbox::OutboxStep;
@@ -743,7 +743,7 @@ impl AcceptLog {
 impl Drop for AcceptLog {
     fn drop(&mut self) {
         if let Err(e) = self.stop() {
-            tracing::error!("closing the accept log: {e}");
+            tracing::error!("closing the accept log: {}", Chain(&e));
         }
     }
 }
