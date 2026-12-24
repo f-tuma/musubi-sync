@@ -521,19 +521,19 @@ Co která kontrola zachytí:
 
 B6 (velikost WAL) a počty požadavků a vláken na rychlosti stroje nezávisí. B3, B3t a B4 berou i v malém 200 vzorků, protože p99 z méně než 100 je nejhorší vzorek.
 
-**W1 až W3 jsou počty, ne časy** (`counts.rs`): v malém i plném běhu mají stejnou velikost i meze. Naměřeno 24. 12. 2026, ostré sestavení, jádro 7.3.9; stejně tolikrát týž uzel bez #166. Všechno v klidu. btrfs: dva běhy. ext4 a XFS: po třech bězích ve virtuálním stroji se čtyřmi CPU, na obrazu 2 GiB přes smyčkové zařízení. Sloupec bez #166 je rozsah přes všechny tři.
+**W1 až W3 jsou počty, ne časy** (`counts.rs`): v malém i plném běhu mají stejnou velikost i meze. Naměřeno 24. 12. 2026, ostré sestavení, jádro 7.3.9; vedle něj týž uzel bez #166. Všechno v klidu. btrfs: dva běhy. ext4 a XFS: vývojové sestavení, čtyři běhy a bez #166 tři, ve virtuálním stroji se čtyřmi CPU, na obrazu 2 GiB přes smyčkové zařízení. Sloupec bez #166 je rozsah přes všechny tři.
 
 | | btrfs | ext4 | XFS | Bez #166 | Mez |
 | --- | --- | --- | --- | --- | --- |
 | W1, sekundy z 10, v nichž uzel běžel | 2 | 2 | 2 | 2 | 5 |
-| W2 se sync tokenem, KiB na dotaz | 52,9–53,4 | 52,9 | 52,9 | 57,0 | 64 |
-| W2 bez ETagu, KiB na dotaz | 77,1–78,3 | 78,3 | 78,3 | 78,3–80,0 | 95 |
-| W3 dávka vytvoření, KiB na změnu | 4,4–4,6 | 4,2–4,6 | 4,1–4,4 | 4,2–4,7 | 6,5 při dvou čteních |
-| W3 dávka úprav, KiB na změnu | 3,2–3,6 | 2,8–3,2 | 2,7–3,2 | 3,4–4,6 | 6,5 při dvou čteních |
-| W3 dávka smazání, KiB na změnu | 3,3–3,4 | 2,6–3,0 | 3,0–4,0 | 2,7–4,0 | 6,5 při dvou čteních |
-| W3 jednotlivá úprava, KiB | 115,1–115,5 | 110,9–114,9 | 108,9–113,4 | 138,4–143,9 | 125 |
+| W2 se sync tokenem, KiB na dotaz | 52,9–53,4 | 52,9 | 52,9 | 56,7–57,0 | 64 |
+| W2 bez ETagu, KiB na dotaz | 77,1–78,3 | 78,0–78,3 | 78,0–78,3 | 78,3–80,0 | 95 |
+| W3 dávka vytvoření, KiB na změnu | 4,4–4,6 | 4,5–4,9 | 4,2–4,6 | 4,2–4,7 | 6,5 při dvou čteních |
+| W3 dávka úprav, KiB na změnu | 3,2–3,6 | 3,2–3,4 | 2,8–3,5 | 3,4–4,6 | 6,5 při dvou čteních |
+| W3 dávka smazání, KiB na změnu | 3,3–3,4 | 2,6–4,5 | 2,8–4,5 | 2,7–4,6 | 6,5 při dvou čteních |
+| W3 jednotlivá úprava, KiB | 115,1–115,5 | 110,6–115,5 | 114,7–115,5 | 138,4–144,1 | 125 |
 
-Meze platí na všech třech souborových systémech. Na ext4 a XFS píše uzel před WAL `main.db` a log přijatých zápisů nuly (`phase3.md` 3.1), podle téže funkce (`gains_from_ahead`), jejíž výsledek při startu vypíše pro adresář dat i pro adresář toho logu, protože ten může ležet jinde. Bench odečte nuly před WAL. Kolik jich bylo, zjistí z commitů v souboru a z pravidla uzlu (`wal.rs` v `musubi-testkit`): po commitu, za kterým zbývá méně než 128 KiB, se soubor doplní na mocninu dvou, nejvýš na 4 MiB. Zbytek prodloužení jsou rámce a ty se neodečítají nikdy. Shodu s uzlem hlídá `tests/checkpoint.rs` v `musubi-store-sqlite`. Log přijatých zápisů ve W1 až W3 neroste, neodečítá se z něj nic. Když uzel řádek nevypíše (starší sestavení) nebo se nuly od rámců rozlišit nedají, jsou řádky se zapsanými bajty NOT VALID a ostatní se posoudí. Nuly přicházejí po skocích, které soubor zdvojnásobí, takže fáze má celý skok, nebo žádný, a mez nad součtem by hlídala jen to, kam skok padl. S nulami vychází na ext4 a XFS dotaz bez ETagu na 104–105 KiB, změna v dávce vytvoření na 9,2–9,7 a jednotlivá úprava na 137–143 KiB, s #166 i bez něj.
+Meze platí na všech třech souborových systémech. Na ext4 a XFS píše uzel před WAL `main.db` a log přijatých zápisů nuly (`phase3.md` 3.1), podle téže funkce (`gains_from_ahead`), jejíž výsledek při startu vypíše pro adresář dat i pro adresář toho logu, protože ten může ležet jinde. Bench odečte nuly před WAL. Kolik jich bylo, zjistí z commitů v souboru a z pravidla uzlu (`wal.rs` v `musubi-testkit`): po commitu, za kterým zbývá méně než 128 KiB, se soubor doplní na mocninu dvou, nejvýš na 4 MiB. Zbytek prodloužení jsou rámce a ty se neodečítají nikdy. Shodu s uzlem hlídá `tests/checkpoint.rs` v `musubi-store-sqlite`. Log přijatých zápisů ve W1 až W3 neroste, neodečítá se z něj nic. Když uzel řádek nevypíše (starší sestavení) nebo se nuly od rámců rozlišit nedají, jsou řádky se zapsanými bajty NOT VALID a ostatní se posoudí. Nuly přicházejí po skocích, které soubor zdvojnásobí, takže fáze má celý skok, nebo žádný, a mez nad součtem by hlídala jen to, kam skok padl. S nulami vychází na ext4 a XFS dotaz bez ETagu na 104–105 KiB, změna v dávce vytvoření na 9,3–10,0 a jednotlivá úprava na 187–195 KiB, s #166 i bez něj.
 
 Mez jednotlivé úpravy leží mezi uzlem s #166 a bez něj a pustí navíc dva zápisy 4 KiB. Dvacet úprav se měří jako jedna fáze: commity `control.db`, které doběhnou až po oznámení změny, by jinak nepatřily k žádné. Ve W2 a v dávkách se obě sestavení liší jen o málo, jejich meze proto #166 nehlídají. Když zápisů právem přibude, mez se posune podle nového měření.
 
