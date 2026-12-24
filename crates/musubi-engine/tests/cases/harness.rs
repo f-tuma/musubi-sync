@@ -159,6 +159,8 @@ impl H {
         let mut config = Config {
             guard_threshold: 0,
             callback: Some("https://musubi.example.test/push".parse().unwrap()),
+            // A lost wake-up must fail the test, not end within its wait.
+            max_sleep: None,
             ..Config::default()
         };
         tune(&mut config);

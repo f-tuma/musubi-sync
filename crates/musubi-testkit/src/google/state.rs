@@ -104,21 +104,33 @@ impl Inner {
         req: String,
         headers: &HeaderMap,
     ) -> Result<(), Response> {
-        let latency = {
+        let (latency, hold) = {
             let mut s = self.lock();
             s.requests.push(req);
+            let hold = match &mut s.hold_next {
+                Some((e, n, release)) if *n > 0 && e.covers(endpoint) => {
+                    *n -= 1;
+                    Some(release.subscribe())
+                }
+                _ => None,
+            };
             s.draws += 1;
             let (latency, jitter) = s
                 .latencies
                 .iter()
                 .find(|(e, ..)| e.covers(endpoint))
                 .map_or((s.latency, s.jitter), |&(_, l, j)| (l, j));
-            jittered(latency, jitter, s.draws)
+            (jittered(latency, jitter, s.draws), hold)
         };
         let dropped = {
             let _counted = InFlight::enter(&self.gate);
             if !latency.is_zero() {
                 tokio::time::sleep(latency).await;
+            }
+            if let Some(mut hold) = hold {
+                let _waiting = Waiting::enter(&self.gate.waiting);
+                // Nothing is sent: it ends when the sender is dropped.
+                let _ = hold.changed().await;
             }
             // Only writes are held (and dropped), as the fake DAV's gate does.
             let write = Endpoint::AnyWrite.covers(endpoint);

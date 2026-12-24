@@ -57,7 +57,7 @@ async fn answer(inner: Arc<Inner>, host: Host, req: AxRequest) -> Response {
     let report = (method == "REPORT")
         .then(|| doc.as_ref().map(|d| d.name.clone()))
         .flatten();
-    let (latency, fault) = {
+    let (latency, hold, fault) = {
         let mut s = inner.lock();
         s.requests.push(Request {
             host,
@@ -79,9 +79,19 @@ async fn answer(inner: Arc<Inner>, host: Host, req: AxRequest) -> Response {
             .find(|(r, ..)| r.matches(&method, &path, report.as_deref()))
             .map_or((s.latency, s.jitter), |&(_, l, j)| (l, j));
         let latency = crate::google::jittered(latency, jitter, s.draws);
-        (latency, s.fault(&method, &path, report.as_deref()))
+        let hold = match &mut s.hold_next {
+            Some((r, n, release)) if *n > 0 && r.matches(&method, &path, report.as_deref()) => {
+                *n -= 1;
+                Some(release.subscribe())
+            }
+            _ => None,
+        };
+        (latency, hold, s.fault(&method, &path, report.as_deref()))
     };
     tokio::time::sleep(latency).await;
+    if let Some(hold) = hold {
+        inner.gate.wait(hold).await;
+    }
     if (method == "PUT" || method == "DELETE") && !inner.gate.pass().await {
         return status(StatusCode::SERVICE_UNAVAILABLE);
     }

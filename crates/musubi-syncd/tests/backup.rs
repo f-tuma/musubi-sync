@@ -8,8 +8,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use common::whole::{BIN, World, check_store, head};
+use common::{PATIENCE, within};
 use jiff::SignedDuration;
-use musubi_testkit::google::{self, Seed};
+use musubi_testkit::google::{self, Endpoint, Seed};
 use musubi_testkit::harness::{ADMIN_KEY, Sse};
 use serde_json::{Value, json};
 
@@ -106,19 +107,11 @@ async fn backup_during_sync_restores_its_state_and_catches_up_without_duplicates
     .await;
 
     // A change whose delta stays in flight while the backup is taken.
-    let latency = Duration::from_secs(5);
-    w.fake.set_latency(latency);
+    w.fake.hold_next(Endpoint::Any, u32::MAX);
     let cal = w.fake.primary();
-    let requests = w.fake.requests().len();
     w.fake.put_event(&cal, new_event("during the backup"));
-    let started = std::time::Instant::now();
-    while w.fake.requests().len() == requests {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the notification started no sync"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let held = w.fake.holding(1);
+    within(PATIENCE, "the sync of the notification", held).await;
     let before = state(&w).await;
     let backup = w.dir.path().join("backup");
     let cfg = w.config.to_str().expect("utf8").to_owned();
@@ -130,10 +123,6 @@ async fn backup_during_sync_restores_its_state_and_catches_up_without_duplicates
         backup.to_str().expect("utf8"),
     ]);
     assert_eq!(state(&w).await, before, "a commit landed during the backup");
-    assert!(
-        started.elapsed() < latency,
-        "the sync was not in flight for the whole backup"
-    );
 
     // `Storage::backup` copies main.db before outbox.db, so a restored outbox
     // never runs behind main.db's projection watermark.
@@ -153,7 +142,7 @@ async fn backup_during_sync_restores_its_state_and_catches_up_without_duplicates
         "--from",
         backup.to_str().expect("utf8"),
     ]);
-    // Still slow: the startup catch-up commits nothing before the comparison.
+    // Still held: the startup catch-up commits nothing before the comparison.
     w.serve(&[]);
     assert_eq!(
         state(&w).await,
@@ -161,7 +150,7 @@ async fn backup_during_sync_restores_its_state_and_catches_up_without_duplicates
         "the restored node answers as at the backup"
     );
 
-    w.fake.set_latency(Duration::ZERO);
+    w.fake.release_next();
     w.fake.put_event(&cal, new_event("after the restore"));
     w.converge(Duration::from_secs(60), |_| true).await;
     check_store(&w);

@@ -414,6 +414,10 @@ pub struct Config {
     pub sync_concurrency: usize,
     /// Concurrent jobs of the background lane.
     pub background_concurrency: usize,
+    /// Longest sleep of a lane with a free slot: bounds the delay of a job
+    /// whose wake-up was lost ([`Engine::late_wakes`]). `None` never makes one
+    /// up, so that a test sees the loss.
+    pub max_sleep: Option<Duration>,
     /// A tenant writer without a write for this long drops its store handle.
     pub writer_idle: Duration,
     /// Adaptive polling (plan 7.2) of a collection without an open push
@@ -465,6 +469,7 @@ impl Default for Config {
             guard_batch: 50,
             sync_concurrency: 16,
             background_concurrency: 4,
+            max_sleep: Some(schedule::MAX_SLEEP),
             writer_idle: Duration::from_secs(30),
             poll_active: PollBounds {
                 min: Duration::from_secs(15),
@@ -894,7 +899,7 @@ impl<S: Storage + 'static> Engine<S> {
                 lane,
                 slots: slots.max(1),
                 lease_for: c.lease_for,
-                max_sleep: Some(schedule::MAX_SLEEP),
+                max_sleep: c.max_sleep,
                 late_wakes: self.inner.late_wakes.clone(),
                 execute: move |job| {
                     let engine = engine.clone();

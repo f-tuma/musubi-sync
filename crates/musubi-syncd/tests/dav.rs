@@ -358,30 +358,20 @@ async fn a_connect_cut_short_before_its_endpoint_is_finished_by_the_next() {
     assert_eq!((s, &v["error"]), (400, &json!("subject_mismatch")), "{v}");
 }
 
-/// How long a test holds a job's request; the reconnect must end well before.
-const HOLD: Duration = Duration::from_secs(3);
-
 /// Holds a discovery of `id` on its first request while `body` reconnects
 /// the account, then runs every job left.
 async fn reconnect_during_discovery(n: &Node, t: &Tenant, d: &FakeDav, id: &str, mut body: Value) {
-    let before = d.count("PROPFIND");
-    d.fail(Req::Method("PROPFIND"), Fault::Delay(HOLD), 1);
+    d.hold_next(Req::Method("PROPFIND"), 1);
     let account: AccountId = id.parse().expect("id");
     n.app.engine().connect(account).await.expect("connect");
     let app = n.app.clone();
     let run = tokio::spawn(async move { run_jobs(app.engine()).await });
-    until("the held discovery", async || {
-        (d.count("PROPFIND") > before).then_some(())
-    })
-    .await;
-    let held = Instant::now();
+    within(PATIENCE, "the held discovery", d.reached(1)).await;
     body["account"] = json!(id);
-    let (s, v) = connect(n, t, body).await;
+    // It waits for no running job: this one goes on only after it.
+    let (s, v) = within(PATIENCE, "the reconnect", connect(n, t, body)).await;
     assert_eq!(s, 200, "{v}");
-    assert!(
-        held.elapsed() < HOLD / 2,
-        "the reconnect ended after the hold"
-    );
+    d.release_next();
     run.await.expect("join");
 }
 
@@ -455,29 +445,16 @@ async fn simultaneous_first_connects_make_one_account() {
     }
 }
 
-/// What each Google call takes while a tenant deletion runs.
-const SLOW: Duration = Duration::from_secs(2);
-
-/// Starts deleting `t`, whose Google account has two push channels: each
-/// channel stop takes [`SLOW`], so the deletion runs for at least twice
-/// that. The client gives up at once; the deletion goes on.
-async fn start_deletion(n: &Node, t: &Tenant) -> Instant {
+/// Starts deleting `t`, whose Google account has two push channels: the
+/// first channel stop is held, so the deletion runs for the rest of the test.
+/// The client gives up; the deletion goes on.
+async fn start_deletion(n: &Node, t: &Tenant) {
     until("both channels", async || {
         run_jobs(n.app.engine()).await;
         (n.google.channels().len() == 2).then_some(())
     })
     .await;
-    n.google.set_latency(SLOW);
-    let started = Instant::now();
-    let gave_up = n
-        .http
-        .delete(n.url(&format!("/v1/admin/tenants/{}", t.id)))
-        .bearer_auth(common::ADMIN_KEY)
-        .timeout(Duration::from_millis(300))
-        .send()
-        .await;
-    assert!(gave_up.is_err(), "the client gives up first: {gave_up:?}");
-    started
+    n.give_up_deleting(t.id).await;
 }
 
 /// A Google account with two calendars, so its removal stops two channels.
@@ -512,7 +489,7 @@ async fn a_tenant_being_deleted_gets_no_dav_account_and_no_reconnect() {
     let (s, v) = connect(&n, &t, generic(&d, "secret")).await;
     assert_eq!((s, &v["id"]), (200, &json!(id)), "{v}");
 
-    let started = start_deletion(&n, &t).await;
+    start_deletion(&n, &t).await;
     // Discovery works for both; the handler refuses only because of the deletion.
     let (s, v) = connect(&n, &t, generic(&other, "secret")).await;
     assert_eq!(s, 404, "a tenant being deleted gets no account: {v}");
@@ -535,7 +512,6 @@ async fn a_tenant_being_deleted_gets_no_dav_account_and_no_reconnect() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(started.elapsed() < SLOW * 2, "the deletion ended first");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -564,8 +540,8 @@ async fn a_tenant_being_deleted_gets_no_google_reconnect() {
         .to_owned();
     let before = tokens(&n, id);
 
-    let started = start_deletion(&n, &t).await;
-    // The callback redeems its code (one slow call) before it stores anything.
+    start_deletion(&n, &t).await;
+    // The callback redeems its code before it stores anything.
     let (s, v) = n.call("GET", &callback, None, None).await;
     assert_eq!(s, 404, "a tenant being deleted gets no reconnect: {v}");
     let after = tokens(&n, id);
@@ -573,7 +549,6 @@ async fn a_tenant_being_deleted_gets_no_google_reconnect() {
         (after.access.expose_secret(), after.access_until),
         (before.access.expose_secret(), before.access_until)
     );
-    assert!(started.elapsed() < SLOW * 2, "the deletion ended first");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -816,25 +791,12 @@ async fn expired_google_account(n: &Node, t: &Tenant, refresh: &str) -> AccountI
 /// reconnects the account, then runs every job left. Returns the tokens the
 /// reconnect stored.
 async fn reconnect_during_refresh(n: &Node, t: &Tenant, id: AccountId) -> AccountTokens {
-    let refreshes = || {
-        n.google
-            .requests()
-            .iter()
-            .filter(|r| r.starts_with("POST /token"))
-            .count()
-    };
-    let before = refreshes();
-    n.google.set_latency(HOLD);
+    n.google.hold_next(Endpoint::Token, 1);
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
     let app = n.app.clone();
     let run = tokio::spawn(async move { run_jobs(app.engine()).await });
-    until("the held refresh", async || {
-        (refreshes() > before).then_some(())
-    })
-    .await;
-    let held = Instant::now();
-    n.google.set_latency(Duration::ZERO);
+    within(PATIENCE, "the held refresh", n.google.holding(1)).await;
 
     let (s, v) = n
         .call(
@@ -852,13 +814,12 @@ async fn reconnect_during_refresh(n: &Node, t: &Tenant, id: AccountId) -> Accoun
         .await
         .expect("consent");
     let callback = consent.headers()["location"].to_str().expect("ascii");
-    let (s, v) = n.call("GET", callback, None, None).await;
+    // It waits for no running job: this one goes on only after it.
+    let callback = n.call("GET", callback, None, None);
+    let (s, v) = within(PATIENCE, "the reconnect", callback).await;
     assert_eq!((s, &v["account"]), (200, &json!(id)), "{v}");
     let stored = tokens(n, id);
-    assert!(
-        held.elapsed() < HOLD / 2,
-        "the reconnect ended after the hold"
-    );
+    n.google.release_next();
     run.await.expect("join");
     stored
 }
