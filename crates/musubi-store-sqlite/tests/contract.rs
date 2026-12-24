@@ -647,6 +647,17 @@ fn exceptions_of_lists_live_exceptions_of_the_masters() {
     let found = t.exceptions_of(col, &keys(&["s", "absent"])).unwrap();
     assert_eq!(found, [(RemoteKey("s_1".into()), RemoteKey("s".into()))]);
     assert!(t.exceptions_of(col, &[]).unwrap().is_empty());
+
+    // By occurrence, the deleted one too.
+    let entity = |key: &str| t.items_by_remote(col, &keys(&[key])).unwrap()[0].entity;
+    let at = |master: &str, hour: i64| {
+        let master = RemoteKey(master.into());
+        t.exception_at(col, &master, common::t(hour)).unwrap()
+    };
+    assert_eq!(at("s", 25), Some(entity("s_1")));
+    assert_eq!(at("s", 49), Some(entity("s_2")));
+    assert_eq!(at("u", 25), Some(entity("u_1")));
+    assert_eq!((at("s", 1), at("u", 49)), (None, None));
 }
 
 /// `stray_exceptions` lists the live exceptions whose master is tombstoned or

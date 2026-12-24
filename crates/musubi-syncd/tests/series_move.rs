@@ -563,8 +563,9 @@ async fn a_refused_occurrence_is_named_and_never_reported_synced() {
 }
 
 /// Restores our version of the only conflict of the series `id`, twice with
-/// one key as a client that lost the answer does, and waits for Google.
-async fn restore(w: &World, id: &str) {
+/// one key as a client that lost the answer does: the first answer. The
+/// second one is that the conflict is closed, and none is left.
+async fn resolved(w: &World, id: &str) -> (u16, Value) {
     let list = format!("/v1/conflicts?entity={id}");
     let v = get(&w.api, &w.read, &list).await;
     let rows = v["conflicts"].as_array().expect("conflicts");
@@ -579,11 +580,19 @@ async fn restore(w: &World, id: &str) {
         let s = sent.status().as_u16();
         (s, sent.json::<Value>().await.expect("json"))
     };
-    let (s, v) = send().await;
-    assert_eq!(s, 202, "{v}");
-    let mutation = v["mutation"].as_str().expect("mutation").to_owned();
+    let first = send().await;
     let (s, v) = send().await;
     assert_eq!((s, &v["error"]), (409, &json!("resolved")), "{v}");
+    let v = get(&w.api, &w.read, &list).await;
+    assert_eq!(v["conflicts"], json!([]), "{v}");
+    first
+}
+
+/// [`resolved`], and what it accepted reaches Google with no new conflict.
+async fn restore(w: &World, id: &str) {
+    let (s, v) = resolved(w, id).await;
+    assert_eq!(s, 202, "{v}");
+    let mutation = v["mutation"].as_str().expect("mutation").to_owned();
     let path = format!("/v1/mutations/{mutation}");
     let ended = |v: &Value| v["state"] != "pending" && v["state"] != "sent";
     let v = until("the end of the restore", async || {
@@ -591,14 +600,13 @@ async fn restore(w: &World, id: &str) {
     })
     .await;
     assert_eq!(v["state"], "synced", "{v}");
-    let v = get(&w.api, &w.read, &list).await;
+    let v = get(&w.api, &w.read, &format!("/v1/conflicts?entity={id}")).await;
     assert_eq!(v["conflicts"], json!([]), "{v}");
 }
 
-/// Our version of an occurrence comes back whole, whatever `theirs` made of
-/// the event Google keeps for it: that event is ours again, and it is the
-/// only one of its day.
-async fn restored_over(theirs: impl FnOnce(&mut Value)) {
+/// The standup whose occurrence of 23 November is an event of Google that
+/// `theirs` made, and ours of it a conflict: the series.
+async fn lost_to(theirs: impl FnOnce(&mut Value)) -> (World, String) {
     let (w, col) = google_calendar().await;
     let (id, path) = standup(&w, &col).await;
     let cal = w.fake.primary();
@@ -608,9 +616,21 @@ async fn restored_over(theirs: impl FnOnce(&mut Value)) {
         w.fake.put_event(&cal, event);
     })
     .await;
-    restore(&w, &id).await;
+    (w, id)
+}
 
-    let held = w.fake.snapshot(&cal);
+/// Our version of an occurrence comes back whole, whatever `theirs` made of
+/// the event Google keeps for it.
+async fn restored_over(theirs: impl FnOnce(&mut Value)) {
+    let (w, id) = lost_to(theirs).await;
+    comes_back(&w, &id).await;
+}
+
+/// The event of the occurrence is ours again once restored, and it is the
+/// only one of its day.
+async fn comes_back(w: &World, id: &str) {
+    restore(w, id).await;
+    let held = w.fake.snapshot(&w.fake.primary());
     assert_eq!(held.len(), 3, "{held:#?}");
     let ours: Vec<&Value> = held.values().filter(|e| e["summary"] == "Demo").collect();
     assert_eq!(ours.len(), 1, "{held:#?}");
@@ -619,7 +639,65 @@ async fn restored_over(theirs: impl FnOnce(&mut Value)) {
     let mondays = november(["02T09", "09T09", "16T09", "23T09", "30T09"]);
     assert_eq!(occurrences(&w.api, &w.read).await, mondays);
     let want = ["Daily", "Review", "Daily", "Demo", "Daily"];
-    assert_eq!(titles(&w).await, want);
+    assert_eq!(titles(w).await, want);
+}
+
+/// Deletes the occurrence of 23 November, an event of its own, here.
+async fn deleted(w: &World) {
+    let v = get(&w.api, &w.read, NOVEMBER).await;
+    let mut all = v["occurrences"].as_array().expect("occurrences").iter();
+    let own = all.find(|o| o["canonical"]["title"] == "Theirs");
+    let own = &own.expect("their occurrence")["entity"];
+    let path = format!("/v1/entities/{}", own.as_str().expect("entity"));
+    let e = get(&w.api, &w.read, &path).await;
+    let body = json!({ "op": "delete", "kind": "event", "entity": own, "base_rev": e["rev"],
+        "patch": {} });
+    let (s, v) = post(&w.api, &w.admin, "delete", &body).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+}
+
+const WITHOUT_23RD: [&str; 4] = ["Daily", "Review", "Daily", "Daily"];
+
+/// Nobody can bring the occurrence back: one answer says so, and the
+/// deletion stands.
+async fn stays_deleted(w: &World, id: &str) {
+    let (s, v) = resolved(w, id).await;
+    assert_eq!((s, &v["error"]), (422, &json!("not_restorable")), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn our_version_of_an_occurrence_deleted_here_is_restored() {
+    let (w, id) = lost_to(|e| e["summary"] = json!("Theirs")).await;
+    deleted(&w).await;
+    // Not even until the next sync does the series show the day again.
+    assert_eq!(titles(&w).await, WITHOUT_23RD);
+    comes_back(&w, &id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_during_the_deletion_of_the_occurrence_ends_the_conflict() {
+    let (w, id) = lost_to(|e| e["summary"] = json!("Theirs")).await;
+    w.fake.hold_next(google::Endpoint::EventsDelete, 1);
+    tokio::join!(deleted(&w), async {
+        w.fake.holding(1).await;
+        stays_deleted(&w, &id).await;
+        w.fake.release_next();
+    });
+    assert_eq!(titles(&w).await, WITHOUT_23RD);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_occurrence_that_cannot_be_read_back_is_not_restored() {
+    let (w, id) = lost_to(|e| e["summary"] = json!("Theirs")).await;
+    let refused = google::Fault::insufficient_permissions();
+    w.fake.fail(google::Endpoint::EventsGet, refused, u32::MAX);
+    deleted(&w).await;
+    stays_deleted(&w, &id).await;
+    w.fake.clear_faults();
+    until("the cancelled occurrence of a sync", async || {
+        (titles(&w).await == WITHOUT_23RD).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

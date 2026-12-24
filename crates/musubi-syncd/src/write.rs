@@ -605,7 +605,17 @@ pub(crate) async fn resolve_conflict(
             ));
         }
         let p = app.engine.restoring(tenant, &row).await?;
-        let p = p.ok_or_else(ApiError::not_found)?;
+        let Some(p) = p else {
+            // Nothing brings it back, now or later: the conflict ends here.
+            if !app.engine.resolve_conflict(tenant, cid).await? {
+                return Err(closed());
+            }
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not_restorable",
+                "what the conflict is about was deleted; the conflict is closed",
+            ));
+        };
         let hash = sha256(format!("conflict {cid} restore").as_bytes());
         let (pos, _) = accept(&app, tenant, key, hash, p).await?;
         out["mutation"] = json!(id(pos));

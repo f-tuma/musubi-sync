@@ -11,14 +11,14 @@ use musubi_model::store::{
     PlacementWrite, Pos, ProjectionWrite, Settled, StoredObject,
 };
 use musubi_model::{
-    PlacementId, RemoteObject, Storage, StoreError, TenantId, TenantStore, Validator,
+    PlacementId, RemoteKey, RemoteObject, Storage, StoreError, TenantId, TenantStore, Validator,
 };
 
 use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::{BATCH, Seen, Step, Stored, Target, echo, lock, version};
-use crate::asof::written;
+use crate::asof::{self, AsOf, written};
 use crate::jobs::Cx;
 use crate::{Engine, EngineError, blocking, ingest};
 
@@ -73,6 +73,7 @@ impl<S: Storage + 'static> Engine<S> {
             .store_state(tenant, p, t, object, gone, target, cx, settled, None)
             .await?;
         match done {
+            Stored::Yes if gone => self.cancelled(tenant, p, t, cx).await?,
             Stored::Yes => {}
             Stored::PlacementGone => {
                 return self.fail(tenant, p, t, "placement_gone", None).await;
@@ -99,6 +100,53 @@ impl<S: Storage + 'static> Engine<S> {
             }
         }
         Ok(Step::Done)
+    }
+
+    /// After our deletion of `t`: a provider that keeps the changed
+    /// occurrences of a series as objects of their own keeps a deleted one,
+    /// cancelled. It comes in before the deletion is reported, so the series
+    /// never shows that day again and the occurrence can still be restored.
+    /// The deletion stands without it: after a failed read the next sync
+    /// brings it.
+    async fn cancelled(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        t: &Target,
+        cx: &Cx,
+    ) -> Result<(), EngineError> {
+        let (Some(item), Some(col)) = (&t.item, &t.col) else {
+            return Ok(());
+        };
+        let series = item.correlation.as_ref();
+        let series = series.filter(|c| c.recurrence_id.is_some() && c.uid != item.key.0);
+        let (Some(series), Some(_)) = (series, cx.codecs.exceptions) else {
+            return Ok(());
+        };
+        // Google cancels the occurrences of a deleted series too: those go
+        // with it.
+        let (id, master) = (col.id, [RemoteKey(series.uid.clone())]);
+        let of = self.read(tenant, move |s| s.items_by_remote(id, &master));
+        if of.await?.iter().all(|m| m.tombstone) {
+            return Ok(());
+        }
+        let refs = asof::refs(col, [item.key.clone()]);
+        let read = async {
+            // The version we deleted: the read lags behind the deletion.
+            let left = self.fetch(cx, refs).await?.pop();
+            if let Some(o) = left.filter(|o| o.validator != item.validator) {
+                let asof = AsOf::over(item.key.clone(), Validator(String::new()));
+                self.incoming(tenant, cx, col, o, asof).await?;
+            }
+            Ok(())
+        };
+        match read.await {
+            Err(EngineError::Sync(e)) => {
+                tracing::warn!(tenant = %tenant, placement = %p, error = %e, "a deleted occurrence cannot be read back; the next sync brings it");
+                Ok(())
+            }
+            done => done,
+        }
     }
 
     /// [`Engine::delivered`]'s record of the provider's state. `settled`: the

@@ -36,8 +36,8 @@ impl<S: Storage + 'static> Engine<S> {
     /// The edit that brings back `ours` of the conflict `row`, over what the
     /// entity it goes to is now: the entity of the conflict or, for an
     /// occurrence that is an event of its own by now, that event.
-    /// `None` when
-    /// the entity it goes to is deleted.
+    /// `None` when the entity it goes to is deleted: an edit of the series
+    /// would only meet the deletion at the provider, as a conflict again.
     pub async fn restoring(
         &self,
         tenant: TenantId,
@@ -80,7 +80,7 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// The entity of the occurrence `rid` of `series` where the conflict `row`
-    /// is, if the provider has it as an object of its own.
+    /// is, if the provider has or had it as an object of its own.
     async fn occurrence(
         &self,
         tenant: TenantId,
@@ -106,15 +106,8 @@ impl<S: Storage + 'static> Engine<S> {
                 let Some(master) = s.item(item, Include::default())? else {
                     continue;
                 };
-                let col = master.collection;
-                let keys = s.exceptions_of(col, &[master.key])?;
-                let keys: Vec<_> = keys.into_iter().map(|(k, _)| k).collect();
-                for x in s.items_by_remote(col, &keys)? {
-                    let item = s.item(x.item, Include::default())?;
-                    let rid = item.and_then(|i| i.correlation?.recurrence_id);
-                    if !x.tombstone && rid == Some(at) {
-                        return Ok(Some(x.entity));
-                    }
+                if let Some(own) = s.exception_at(master.collection, &master.key, at)? {
+                    return Ok(Some(own));
                 }
             }
             Ok(None)
@@ -134,6 +127,10 @@ fn apart(
 ) -> Result<(MutationOp, PatchObject), EngineError> {
     let patch = match (rest, ours) {
         ([], v) if v.get("excluded") == Some(&Value::Bool(true)) => {
+            // Deleted already: Google keeps such an occurrence, cancelled.
+            if now.get("status").and_then(Value::as_str) == Some("cancelled") {
+                return Ok((MutationOp::Update, PatchObject::new()));
+            }
             return Ok((MutationOp::Delete, PatchObject::new()));
         }
         ([], Value::Object(over)) => whole(series, rid, over, now)?,
@@ -269,6 +266,10 @@ mod tests {
             at(&[], json!({ "excluded": true })),
             (MutationOp::Delete, json!({}))
         );
+        let cancelled = map(json!({ "title": "", "status": "cancelled" }));
+        let ours = json!({ "excluded": true });
+        let got = apart(series(), "2026-11-23T09:00:00", &[], ours, &cancelled).unwrap();
+        assert_eq!((got.0, Value::Object(got.1)), update(json!({})));
         assert_eq!(
             at(&[], json!({ "title": "Demo" })),
             update(json!({ "title": "Demo" }))

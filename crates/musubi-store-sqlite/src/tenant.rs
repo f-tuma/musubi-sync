@@ -1272,6 +1272,25 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn exception_at(
+        &self,
+        col: CollectionId,
+        master: &RemoteKey,
+        at: Timestamp,
+    ) -> Result<Option<EntityId>, StoreError> {
+        Ok(self.shared.read(|c| {
+            let id = c
+                .prepare_cached(
+                    "SELECT entity FROM items
+                     WHERE collection = ?1 AND uid = ?2 AND recurrence_id = ?3 AND key <> ?2
+                     ORDER BY tombstone, deleted_at DESC LIMIT 1",
+                )?
+                .query_row(params![col.to_bytes(), master.0, us(at)], |r| r.get(0))
+                .optional()?;
+            Ok(id.map(EntityId::from_bytes))
+        })?)
+    }
+
     fn pending_exceptions(&self, col: CollectionId) -> Result<Vec<PendingException>, StoreError> {
         Ok(self.shared.read(|c| exceptions::of(c, col))?)
     }
