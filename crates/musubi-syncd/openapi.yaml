@@ -550,11 +550,15 @@ paths:
         `202` with `mutation` and `position`; `422 not_restorable` for a
         whole-entity conflict, which stays open, and for one about a deleted
         entity or an occurrence its series no longer has, which it closes;
+        `422 unsupported_field` with `fields` when the occurrences of the
+        series cannot be told from its rule, or a part of `ours` has no place
+        in what the event is now: the conflict stays open;
         `503 busy` with `Retry-After` while it is not known what the provider
         has after a deletion: the conflict stays open and the same request
-        works later). `409 resolved` once closed, a retry of a restore that
-        went through included. `404 not_found` when a closed
-        conflict was removed after the node's retention (30 days by default);
+        works later). `409 resolved` once closed: also a retry of a
+        restore that went through, or of one whose `422 not_restorable`
+        closed the conflict. `404 not_found` when a closed conflict was
+        removed after the node's retention (30 days by default);
         an open one is never removed.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
