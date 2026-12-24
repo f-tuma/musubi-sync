@@ -523,12 +523,17 @@ impl ControlStore for SqliteControl {
     }
 
     fn set_account_state(&self, id: AccountId, s: AccountState) -> Result<(), StoreError> {
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("account-state", true);
         self.write(|c| {
             found(c.execute(
                 "UPDATE accounts SET state = ?2 WHERE id = ?1",
                 params![id.to_bytes(), enum_text(&s)?],
             )?)
-        })
+        })?;
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("account-state-committed", true);
+        Ok(())
     }
 
     fn write_tokens(&self, id: AccountId, sealed: &SealedTokens) -> Result<(), StoreError> {

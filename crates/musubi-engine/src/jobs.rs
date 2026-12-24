@@ -397,33 +397,25 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
-    /// Marks the account `ReauthRequired` after `e` (an `Unauthorized` or
-    /// `ReauthRequired` of a job or a delivery that started at revision
-    /// `rev`) and records the reason on its collections; nothing if it was
-    /// reconnected since.
+    /// Records the reason of `e` (an `Unauthorized` or `ReauthRequired` of a
+    /// job or a delivery that started at revision `rev`) on the account's
+    /// collections and then marks the account `ReauthRequired`; nothing if it
+    /// was reconnected since.
+    ///
+    /// A marked account runs no job that could make up for a reason not
+    /// recorded, so it is marked last: after an error or a crash before that
+    /// the caller runs again, and a read that works clears the reason.
     pub(crate) async fn require_reauth(
         &self,
         rec: &AccountRecord,
         rev: u64,
         e: &EngineError,
     ) -> Result<(), EngineError> {
-        // A reconnect since the job started wins (it queued a
-        // discovery); a running removal stays `Removing`.
         let id = rec.id;
-        // Read first: a marked account runs no job that could make up for
-        // reasons not recorded.
         let cols = self.collections(rec.tenant).await?;
-        let marked = self.write_account(id, rev, move |c, _| {
-            let state = c.account(id)?.map(|r| r.state);
-            if matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
-                c.set_account_state(id, AccountState::ReauthRequired)?;
-            }
-            Ok(())
-        });
-        if !marked.await? {
+        if self.revision(id) != rev {
             return Ok(());
         }
-        tracing::warn!(account = %rec.id, error = %e, "account requires sign-in");
         // The reason's stable name (`endpoint_moved`, `rejected`) on every
         // collection of the account, also when a discovery raised it.
         let code = match e {
@@ -443,8 +435,19 @@ impl<S: Storage + 'static> Engine<S> {
                     .as_ref()
                     .is_none_or(|e| e.message != MISSING_SCOPE)
         }) {
-            self.record_error(rec.tenant, Some(c.id), code.clone(), true)
-                .await;
+            self.set_error(rec.tenant, c.id, code.clone(), true).await?;
+        }
+        // A reconnect since the job started wins (it queued a discovery, whose
+        // reads clear the reason); a running removal stays `Removing`.
+        let marked = self.write_account(id, rev, move |c, _| {
+            let state = c.account(id)?.map(|r| r.state);
+            if matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
+                c.set_account_state(id, AccountState::ReauthRequired)?;
+            }
+            Ok(())
+        });
+        if marked.await? {
+            tracing::warn!(account = %id, error = %e, "account requires sign-in");
         }
         Ok(())
     }
@@ -478,19 +481,27 @@ impl<S: Storage + 'static> Engine<S> {
         permanent: bool,
     ) {
         let Some(col) = col else { return };
-        let at = self.now();
-        let res = self
-            .set_status(tenant, col, move |s| {
-                s.error = Some(CollectionError {
-                    message,
-                    at,
-                    permanent,
-                });
-            })
-            .await;
-        if let Err(e) = res {
+        if let Err(e) = self.set_error(tenant, col, message, permanent).await {
             tracing::warn!(collection = %col, error = %e, "recording sync error failed");
         }
+    }
+
+    async fn set_error(
+        &self,
+        tenant: TenantId,
+        col: CollectionId,
+        message: String,
+        permanent: bool,
+    ) -> Result<(), EngineError> {
+        let at = self.now();
+        self.set_status(tenant, col, move |s| {
+            s.error = Some(CollectionError {
+                message,
+                at,
+                permanent,
+            });
+        })
+        .await
     }
 
     /// The account's provider context with its stored endpoint. OAuth:
