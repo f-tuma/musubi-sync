@@ -113,6 +113,55 @@ async fn replay_runs_first_after_a_crash_between_the_steps_dav() {
     replay(Target::Dav).await;
 }
 
+/// A record the killed node acknowledged but had not applied, in a tenant whose
+/// `main.db` has a newer schema at the next start: the start applies it to
+/// `outbox.db` and logs the refused tenant once; the node that knows the
+/// schema delivers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_of_a_refused_tenant_is_kept_and_reported_once() {
+    let mut ws = Writes::start(&[]).await;
+    let v = ws
+        .settle(&ws.create(Target::Google, "first", "first"))
+        .await;
+    assert_eq!(v["state"], "synced", "{v}");
+    ws.w.serve(&[("MUSUBI_CRASH_AT", "outbox-apply:1".into())]);
+    let c = ws.create(Target::Google, "create", "kept");
+    let (s, v) = ws.post(&c, "").await.expect("create");
+    assert_eq!(s, 202, "{v}");
+    let pos = v["position"].as_str().expect("position");
+    let pos: u64 = pos.parse().expect("a number");
+    let mark = format!("{CRASH_MARK}outbox-apply");
+    let seen = tokio::task::block_in_place(|| ws.w.node().wait_line(&mark, POINT));
+    assert!(seen.is_some(), "not applied:\n{}", ws.w.node().tail(40));
+    ws.w.kill();
+    assert!(meta(&ws.outbox_db(), "applied") < pos, "still to apply");
+
+    let main = ws.w.data().join("tenants").join(&ws.w.tenant);
+    let main = main.join("main.db");
+    let bump = |by: i64| {
+        let c = rusqlite::Connection::open(&main).expect("main.db");
+        let n = c.execute("UPDATE meta SET v = v + ?1 WHERE k = 'schema'", [by]);
+        assert_eq!(n.expect("schema"), 1);
+    };
+    bump(1);
+    ws.w.serve(&[]);
+    // The jobs run after the start looked at every tenant.
+    let failed = ws.w.node().wait_line("job failed; retrying", POINT);
+    assert!(failed.expect("a job").contains("is newer than supported"));
+    let log = ws.w.node().tail(usize::MAX);
+    let errors: Vec<_> = log.lines().filter(|l| l.contains("ERROR")).collect();
+    assert_eq!(errors.len(), 1, "one error for the tenant:\n{log}");
+    assert!(errors[0].contains("tenant not opened"), "{log}");
+    ws.w.kill();
+    assert!(meta(&ws.outbox_db(), "applied") >= pos, "applied");
+
+    bump(-1);
+    ws.w.serve(&[]);
+    let v = ws.settle(&c).await;
+    assert_eq!(v["state"], "synced", "{v}");
+    check_store(&ws.w);
+}
+
 /// The DAV password changes and the node is killed at crash point `at`, before
 /// or after it marks the account: the restarted node has the account marked
 /// and the reason on each of its collections.

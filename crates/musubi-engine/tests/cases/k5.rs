@@ -508,6 +508,32 @@ async fn per_account_concurrency_limit_blocks_a_third_job() {
     .await;
 }
 
+/// The clock stands still, so only the end of another job of the account can
+/// bring back the jobs turned away.
+#[tokio::test]
+async fn a_free_slot_of_the_account_starts_the_next_waiting_job() {
+    let h = H::build(
+        |c| c.sync_concurrency = 4,
+        |f| {
+            let mut d = musubi_model::Provider::descriptor(&f);
+            d.limits.max_concurrency_per_account = Some(1);
+            f.with_descriptor(d)
+        },
+    );
+    for name in ["cal2", "cal3", "cal4"] {
+        h.fake.add_collection(meta(name));
+    }
+    h.fake.hold_full_reads();
+    h.connect();
+    let _running = h.engine.start();
+    until(|| h.fake.calls().full_reads == 1).await;
+    idle_for(Duration::from_millis(100)).await;
+    assert_eq!(h.fake.calls().full_reads, 1, "the others wait");
+
+    h.fake.release_full_reads();
+    until(|| h.fake.calls().full_reads == 4).await;
+}
+
 /// [`CanonicalCodec`] under a new mapping version.
 struct CanonicalV2;
 
@@ -1063,4 +1089,27 @@ async fn reauth_keeps_the_missing_scope_guard_over_a_reconnect() {
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(marker("tasks"), musubi_engine::MISSING_SCOPE);
     assert_eq!(h.sync_due("tasks"), None, "parked");
+}
+
+#[tokio::test]
+async fn a_new_account_reads_its_calendar_before_its_task_lists() {
+    // Collection ids are random: with this many lists the calendar's is
+    // hardly ever the first by chance.
+    let h = H::new();
+    for i in 0..12 {
+        h.fake.add_collection(task_list(&format!("tasks{i}")));
+    }
+    // The first page asked for fails, and leaves its collection marked.
+    let refused = SyncError::Permanent("first".into());
+    h.fake.fail(Op::Page, refused);
+    h.connect_and_sync().await;
+    let failed: Vec<_> = h
+        .store()
+        .collections()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.status.error.is_some())
+        .map(|c| c.remote.remote)
+        .collect();
+    assert_eq!(failed, [cal("cal1")]);
 }

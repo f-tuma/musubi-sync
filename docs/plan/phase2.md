@@ -475,7 +475,7 @@ Engine drží v paměti u kolekce počítadlo `quiet` (čtení za sebou bez změ
 
 ### 7.4 Souběžnost na účet
 
-`limits.max_concurrency_per_account` (kapitola 3.5) omezí počet běžících úloh `Sync` a `Discover` jednoho účtu. Úloha nad limitem se nezačne a vrátí se do fronty s `due` + 1 s. Dnes engine drží jen „jedna úloha na kolekci a jedno zjišťování na účet"; to platí dál.
+`limits.max_concurrency_per_account` (kapitola 3.5) omezí počet běžících úloh `Sync` a `Discover` jednoho účtu. Úloha nad limitem se nezačne a vrátí se do fronty s `due` + 1 s; skončí-li dřív jiná úloha účtu, spustí se hned ta, která čeká nejdéle. Dnes engine drží jen „jedna úloha na kolekci a jedno zjišťování na účet"; to platí dál.
 
 ## 8. Konformační sada
 

@@ -1505,3 +1505,53 @@ async fn removal_resumed_after_a_crash_still_stops_a_pending_channel() {
     assert!(h.fake.channels().is_empty(), "{:?}", h.fake.channels());
     assert_eq!(channel_rows(&h), (vec![], vec![]));
 }
+
+/// A delta that breaks off keeps the pages it wrote and says that it failed;
+/// the one that goes on stores its state with its last page. A poll that finds
+/// nothing writes nothing, yet the time of the sync moves.
+#[tokio::test]
+async fn a_delta_ends_with_its_last_page_and_a_quiet_one_writes_nothing() {
+    let h = H::with(|c| c.page_size = std::num::NonZeroU32::new(1));
+    h.put_at("anchor", 1);
+    h.connect_and_sync().await;
+    let state = || h.collection("cal1").unwrap();
+    let poll = async || {
+        h.advance(h.config.poll_every_push + Duration::from_secs(1));
+        h.engine.run_until_idle().await.unwrap();
+    };
+    let first = state();
+
+    for (i, k) in ["a", "b", "c"].iter().enumerate() {
+        h.put_at(k, 2 + i as i64);
+    }
+    h.fake.fail_after(Op::Page, 2, SyncError::Transient("cut off".into()));
+    poll().await;
+    assert_eq!(h.live("cal1", &["a", "b", "c"]).len(), 2, "two pages written");
+    let cut = state();
+    assert_ne!(cut.cursor, first.cursor);
+    assert_eq!(cut.status.synced_at, first.status.synced_at);
+    assert!(cut.status.error.is_some());
+
+    poll().await;
+    assert_eq!(h.live("cal1", &["a", "b", "c"]).len(), 3);
+    let done = state();
+    assert!(done.status.synced_at > first.status.synced_at);
+    assert_eq!(done.status.error, None);
+    assert_eq!(done.status.coverage, Coverage::Full);
+    assert_eq!(done.status.full_read_at, first.status.full_read_at);
+
+    let deltas = h.fake.calls().deltas;
+    poll().await;
+    assert_eq!(h.fake.calls().deltas, deltas + 1);
+    let quiet = state();
+    assert_eq!((&quiet.status, &quiet.cursor), (&done.status, &done.cursor));
+    let seen = h.engine.synced_at(&quiet);
+    assert!(seen > quiet.status.synced_at, "{seen:?}");
+
+    // An error is stored with the time of the last sync that worked.
+    h.fake.fail(Op::Page, SyncError::Transient("down".into()));
+    poll().await;
+    let failed = state();
+    assert_eq!(failed.status.synced_at, seen);
+    assert!(failed.status.error.is_some());
+}

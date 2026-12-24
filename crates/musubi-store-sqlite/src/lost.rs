@@ -9,8 +9,8 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use musubi_model::TenantId;
 use musubi_model::error::StoreError;
+use musubi_model::{Chain, TenantId};
 
 use crate::outbox::Outbox;
 use crate::schema::{open_probe, probe_version};
@@ -89,7 +89,7 @@ impl LostOutboxes {
             // Opening the tenant fails on it too; the node starts for the others.
             Err(e) => {
                 let e = StoreError::from(e);
-                tracing::error!(tenant = %t, error = %e, "reading main.db");
+                tracing::error!(tenant = %t, error = %Chain(&e), "reading main.db");
                 return false;
             }
         };

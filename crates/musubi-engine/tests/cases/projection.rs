@@ -105,6 +105,7 @@ fn set_delivered_hash(h: &H, e: EntityId, hash: [u8; 32]) {
                 gone: false,
                 delivered_hash: Some(musubi_model::RawHash(hash)),
                 delivery: None,
+                settled: Vec::new(),
                 versions: None,
             }],
         })

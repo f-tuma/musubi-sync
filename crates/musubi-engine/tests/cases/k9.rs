@@ -76,7 +76,7 @@ async fn a_resend_is_sent_before_the_applier_applies_it() {
     let (h, log, m) = ambiguous().await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let held = log.clone();
-    h.engine.record_log(Arc::new(move |cmd: Cmd| {
+    h.engine.record_log(Arc::new(move |cmd: Cmd, _| {
         let outcome = matches!(cmd.kind, CmdKind::Outcome);
         let mut l = held.0.lock().unwrap();
         let pos = Pos(l.len() as u64 + 1);

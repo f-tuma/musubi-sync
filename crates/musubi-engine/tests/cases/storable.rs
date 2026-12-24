@@ -311,19 +311,19 @@ async fn a_change_of_the_series_alone_leaves_its_exceptions_unread() {
     h.put("cal1", "a", "v1", &series, None);
     h.connect_and_sync().await;
     let (e, log) = (h.entity_of("cal1", "a"), Log::default());
-    let without = |raw: &Raw| {
+    let without = |raw: &Raw, _: &std::collections::BTreeSet<_>| {
         let mut v: serde_json::Value = serde_json::from_slice(&raw.body).ok()?;
         v.as_object_mut()?.remove("recurrenceOverrides");
         Some(Raw { media_type: raw.media_type, body: serde_json::to_vec(&v).ok()? })
     };
-    let codecs = |h: &mut H, master| {
+    let codecs = |h: &mut H, excerpt| {
         let project = |v: &serde_json::Value| {
             v.get("recurrenceOverrides").is_none().then(|| v.clone())
         };
         let codecs = Codecs {
             event: Some(DecodeFn::of::<CanonicalCodec>()),
             event_write: Some(WriteFn { encode: canonical().encode, project }),
-            master,
+            excerpt,
             ..Codecs::default()
         };
         h.engine = h.engine_codecs(h.vault.clone(), codecs);

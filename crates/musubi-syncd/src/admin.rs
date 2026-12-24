@@ -17,7 +17,7 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use jiff::Timestamp;
 use musubi_model::control::{ApiKeyHash, ApiKeyRecord, Scope};
-use musubi_model::{ControlStore, Storage, StoreError, TenantId, TenantStore};
+use musubi_model::{Chain, ControlStore, Storage, StoreError, TenantId, TenantStore};
 use musubi_store_sqlite::SqliteControl;
 use musubi_store_sqlite::backup::{self, BackupError};
 use musubi_store_sqlite::datadir::{self, private_dir_all, set_mode};
@@ -72,7 +72,7 @@ pub(crate) async fn create_tenant(State(app): State<Arc<App>>, caller: Caller) -
         a.storage.create_tenant(id)?;
         if let Err(e) = a.control.insert_tenant(id) {
             if let Err(left) = a.storage.delete_tenant(id) {
-                tracing::error!(tenant = %id, error = %left, "data of a tenant not created");
+                tracing::error!(tenant = %id, error = %Chain(&left), "data of a tenant not created");
             }
             return Err(e.into());
         }
@@ -279,7 +279,7 @@ impl From<BackupError> for ApiError {
                 source: source @ StoreError::Busy,
                 ..
             } => source.into(),
-            e => Self::internal(&e),
+            e => Self::internal(&Chain(&e)),
         }
     }
 }

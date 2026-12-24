@@ -114,7 +114,7 @@ pub(crate) async fn collections(State(app): State<Arc<App>>, caller: Caller) -> 
                     EntityKind::Event => Some(a.engine.channel(c)?),
                     _ => None,
                 };
-                Ok::<_, ApiError>(collection_json(c, channel))
+                Ok::<_, ApiError>(collection_json(c, a.engine.synced_at(c), channel))
             };
             cols.iter().map(json).collect::<Result<Vec<Value>, _>>()
         })
@@ -139,8 +139,13 @@ fn password_rejected<'a>(reasons: impl Iterator<Item = &'a str>) -> bool {
     rejected
 }
 
-/// `channel`: of the participants of an event collection ([`musubi_engine::Engine::channel`]).
-fn collection_json(c: &CollectionState, channel: Option<Channel>) -> Value {
+/// `synced_at`: [`musubi_engine::Engine::synced_at`]. `channel`: of the
+/// participants of an event collection ([`musubi_engine::Engine::channel`]).
+fn collection_json(
+    c: &CollectionState,
+    synced_at: Option<Timestamp>,
+    channel: Option<Channel>,
+) -> Value {
     let s = &c.status;
     let coverage = match s.coverage {
         Coverage::None => json!({ "type": "none" }),
@@ -154,7 +159,7 @@ fn collection_json(c: &CollectionState, channel: Option<Channel>) -> Value {
         "channel": channel,
         "gone": c.gone,
         "coverage": coverage,
-        "synced_at": s.synced_at,
+        "synced_at": synced_at,
         "full_read_at": s.full_read_at,
         "error": s.error.as_ref().map(error_json),
     })

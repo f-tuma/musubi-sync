@@ -60,6 +60,18 @@ Předtím čtyři lokální běhy po 200 kolech před rebase (první bez `restor
 - Úložiště, seed `1797998110294522031`: 69 `clear`, 58 `torn`, 34 `kill`, 33 `acks`, 5 `restore`, 1 `restore` přerušená, 0 `hung`; 7987 přijetí, 5379 `Sent`, 2706 `Outcome`, H1 zopakoval 33 přijetí.
 - Celý uzel (kapitola 5a), seed `1797998335994085864`: 57 `acks`, 55 `held`, 51 `lost`, 37 `seen`; 603 potvrzených vytvoření, 41 bez odpovědi, všech 51 ztracených odesláno znovu.
 
+**Opakování pro nasazovaný commit pilotu A** (2026-12-23, `e7fdabd`; od `028b7dd` na `main` se liší jen testem `crates/musubi-testkit/tests/google_server/push.rs`; `scripts/ci.sh --nightly --only powerloss`, 318 s): **200 kol úložiště i 200 kol celého uzlu bez nálezu.** Úložiště: 6638 přijetí, 4177 odeslaných, 2100 `synced`, 0 `hung`. Celý uzel: 549 potvrzených vytvoření, 55 ztracených odesláno znovu, všech 7 bodů pádu.
+
+**Opakování po sloučení výsledku a stavu doručení do jednoho čekaného flushe** (#165, 2026-12-23, jádro 7.3.9, `run.sh <lazyfs> 30`): **30 kol úložiště i 30 kol celého uzlu bez nálezu.** Změna zapisuje `Outcome` bez vlastního čekání (plán 4.1).
+
+- Úložiště: 9 `torn`, 8 `clear`, 8 `kill`, 3 `acks`, 2 `restore`, 0 `hung`; 909 přijetí, 546 `Sent`, 259 `Outcome`, H1 zopakoval 10 přijetí.
+- Celý uzel (kapitola 5a): 10 `held`, 8 `acks`, 5 `lost`, 5 `seen`, 2 `done`; 83 potvrzených vytvoření, 6 bez odpovědi, všech 5 ztracených odesláno znovu.
+
+**Opakování pro zápis do rezervy z nul** (#167, 2026-12-23, jádro 7.3.9, `run.sh <lazyfs> 30`): **30 kol úložiště i 30 kol celého uzlu bez nálezu.** Log běžel s rezervou 1 MiB (plán 3.1).
+
+- Úložiště: 12 `kill`, 8 `torn`, 5 `clear`, 5 `acks`, 0 `hung`; 1309 přijetí, 887 `Sent`, 445 `Outcome`, H1 zopakoval 8 přijetí. Žádné kolo `restore`. Nové body `acceptlog-room-written` a `acceptlog-segment-replace` nastaly po jednom.
+- Celý uzel (kapitola 5a): 9 `held`, 6 `lost`, 6 `seen`, 5 `done`, 4 `acks`; 48 potvrzených vytvoření, 3 bez odpovědi, všech 6 ztracených odesláno znovu.
+
 Tabulka níže je z původního běhu.
 
 ### Stavy podle řádků tabulky 3.2
@@ -101,6 +113,7 @@ K10, položky 4 a 5 Hotovo: test výše končí u outboxu a promítnutí, nevid�
 | --- | --- | --- |
 | `held` | falešný Google provede vložení a odpověď zadrží (`hold_answers`); `kill -9` + `clear-cache` | žádné nové vložení události (počítadlo `POST …/events` falešného serveru), událost u Googlu právě jednou, stav `synced`: `Sent` bez `Outcome` se nikdy neposílá znovu, řeší se přes `locate` |
 | `lost` | Google požadavek zadrží, po výpadku ho zahodí bez provedení (`drop_held`, 503) | `locate` nic nenajde, právě jedno nové vložení, událost u Googlu právě jednou, stav `synced` |
+| `done` | klient dostal `synced` a `Outcome` ještě čeká na další synchronizaci logu; `kill -9` + `clear-cache` ho ztratí | stav `synced` podle značky v `main.db` (plán 4.1); Google nedostane ani nové vložení, ani dotaz na událost |
 | `acks` | vytváření do bodu pádu (`MUSUBI_CRASH_AT`, 7 bodů logu, aplikátoru a promítnutí) nebo do n potvrzení; pak výpadek | každé dosud potvrzené vytvoření (ze všech kol) skončí `synced` s právě jednou událostí u Googlu |
 
 Po každém startu `meta.projected` (`main.db`) ≤ `meta.applied` (`outbox.db`, `Outbox::read_meta`). Stav jiný než `synced` u potvrzené mutace test shodí: Google tu nic neodmítá a id události je rezervovaný klíč, takže `locate` vždy rozhodne (`uncertain` je chyba).
@@ -131,7 +144,7 @@ Omezení: jen Google (DAV a iCloud test nepokrývá), jen vytváření událost�
 
 `scripts/powerloss/dm-log-writes.sh <ext4|xfs|btrfs> <testovací binárka> <replay-log>` spouští koordinátor ručně podle kapitoly 9: při přijetí změn `acceptlog` a před K11. Potřebuje root, loop zařízení a device-mapper, takže běží jen ve VM.
 
-Skript založí uzel na zařízení `log-writes`, `sync` a značku `setup`. Potomek pak přijímá až do `acceptlog-after-sync:$KILL_AT` a dostane `kill -9`. Druhý potomek nastartuje nad konec logu, který po `kill -9` zůstal v page cache, přijímá do `acceptlog-after-sync:$END_AT` a dostane `kill -9`. Pak skript přehraje log od značky `setup` ke každému FUA zápisu (každý `fdatasync` logu i WAL v nějakém skončí), připojí kopii a pustí `powerloss_step`. Start nesmí selhat, žádný klíč ani pozice nesmí být dvakrát, mutace nalezená v jednom bodě musí být ve všech pozdějších a v posledním stavu (konec logu) musí být každé potvrzené přijetí. Skript vypíše počet bodů a stavy konce logu (`TailState`).
+Skript založí uzel na zařízení `log-writes`, `sync` a značku `setup`. Potomek pak přijímá až do `acceptlog-after-sync:$KILL_AT` a dostane `kill -9`. Druhý potomek nastartuje nad konec logu, který po `kill -9` zůstal v page cache, přijímá do `acceptlog-after-sync:$END_AT` a dostane `kill -9`. Pak skript přehraje log od značky `setup` ke každému FUA zápisu a ke každé značce `a<pozice>`, připojí kopii a pustí `powerloss_step`. Start nesmí selhat, žádný klíč ani pozice nesmí být dvakrát, mutace nalezená v jednom bodě musí být ve všech pozdějších a v posledním stavu (konec logu) musí být každé potvrzené přijetí. Značku `a<pozice>` zapíše potomek po každé odpovědi klientovi; v tom bodě musí být každé přijetí potvrzené do té pozice. Je potřeba kvůli rezervě z nul (plán 3.1): zápis do ní nemění délku souboru, jeho `fdatasync` proto končí flushem bez FUA a sám by bod nevytvořil. Skript vypíše počet bodů a stavy konce logu (`TailState`).
 
 ### Výsledek
 
@@ -154,6 +167,22 @@ Výslovně podle K2: **potvrzená dávka se neodřízla** (každý bod viděl v�
 | ext4 | výchozí | 964 | 155 | 765 | 128 | 67 | 2 | 2 | 122 s |
 | XFS | výchozí | 934 | 141 | 747 | 130 | 57 | 0 | 0 | 150 s |
 | btrfs | `nodatacow` | 524 | 172 | 379 | 87 | 58 | 0 | 0 | 72 s |
+
+**Opakování pro #165** (2026-12-23, jádro 7.3.9, výchozí `KILL_AT=60` a `END_AT=200`): **na všech třech FS bez nálezu** v žádném z 2314 bodů. Stav konce v posledním stavu byl na všech FS `NoCommit`.
+
+| FS | mount | FUA bodů | potvrzených přijetí | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | `TornHeader` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 918 | 148 | 777 | 42 | 95 | 4 | 0 | 130 s |
+| XFS | výchozí | 912 | 152 | 783 | 40 | 83 | 4 | 2 | 192 s |
+| btrfs | `nodatacow` | 484 | 177 | 386 | 25 | 73 | 0 | 0 | 124 s |
+
+**Opakování pro #167** (2026-12-23, jádro 7.3.9, výchozí `KILL_AT=60` a `END_AT=200`): **na všech třech FS bez nálezu** v žádném z 2501 bodů. Body jsou FUA zápisy a značky `a<pozice>`. Stav konce v posledním stavu byl na všech FS `NoCommit`.
+
+| FS | mount | FUA bodů | značek potvrzení | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | `TornAfterBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 776 | 158 | 650 | 38 | 243 | 2 | 1 | 121 s |
+| XFS | výchozí | 776 | 134 | 744 | 37 | 126 | 3 | 0 | 190 s |
+| btrfs | `nodatacow` | 500 | 157 | 409 | 20 | 228 | 0 | 0 | 100 s |
 
 ### Varianta H1
 
@@ -178,6 +207,49 @@ Při `kill -9` v `acceptlog-after-write` zůstane bez odpovědi jen dávka, kter
 | ext4 | výchozí | 432 | 70 | 1 (1) | 4321, `NoBatch` | 236 | 139 | 47 | 9 | 1 | 55 s |
 | XFS | výchozí | 432 | 62 | 2 (1) | 1685, `NoCommit` | 265 | 132 | 35 | 0 | 0 | 66 s |
 | btrfs | `nodatacow` | 237 | 68 | 1 (1) | 4945, `NoBatch` | 119 | 88 | 30 | 0 | 0 | 31 s |
+
+**Opakování pro nasazovaný commit pilotu A** (2026-12-23, `e7fdabd`; od `028b7dd` na `main` se liší jen testem `crates/musubi-testkit/tests/google_server/push.rs`): **na všech třech FS bez nálezu**, výchozí varianta i H1. Outbox se od předchozího běhu zavírá bez checkpointu (#147).
+
+| FS | FUA bodů | potvrzených přijetí | FUA bodů s H1 | potvrzených přijetí s H1 |
+| --- | --- | --- | --- | --- |
+| ext4 | 904 | 137 | 348 | 63 |
+| XFS | 834 | 143 | 324 | 65 |
+| btrfs `nodatacow` | 457 | 162 | 165 | 65 |
+
+**Opakování pro #165** (2026-12-23, jádro 7.3.9, `H1=1`, výchozí `KILL_AT=60`): **na všech třech FS bez nálezu.**
+
+| FS | mount | FUA bodů | potvrzených přijetí | z toho opakovaných (`duplicate`) | bod výpadku (záznam, stav konce) | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 320 | 64 | 1 (1) | 3701, `NoBatch` | 232 | 47 | 39 | 2 | 73 s |
+| XFS | výchozí | 308 | 71 | 2 (1) | 1573, `NoCommit` | 235 | 38 | 35 | 0 | 64 s |
+| btrfs | `nodatacow` | 164 | 62 | 1 (1) | 4260, `NoBatch` | 122 | 22 | 20 | 0 | 26 s |
+
+**Opakování pro #167** (2026-12-23, jádro 7.3.9, `H1=1`, výchozí `KILL_AT=60`): **na všech třech FS bez nálezu** v žádném z 1011 bodů.
+
+| FS | mount | FUA bodů | značek potvrzení | z toho opakovaných (`duplicate`) | bod výpadku (záznam, stav konce) | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 312 | 61 | 4 (4) | 3809, `NoBatch` | 201 | 47 | 124 | 1 | 47 s |
+| XFS | výchozí | 322 | 68 | 4 (2) | 1707, `NoCommit` | 149 | 37 | 203 | 1 | 65 s |
+| btrfs | `nodatacow` | 183 | 65 | 4 (4) | 4481, `NoBatch` | 170 | 21 | 57 | 0 | 29 s |
+
+### Varianta WAL=1
+
+`WAL=1 scripts/powerloss/dm-log-writes.sh …` kontroluje commity `main.db`. Od překladu s `HAVE_FDATASYNC` (plán fáze 1, kapitola 6.5) commit, který přepisuje už dost dlouhý WAL, nemění metadata souboru a může skončit flushem bez FUA zápisu, takže přehrávání k FUA bodům by ho minulo. Potomek (`wal::powerloss_wal_child`) proto po každém commitu, který se vrátil, zapíše značku do logu zařízení. Do logu se zápis dostane, až když ho pokryl flush, takže u značky leží jen to, co by přežilo výpadek hned po commitu. U každé značky se připojí kopie, tenant se otevře a musí mít každý commit do ní.
+
+**Běh s `HAVE_FDATASYNC` a WAL psaným dopředu** (2026-12-23, větev `sqlite-fdatasync`, jádro 7.3.9): **na všech třech FS bez nálezu**, na každém 80 commitů. Tentýž kód prošel i ostatními variantami:
+
+| FS | varianta | FUA bodů | potvrzených přijetí | `NoCommit` | `NoBatch` | `Sealed` | `CommitThenPartialBatch` | doba |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| ext4 | výchozí | 766 | 145 | 643 | 42 | 79 | 2 | 106 s |
+| XFS | výchozí | 754 | 135 | 629 | 42 | 83 | 0 | 173 s |
+| btrfs | výchozí | 465 | 170 | 373 | 23 | 69 | 0 | 85 s |
+| ext4 | `H1=1` | 298 | 63 | 210 | 47 | 39 | 2 | 47 s |
+| XFS | `H1=1` | 278 | 65 | 204 | 47 | 27 | 0 | 64 s |
+| btrfs | `H1=1` | 157 | 72 | 107 | 22 | 28 | 0 | 22 s |
+
+V každém běhu H1 bylo jedno opakování a našlo svůj klíč v konci logu (`duplicate`). LazyFS, `run.sh <lazyfs> 30`, prošel také: úložiště 30 kol (11 `torn`, 10 `clear`, 5 `acks`, 3 `kill`, 1 `restore` přerušená, 0 `hung`; 1283 přijetí, 910 `Sent`, 463 `Outcome`), uzel 30 kol (9 `held`, 9 `acks`, 7 `seen`, 5 `lost`; 73 potvrzených).
+
+**Opakování s ořezem nul při zavření tenanta** (2026-12-23, commit `add3229`, totéž jádro): zase bez nálezu. LazyFS po 30 kolech úložiště i uzlu, `WAL=1` na všech třech FS po 80 commitech, výchozí varianta 770 bodů na ext4, 770 na XFS a 442 na btrfs, `H1=1` 320, 294 a 166.
 
 ### VM a prostředí
 
@@ -218,10 +290,10 @@ Skript před během z 12. 12. 2026 nikdy neběžel a měl tři chyby; čtvrtou u
 ## 7. Co test neověřuje
 
 - Chování konkrétního FS při výpadku testem LazyFS: ten simuluje jen ztrátu nesynchronizovaných dat a utržené zápisy nad svou cache. Ext4, XFS a btrfs s `nodatacow` pokryl `dm-log-writes` (kapitola 6), ale jen nad accept logem a outboxy:
-  - body jsou jen FUA zápisy, ne samotné flush bez FUA a ne stavy mezi nimi (stejně jako xfstests generic/482); přeuspořádání zápisů mezi dvěma FUA body nepřehrává;
-  - `powerloss_step` kontroluje přijetí (mutace v outboxech), ne `Sent`, `Outcome`, `main.db` ani `meta.projected`; ty kryje jen LazyFS;
+  - body jsou jen FUA zápisy a odpovědi klientům, ne ostatní flush bez FUA a ne stavy mezi nimi; přeuspořádání zápisů mezi dvěma body nepřehrává;
+  - `powerloss_step` kontroluje přijetí (mutace v outboxech), ne `Sent`, `Outcome` ani `meta.projected`; ty kryje jen LazyFS. Commity `main.db` kontroluje `WAL=1`, ale samostatně, s jedním tenantem a bez logu;
   - jedna zátěž (2 potomci, `KILL_AT=60`, `END_AT=200`), na každém FS jen pár běhů;
-  - varianta H1 jen s jedním bodem zabití (`acceptlog-after-write:60`), jedním až třemi opakovanými klíči a výpadkem jen v posledním FUA bodu před značkou `h1`; po výpadku H1 už žádný potomek nepřijímá.
+  - varianta H1 jen s jedním bodem zabití (`acceptlog-after-write:60`), jedním až třemi opakovanými klíči a výpadkem jen v posledním bodu před značkou `h1`; po výpadku H1 už žádný potomek nepřijímá.
 - `torn-op` cílí jen na první segment potomka; utržené zápisy do WAL `outbox.db`/`main.db` test nevkládá (SQLite má vlastní kontrolní součty WAL).
 - Záloha je uzel přesunutý stranou, ne kopie běžícího uzlu (`admin::backup_into`); obnova z ní je ale kód `musubi-syncd restore` (`datadir::restore`).
 - Jen 4 vlákna a 16 tenantů na jednom uzlu, zátěž pod limity `max_write`.

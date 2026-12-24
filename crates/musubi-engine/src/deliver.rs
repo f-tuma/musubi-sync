@@ -36,7 +36,7 @@ use musubi_model::placement::Delivery;
 use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::store::{
     CanonicalJson, CollectionState, DeliveryState, DueDelivery, EntityView, Include, ItemView,
-    MAX_CMD_BODY, MutationOp, OutcomeBody, PlacementWrite, Pos, ProjectionWrite, SentBody,
+    MAX_CMD_BODY, MutationOp, Pos, SentBody,
 };
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
@@ -65,14 +65,11 @@ use crate::{
     Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, project, storable,
 };
 use candidates::Since;
+pub use record::{Durable, RecordLog};
 
 /// Reason of a delivery refused because its account needs a sign-in; one of
 /// `musubi_model::store::REVIVABLE`.
 const REAUTH_REQUIRED: &str = "reauth_required";
-
-/// Appends a `Sent` or `Outcome` record to the accept log and returns once it
-/// is durable (`Ticket::wait` of `musubi-store-sqlite`). Blocking.
-pub type RecordLog = Arc<dyn Fn(Cmd) -> Result<Pos, EngineError> + Send + Sync>;
 
 /// Conflict rounds of one placement before its deliveries are `conflict`.
 pub(crate) const ROUNDS: u32 = 3;
@@ -154,15 +151,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Forgets what `tenant`'s outbox shows now (`listed`: its due and revivable
 /// deliveries): an outcome it has applied, a delivery it no longer lists
-/// (settled). A `Sent` stays while the delivery is listed. Other tenants'
+/// (settled). A `Sent` stays while the delivery is listed, and an outcome while
+/// the outbox waits for it (`unrecorded`), or it would be recorded again. Other tenants'
 /// entries stay: their outbox was not read.
 fn forget_shown(
     seen: &mut HashMap<(TenantId, Pos, PlacementId), Seen>,
     tenant: TenantId,
     listed: &[DueDelivery],
+    unrecorded: &[(Pos, PlacementId)],
 ) {
     seen.retain(|(t, m, p), seen| {
         *t != tenant
+            || unrecorded.contains(&(*m, *p))
             || listed
                 .iter()
                 .any(|r| (r.mutation, r.placement) == (*m, *p) && *seen != Seen::Done(r.state))
@@ -404,24 +404,37 @@ impl<S: Storage + 'static> Engine<S> {
         &self,
         tenant: TenantId,
     ) -> Result<Vec<tokio::task::JoinHandle<bool>>, EngineError> {
-        let (listed, all) = self
+        let (listed, all, unrecorded) = self
             .read(tenant, |s| {
                 let mut v = s.due_deliveries(BATCH)?;
                 let all = v.len() < BATCH as usize;
                 v.extend(s.revivable()?);
-                Ok((v, all))
+                Ok((v, all, s.unrecorded()?))
             })
             .await?;
         let d = &self.inner.delivery;
-        forget_shown(&mut lock(&d.seen), tenant, &listed);
+        forget_shown(&mut lock(&d.seen), tenant, &listed, &unrecorded);
         if all {
             self.keep_retries(tenant, &listed);
             self.keep_unlisted(tenant, &listed);
         }
+        // Only what this process has not recorded: lost by a crash.
+        let lost: Vec<PlacementId> = {
+            let seen = lock(&d.seen);
+            unrecorded
+                .iter()
+                .filter(|(m, p)| !record::outcome_seen(&seen, tenant, *m, *p))
+                .map(|(_, p)| *p)
+                .collect()
+        };
         let mut placements: Vec<PlacementId> = Vec::new();
-        for r in &listed {
-            if !placements.contains(&r.placement) {
-                placements.push(r.placement);
+        for p in listed
+            .iter()
+            .map(|r| r.placement)
+            .chain(lost.iter().copied())
+        {
+            if !placements.contains(&p) {
+                placements.push(p);
             }
         }
         let mut tasks = Vec::new();
@@ -430,8 +443,16 @@ impl<S: Storage + 'static> Engine<S> {
                 continue;
             }
             let e = self.clone();
+            let lost = lost.contains(&p);
             tasks.push(tokio::spawn(async move {
-                let r = e.deliver_placement(tenant, p).await;
+                let r = match lost {
+                    true => e.record_confirmed(tenant, p).await,
+                    false => Ok(()),
+                };
+                let r = match r {
+                    Ok(()) => e.deliver_placement(tenant, p).await,
+                    Err(err) => Err(err),
+                };
                 lock(&e.inner.delivery.busy).remove(&p);
                 match r {
                     Ok(more) => more,
@@ -1178,7 +1199,7 @@ impl<S: Storage + 'static> Engine<S> {
             false,
             None,
             cx,
-            false,
+            None,
             known,
         )
         .await
@@ -1711,12 +1732,12 @@ impl<S: Storage + 'static> Engine<S> {
             bodies.push(body);
         }
         for body in bodies {
-            self.record(Cmd {
+            let cmd = Cmd {
                 tenant,
                 kind: CmdKind::Sent,
                 body,
-            })
-            .await?;
+            };
+            self.record(cmd, Durable::Now).await?;
         }
         let mut seen = lock(&self.inner.delivery.seen);
         for r in rows {
@@ -1740,77 +1761,6 @@ impl<S: Storage + 'static> Engine<S> {
             };
             seen.insert((tenant, r.mutation, p), s);
         }
-    }
-
-    /// Records the outcome `state` of `rows`. A pending row (a refusal
-    /// before sending) may only fail.
-    async fn settle(
-        &self,
-        tenant: TenantId,
-        p: PlacementId,
-        rows: &[DueDelivery],
-        state: DeliveryState,
-        outcome: Option<Value>,
-    ) -> Result<(), EngineError> {
-        let outcome: Option<CanonicalJson> =
-            outcome.and_then(|v| serde_json::value::to_raw_value(&v).ok());
-        for r in rows {
-            let recorded = matches!(
-                lock(&self.inner.delivery.seen).get(&(tenant, r.mutation, p)),
-                Some(Seen::Sent { .. })
-            );
-            if !recorded && r.state != DeliveryState::Sent && state != DeliveryState::Failed {
-                self.sent(tenant, p, std::slice::from_ref(r), None)
-                    .await?
-                    .map_err(|why| StoreError::Backend(why.into()))?;
-            }
-            let body = OutcomeBody {
-                mutation: r.mutation,
-                placement: p,
-                state,
-                outcome: outcome.clone(),
-            }
-            .encode()?;
-            self.record(Cmd {
-                tenant,
-                kind: CmdKind::Outcome,
-                body,
-            })
-            .await?;
-            lock(&self.inner.delivery.seen).insert((tenant, r.mutation, p), Seen::Done(state));
-            self.inner.delivery.settled.notify_waiters();
-        }
-        Ok(())
-    }
-
-    /// Sets the placement's delivery state in `main.db` (journalled).
-    async fn mark(&self, tenant: TenantId, p: PlacementId, d: Delivery) -> Result<(), EngineError> {
-        self.write(tenant, move |s| {
-            s.project(&ProjectionWrite {
-                through: None,
-                entities: Vec::new(),
-                conflicts: Vec::new(),
-                placements: vec![PlacementWrite {
-                    placement: p,
-                    stored: None,
-                    gone: false,
-                    versions: None,
-                    delivered_hash: None,
-                    delivery: Some(d),
-                }],
-            })
-        })
-        .await?;
-        Ok(())
-    }
-
-    async fn record(&self, cmd: Cmd) -> Result<Pos, EngineError> {
-        let log = self
-            .inner
-            .delivery
-            .log()
-            .ok_or_else(|| StoreError::Backend("delivery without a record log".into()))?;
-        blocking(move || log(cmd)).await
     }
 }
 
@@ -1917,12 +1867,15 @@ mod tests {
         let p = PlacementId::from_u128(3);
         let key = (a, Pos(1), p);
         let mut seen = HashMap::from([(key, Seen::Done(DeliveryState::Synced))]);
-        forget_shown(&mut seen, b, &[]);
+        forget_shown(&mut seen, b, &[], &[]);
         assert!(seen.contains_key(&key), "b's pass dropped a's entry");
-        forget_shown(&mut seen, a, &[row(1, p, DeliveryState::Pending)]);
+        forget_shown(&mut seen, a, &[row(1, p, DeliveryState::Pending)], &[]);
+        assert!(seen.contains_key(&key), "the outcome is not applied yet");
+        // `main.db` ends it, so it is not due; the outbox still has it `sent`.
+        forget_shown(&mut seen, a, &[], &[(Pos(1), p)]);
         assert!(seen.contains_key(&key), "the outcome is not applied yet");
         // Applied: the outbox no longer lists it.
-        forget_shown(&mut seen, a, &[]);
+        forget_shown(&mut seen, a, &[], &[]);
         assert!(seen.is_empty());
     }
 }
