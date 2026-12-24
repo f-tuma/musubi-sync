@@ -54,6 +54,7 @@ pub use accept::Hold;
 pub use accept::{
     Accepted, Acceptor, AcceptorOptions, Clock, DEDUP_WINDOW, HoldAt, OPEN_OUTBOXES, OnApplied,
 };
+pub use applier::WAITING_OUTBOXES;
 use format::MAX_BATCH_BYTES;
 pub use recover::Record;
 use recover::Recovered;

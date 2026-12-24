@@ -224,6 +224,8 @@ impl Acceptor {
             lost: o.lost.clone(),
             log_dir,
             outboxes: Lru::new(o.open_outboxes),
+            unfolded: Vec::new(),
+            since_fold: 0,
             slots: slots.clone(),
             segs,
             fed: head,

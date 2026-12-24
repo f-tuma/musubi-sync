@@ -22,6 +22,16 @@ use serde_json::{Value, json};
 /// write would pass for an idle flush.
 const IDLE_FLUSH: u64 = 34;
 
+/// From this size the checkpointer moves the WAL of `main.db` at once, trying
+/// every [`TRY`]; a smaller one collects commits for longer than this test runs.
+const MOVED_FROM: i64 = 8 << 20;
+const TRY: Duration = Duration::from_millis(50);
+/// A page of `main.db` with its header in the WAL.
+const FRAME: i64 = 24 + 4096;
+
+/// Read connections the store pools per tenant (`IDLE_READERS` in its storage.rs).
+const IDLE_READERS: usize = 4;
+
 /// Syncs by the file they stored.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Syncs {
@@ -35,6 +45,9 @@ struct Syncs {
     /// `outbox.db` itself: one per fold of its WAL.
     outbox_db: usize,
     control_wal: usize,
+    /// Commits of `main.db` that also synced a new header of its WAL: the first
+    /// one after each checkpoint that moved everything.
+    headers: usize,
     /// The tenant's directory: a connection's first sync of a WAL.
     dir: usize,
 }
@@ -118,6 +131,8 @@ struct Counted {
     writes: usize,
     /// The entity of the last write.
     last: String,
+    /// Whether a checkpoint moved all of the WAL of `main.db` and no commit came since.
+    moved: bool,
 }
 
 impl Counted {
@@ -162,15 +177,16 @@ impl Counted {
             trace,
             writes: 0,
             last: String::new(),
+            moved: false,
         };
-        n.rest().await;
+        n.moved = n.rest().await;
         n.trace.skip();
         n
     }
 
-    /// Until no job is due or running, the outbox has every outcome and `main.db`
-    /// holds every commit.
-    async fn rest(&self) {
+    /// Until no job is due or running, the outbox has every outcome and no
+    /// checkpoint of `main.db` is due. Whether the last one moved everything.
+    async fn rest(&self) -> bool {
         until("rest", async || {
             let soon = Timestamp::now().as_microsecond() + 60_000_000;
             let jobs: i64 = (self.w.control_db())
@@ -192,9 +208,11 @@ impl Counted {
                     Ok((r.get(1)?, r.get(2)?))
                 })
                 .expect("wal");
-            (jobs == 0 && unsettled == 0 && frames == moved).then_some(())
+            let rest =
+                jobs == 0 && unsettled == 0 && (frames == moved || frames * FRAME < MOVED_FROM);
+            rest.then_some(frames == moved)
         })
-        .await;
+        .await
     }
 
     /// Sends a mutation and waits for `synced`.
@@ -252,8 +270,11 @@ impl Counted {
 
     /// The syncs since the last call, once the node is at rest.
     async fn cost(&mut self) -> Syncs {
-        self.rest().await;
-        self.trace.next()
+        let before = std::mem::replace(&mut self.moved, false);
+        self.moved = self.rest().await;
+        let mut s = self.trace.next();
+        s.headers = s.main_db + usize::from(before) - usize::from(self.moved);
+        s
     }
 }
 
@@ -268,14 +289,17 @@ fn check_writes(s: &Syncs, writes: usize, took: Duration) {
     check_main(s, 2 * writes, took);
 }
 
-/// Checks what `commits` of `main.db` within `took` cost, from rest to rest. A
-/// checkpoint, one a second and one at the end, syncs the WAL and then
-/// `main.db`, but not `main.db` if a commit came meanwhile. The first commit
-/// after one that moved everything also syncs the new header of the WAL.
+/// Checks what `commits` of `main.db` within `took` cost, from rest to rest: a
+/// sync of the WAL each, and one of its header where [`Syncs::headers`] says.
+/// A checkpoint syncs the WAL and then `main.db`, but not `main.db` if a commit
+/// came meanwhile: it is then tried again.
 fn check_main(s: &Syncs, commits: usize, took: Duration) {
-    let checkpoints = 1 + took.as_secs() as usize;
-    assert!((1..=checkpoints).contains(&s.main_db), "{s:?} in {took:?}");
-    let wal = commits + 1 + s.main_db..=commits + checkpoints + s.main_db;
+    let least = commits + s.headers + s.main_db;
+    let tries = match s.main_db {
+        0 => 0,
+        _ => took.div_duration_f64(TRY) as usize,
+    };
+    let wal = least..=least + tries;
     assert!(wal.contains(&s.main_wal), "not {wal:?}: {s:?} in {took:?}");
 }
 
@@ -344,7 +368,7 @@ async fn a_write_costs_exactly_its_syncs() {
         "{outbox_wal:?}"
     );
     // The writer of the outbox and each pooled reader of `main.db`, once.
-    assert!(dirs <= 5, "{dirs} syncs of the directory");
+    assert!(dirs <= 1 + IDLE_READERS, "{dirs} syncs of the directory");
 
     let cal = n.w.fake.primary();
     for title in ["theirs", "theirs again"] {
@@ -369,12 +393,12 @@ async fn a_write_costs_exactly_its_syncs() {
         let s = n.cost().await;
         println!("a change at Google: {s:?}");
         // `control.db`: the push queues a sync, which queues the next poll and
-        // ends. `main.db`: the page and the state of the collection.
+        // ends. `main.db`: the page with the state of the collection.
         assert_eq!(
             (s.log, s.outbox_wal.len(), s.outbox_db, s.control_wal),
             (0, 0, 0, 3),
             "{s:?}"
         );
-        check_main(&s, 2, took);
+        check_main(&s, 1, took);
     }
 }

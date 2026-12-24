@@ -14,7 +14,7 @@ mod push;
 mod tasks;
 mod write;
 
-pub use codec::{GoogleCodec, master};
+pub use codec::{GoogleCodec, excerpt};
 pub use people::PeopleCodec;
 pub use provider::{GoogleConfig, GoogleProvider};
 pub use tasks::TasksCodec;

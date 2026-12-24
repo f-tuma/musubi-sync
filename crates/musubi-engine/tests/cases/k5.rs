@@ -1064,3 +1064,26 @@ async fn reauth_keeps_the_missing_scope_guard_over_a_reconnect() {
     assert_eq!(marker("tasks"), musubi_engine::MISSING_SCOPE);
     assert_eq!(h.sync_due("tasks"), None, "parked");
 }
+
+#[tokio::test]
+async fn a_new_account_reads_its_calendar_before_its_task_lists() {
+    // Collection ids are random: with this many lists the calendar's is
+    // hardly ever the first by chance.
+    let h = H::new();
+    for i in 0..12 {
+        h.fake.add_collection(task_list(&format!("tasks{i}")));
+    }
+    // The first page asked for fails, and leaves its collection marked.
+    let refused = SyncError::Permanent("first".into());
+    h.fake.fail(Op::Page, refused);
+    h.connect_and_sync().await;
+    let failed: Vec<_> = h
+        .store()
+        .collections()
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.status.error.is_some())
+        .map(|c| c.remote.remote)
+        .collect();
+    assert_eq!(failed, [cal("cal1")]);
+}
