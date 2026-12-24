@@ -1,6 +1,6 @@
 # S3b: a series and its exceptions at a provider that keeps them apart
 
-Status: in progress. Done: the table of pending exceptions (`MAIN_V8`) with its store operations; the hand-over of an occurrence writes and reads it, from the delivery and from every incoming page (`musubi-engine/src/exceptions.rs`); an occurrence edited at Google during our write, or refused by it, is told apart. Open: the measurement below and the series that move. Google Calendar keeps a changed or cancelled occurrence as an event of its own. iCloud and CalDAV keep the whole series in one object and are not concerned.
+Status: in progress. Done: the table of pending exceptions (`MAIN_V8`) with its store operations; the refusals of `MAIN_V9`; the hand-over of an occurrence writes and reads it, from the delivery and from every incoming page (`musubi-engine/src/exceptions.rs`); an occurrence edited at Google during our write, or refused by it, is told apart. Open: the measurement below and the series that move. Google Calendar keeps a changed or cancelled occurrence as an event of its own. iCloud and CalDAV keep the whole series in one object and are not concerned.
 
 ## What holds today
 
@@ -33,7 +33,7 @@ The frozen contract v0.1 does not change.
 
 ## First step: the measurement
 
-`scripts/live/series_move.py run google --account <test account> --config <file> --out <new dir>`, started by the owner, on the Google test calendar only. It answers what Google does with a moved, a cancelled and a renamed occurrence when the series starts an hour later, a day later, repeats by another rule (one that still has every exception, too), or changes its zone, whether exceptions written again hold, and what becomes of the last occurrence when only the start of a series with an `UNTIL` moves. The result goes to `docs/research/`, and the fake Google (`musubi-testkit/src/google.rs`) then behaves as measured. An edit the measurement shows to keep the exceptions is accepted again, before the rest of this package.
+`scripts/live/series_move.py run google --account <test account> --config <file> --out <new dir>`, started by the owner, on the Google test calendar only. It answers what Google does with a moved, a cancelled and a renamed occurrence when the series starts an hour later, a day later, repeats by another rule (one that still has every exception, too), or changes its zone, whether exceptions written again hold, and what becomes of the last occurrence when only the start of a series with an `UNTIL` moves. It also answers what `events.patch` of an unchanged occurrence does: whose etag that occurrence has, what becomes of the etags of the series and of the other occurrences, and whether an etag read before is still accepted. Without a refresh token in the configuration the script opens Google's consent page itself; a run takes about four minutes after that. The result goes to `docs/research/`, and the fake Google (`musubi-testkit/src/google.rs`) then behaves as measured. An edit the measurement shows to keep the exceptions is accepted again, before the rest of this package.
 
 ## Tests
 
