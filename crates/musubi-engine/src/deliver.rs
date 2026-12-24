@@ -1708,9 +1708,7 @@ impl<S: Storage + 'static> Engine<S> {
                 fail(MISSING_SCOPE).await
             }
             EngineError::Sync(SyncError::RateLimited { retry_after }) => {
-                let until =
-                    crate::after(self.now(), retry_after.unwrap_or(Duration::from_secs(30)));
-                self.with_rt(rec, |rt| rt.blocked_until = Some(until));
+                self.rate_limited(rec, retry_after);
                 Ok(Step::Limited)
             }
             // The discovery wakes the delivery. A collection it still lists,

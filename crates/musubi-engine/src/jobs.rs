@@ -324,14 +324,10 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(e) => self.retry(job, e),
                 }
             }
-            EngineError::Sync(SyncError::RateLimited { retry_after }) => {
-                let until = after(self.now(), retry_after.unwrap_or(RATE_LIMIT_WAIT));
-                self.with_rt(rec, |rt| rt.blocked_until = Some(until));
-                Outcome::Retry {
-                    due: until,
-                    count: false,
-                }
-            }
+            EngineError::Sync(SyncError::RateLimited { retry_after }) => Outcome::Retry {
+                due: self.rate_limited(rec, retry_after),
+                count: false,
+            },
             // Not retried until a discovery finds the kind authorised again.
             EngineError::Sync(SyncError::MissingScope { kind }) => {
                 tracing::warn!(collection = ?col, %kind, "missing permission; rediscovering");
@@ -701,6 +697,18 @@ impl<S: Storage + 'static> Engine<S> {
             Ok(true)
         })
         .await
+    }
+
+    /// The provider asked to wait: no request of the account goes out until
+    /// the time returned.
+    pub(crate) fn rate_limited(
+        &self,
+        rec: &AccountRecord,
+        retry_after: Option<Duration>,
+    ) -> Timestamp {
+        let until = after(self.now(), retry_after.unwrap_or(RATE_LIMIT_WAIT));
+        self.with_rt(rec, |rt| rt.blocked_until = Some(until));
+        until
     }
 
     pub(crate) fn rt(&self, rec: &AccountRecord) -> AccountRt {

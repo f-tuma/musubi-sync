@@ -136,16 +136,15 @@ pub trait TenantStore: Send {
         masters: &[RemoteKey],
     ) -> Result<Vec<(RemoteKey, RemoteKey)>, StoreError>;
 
-    /// The entity of the exception of the series `master` of `col` (as in
+    /// The key of the exception of the series `master` of `col` (as in
     /// [`TenantStore::exceptions_of`]) for its occurrence `at`: a live one
-    /// first, else one deleted and not pruned yet, with when it was deleted
-    /// at the provider.
+    /// first, else the last one deleted and not pruned yet.
     fn exception_at(
         &self,
         col: CollectionId,
         master: &RemoteKey,
         at: Timestamp,
-    ) -> Result<Option<(EntityId, Option<Timestamp>)>, StoreError>;
+    ) -> Result<Option<RemoteKey>, StoreError>;
 
     /// The [`PendingException`]s of the placements in `col`, by placement and
     /// occurrence. `Corrupt` for a row in a state this version does not know.

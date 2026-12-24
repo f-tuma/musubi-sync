@@ -978,8 +978,11 @@ impl Filters {
 }
 
 /// The statement of [`range`]: candidates by index (widened for floating
-/// rows), the exact overlap is the caller's. Binds ?1 and ?2 the widened
-/// window, ?3 the least start, ?4 to ?6 the keyset, from ?7 the collections.
+/// rows), the exact overlap is the caller's. The day of a series that an item
+/// of its own has is left out; so is one whose item was deleted here, until the
+/// provider shows that it keeps none ([`Versions::confirmed`]).
+/// Binds ?1 and ?2 the widened window, ?3 the least start, ?4 to ?6 the
+/// keyset, from ?7 the collections.
 fn candidates_sql(q: &RangeQuery, filters: &Filters) -> String {
     // Every kind with occurrences needs no filter: the merge walks
     // `occurrences_time` and `occurrences_long` in page order. Fewer kinds walk
@@ -1002,7 +1005,8 @@ fn candidates_sql(q: &RangeQuery, filters: &Filters) -> String {
         "{keyset} {occ_kinds} {done} {cols}
            AND NOT (o.rid <> {NO_RID} AND i.uid IS NOT NULL AND EXISTS (
              SELECT 1 FROM items x WHERE x.collection = i.collection AND x.uid = i.uid
-               AND x.recurrence_id = o.rid AND x.tombstone = 0 AND x.id <> i.id))",
+               AND x.recurrence_id = o.rid AND x.id <> i.id
+               AND (x.tombstone = 0 OR json_extract(x.versions, '$.confirmed') = 0)))",
         keyset = if q.after.is_some() {
             "AND (o.start, o.entity, o.rid) > (?4, ?5, ?6)"
         } else {
@@ -1277,20 +1281,16 @@ impl TenantStore for SqliteTenant {
         col: CollectionId,
         master: &RemoteKey,
         at: Timestamp,
-    ) -> Result<Option<(EntityId, Option<Timestamp>)>, StoreError> {
+    ) -> Result<Option<RemoteKey>, StoreError> {
         Ok(self.shared.read(|c| {
-            let found = c
-                .prepare_cached(
-                    "SELECT entity, deleted_at FROM items
+            Ok(c.prepare_cached(
+                "SELECT key FROM items
                      WHERE collection = ?1 AND uid = ?2 AND recurrence_id = ?3 AND key <> ?2
                      ORDER BY tombstone, deleted_at DESC LIMIT 1",
-                )?
-                .query_row(params![col.to_bytes(), master.0, us(at)], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()?;
-            let found = found.map(|(id, at)| Ok((EntityId::from_bytes(id), opt_ts(at)?)));
-            found.transpose()
+            )?
+            .query_row(params![col.to_bytes(), master.0, us(at)], |r| r.get(0))
+            .optional()?
+            .map(RemoteKey))
         })?)
     }
 

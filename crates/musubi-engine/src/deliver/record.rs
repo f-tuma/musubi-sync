@@ -11,7 +11,8 @@ use musubi_model::store::{
     PlacementWrite, Pos, ProjectionWrite, Settled, StoredObject,
 };
 use musubi_model::{
-    PlacementId, RemoteKey, RemoteObject, Storage, StoreError, TenantId, TenantStore, Validator,
+    PlacementId, RemoteKey, RemoteObject, Storage, StoreError, SyncError, TenantId, TenantStore,
+    Validator,
 };
 
 use serde_json::Value;
@@ -20,7 +21,7 @@ use serde_json::value::RawValue;
 use super::{BATCH, Seen, Step, Stored, Target, echo, lock, version};
 use crate::asof::{self, AsOf, written};
 use crate::jobs::Cx;
-use crate::{Engine, EngineError, blocking, ingest};
+use crate::{Engine, EngineError, blocking, ingest, restore};
 
 /// When a record the engine appends must be durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,10 +105,10 @@ impl<S: Storage + 'static> Engine<S> {
 
     /// After our deletion of `t`: a provider that keeps the changed
     /// occurrences of a series as objects of their own keeps a deleted one,
-    /// cancelled. It comes in before the deletion is reported, so the series
-    /// never shows that day again and the occurrence can still be restored.
-    /// The deletion stands without it: after a failed read the next sync
-    /// brings it.
+    /// cancelled. Where a conflict of the series is about it, that one comes
+    /// in before the deletion is reported, so that our version can be restored
+    /// at once. Without a conflict, or after a failed read, the next sync
+    /// brings it: the deletion stands without it.
     async fn cancelled(
         &self,
         tenant: TenantId,
@@ -123,11 +124,21 @@ impl<S: Storage + 'static> Engine<S> {
         let (Some(series), Some(_)) = (series, cx.codecs.exceptions) else {
             return Ok(());
         };
-        // Google cancels the occurrences of a deleted series too: those go
-        // with it.
-        let (id, master) = (col.id, [RemoteKey(series.uid.clone())]);
-        let of = self.read(tenant, move |s| s.items_by_remote(id, &master));
-        if of.await?.iter().all(|m| m.tombstone) {
+        let (id, master, at) = (
+            col.id,
+            [RemoteKey(series.uid.clone())],
+            series.recurrence_id,
+        );
+        let asked = self.read(tenant, move |s| {
+            let master = s.items_by_remote(id, &master)?.pop();
+            let (Some(m), Some(at)) = (master.filter(|m| !m.tombstone), at) else {
+                return Ok(false);
+            };
+            let rows = s.conflicts(m.entity)?;
+            let e = s.entity(m.entity, Include::default())?;
+            Ok(e.is_some_and(|e| restore::about(&e, &rows, at)))
+        });
+        if !asked.await? {
             return Ok(());
         }
         let refs = asof::refs(col, [item.key.clone()]);
@@ -142,6 +153,11 @@ impl<S: Storage + 'static> Engine<S> {
         };
         match read.await {
             Err(EngineError::Sync(e)) => {
+                if let SyncError::RateLimited { retry_after } = &e
+                    && let Some(rec) = self.account(cx.account).await?
+                {
+                    self.rate_limited(&rec, *retry_after);
+                }
                 tracing::warn!(tenant = %tenant, placement = %p, error = %e, "a deleted occurrence cannot be read back; the next sync brings it");
                 Ok(())
             }
