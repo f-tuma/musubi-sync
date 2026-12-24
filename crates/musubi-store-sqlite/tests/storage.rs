@@ -12,12 +12,10 @@ use std::time::{Duration, Instant};
 use common::*;
 use jiff::tz::TimeZone;
 use musubi_model::journal::ChangeTarget;
-use musubi_model::remote::MediaType;
-use musubi_model::store::{ItemWrite, RangeQuery};
-use musubi_model::{EntityKind, Raw, Seq, Storage, StoreError, TenantId, TenantStore, TimeWindow};
+use musubi_model::store::RangeQuery;
+use musubi_model::{EntityKind, Seq, Storage, StoreError, TenantId, TenantStore, TimeWindow};
 use musubi_store_sqlite::SqliteStorage;
 use rusqlite::Connection;
-use serde_json::value::RawValue;
 
 fn main_db(dir: &Path, t: TenantId) -> std::path::PathBuf {
     dir.join("tenants").join(t.to_string()).join("main.db")
@@ -34,19 +32,6 @@ fn all(limit: u32) -> RangeQuery {
         limit,
         ids_only: false,
     }
-}
-
-/// An event whose raw body is `size` bytes, unique per key.
-fn big(key: &str, size: usize) -> ItemWrite {
-    let mut w = event(key, "1", 1);
-    let body = format!(r#"{{"id":"{key}","pad":"{}"}}"#, "x".repeat(size));
-    w.raw = Raw {
-        media_type: MediaType::Json,
-        body: body.clone().into_bytes(),
-    };
-    w.raw_hash = w.raw.hash();
-    w.canonical = Some(RawValue::from_string(r#"{"big":true}"#.into()).unwrap());
-    w
 }
 
 #[test]

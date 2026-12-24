@@ -17,6 +17,9 @@ use common::*;
 use musubi_model::{Storage, TenantStore};
 use musubi_store_sqlite::SqliteStorage;
 
+/// How long the runs here leave a commit in the WAL.
+const AFTER: Duration = Duration::from_secs(1);
+
 const POINTS: [&str; 3] = ["checkpoint-ring", "checkpoint-start", "checkpoint-moved"];
 
 /// Writes one item a page until killed, saying each page's number once it is
@@ -28,7 +31,7 @@ fn checkpoint_crash_child() {
         return;
     };
     let dir = Path::new(&dir);
-    let s = SqliteStorage::new(dir, 1).unwrap();
+    let s = SqliteStorage::with_checkpoint_after(dir, 1, AFTER).unwrap();
     let mut tn = s.open(TENANT).unwrap();
     let col = tn.collections().unwrap()[0].id;
     let shm = dir.join(format!("tenants/{TENANT}/main.db-shm"));
@@ -92,7 +95,7 @@ fn kill_at(point: &str, hit: u32) {
     child.wait().unwrap();
     assert!(reached, "{point}:{hit}: the child ended first");
 
-    let s = SqliteStorage::new(d.path(), 1).unwrap();
+    let s = SqliteStorage::with_checkpoint_after(d.path(), 1, AFTER).unwrap();
     let tn = s.open(TENANT).unwrap();
     let items = tn.stats().unwrap().items;
     assert!(items >= said, "{point}:{hit}: {items} of {said} pages");

@@ -3,16 +3,25 @@
 //! A WAL is due only while it may hold a commit that no checkpoint moved to
 //! the database file. A commit that makes it due, or due earlier, rings the
 //! [`Bell`] the checkpointer sleeps on; with nothing due it sleeps until then.
+//!
+//! The first commit after a checkpoint that moved everything starts the WAL
+//! over: SQLite writes a new header and syncs it before the commit's own sync,
+//! whether the file was kept or truncated. So a small WAL is left to collect
+//! commits, for [`CHECKPOINT_AFTER`] at most.
 
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use crate::outbox::WAL_KEPT;
 
 const WAL_SOFT: u64 = 8 << 20;
 const WAL_HARD: u64 = 64 << 20;
 /// Between two checkpoints of a WAL from [`WAL_SOFT`] to [`wal_hard`].
 const BUSY_EVERY: Duration = Duration::from_millis(50);
-/// Between two checkpoints of any other WAL, and from its first new commit.
-const EVERY: Duration = Duration::from_secs(1);
+/// Between two checkpoints of a WAL from [`wal_hard`], and from its first new commit.
+const FULL_EVERY: Duration = Duration::from_secs(1);
+/// The same for a WAL below [`WAL_SOFT`], unless the storage is opened with another.
+pub(crate) const CHECKPOINT_AFTER: Duration = Duration::from_secs(600);
 
 /// The size at which the writer resets the WAL.
 pub(crate) fn wal_hard() -> u64 {
@@ -35,17 +44,20 @@ pub(crate) struct Wal {
     since: Instant,
     /// When the last background checkpoint ended.
     tried: Option<Instant>,
+    /// How long a WAL below [`WAL_SOFT`] holds a commit not moved.
+    after: Duration,
 }
 
 impl Wal {
     /// A WAL found `size` bytes long: whether its frames were moved is not known.
-    pub(crate) fn found(now: Instant, size: u64) -> Self {
+    pub(crate) fn found(now: Instant, size: u64, after: Duration) -> Self {
         Self {
             size,
             commits: u64::from(size > 0),
             moved: 0,
             since: now,
             tried: None,
+            after,
         }
     }
 
@@ -54,13 +66,23 @@ impl Wal {
         if self.commits == self.moved {
             return None;
         }
-        // Over the hard limit the writer resets the WAL; a PASSIVE then
-        // holds the checkpoint lock and makes that reset fail.
-        Some(if (WAL_SOFT..wal_hard()).contains(&self.size) {
+        Some(if self.size >= wal_hard() {
+            // The writer resets this WAL; a PASSIVE meanwhile holds the
+            // checkpoint lock and makes that reset fail.
+            self.since + FULL_EVERY
+        } else if self.size >= WAL_SOFT {
             self.tried.map_or(self.since, |t| t + BUSY_EVERY)
         } else {
-            self.since + EVERY
+            self.since + self.after
         })
+    }
+
+    /// Whether the tenant closes without a checkpoint: the WAL then stays, a
+    /// part of the database, and the next open goes on with it, as with an
+    /// outbox. One with everything moved is removed by the close, which syncs
+    /// nothing.
+    pub(crate) fn kept_at_close(&self) -> bool {
+        self.due().is_some() && self.size <= WAL_KEPT
     }
 
     /// A commit left the WAL `size` bytes long. True if the checkpointer,
@@ -160,6 +182,9 @@ mod tests {
     }
     use Step::*;
 
+    /// Longer than the other two, as [`CHECKPOINT_AFTER`] is.
+    const AFTER: Duration = Duration::from_secs(5);
+
     const STEPS: [Step; 8] = [
         Commit(1),
         Commit(WAL_SOFT),
@@ -168,7 +193,7 @@ mod tests {
         Run { moves_all: true },
         Run { moves_all: false },
         Pass(BUSY_EVERY),
-        Pass(EVERY),
+        Pass(AFTER),
     ];
 
     #[derive(Debug, Clone, Copy)]
@@ -182,7 +207,7 @@ mod tests {
 
     /// Every order of seven of the steps, with the commits really in the WAL and the
     /// checkpointer's sleep modelled beside: a commit not moved is due within
-    /// a second of the last step that could move it, and the checkpointer is
+    /// [`AFTER`] of the last step that could move it, and the checkpointer is
     /// awake, rung or asleep no longer than until then. With all moved
     /// nothing is due.
     #[test]
@@ -190,7 +215,7 @@ mod tests {
         for start in [0, 1, WAL_SOFT] {
             for n in 0..STEPS.len().pow(7) {
                 let mut now = Instant::now();
-                let mut wal = Wal::found(now, start);
+                let mut wal = Wal::found(now, start, AFTER);
                 let (mut written, mut moved) = (u64::from(start > 0), 0);
                 let (mut thread, mut rung) = (Thread::Looking, false);
                 let mut code = n;
@@ -237,7 +262,7 @@ mod tests {
                     let due = wal.due();
                     assert_eq!(due.is_some(), written > moved, "{}", state());
                     if let (Some(due), Thread::Asleep(until)) = (due, thread) {
-                        assert!(due <= now + EVERY, "{}", state());
+                        assert!(due <= now + AFTER, "{}", state());
                         let wakes = rung || until.is_some_and(|until| until <= due);
                         assert!(wakes, "{}", state());
                     }
