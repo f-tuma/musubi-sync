@@ -467,7 +467,7 @@ Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešném
 | B9 | rekurence | 10 000 sérií v okně 2026–2031 (fáze 0: 2,2–3,1 s) | hlídat regresi |
 | W1 | uzel v klidu | 0 a 2 spící účty, 10 s: v kolika sekundách se některé vlákno probudilo (`voluntary_ctxt_switches`), zapsané bajty a CPU | nejvýš 5 sekund z 10, 0,1 KiB/s a 5 ms CPU/s |
 | W2 | cena dotazu | dotaz na nezměněnou kolekci 20 událostí, nejlevnější (`sync-token`) a nejdražší (bez ETagu) odpověď serveru | 64 a 95 KiB zapsaných na dotaz, 1 a 2,5 požadavku |
-| W3 | cena změny | 2 účty nad falešným Googlem: dávka 50 vytvoření, úprav a smazání, 20 úprav po jedné | nejvýš jedno čtení na účet a okno `COALESCE`, v dávce 4,5 KiB zapsaných na změnu a 1 KiB za každé čtení, 160 KiB na jednotlivou změnu |
+| W3 | cena změny | 2 účty nad falešným Googlem: dávka 50 vytvoření, úprav a smazání, 20 úprav po jedné | nejvýš jedno čtení na účet a okno `COALESCE`, v dávce 4,5 KiB zapsaných na změnu a 1 KiB za každé čtení, 100 KiB na jednotlivou změnu |
 
 Provedení (K7):
 
@@ -521,18 +521,21 @@ Co která kontrola zachytí:
 
 B6 (velikost WAL) a počty požadavků a vláken na rychlosti stroje nezávisí. B3, B3t a B4 berou i v malém 200 vzorků, protože p99 z méně než 100 je nejhorší vzorek.
 
-**W1 až W3 jsou počty, ne časy** (`counts.rs`): v malém i plném běhu mají stejnou velikost i meze. Naměřeno 23. 12. 2026: osm běhů najednou při zátěži kolem 24, uzel s #155 (ladicí sestavení), a jeden běh s uzlem před #138 a #139 (`a92817e`), který mezemi neprojde.
+**W1 až W3 jsou počty, ne časy** (`counts.rs`): v malém i plném běhu mají stejnou velikost i meze. Naměřeno 24. 12. 2026 na btrfs, ostré sestavení: tři běhy v klidu a osm běhů najednou při zátěži (čtyři CPU sdílené s dvanácti vytíženými smyčkami), stejně tolikrát týž uzel bez #166. Sloupec „Před #138 a #139“ je jeden běh ladicího sestavení `a92817e` z 23. 12. 2026, který mezemi neprojde.
 
-| | Osm běhů | Před #138 a #139 | Mez |
-| --- | --- | --- | --- |
-| W1, 0 a 2 účty, sekund s probuzením z 10 | 2 a 2–3 | 10 a 10 | 5 |
-| W1, zapsané KiB/s | 0,00 | 0,27 a 0,22 | 0,1 |
-| W1, CPU ms/s | 0–1 | 9 a 9 | 5 |
-| W2, zapsané KiB na dotaz, `sync-token` a bez ETagu | 58,0–60,7 a 83,8–86,3 | 58,9 a 87,0 | 64 a 95 |
-| W2, požadavků na dotaz | 1,00 a 1,97–2,00 | 1,00 a 2,00 | 1 a 2,5 |
-| W3, čtení kalendářů v dávce: vytvoření, úpravy, smazání | 2, 2, 6–17 | 18, 29, 22 | podle délky dávky |
-| W3, zapsané KiB na změnu v dávce: vytvoření, úpravy, smazání | 4,2–4,5, 4,1–4,5, 8,1–17,3 | 26,2, 32,1, 26,3 | 4,5 + počet čtení |
-| W3, zapsané KiB na jednotlivou úpravu | 142–145 | 137 | 160 |
+| | V klidu | Při zátěži | Bez #166, klid a zátěž | Před #138 a #139 | Mez |
+| --- | --- | --- | --- | --- | --- |
+| W1, 0 a 2 účty, sekund s probuzením z 10 | 2 a 2 | 2 a 1–3 | 2 a 2–3 | 10 a 10 | 5 |
+| W1, zapsané KiB/s | 0,00 | 0,00 | 0,00 | 0,27 a 0,22 | 0,1 |
+| W1, CPU ms/s | 0–1 | 0 | 0–1 | 9 a 9 | 5 |
+| W2, zapsané KiB na dotaz, `sync-token` | 52,9–54,3 | 42,8–48,2 | 57,0–58,4 a 50,7–60,0 | 58,9 | 64 |
+| W2, zapsané KiB na dotaz, bez ETagu | 78,3 | 73,1–86,0 | 78,0–78,3 a 68,3–84,0 | 87,0 | 95 |
+| W2, požadavků na dotaz, `sync-token` a bez ETagu | 1,00 a 1,98–2,00 | 1,00 a 1,94–2,12 | 1,00 a 1,88–2,12 | 1,00 a 2,00 | 1 a 2,5 |
+| W3, čtení kalendářů v dávce: vytvoření, úpravy, smazání | 2, 2, 2 | 90–98, 68–85, 88–95 | 2, 2, 2 a 92–97, 89–98, 25–81 | 18, 29, 22 | podle délky dávky |
+| W3, zapsané KiB na změnu v dávce: vytvoření, úpravy, smazání | 4,4, 3,6–3,8, 3,2–3,6 | 59,6–65,2, 43,9–56,9, 55,9–61,7 | 4,3–4,5, 4,1–4,4, 3,3–4,2 a 65,8–69,7, 62,4–67,1, 21,2–55,4 | 26,2, 32,1, 26,3 | 4,5 + počet čtení |
+| W3, zapsané KiB na jednotlivou úpravu | 86,4–90,4 | 73,3–76,9 | 117,9–120,4 a 107,0–109,6 | 137 | 100 |
+
+Mez jednotlivé úpravy leží mezi uzlem s #166 a bez něj. Ve W2 a v dávkách se obě sestavení překrývají nebo se liší jen o málo, jejich meze proto #166 nehlídají. Na ext4 a XFS zapíše uzel víc, protože před log a WAL píše nuly (`phase3.md` 3.1); meze platí pro btrfs, kde běží `scripts/ci.sh`.
 
 Časovač, který uzel budí každou sekundu, dá ve W1 10 sekund z 10 a mezí neprojde (vyzkoušeno na checkpointeru). Sekundy se počítají místo probuzení proto, že jednorázová událost na zatíženém stroji probudí všechna vlákna naráz a počet probuzení pak přeroste i mez, která by časovač chytila. Dávka se na pomalejším stroji rozdělí do více čtení a každé stojí asi 1 KiB na změnu, proto mez dávky počítá s čteními, která opravdu proběhla, a ta mají vlastní strop.
 

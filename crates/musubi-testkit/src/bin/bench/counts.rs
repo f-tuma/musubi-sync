@@ -158,7 +158,7 @@ pub(super) async fn w3(o: &Opts) -> Vec<Row> {
         "single updates",
         kib(&singles, SINGLES),
         unit,
-        160.0,
+        100.0,
     ));
     let c = l
         .burst("W3", "deletes", EVENTS, async || {
