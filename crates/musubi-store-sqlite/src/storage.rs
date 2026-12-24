@@ -83,9 +83,24 @@ struct Inner {
 struct Open {
     lru: HashMap<TenantId, (Arc<Shared>, Instant)>,
     live: HashMap<TenantId, Weak<Shared>>,
-    /// The WAL of every tenant opened so far: one kept at the close holds its
-    /// first commit not moved for as long as if the tenant had stayed open.
+    /// The WAL of every tenant in `live` and of each closed one that kept its
+    /// own: that holds its first commit not moved for as long as if the tenant
+    /// had stayed open.
     wals: HashMap<TenantId, Arc<Mutex<Wal>>>,
+}
+
+impl Open {
+    /// Drops the tenants without a handle, and their WALs unless kept.
+    fn forget_closed(&mut self) {
+        let Self { live, wals, .. } = self;
+        live.retain(|t, shared| {
+            let open = shared.strong_count() > 0;
+            if !open && wals.get(t).is_some_and(|w| !lock_wal(w).kept_at_close()) {
+                wals.remove(t);
+            }
+            open
+        });
+    }
 }
 
 impl SqliteStorage {
@@ -248,7 +263,7 @@ impl Inner {
         }
         let first = o.lru.is_empty() && evicted.is_none();
         o.lru.insert(t, (shared.clone(), now));
-        o.live.retain(|_, w| w.strong_count() > 0);
+        o.forget_closed();
         drop(o);
         drop(evicted);
         // The checkpointer closes it once idle. With others cached it wakes up
@@ -859,6 +874,42 @@ impl Drop for Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_tenant_is_remembered_only_for_the_wal_it_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let s = SqliteStorage::new(d.path(), 1).unwrap();
+        let [moved, grown, kept, last] = [1, 2, 3, 4].map(TenantId::from_u128);
+        // The cache holds one tenant: each open closes the one before.
+        let open = |t| {
+            s.create_tenant(t).unwrap();
+            s.inner.open(t).map_err(|e| e.0).unwrap()
+        };
+        let commit = |shared: &Shared, sql: &str| {
+            let r = shared.write(|tx| Ok(tx.execute_batch(sql)?));
+            r.map_err(|e| e.0).unwrap();
+        };
+        let small = "PRAGMA user_version = user_version";
+
+        let shared = open(moved);
+        commit(&shared, small);
+        shared.passive().map_err(|e| e.0).unwrap();
+        assert!(shared.wal().due().is_none());
+        drop(shared);
+        commit(
+            &open(grown),
+            "CREATE TABLE big (b); INSERT INTO big VALUES (zeroblob(1 << 20))",
+        );
+        commit(&open(kept), small);
+        open(last);
+        // Purges `kept`, which `open(last)` closed.
+        s.inner.open_mut().forget_closed();
+
+        let o = s.inner.open_mut();
+        let mut wals: Vec<_> = o.wals.keys().copied().collect();
+        wals.sort();
+        assert_eq!(wals, [kept, last]);
+    }
 
     /// No clock runs here: the checkpoint stays due at the same instant.
     #[test]
