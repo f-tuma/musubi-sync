@@ -11,7 +11,6 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use musubi_model::store::{Cmd, Pos};
 
@@ -20,9 +19,8 @@ use super::TailState;
 use super::format::{
     self, Body, Crc, CrcIndex, F_WRITE_END, HEADER_LEN, Header, HeaderRead, MAX_BATCH, TAIL_MAX,
 };
-use super::{
-    AcceptLogError, Event, Probe, SyncKind, random_id, segment_path, sync, sync_dir, write_once,
-};
+use super::segment::{Segment, create_segment, remove_unfinished};
+use super::{AcceptLogError, Event, Probe, SyncKind, random_id, segment_path, sync, write_once};
 
 /// A data record of the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,16 +29,6 @@ pub struct Record {
     pub pos: Pos,
     /// The command.
     pub cmd: Cmd,
-}
-
-/// The segment the writer appends to.
-pub(super) struct Segment {
-    pub file: File,
-    pub seed: Crc,
-    /// The next write's `w`.
-    pub w: u32,
-    pub len: u64,
-    pub created: Instant,
 }
 
 /// What [`read`] found.
@@ -77,53 +65,6 @@ pub(super) struct Recovered {
     pub segments: Vec<(u64, PathBuf)>,
     /// The new segment, durable, empty.
     pub active: Segment,
-}
-
-/// Creates segment `seg-<first_pos>` with a new `seg_id`: header, `fdatasync`,
-/// `fsync` of the directory, before any record goes in. With `replace` an
-/// existing segment of that name is replaced: the header goes to
-/// `<name>.tmp` first and is renamed over it once durable, so a crash leaves
-/// either segment and never none (plan 3.3: the newest segment is never
-/// deleted).
-pub(super) fn create_segment(
-    dir: &Path,
-    log_id: u64,
-    first_pos: u64,
-    replace: bool,
-    probe: &Probe,
-) -> Result<Segment, AcceptLogError> {
-    let h = Header {
-        log_id,
-        seg_id: random_id()?,
-        first_pos,
-    };
-    let path = segment_path(dir, first_pos);
-    let tmp = path.with_extension("log.tmp");
-    let mut file = if replace {
-        // A `.tmp` left by a crash here is overwritten.
-        File::options()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&tmp)?
-    } else {
-        File::options().create_new(true).append(true).open(&path)?
-    };
-    write_once(&mut file, &format::encode_header(h), probe)?;
-    sync(&file, SyncKind::Header, probe)?;
-    if replace {
-        probe.point("acceptlog-segment-replace");
-        std::fs::rename(&tmp, &path)?;
-    }
-    probe.point("acceptlog-segment-created");
-    sync_dir(dir, probe)?;
-    Ok(Segment {
-        file,
-        seed: Crc::seeded(h.log_id, h.seg_id),
-        w: 0,
-        len: HEADER_LEN as u64,
-        created: Instant::now(),
-    })
 }
 
 /// The `log_id` in the header of the oldest segment of `dir`; `None` without
@@ -468,7 +409,9 @@ pub(super) fn read(
                 bytes: torn as u64,
             });
         }
-        if s.o < b.len() {
+        // Room added ahead of the records, or what a torn write left as zeros.
+        let zeros = b[s.o..].iter().all(|&x| x == 0);
+        if !zeros {
             let w_d = match s.last {
                 None => 0,
                 Some((w, end)) => w.saturating_add(u32::from(end)),
@@ -490,11 +433,11 @@ pub(super) fn read(
             break;
         };
         #[cfg(feature = "crash-points")]
-        let clean = s.o == b.len() && s.kept == s.records.len();
+        let clean = zeros && s.kept == s.records.len();
         #[cfg(feature = "crash-points")]
         {
             state = match (batch.committed, batch.commit_alone) {
-                (false, _) if s.k == b.len() => TailState::NoCommit,
+                (false, _) if zeros && s.k == s.o => TailState::NoCommit,
                 (false, _) => TailState::TornAfterBatch,
                 (true, true) if clean => TailState::Sealed,
                 (true, true) => TailState::CommitThenTornWrite,
@@ -534,11 +477,13 @@ pub(super) fn read(
 
 impl Found {
     /// Cuts and seals the last segment as [`read`] decided and starts the new
-    /// segment at `head + 1`, all durable.
+    /// segment at `head + 1`, all durable. Removes what a crash left of an
+    /// unfinished segment.
     pub(super) fn finish(
         self,
         dir: &Path,
         log_id: u64,
+        room: u64,
         probe: &Probe,
     ) -> Result<Recovered, AcceptLogError> {
         #[cfg(feature = "crash-points")]
@@ -550,18 +495,19 @@ impl Found {
             commit,
         } = &self.tail
         {
-            let mut f = File::options().append(true).open(path)?;
+            let f = File::options().write(true).open(path)?;
             if k < len {
                 f.set_len(*k)?;
                 probe.event(Event::Truncate);
             }
             probe.point("acceptlog-recover-cut");
             // Seal: the kept tail, possibly only in the page cache after `kill -9`, becomes durable here.
-            write_once(&mut f, commit, probe)?;
+            write_once(&f, commit, *k, probe)?;
             sync(&f, SyncKind::Seal, probe)?;
         }
+        remove_unfinished(dir)?;
         let replace = matches!(self.tail, Tail::Replace);
-        let active = create_segment(dir, log_id, self.head + 1, replace, probe)?;
+        let active = create_segment(dir, log_id, self.head + 1, replace, room, probe)?;
         let mut segments = self.segments;
         segments.push((self.head + 1, segment_path(dir, self.head + 1)));
         Ok(Recovered {

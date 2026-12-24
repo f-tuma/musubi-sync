@@ -694,3 +694,5 @@ fn acceptlog_concurrent_submits_recover_in_order() {
 
 #[cfg(feature = "crash-points")]
 mod probed;
+
+mod room;

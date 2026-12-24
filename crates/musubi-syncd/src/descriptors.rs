@@ -1,6 +1,6 @@
 //! How many tenant outboxes stay open, from the process's file descriptors.
 
-use musubi_store_sqlite::acceptlog::OPEN_OUTBOXES;
+use musubi_store_sqlite::acceptlog::{OPEN_OUTBOXES, WAITING_OUTBOXES};
 
 use crate::config::Config;
 use crate::{CONCURRENCY, OPEN_TENANTS};
@@ -8,6 +8,8 @@ use crate::{CONCURRENCY, OPEN_TENANTS};
 /// One open outbox: the applier's writer and the accept path's reader, each
 /// with the file, its `-wal` and its `-shm`.
 const PER_OUTBOX: usize = 6;
+/// One closed outbox that waits for its WAL to be folded: only the writer.
+const PER_WAITING: usize = 3;
 /// One tenant the storage keeps open: `main.db` with its writer and idle
 /// readers, and a reader of the outbox.
 const PER_TENANT: usize = 16;
@@ -37,7 +39,7 @@ pub(crate) fn open_outboxes(c: &Config) -> usize {
 
 /// The number of outboxes, and how many `limit` has room for.
 fn choose(configured: Option<usize>, limit: Option<usize>) -> (usize, Option<usize>) {
-    let others = OPEN_TENANTS * PER_TENANT + 2 * CONCURRENCY;
+    let others = OPEN_TENANTS * PER_TENANT + 2 * CONCURRENCY + WAITING_OUTBOXES * PER_WAITING;
     let room = limit.map(|l| l.saturating_sub(others) / PER_OUTBOX);
     let fitting = room.map_or(OPEN_OUTBOXES, |r| r.clamp(OPEN_OUTBOXES, MOST));
     (configured.unwrap_or(fitting), room)
@@ -63,10 +65,10 @@ mod tests {
         for (limit, want, short) in [
             (256, 64, true),
             (1024, 64, true),
-            (1919, 64, true),
-            (1920, 64, false),
-            (2048, 85, false),
-            (4096, 426, false),
+            (1946, 64, true),
+            (1947, 64, false),
+            (2048, 80, false),
+            (4096, 422, false),
             (65_536, 1024, false),
             (usize::MAX, 1024, false),
         ] {
@@ -75,7 +77,7 @@ mod tests {
             assert_eq!(open > room.unwrap(), short, "limit {limit}");
         }
         assert_eq!(choose(None, None), (64, None));
-        assert_eq!(choose(Some(500), Some(4096)), (500, Some(426)));
+        assert_eq!(choose(Some(500), Some(4096)), (500, Some(422)));
     }
 
     #[test]

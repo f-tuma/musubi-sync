@@ -17,19 +17,22 @@
 //! - Z7: 64, 128 and 512 tenants written in turn, with 64 outboxes open and
 //!   with all of them: accept, apply after the acknowledgement, descriptors,
 //!   the node's start and the opening of one outbox.
+//! - `fold`: what folding the WALs of closed outboxes adds to the apply after
+//!   the acknowledgement, without a pause and with 50 ms between the accepts.
+//!   Takes a minute and runs only when named.
 //!
 //! Z1 with the deliveries' `Sent`/`Outcome` and during an import is the
 //! `bench` binary's (`musubi-testkit`), over HTTP.
 //! shortcut: no switch for the commit record in the next batch's write (Z4's second half); add one when `commit_idle` is tuned.
 //!
 //! Run: `cargo bench -p musubi-store-sqlite --features crash-points --bench acceptlog --locked`,
-//! with `-- Z7` only that one.
+//! with `-- Z7` or `-- fold` only that one.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use musubi_model::store::{AcceptBody, MutationOp};
+use musubi_model::store::{AcceptBody, MutationOp, Pos};
 use musubi_model::{ControlStore, EntityId, EntityKind, TenantId};
 use musubi_store_sqlite::SqliteControl;
 use musubi_store_sqlite::acceptlog::{Accepted, Acceptor, AcceptorOptions, Event, SyncKind};
@@ -42,6 +45,11 @@ fn main() {
         10
     };
     let only = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    if only.as_deref() == Some("fold") {
+        for gap in [0, 0, 0, 50] {
+            fold(Duration::from_millis(gap));
+        }
+    }
     if only.is_none() {
         accepts(scale);
         z6_start(scale);
@@ -284,31 +292,48 @@ fn z6_start(scale: usize) {
     );
 }
 
-/// Z7: `rounds` accepts for each of `tenants`, one tenant after another, with
-/// `open` outboxes kept open. In turn is the LRU's worst case: with fewer open
-/// than tenants every apply and every key lookup opens an outbox.
-fn z7_in_turn(tenants: usize, open: usize, rounds: usize) {
-    let (d, control, ids) = node_dir(tenants);
-    let applied = Arc::new(Mutex::new(HashMap::new()));
-    let opts = || {
-        let mut o = options(&d);
-        o.open_outboxes = open;
-        let applied = applied.clone();
-        o.on_applied = Some(Arc::new(move |_, pos| {
-            applied.lock().expect("applied").insert(pos, Instant::now());
-        }));
-        o
-    };
-    let acc = Acceptor::open(control.clone(), opts()).expect("acceptor");
+/// When the applier had applied each position.
+type Applied = Arc<Mutex<HashMap<Pos, Instant>>>;
+
+/// What the accepts of [`in_turn`] took.
+struct InTurn {
+    lat: Vec<Duration>,
+    /// From the ack to the apply.
+    lag: Vec<Duration>,
+    fds: usize,
+}
+
+/// `open` outboxes kept open, the applies noted in `applied`.
+fn in_turn_options(d: &tempfile::TempDir, open: usize, applied: &Applied) -> AcceptorOptions {
+    let mut o = options(d);
+    o.open_outboxes = open;
+    let applied = applied.clone();
+    o.on_applied = Some(Arc::new(move |_, pos| {
+        applied.lock().expect("applied").insert(pos, Instant::now());
+    }));
+    o
+}
+
+/// `rounds` accepts for each of `ids`, one tenant after another, `gap` after
+/// each ack.
+fn in_turn(
+    acc: &Acceptor,
+    ids: &[TenantId],
+    applied: &Applied,
+    rounds: usize,
+    gap: Duration,
+) -> InTurn {
     let body = body(480);
     let round = |r: usize| {
         let one = |&t: &TenantId| {
             let t0 = Instant::now();
-            let Accepted::New(ticket) = accept(&acc, t, format!("k{r}"), &body) else {
+            let Accepted::New(ticket) = accept(acc, t, format!("k{r}"), &body) else {
                 unreachable!("keys are unique")
             };
             let pos = ticket.wait().expect("ack");
-            (pos, t0.elapsed(), Instant::now())
+            let ack = Instant::now();
+            std::thread::sleep(gap);
+            (pos, ack - t0, ack)
         };
         ids.iter().map(one).collect::<Vec<_>>()
     };
@@ -318,12 +343,64 @@ fn z7_in_turn(tenants: usize, open: usize, rounds: usize) {
     let acked: Vec<_> = (1..=rounds).flat_map(round).collect();
     let fds = std::fs::read_dir("/proc/self/fd").expect("fds").count();
     acc.prune().expect("prune");
-    let at = applied.lock().expect("applied").clone();
-    let mut lat: Vec<Duration> = acked.iter().map(|a| a.1).collect();
-    let mut lag: Vec<Duration> = acked
-        .iter()
-        .map(|(pos, _, ack)| at[pos].saturating_duration_since(*ack))
-        .collect();
+    let at = applied.lock().expect("applied");
+    InTurn {
+        lat: acked.iter().map(|a| a.1).collect(),
+        lag: acked
+            .iter()
+            .map(|(pos, _, ack)| at[pos].saturating_duration_since(*ack))
+            .collect(),
+        fds,
+    }
+}
+
+/// The `p` quantile of `v` in ms.
+fn quantile(v: &mut [Duration], p: f64) -> f64 {
+    v.sort();
+    v[((v.len() - 1) as f64 * p) as usize].as_secs_f64() * 1e3
+}
+
+/// `fold`: 20 tenants in turn with 4 outboxes open, 40 accepts each: enough for
+/// the WAL of every closed outbox to be folded twice.
+fn fold(gap: Duration) {
+    let (d, control, ids) = node_dir(20);
+    let applied = Applied::default();
+    let acc = Acceptor::open(control, in_turn_options(&d, 4, &applied)).expect("acceptor");
+    let mut r = in_turn(&acc, &ids, &applied, 40, gap);
+    let wal = |t: &TenantId| {
+        let dir = d.path().join("tenants").join(t.to_string());
+        std::fs::metadata(dir.join("outbox.db-wal"))
+            .expect("wal")
+            .len()
+    };
+    let wal = ids.iter().map(wal).max().unwrap_or(0);
+    acc.close().expect("close");
+    let slow = r.lag.iter().filter(|l| l.as_millis() >= 5).count();
+    println!(
+        "fold, {} ms between accepts: {} accepts, p99 {:.2} ms; applied p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms after the ack, {slow} of them 5 ms or more; largest wal {} KiB",
+        gap.as_millis(),
+        r.lat.len(),
+        quantile(&mut r.lat, 0.99),
+        quantile(&mut r.lag, 0.95),
+        quantile(&mut r.lag, 0.99),
+        quantile(&mut r.lag, 1.0),
+        wal >> 10,
+    );
+}
+
+/// Z7: `rounds` accepts for each of `tenants`, one tenant after another, with
+/// `open` outboxes kept open. In turn is the LRU's worst case: with fewer open
+/// than tenants every apply and every key lookup opens an outbox.
+fn z7_in_turn(tenants: usize, open: usize, rounds: usize) {
+    let (d, control, ids) = node_dir(tenants);
+    let applied = Applied::default();
+    let opts = || in_turn_options(&d, open, &applied);
+    let acc = Acceptor::open(control.clone(), opts()).expect("acceptor");
+    let InTurn {
+        mut lat,
+        mut lag,
+        fds,
+    } = in_turn(&acc, &ids, &applied, rounds, Duration::ZERO);
     acc.close().expect("close");
     let t0 = Instant::now();
     let acc = Acceptor::open(control, opts()).expect("reopen");
@@ -340,10 +417,7 @@ fn z7_in_turn(tenants: usize, open: usize, rounds: usize) {
             took
         })
         .collect();
-    let q = |v: &mut Vec<Duration>, p: f64| {
-        v.sort();
-        v[((v.len() - 1) as f64 * p) as usize].as_secs_f64() * 1e3
-    };
+    let q = quantile;
     println!(
         "Z7 {tenants} tenants in turn, {open} outboxes open: accept p50 {:.2} ms, p95 {:.2} ms; applied p50 {:.2} ms, p95 {:.2} ms after the ack; {fds} descriptors; node start {:.0} ms; opening one outbox p50 {:.2} ms, p95 {:.2} ms",
         q(&mut lat, 0.5),

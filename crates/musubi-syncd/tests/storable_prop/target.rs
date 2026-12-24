@@ -22,7 +22,7 @@ impl Target {
                 event_write: Some(WriteFn::of::<Event, GoogleCodec>()),
                 task_write: Some(WriteFn::of::<Task, TasksCodec>()),
                 contact_write: Some(WriteFn::of::<Contact, PeopleCodec>()),
-                master: Some(musubi_google::master),
+                excerpt: Some(musubi_google::excerpt),
                 ..c
             },
             false => Codecs {
@@ -32,7 +32,7 @@ impl Target {
                 event_write: Some(WriteFn::of::<Event, IcalCodec>()),
                 task_write: Some(WriteFn::of::<Task, IcalCodec>()),
                 contact_write: Some(WriteFn::of::<Contact, VCardCodec>()),
-                master: Some(musubi_ical::master),
+                excerpt: Some(musubi_ical::excerpt),
                 ..c
             },
         }

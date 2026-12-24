@@ -4,29 +4,35 @@ Done on 2026-12-23 on a **made-up node**, not on the pilot host: Pilot A runs wi
 decision of that day (`docs/plan/pilot-a.md` 2.3). It shows that `backup` and `restore` of the version to be
 deployed work, for the copies made before a fix and for the day backups come back.
 
-**Commit:** `ac27ab8358abc2220929061327b8998840669e31`, the same tree as `28a9952`. The deployed commit will be a
-later one; the drill is repeated with it (`docs/ops/pilot-a-redeploy.md` section 1).
+**Commit:** `028b7ddf8927b7e01c6db9bc6889bab5486a74d5`, the one to be deployed (`docs/ops/pilot-a-redeploy.md`
+section 1). An earlier drill of the same day, on `ac27ab8` (the tree of `28a9952`), passed the same steps.
 
 ## Set-up
 
 Docker 29 with Swarm inside one container on the development machine; the image of the commit as service
 `musubi-pilot-a-bsvqr9`; one tenant with a Google and an iCloud account against the repository's fake providers,
-seven collections, 118 items after one canary run. Made-up data only.
+seven collections. The data was written by the running version, `ca516fe`, and migrated by the first start of the
+new image, with a Google contact, a Google event and an iCloud event sent but unanswered and a second Google contact
+waiting: 122 items. Made-up data only.
 
 ## Steps and results
 
 | Step | Result |
 | --- | --- |
-| Canary run, then the block of `pilot-a-redeploy.md` 9.1 on the running node | `{"tenants":1}`, files with `backup-complete.json` |
+| Start of the new image on the old files, answers still held back | `control.db` 3, `main.db` 6, `outbox.db` 4; the three writes stay `sent`, the waiting one is sent |
+| The block of `pilot-a-redeploy.md` 9.1 on the running node | `{"tenants":1}`, files with `backup-complete.json`; the four writes are in it, unfinished |
+| The answers come back | all four `synced` on the running node |
 | Copy off the node to another file system and back, readable by uid 10001 | `restore` checks size and SHA-256 of every file and accepted it |
-| One event created after the backup, `synced` | mutation 61, 119 items |
-| Stop the node; copy its `accept-log` into an empty volume; `restore --from <copy>` without network | `restored control.db and 1 tenants` (restore marker 63), `by id and by their 1 idempotency keys` |
-| Start the result with `--network none` | no name resolves; 118 entities and 118 items, as `backup_content.py` counts in the backup; both accounts `active` |
-| A new event on it | position 64, above the marker; stays `sent`, it cannot reach the provider |
-| `restore` once more into another empty volume, which becomes the service's `/data` | one node on the new volume, 118 and 118, both accounts `active` |
+| One event created after the backup, `synced` | mutation 73, 123 items |
+| Stop the node; copy its `accept-log` into an empty volume; `restore --from <copy>` without network | `restored control.db and 1 tenants` (restore marker 75), `by id and by their 1 idempotency keys` |
+| Start the result with `--network none` | no name resolves; 122 entities and 122 items, as `backup_content.py` counts in the backup; both accounts `active` |
+| A new event on it | position 76, above the marker; stays `sent`, it cannot reach the provider |
+| `restore` once more into another empty volume, which becomes the service's `/data` | one node on the new volume, 122 and 122, both accounts `active` |
 | The lost mutation, by its id and by a retry with its key | `410 lost_in_restore` both times |
-| A new event | position 64, `synced` at the first attempt |
-| Objects at the fake Google afterwards | the lost event once, the one after the restore once, the one of the node without network none; the node reads the lost one again, 120 items |
+| A new event | position 77, `synced` at the first attempt |
+| Objects at the fake Google afterwards | the lost event once, the one after the restore once, the one of the node without network none; the node reads the lost one again, 124 items |
+| The four writes that were unfinished in the backup, delivered in between by the node before the restore | `synced`, still one object each |
+| The backup mounted read-only and writable; a plain copy of the data volume | restored both times; refused, it has no `backup-complete.json` |
 
 Passed.
 
