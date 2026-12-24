@@ -1,12 +1,12 @@
 # Performance baseline, December 2026
 
 Where the node spends CPU, memory, disk and network, per account and per operation, and what to do first so that it fits a small server.
-Measured on 2026-12-22 at `de07b3d` plus the bench code of this change; no production code changed. Corrected on 2026-12-23 after review: the reading of "written", where a poll's syncs go, and proposals 1, 3, 4, 8 and 10.
+Measured on 2026-12-22 at `de07b3d` plus the bench code of this change; no production code changed. Corrected on 2026-12-23 after review: the reading of "written", where a poll's syncs go, and proposals 1, 3, 4, 8 and 10. Chapters 1 to 4 describe `de07b3d`; chapter 7 has the numbers after #138, #139 and #140.
 Each claim is **measured**, **inferred** (from code or from the numbers next to it) or a **guess**.
 
 ## 1. Summary
 
-- **An idle node costs about 1 % of a core whatever it holds** (measured: 9.3 ms CPU/s with no account, 13.0 ms/s with 256; Pilot A: 1.43 %). Nearly all of it is a scheduler that opens a write transaction 40 times a second to find nothing due. An idle account by itself costs next to nothing.
+- **An idle node costs about 1 % of a core whatever it holds** (measured: 9.3 ms CPU/s with no account, 13.0 ms/s with 256; Pilot A: 1.43 %). Nearly all of it is a scheduler that opens a write transaction 40 times a second to find nothing due. An idle account by itself costs next to nothing. **With #138, #139 and #140 this is gone**: at most 0.33 ms/s with 0 to 256 accounts (chapter 7).
 - **Memory follows open tenants, not data**: about 1.3 MiB of RSS each up to the cap of 64 open ones. Past the cap RSS keeps growing (217 MiB at 256) although only 59 MB is live; the rest is freed memory the allocator keeps.
 - **A poll that finds nothing writes 60 KiB and syncs the disk about 6 times**, four of them only to record that nothing changed; against a server without sync-token and ctag it writes 563 KiB. The request itself is small: 0.4 KiB down.
 - **Bulk work is cheap**: 0.04 to 0.07 ms CPU per event for imports and DAV bursts. SQLite is the largest stage, parsing the second.
@@ -36,7 +36,7 @@ The groups run only when named, so the existing smoke and nightly runs take as l
 
 - **CPU** is `utime + stime` of the node, in ticks of 10 ms: over 30 s that resolves 0.33 ms/s.
 - **Written** is `wchar`: every `write`, `writev` and `pwrite`, to files and to anything else. It includes the 8-byte wake-ups between threads and vectored writes to sockets; only `send` and `sendmsg` are left out. **To disk** is `write_bytes` (what the kernel sends to the device), both from `/proc/<pid>/io`.
-- **File writes against "written"** (measured, `strace` of C2 and C3): files are 95 to 100 % of it in every row but two. In the single updates they are 43 % (DAV, about 394 KiB per update) and 22 % (Google, about 166 KiB); the rest went through calls the trace did not record, most likely answers on sockets (inferred).
+- **File writes against "written"** (measured, `strace` of C2 and C3): files are 95 to 100 % of it in every row but two. In the single updates they are 43 % (DAV, about 394 KiB per update) and 22 % (Google, about 166 KiB); the rest are answers on sockets (measured later, chapter 7).
 - **Stages** come from `perf record` (user space, 999 Hz, frame pointers) on a release build with symbols, cut by the phase times `bench` prints. **Syncs** are `fsync` and `fdatasync` calls counted by `strace`. **Heap** is `heaptrack`. Each ran separately. The tables take time, CPU, bytes and requests from the plain runs, the Syncs column and every sync count from the `strace` run, the stages from the `perf` run.
 - **Sync counts depend on timing**, because the accept log groups commits and pushes are coalesced for 150 ms. Under `strace` the Google burst of creates took 8.66 s instead of 8.60 s, but the API creates took 23 % longer over DAV and 12 % less through Google. Read the burst counts as good and the API counts as approximate.
 - **When the `strace` runs were made:** on 22 December, C2 between about 20 and 22 h and C1 and C3 at about 22:10, all with the bench code on `de07b3d`. This covers the sync breakdown of C2, the file writes against "written" and the two idle seconds of C1. Their load was not recorded, so take counts and bytes from them, not times.
@@ -159,17 +159,17 @@ In order of gain against effort and risk. The numbers are names and stay as firs
 
 | Order | # | Proposal | Measured now | Expected | Effort | Risk |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 11 | `lease_due` reads first, with cached statements | 69 % of 9.3 ms/s idle, 68 % of that parsing | about half the idle CPU (inferred) | S | low: the tick stays |
-| 2 | 2 | A repeated notification does not commit, a new one does not sync (#138 has the first half) | 1.5 syncs per change in a Google burst, 0.03 over DAV | about 0.4 with the first half (inferred), less with both | S | low |
-| 3 | 3 | A quiet poll writes nothing to `main.db`; then one commit instead of two | 60 KiB, 5.9 syncs per poll | 2 syncs and about 51 KiB, then 1 sync and about 26 KiB (inferred) | S, then M | low, then medium: crash between the steps |
-| 4 | 4 | An unchanged listing is recognised by its hash | 563 KiB, 8.0 syncs per poll of 500 | about 60 KiB, like ctag; less after 3 (inferred) | S | medium: a wrong skip hides a change |
-| 5 | 1 | Wake the scheduler by the next due job (#139) | 9.3 ms/s idle, 69 % `lease_due` + 13 % loop | under 2 ms/s (inferred) | M | medium: a missed wake-up delays a sync |
-| 6 | 9 | Checkpoint only a WAL that has something new (#140) | 20 to 24 % of idle CPU with 64 open tenants | near 0 (inferred) | S | medium: WAL must stay bounded |
-| 7 | 5 | Close idle tenants, lighter connections | 1.3 MiB per open tenant | about half (guess) | M | low: reopening costs time |
-| 8 | 6 | gzip, and `fields` for Google | 0.7 to 1.0 KiB per imported event | 3 to 10 times less (guess; 15.5 times on repetitive test bodies) | S | low: CPU to unpack |
-| 9 | 7 | Return freed memory | 217 MiB RSS for 59 MB live | near 100 MiB (guess) | S | low, needs an A/B run |
-| 10 | 8 | Queue the whole catch-up in one commit | 1,304 ms with 256 tenants | several times less (guess) | S | low |
-| 11 | 10 | Fewer syncs per API write | about 10 syncs per create over DAV, 5.5 of them the log | unknown until `commit_idle` is measured | S to measure | high: durability of accepted writes; **owner's decision** |
+| half done | 2 | A repeated notification does not commit, a new one does not sync (#138 has the first half) | 1.5 syncs per change in a Google burst, 0.03 over DAV | **first half in #138**: 0.16 syncs per change (measured); the second half is open | S | low |
+| done | 1 | Wake the scheduler by the next due job (#139) | 9.67 ms/s idle | **#139**: 0.33 ms/s, with #138 (measured) | M | medium: a missed wake-up delays a sync |
+| done | 9 | Checkpoint only a WAL that has something new (#140) | 3.67 and 4.00 ms/s with 64 and 256 accounts, after #139 | **#140**: 0.33 and 0 ms/s (measured) | S | medium: WAL must stay bounded |
+| 1 | 3 | A quiet poll writes nothing to `main.db`; then one commit instead of two | 60 KiB, 5.9 syncs per poll | 2 syncs and about 51 KiB, then 1 sync and about 26 KiB (inferred) | S, then M | low, then medium: crash between the steps |
+| 2 | 4 | An unchanged listing is recognised by its hash | 563 KiB, 8.0 syncs per poll of 500 | about 60 KiB, like ctag; less after 3 (inferred) | S | medium: a wrong skip hides a change |
+| 3 | 5 | Close idle tenants, lighter connections | 1.3 MiB per open tenant | about half (guess) | M | low: reopening costs time |
+| 4 | 6 | gzip, and `fields` for Google | 0.7 to 1.0 KiB per imported event | 3 to 10 times less (guess; 15.5 times on repetitive test bodies) | S | low: CPU to unpack |
+| 5 | 7 | Return freed memory | 217 MiB RSS for 59 MB live | near 100 MiB (guess) | S | low, needs an A/B run |
+| 6 | 8 | Queue the whole catch-up in one commit | 1,304 ms with 256 tenants | several times less (guess) | S | low |
+| 7 | 11 | `lease_due` reads first, with cached statements | nothing left to gain on an idle node after 1 | less CPU on a busy node (not measured) | S | low |
+| 8 | 10 | Fewer syncs per API write | about 10 syncs per create over DAV, 5.5 of them the log | unknown until `commit_idle` is measured | S to measure | high: durability of accepted writes; **owner's decision** |
 
 ### Spec seeds
 
@@ -269,29 +269,101 @@ Times are noisy on a shared machine; counts are not. The gate should judge count
 
 Five smoke runs in a row on the loaded machine (measured; the runs shared it with other builds):
 
-| Value | Range over five runs | Proposed limit |
+| Value | Range (five runs; the values after #138 three) | Proposed limit |
 | --- | --- | --- |
 | C2 written per poll, sync-token and ctag | 58.4 to 59.0 KiB | 70 KiB |
 | C2 written per poll, ETags only and nothing | 85.0 to 90.4 KiB | 110 KiB |
-| C2 requests per poll | 1, 1, 1 and 2, always | exactly these |
+| C2 requests per poll, sync-token, ctag and ETags only | 1, always | exactly 1 |
+| C2 requests per poll, nothing | 2.00, once 2.18 after #140 | 2.5 |
 | C3 written per imported event, DAV and Google | 32.1 to 34.2 and 38.1 to 39.1 KiB | 42 and 48 KiB |
 | C3 requests per imported event, DAV and Google | 0.50 to 0.54 and 0.21 to 0.23 | 0.65 and 0.30 |
 | C3 written per create through the API, DAV | 193 to 232 KiB | 300 KiB |
 | C4 written per update | 52.0 to 52.6 KiB | 65 KiB |
 | C1 RSS with 2 accounts (their writers still open) | 21.0 to 22.0 MiB | 30 MiB |
-| C1 CPU with 0 accounts | 5 to 10 ms/s (10 ms clock ticks over 2 s) | 25 ms/s |
-| Bursts, single updates, every time in ms | up to 2.3 times apart | report only |
+| C1 CPU with 0 accounts | 5 to 10 ms/s (10 ms clock ticks over 2 s); 0 after #139 | 5 ms/s, one tick |
+| C1 written with 0 accounts | 0.2 to 0.3 KiB/s; 0.0 after #139 | 0.1 KiB/s |
+| C3 written per change in a Google burst: creates, updates, deletes | 15.5 to 21.7, 17.6 to 33.2, 16.0 to 22.8 KiB; after #138 8.9 to 9.3, 10.1 to 14.0, 4.8 to 5.3 KiB | 12, 18 and 7 KiB |
+| Other bursts, single updates, every time in ms | up to 2.3 times apart | report only |
 
 - **Where:** a step in `scripts/ci/steps.toml` once #132 is merged, in the `bench` group next to `bench-smoke`: `target/release/bench --smoke --only C1,C2,C3,C4`. C1 to C4 at smoke size take about 60 s, nearly all of it waiting; the build is shared with `bench-smoke`.
 - **How:** give the `Row`s of these groups budgets like the other benchmarks have; a value over its budget fails `bench` already. No retries, no comparison with an earlier run.
-- **Thresholds** are ceilings to lower with each proposal: when one lands, set its limit to about 1.3 times the new value in the same change.
+- **Thresholds** are ceilings to lower with each proposal: when one lands, set its limit to about 1.3 times the new value in the same change. The limits for the idle node and the Google bursts are already those after #138 and #139.
 - **Commits per operation** are counted exactly by `crates/musubi-engine/tests/cases/cost.rs` (a delivered edit, a notification, a sync), on every run of the engine tests and under any load. One commit more fails it.
 - **Syncs are not covered by this gate**, and written bytes do not stand in for them: a commit writes the same page with `synchronous=NORMAL` and with `FULL`, so a sync more or less does not show. The commit counts above do not see a commit that changes from `NORMAL` to `FULL` either. Count the syncs in the release run, with `perf stat -e syscalls:sys_enter_fdatasync,syscalls:sys_enter_fsync` where root is available (this machine allows it only to root) or else with `strace` limited to those two calls.
 - **Release only:** the full C1 to C5, under `heavy --measure`, compared by eye with this report.
 
-## 7. Open points
+## 7. After #138, #139 and #140
 
-- To run again on a quiet machine: C1 and C2 at smoke size against the gate table, the sync counts of the Google burst and the API creates with a trace of those two calls only, the unexplained writes of the single updates, and C1 to C5 on `b77e7ae`. Two inferred gains need a run as well: "under 2 ms/s" idle for proposal 1, and "about half the idle CPU" for proposal 11.
+Measured on 2026-12-23. "Before" is `a92817e`, whose node is that of `28a9952`; "#138" is `6732dc5`, "#138 and #139" `d32b7e0`, "all three" and "after" `a65f432`. Bench and machine are the same.
+
+**Idle node** (C1 at full size, 30 s each, load 1.5 to 6.6), CPU in ms/s:
+
+| Accounts | Before | #138 and #139 | All three |
+| --- | --- | --- | --- |
+| 0 | 9.67 | 0.33 | 0 |
+| 1 | 10.67 | 1.00 | 0 |
+| 16 | 11.00 | 1.67 | 0 |
+| 64 | 14.67 | 3.67 | 0.33 |
+| 256 | 15.33 | 4.00 | 0 |
+
+- One clock tick is 0.33 ms/s here, so 0 means less than that, not nothing.
+- "Written" falls from 0.3 KiB/s to 0.0: the 40 wake-ups a second are gone.
+- What #139 leaves at 16 accounts and more is the checkpointer; #140 removes it.
+
+**Google bursts** of 3,200 changes (C3 at full size, two rounds of each state in turn, load 4 to 11), per change:
+
+| | Seconds before | after | CPU ms before | after | Written KiB before | after |
+| --- | --- | --- | --- | --- | --- | --- |
+| Creates | 75.58, 6.75 | 3.16, 4.13 | 2.869, 0.900 | 0.412, 0.531 | 74.9, 38.8 | 21.7, 25.7 |
+| Updates | 44.34, 5.85 | 3.73, 4.57 | 2.062, 0.700 | 0.419, 0.500 | 53.1, 28.9 | 18.9, 18.9 |
+| Deletes | 59.32, 5.53 | 0.65, 4.19 | 2.478, 0.669 | 0.247, 0.516 | 50.8, 21.9 | 5.6, 11.6 |
+
+- **Syncs** (`strace` of the sync calls only): the burst of creates needs 512 to 513, 0.16 per change, against 4,732 (1.5) at `de07b3d`; updates 266 to 293 and deletes 276 to 326, about 0.1 per change. The ranges come from the clocks of the trace and of the phases, which match only to about a second. Creates through the API are unchanged: about 9 syncs each over DAV (1,810 for 200), 35 through Google (7,054 for 200).
+- **DAV import, 16,000 events:** two of the five runs with all three changes took almost twice as long, the two that alternated with runs of "before". They also sent more requests:
+
+  | Run | Seconds | `sync-collection` REPORTs |
+  | --- | --- | --- |
+  | Before, two runs | 2.58, 2.51 | 80, 80 |
+  | All three, alternating with those | 4.51, 4.80 | 102, 104 |
+  | All three, full C1 to C5 | 2.50 | 79 |
+  | All three, under `strace` | 2.59, 2.59 | 83, 84 |
+
+  **Cause** (inferred from the code and these counts): the account has four calendars and runs two jobs at once. A job without a free slot went away for exactly one second, even if a slot came free at once, and then competed with the polls of the finished calendars. The extra REPORTs are those polls. The wait is older than the three changes; #161 removes it. Small imports (C3 at smoke size) then take 1.0 instead of 1.9 s, faster in 12 of 12 pairs. At full size on a machine at a load of 18 to 25 it showed no gain (7.6 against 7.2 s, medians of 8), so that it explains these two slow runs is not proven. The Google import moves as much without the changes (2.86 and 5.23 s before).
+- The remaining rows of C3 show no clear change. Their times and p50s move between runs of the same binary: the API creates over DAV had a p50 of 75.9 and 12.7 ms before, 58.0 and 73.7 ms after.
+- **The writes of the single updates are explained** by a second trace that is kept (956 KiB written per update over DAV, 774 through Google). More than half are answers on sockets: 504 to 524 KiB (DAV) and 578 to 596 KiB (Google). Files are 424 to 463 and 172 to 174 KiB. The ranges come from the second by which the clocks of the trace and of the phases may differ; the sums are within 4 % of what was counted.
+
+**Push to event** (B5, 200 pushes, budget 20 ms for the p99), every full run:
+
+| | p50 ms | p99 ms |
+| --- | --- | --- |
+| Before | 4.9, 5.2, 5.4, 4.8, 10.4 | 23.1, 37.2, 7.5, 39.2, 41.0 |
+| #138 and #139 | 5.0, 4.1, 4.4 | 14.4, 13.6, 8.4 |
+| All three | 8.4, 9.3, 9.2, 3.8, 4.2 | 20.5, 18.0, 18.2, 6.0, 20.9 |
+
+- **In the full runs the p99 is not worse.** It misses its budget in four of five runs before and in two of five after.
+- **One value is not explained:** a smoke run (worst of 5 pushes) with all three changes gave **2,154.2 ms** with a p50 of 28.8 ms, untraced, at a load of 17 to 21. Its raw result was not kept, so it can only be taken from the notes of that day.
+- The worst of the smoke runs that were kept: 1,007.5 ms before (11 runs), 11.9 ms with #138 and #139 (11 runs), 132.4 ms with all three (11 runs).
+- **The p50 follows the disk.** In a trace of both later states a push needs the same number of syncs (5.5 and 5.6), and a single sync takes 5 to 9 ms, changing within one run. That #140 adds nothing to the p50 is inferred from this; five runs are too few to measure it.
+
+**Memory** (RSS in MiB, C1 at full size; left out are one run of each state that was swapped out and one of each that ended early, chapter 8):
+
+| Accounts | `de07b3d` | Before | #138 and #139 | All three |
+| --- | --- | --- | --- | --- |
+| 16 | 39.3 | 39.1, 41.5 | 45.2 | 44.2, 43.5 |
+| 64 | 98.9 | 104.4, 98.9 | 114.1 | 112.8, 112.9 |
+| 256 | 216.6 | 139.9, 126.7 | 239.7 | 234.0, 153.1 |
+
+- **An idle node holds more memory than before, from 16 accounts on and growing with their number:** 2 to 6 MiB with 16, 8 to 15 MiB with 64. It comes with #138 or #139, not with #140.
+- **It is not live heap.** `heaptrack` with 64 accounts finds 63.9 MB in use before, 64.2 MB with #138 and 64.9 MB with all three, so at most 1 MB of the difference. The rest is freed memory that glibc keeps (by exclusion).
+- **What holds the heap** (all three changes): 1.0 MB with 0 accounts, 65.0 MB with 64, 61.7 MB with 256. 97 % of it are the SQLite connections of the at most 64 open tenants, about 1 MB per tenant: page caches 35 MB, lookaside 12 MB, prepared statements 11 MB, schemas 4 MB. Threads (24 to 28) and buffers per account do not matter.
+- With 256 accounts the same comparison gives 13 to 113 MiB more, but `de07b3d`, without the changes, also reached 217 MiB, so the size of the difference is open there.
+- **Restart with 256 tenants** (worst of 5) says nothing about the changes: 1.9 and 19.1 s before, 7.7 s with #138 and #139, 1.7 and 8.3 s with all three.
+
+## 8. Open points
+
+- To run again on a quiet machine: C1 to C5 at full size on the current main. C4 was not repeated after #138 to #140.
+- Creating a tenant answered 500 in one memory run before the changes and in one with all three, at the same time. The logs were not kept and six rounds of two nodes creating 256 tenants each did not repeat it, so the cause is not known. #162 logs the cause of such an answer and fixes a creation that answered 201 although its sync had failed.
+- Whether proposal 11 still helps a busy node is not measured.
 - Nothing here was measured on a small server. Repeat C1 to C3 on one before promising a number of accounts.
 - TLS cost and real compression ratios are unknown.
 - The remaining memory above the live heap is put down to the allocator by exclusion, not by a heap dump of glibc's free lists.
