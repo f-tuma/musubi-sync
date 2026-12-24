@@ -337,17 +337,32 @@ Each deploy is one commit of `main`, pinned three ways: the `deploy/pilot-a` bra
    docker image inspect "$APP" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'  # must equal $C
    docker logs "$cid" 2>&1 | grep 'listening on'
    curl -s -o /dev/null -w '%{http_code}\n' "$API/v1/collections"   # 401: node up, API needs a key
+   curl -sS -o /dev/null -w '%{http_code}\n' -H @/etc/musubi-pilot-a/tenant.h "$API/v1/collections"   # 200: the tenant is open
+   docker logs "$cid" 2>&1 | grep 'tenant not opened'       # prints nothing
    ```
+   `listening on` and the `401` also come from a node that refuses the tenant. The `200` with its key is
+   what shows that it is open, on every version. On the very first deploy there is no tenant yet: run
+   that check after section 8.
 6. Record in the pilot log: `C`, the CI run link, the image id, the time, the reason (plan
    section 6: only P0 and P1 fixes change the deployed digest).
 
 **Rolling back a deploy** to the previous commit `R`: repeat steps 3 to 5 with `R`. If the schema
 changed between `R` and `C`, the older binary refuses the newer files (`SchemaTooNew`,
-`crates/musubi-store-sqlite/src/schema.rs`) and the task stops; then restore
+`crates/musubi-store-sqlite/src/schema.rs`) and leaves them unchanged. What that looks like depends on the
+file:
+
+| Newer file | The older node |
+| --- | --- |
+| `control.db` | does not start: the task stops with `schema version … is newer than supported …` |
+| `outbox.db` of any tenant | does not start, the same way |
+| `main.db` of a tenant | **starts and looks healthy**: `listening on` and the `401` of step 5 are there, the other tenants run. This tenant is neither read, written nor synced: its requests answer `500 tenant_too_new`, and the log and Sentry have one error `tenant not opened` for it at each start. Its jobs keep retrying, each time with a warning `job failed; retrying` in the log. Builds without `tenant_too_new` answer `500 internal` and log `replaying accepted mutations` instead |
+
+In each case restore
 the backup of step 2 by section 10.1, steps 5 to 10: `pre-deploy-$C`, or in Pilot A `$B/data`. Its step 8
 deploys `R` on the restored volume, and step 10 says what clients see of the mutations accepted after that
-backup. The column `mutations.edits` of `outbox.db` (`OUTBOX_V4`) is such a change: it only adds, but the
-first start of the newer node raises the file's version, so from then on going back needs that backup.
+backup. The column `mutations.edits` of `outbox.db` (`OUTBOX_V4`) and the table `settled_deliveries` of
+`main.db` (`MAIN_V7`) are such changes: they only add, but the first start of the newer node raises the
+file's version, so from then on going back needs that backup.
 
 ## 8. Tenant and accounts
 
@@ -745,6 +760,8 @@ where its steps run. Set `HOST` there, and `APP` on `$HOST` as soon as step 4 ga
      -v /etc/musubi-pilot-a/config.json:/etc/musubi-syncd/config.json:ro \
      "$APP" restore --config /etc/musubi-syncd/config.json --from /backup
    ```
+   The backup is mounted read-only on purpose: `backup` writes its databases without a WAL, and `restore` opens them
+   read-only. A directory without `backup-complete.json`, such as a plain copy of a data volume, is refused.
    It must print `restored control.db and N tenants … (restore marker M)`, and then which lost changes
    it knows by key: note that line for step 10. If it refuses the copied log as behind the backup or
    damaged, add `--discard-log`; the restore then knows no keys, as without a log.

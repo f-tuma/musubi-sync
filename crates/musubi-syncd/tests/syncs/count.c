@@ -1,7 +1,9 @@
 /*
  * Preloaded into the node by tests/syncs.rs: appends a line per fsync and
- * fdatasync to the file MUSUBI_SYNCS before the call returns, "<size> <path>"
- * with the size of the file when it was called.
+ * fdatasync to the file MUSUBI_SYNCS before the call returns, "<size> <end>
+ * <path>" with the size of the file when it was called and the end of the last
+ * pwrite to it: the accept log writes its records into room it already has, so
+ * its size does not show them.
  *
  * It counts at the system call, so SQLite, the standard library and a raw
  * syscall all pass here: a seccomp filter (no root needed) turns each into a
@@ -49,10 +51,26 @@
 
 static int out = -1;
 
+/* By descriptor: the end of its last pwrite. */
+static _Atomic long long ends[1 << 16];
+
 static void die(const char *why)
 {
 	(void)!write(2, why, strlen(why));
 	_exit(120);
+}
+
+/* The standard library and SQLite call it by this name. */
+ssize_t pwrite64(int fd, const void *buf, size_t n, off64_t at)
+{
+	ssize_t r = syscall(SYS_pwrite64, fd, buf, n, at);
+
+	if (r >= 0) {
+		if ((size_t)fd >= sizeof ends / sizeof *ends)
+			die("syncs: descriptor out of range\n");
+		ends[fd] = at + r;
+	}
+	return r;
 }
 
 static void on_sync(int sig, siginfo_t *info, void *context)
@@ -70,7 +88,9 @@ static void on_sync(int sig, siginfo_t *info, void *context)
 		die("syncs: a sync that is not counted\n");
 	if (fstat(fd, &st))
 		die("syncs: no size\n");
-	used = (size_t)snprintf(line, sizeof line, "%lld ", (long long)st.st_size);
+	if ((size_t)fd >= sizeof ends / sizeof *ends)
+		die("syncs: descriptor out of range\n");
+	used = (size_t)snprintf(line, sizeof line, "%lld %lld ", (long long)st.st_size, ends[fd]);
 	snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
 	n = readlink(link, line + used, sizeof line - used - 1);
 	if (n < 0)

@@ -117,7 +117,7 @@ fn stored(h: &H, e: EntityId) -> EntityView {
 /// A record log appending to `log` and applying each record at once.
 fn records(log: &Log, h: &H) -> RecordLog {
     let (log, outbox) = (log.0.clone(), h.outbox.clone());
-    Arc::new(move |cmd: Cmd| {
+    Arc::new(move |cmd: Cmd, _| {
         let mut l = log.lock().unwrap();
         let pos = Pos(l.len() as u64 + 1);
         outbox
