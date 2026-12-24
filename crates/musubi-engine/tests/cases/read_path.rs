@@ -6,7 +6,7 @@ async fn connect_commits_the_window_before_the_full_read() {
     h.put_at("c-soon", 20);
     h.fake.hold_full_reads();
 
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -247,7 +247,7 @@ async fn change_before_the_channel_opened_arrives_without_a_notification() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().subscribe == 1).await;
@@ -289,7 +289,7 @@ async fn full_read_cut_off_after_its_end_still_schedules_the_collection() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     // The full read has ended and committed; the process dies in its
@@ -316,7 +316,7 @@ async fn leased_job_runs_again_after_restart_and_never_twice_at_once() {
         h.put_at(k, 1);
     }
     h.fake.hold_full_reads();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -383,7 +383,7 @@ async fn reauth_raised_by_a_discovery_is_recorded_with_its_reason() {
             reason: ReauthReason::EndpointMoved,
         },
     );
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(
         h.control.account(ACCOUNT).unwrap().unwrap().state,
@@ -413,12 +413,14 @@ async fn missing_calendar_is_deleted_only_by_a_complete_discovery() {
     h.engine.run_until_idle().await.unwrap();
     assert!(!h.collection("cal2").unwrap().gone);
     assert_eq!(h.live("cal2", &["x"]), ["x"]);
+    assert_eq!(account_error(&h), Some(("second page failed".into(), false)));
 
     let cal2 = h.col("cal2");
     let x = h.entity_of("cal2", "x");
     h.advance(h.config.rediscover_every + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
     assert!(h.collection("cal2").is_none(), "purged");
+    assert_eq!(account_error(&h), None);
     assert_eq!(h.entity_changes(ChangeOp::Deleted), [x]);
     assert!(
         h.journal()
@@ -1024,7 +1026,7 @@ async fn busy_collection_neither_blocks_the_lane_nor_runs_twice() {
     h.engine.on_push(&ch).await.unwrap();
     h.advance(Duration::from_secs(1));
     idle_for(Duration::from_millis(40)).await;
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     until(|| h.fake.calls().discover == before.discover + 1).await;
 
     h.fake.release_full_reads();
@@ -1190,7 +1192,7 @@ async fn unauthorized_twice_in_a_row_requires_sign_in() {
 async fn removal_during_a_discovery_leaves_nothing_behind() {
     let h = H::new();
     h.fake.hold(Op::Discover);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().discover == 1).await;
@@ -1221,7 +1223,7 @@ async fn channel_opened_while_the_account_is_removed_is_stopped() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().subscribe == 1).await;
@@ -1249,7 +1251,7 @@ async fn channel_opened_while_the_account_is_paused_is_stopped() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().subscribe == 1).await;
@@ -1502,4 +1504,54 @@ async fn removal_resumed_after_a_crash_still_stops_a_pending_channel() {
     engine.remove_account(ACCOUNT).await.unwrap();
     assert!(h.fake.channels().is_empty(), "{:?}", h.fake.channels());
     assert_eq!(channel_rows(&h), (vec![], vec![]));
+}
+
+/// A delta that breaks off keeps the pages it wrote and says that it failed;
+/// the one that goes on stores its state with its last page. A poll that finds
+/// nothing writes nothing, yet the time of the sync moves.
+#[tokio::test]
+async fn a_delta_ends_with_its_last_page_and_a_quiet_one_writes_nothing() {
+    let h = H::with(|c| c.page_size = std::num::NonZeroU32::new(1));
+    h.put_at("anchor", 1);
+    h.connect_and_sync().await;
+    let state = || h.collection("cal1").unwrap();
+    let poll = async || {
+        h.advance(h.config.poll_every_push + Duration::from_secs(1));
+        h.engine.run_until_idle().await.unwrap();
+    };
+    let first = state();
+
+    for (i, k) in ["a", "b", "c"].iter().enumerate() {
+        h.put_at(k, 2 + i as i64);
+    }
+    h.fake.fail_after(Op::Page, 2, SyncError::Transient("cut off".into()));
+    poll().await;
+    assert_eq!(h.live("cal1", &["a", "b", "c"]).len(), 2, "two pages written");
+    let cut = state();
+    assert_ne!(cut.cursor, first.cursor);
+    assert_eq!(cut.status.synced_at, first.status.synced_at);
+    assert!(cut.status.error.is_some());
+
+    poll().await;
+    assert_eq!(h.live("cal1", &["a", "b", "c"]).len(), 3);
+    let done = state();
+    assert!(done.status.synced_at > first.status.synced_at);
+    assert_eq!(done.status.error, None);
+    assert_eq!(done.status.coverage, Coverage::Full);
+    assert_eq!(done.status.full_read_at, first.status.full_read_at);
+
+    let deltas = h.fake.calls().deltas;
+    poll().await;
+    assert_eq!(h.fake.calls().deltas, deltas + 1);
+    let quiet = state();
+    assert_eq!((&quiet.status, &quiet.cursor), (&done.status, &done.cursor));
+    let seen = h.engine.synced_at(&quiet);
+    assert!(seen > quiet.status.synced_at, "{seen:?}");
+
+    // An error is stored with the time of the last sync that worked.
+    h.fake.fail(Op::Page, SyncError::Transient("down".into()));
+    poll().await;
+    let failed = state();
+    assert_eq!(failed.status.synced_at, seen);
+    assert!(failed.status.error.is_some());
 }

@@ -92,6 +92,18 @@ impl<'a> Rig<'a> {
         }
     }
 
+    /// Queues the discovery that a sign-in of the account queues.
+    fn connect(&self, engine: &Engine<SqliteStorage>) {
+        let rec = self
+            .control
+            .account(ACCOUNT)
+            .expect("read")
+            .expect("account");
+        self.control
+            .enqueue(&engine.discovery(&rec))
+            .expect("queue");
+    }
+
     /// An engine with `codecs`; it finds contacts when it has a codec for them.
     fn engine(&self, codecs: Codecs) -> Engine<SqliteStorage> {
         let g = self.g;
@@ -159,7 +171,7 @@ async fn google_items_redecode_canonically_identical_with_nothing_journaled() {
     };
 
     let old = engine(DecodeFn::of::<OlderGoogle>());
-    old.connect(ACCOUNT).await.expect("connect");
+    rig.connect(&old);
     run_jobs(&old).await;
     let store = rig.storage.open(TENANT).expect("open");
     let range = || {
@@ -247,7 +259,7 @@ async fn a_changed_people_mapping_writes_nothing_to_google() {
         })
     };
     let old = engine(DecodeFn::of::<OlderPeople>());
-    old.connect(ACCOUNT).await.expect("connect");
+    rig.connect(&old);
     run_jobs(&old).await;
     let store = rig.storage.open(TENANT).expect("open");
     let head = store.head().expect("head");

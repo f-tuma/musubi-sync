@@ -35,7 +35,7 @@ fn proc_file(n: &Node, name: &str) -> String {
 }
 
 /// The number after `field` in a `/proc` file of `name: value` lines.
-fn field(text: &str, field: &str) -> u64 {
+pub(super) fn field(text: &str, field: &str) -> u64 {
     text.lines()
         .find_map(|l| l.strip_prefix(field))
         .and_then(|v| v.split_whitespace().next())
@@ -72,10 +72,10 @@ impl Usage {
 }
 
 /// What one phase cost.
-struct Cost {
-    secs: f64,
-    cpu_ms: f64,
-    wrote: f64,
+pub(super) struct Cost {
+    pub(super) secs: f64,
+    pub(super) cpu_ms: f64,
+    pub(super) wrote: f64,
     disk: f64,
     net: BTreeMap<String, Sum>,
 }
@@ -110,7 +110,7 @@ impl Cost {
         c
     }
 
-    fn total(&self) -> Sum {
+    pub(super) fn total(&self) -> Sum {
         let mut t = Sum::default();
         self.net.values().for_each(|s| t.add(*s));
         t
@@ -165,11 +165,11 @@ enum Remote {
 }
 
 /// N accounts (one tenant each) over the same M collections of K objects.
-struct Load {
-    n: Node,
+pub(super) struct Load {
+    pub(super) n: Node,
     wire: Wire,
     remote: Remote,
-    cols: Vec<String>,
+    pub(super) cols: Vec<String>,
     accounts: Vec<Tenant>,
 }
 
@@ -179,7 +179,7 @@ fn polling(every: f64) -> Value {
     json!({ "normal": { "min": every, "max": every } })
 }
 
-async fn google_load(o: &Opts, cols: u32, objects: u32, every: f64) -> Load {
+pub(super) async fn google_load(o: &Opts, cols: u32, objects: u32, every: f64) -> Load {
     let fake = google::Config {
         seed: Seed {
             seed: 21,
@@ -257,7 +257,7 @@ async fn dav_load(o: &Opts, remote: Remote, cols: usize, objects: usize, every: 
 }
 
 impl Load {
-    async fn put(&self, col: usize, i: usize, rev: usize) {
+    pub(super) async fn put(&self, col: usize, i: usize, rev: usize) {
         let (path, name) = (&self.cols[col], format!("{}.ics", uid(i)));
         match &self.remote {
             Remote::Google => {
@@ -276,7 +276,7 @@ impl Load {
         }
     }
 
-    async fn delete(&self, col: usize, i: usize) {
+    pub(super) async fn delete(&self, col: usize, i: usize) {
         let path = format!("{}{}.ics", self.cols[col], uid(i));
         match &self.remote {
             Remote::Google => self
@@ -289,7 +289,7 @@ impl Load {
     }
 
     /// Connects `count` more accounts and waits for their full reads.
-    async fn connect(&mut self, count: usize) {
+    pub(super) async fn connect(&mut self, count: usize) {
         let new = self.accounts.len();
         for _ in 0..count {
             let t = self.n.tenant().await;
@@ -323,7 +323,7 @@ impl Load {
 
     /// The cost of what `change` does to the provider until every account's
     /// journal has grown by `grow`.
-    async fn burst(
+    pub(super) async fn burst(
         &self,
         id: &'static str,
         phase: &str,
@@ -367,7 +367,7 @@ impl Load {
     }
 
     /// The cost of `secs` seconds in which nothing changes.
-    async fn quiet(&self, id: &str, phase: &str, secs: f64) -> Cost {
+    pub(super) async fn quiet(&self, id: &str, phase: &str, secs: f64) -> Cost {
         self.wire.take();
         let from = Usage::now(&self.n);
         tokio::time::sleep(Duration::from_secs_f64(secs)).await;
@@ -445,32 +445,47 @@ pub(super) async fn c2(o: &Opts) -> Vec<Row> {
         ("no ETag", &[Quirk::NoSync, Quirk::NoCtag, Quirk::NoEtag]),
     ];
     for (name, quirks) in variants {
-        let fake = FakeDav::start(DavConfig::default())
-            .await
-            .expect("fake dav");
-        let mut l = dav_load(o, Remote::Dav(fake), 1, objects, every).await;
-        if let Remote::Dav(f) = &l.remote {
-            quirks.iter().for_each(|q| f.quirk(&l.cols[0], *q));
-        }
-        let idle = l.quiet("C2", "idle", secs).await;
-        l.connect(accounts).await;
-        tokio::time::sleep(Duration::from_secs_f64(every * 3.0)).await;
-        let mut c = l.quiet("C2", name, secs).await;
-        c.cpu_ms -= idle.cpu_ms;
-        c.wrote -= idle.wrote;
-        c.disk -= idle.disk;
-        // Each poll of the one collection is one request of its cheapest kind.
-        let first = c
-            .net
-            .iter()
-            .filter(|(k, _)| !k.contains("multiget"))
-            .map(|(_, s)| s.requests)
-            .max()
-            .unwrap_or(0);
+        let (c, polls) = self::polls(o, "C2", name, quirks, (accounts, objects), every, secs).await;
         let what = format!("poll, {name}, {objects} unchanged events");
-        rows.push(c.row("C2", &what, (first as usize).max(1), "poll"));
+        rows.push(c.row("C2", &what, polls, "poll"));
     }
     rows
+}
+
+/// The cost of `secs` seconds of polls every `every` seconds by `accounts` of
+/// a collection of `objects`, without the idle node's own, and their number.
+pub(super) async fn polls(
+    o: &Opts,
+    id: &'static str,
+    name: &str,
+    quirks: &[Quirk],
+    (accounts, objects): (usize, usize),
+    every: f64,
+    secs: f64,
+) -> (Cost, usize) {
+    let fake = FakeDav::start(DavConfig::default())
+        .await
+        .expect("fake dav");
+    let mut l = dav_load(o, Remote::Dav(fake), 1, objects, every).await;
+    if let Remote::Dav(f) = &l.remote {
+        quirks.iter().for_each(|q| f.quirk(&l.cols[0], *q));
+    }
+    let idle = l.quiet(id, "idle", secs).await;
+    l.connect(accounts).await;
+    tokio::time::sleep(Duration::from_secs_f64(every * 3.0)).await;
+    let mut c = l.quiet(id, name, secs).await;
+    c.cpu_ms -= idle.cpu_ms;
+    c.wrote -= idle.wrote;
+    c.disk -= idle.disk;
+    // Each poll of the one collection is one request of its cheapest kind.
+    let first = c
+        .net
+        .iter()
+        .filter(|(k, _)| !k.contains("multiget"))
+        .map(|(_, s)| s.requests)
+        .max()
+        .unwrap_or(0);
+    (c, (first as usize).max(1))
 }
 
 /// The size of a C3 or C5 run.
@@ -612,8 +627,19 @@ pub(super) async fn c4(o: &Opts) -> Vec<Row> {
     }
     l.connect(1).await;
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let size = |n: &Node| files(n).get("main.db").copied().unwrap_or(0);
-    let (rss, db) = (l.n.proc_status("VmRSS:"), size(&l.n));
+    let main = l.n.dir.path().join("data/tenants");
+    let main = rusqlite::Connection::open(main.join(&l.accounts[0].id).join("main.db"));
+    let main = main.expect("main.db");
+    // Its pages with those still in the WAL, which stay there for minutes.
+    let size = || -> i64 {
+        main.query_row(
+            "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+            [],
+            |r| r.get(0),
+        )
+        .expect("size of main.db")
+    };
+    let (rss, db) = (l.n.proc_status("VmRSS:"), size());
     let from = Usage::now(&l.n);
     l.wire.take();
     let mut tick = tokio::time::interval(Duration::from_millis(50));
@@ -627,7 +653,7 @@ pub(super) async fn c4(o: &Opts) -> Vec<Row> {
         }
         Cost::since(&l.n, Some(&l.wire), start, "C4", &format!("round {round}"));
     }
-    // The last changes, and the checkpointer's once a second.
+    // The last changes.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let c = Cost::since(&l.n, None, from, "C4", "all");
     let updates = rounds * per;
@@ -635,9 +661,9 @@ pub(super) async fn c4(o: &Opts) -> Vec<Row> {
     row.what = format!(
         "{}; main.db +{:.2} KiB per update ({} → {} KiB), RSS {:.1} → {:.1} MiB",
         row.what,
-        (size(&l.n) - db) as f64 / 1024.0 / updates as f64,
+        (size() - db) as f64 / 1024.0 / updates as f64,
         db / 1024,
-        size(&l.n) / 1024,
+        size() / 1024,
         rss as f64 / 1024.0,
         l.n.proc_status("VmRSS:") as f64 / 1024.0,
     );

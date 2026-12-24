@@ -31,6 +31,11 @@ info:
     the instance admin for that tenant (its keys, stats and deletion), until the
     operator recovers the tenant (docs/ops/pilot-a.md 9.4) and restarts the
     node. Other tenants are not affected.
+
+    `500` with `tenant_too_new` means the same refusal for another reason: a
+    newer version of the node wrote the tenant's `main.db`, and this one does
+    not open it. The way out is that version, or the backup made before it
+    was deployed (docs/ops/pilot-a.md 7).
 servers:
   - url: /
 security:
@@ -871,6 +876,18 @@ components:
         subject: { type: string }
         state: { $ref: "#/components/schemas/AccountState" }
         hint: { type: string, description: "`icloud` in `reauth_required` after a rejected password: create a new app-specific password" }
+        error:
+          type: [object, "null"]
+          description: |
+            Why the last discovery (the listing of the account's collections)
+            failed or broke off; `null` after one that worked. Collections already known
+            keep syncing, and a `permanent` error is retried only by the next
+            regular discovery. In `reauth_required`: why the account needs a
+            new sign-in (`endpoint_moved`, `rejected`).
+          properties:
+            message: { type: string }
+            at: { type: string, format: date-time }
+            permanent: { type: boolean }
     Collection:
       type: object
       properties:

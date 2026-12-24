@@ -1,7 +1,8 @@
 //! The whole binary with a tenant whose `outbox.db` is gone, its `-wal` left:
 //! the tenant is refused by name and not synced, the other one is served, the
 //! backup fails, and `accept-outbox-loss` brings the tenant back to the
-//! provider's state.
+//! provider's state. A tenant whose `main.db` a newer node wrote is refused
+//! alone too.
 
 mod common;
 
@@ -12,7 +13,7 @@ use common::whole::{BIN, World, check_store};
 use jiff::Timestamp;
 use musubi_model::TenantId;
 use musubi_testkit::google;
-use musubi_testkit::harness::ADMIN_KEY;
+use musubi_testkit::harness::{ADMIN_KEY, Daemon};
 use serde_json::{Value, json};
 
 const LONG: Duration = Duration::from_secs(20);
@@ -186,4 +187,87 @@ async fn a_tenant_without_its_outbox_is_refused_alone_and_recovers_by_command() 
     assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
     w.converge(LONG, |_| true).await;
     check_store(&w);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_of_a_newer_node_is_refused_alone_and_reported_once() {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    w.converge(LONG, |w| !w.fake.channels().is_empty() && w.channels_open())
+        .await;
+    let other = w.api.tenant().await;
+    let other_key = w.api.key(&other, "read").await;
+    let (_, v) = call(&w, "GET", "/v1/collections", &w.read, None).await;
+    let col = v["collections"]
+        .as_array()
+        .expect("collections")
+        .iter()
+        .find(|c| c["remote"]["kind"] == "event")
+        .expect("an event collection")["id"]
+        .clone();
+    w.kill();
+    let main = w.data().join("tenants").join(&w.tenant).join("main.db");
+    let c = rusqlite::Connection::open(&main).expect("main.db");
+    c.execute("UPDATE meta SET v = v + 1 WHERE k = 'schema'", [])
+        .expect("a newer schema");
+    drop(c);
+    let before = std::fs::read(&main).expect("main.db");
+    w.serve(&[]);
+
+    let refused = w.node().wait_line("tenant not opened", LONG);
+    let refused = refused.expect("logged before any request");
+    assert!(refused.contains("ERROR"), "an error for Sentry: {refused}");
+    assert!(refused.contains(&w.tenant), "{refused}");
+    assert!(refused.contains("is newer than supported"), "{refused}");
+    let stats = format!("/v1/admin/tenants/{}/stats", w.tenant);
+    for (path, key) in [
+        ("/v1/collections", w.read.as_str()),
+        ("/v1/changes?since=0", &w.admin),
+        (&stats, ADMIN_KEY),
+    ] {
+        let (s, v) = call(&w, "GET", path, key, None).await;
+        assert_eq!((s, &v["error"]), (500, &json!("tenant_too_new")), "{path}");
+        let why = v["message"].as_str().expect("message");
+        assert!(why.contains("is newer than supported"), "{path}: {why}");
+    }
+    let (s, v) = create(&w, &col, "refused", "").await;
+    assert_eq!((s, &v["error"]), (500, &json!("tenant_too_new")), "{v}");
+    let (s, v) = call(&w, "GET", "/v1/collections", &other_key, None).await;
+    assert_eq!(s, 200, "the other tenant is served: {v}");
+
+    // The start's catch-up jobs ran, and none of them reached the provider.
+    let failed = w.node().wait_line("job failed; retrying", LONG);
+    assert!(failed.expect("a job").contains("is newer than supported"));
+    assert_eq!(w.since_start(), Vec::<String>::new());
+    let log = w.node().tail(usize::MAX);
+    let errors: Vec<_> = log.lines().filter(|l| l.contains("ERROR")).collect();
+    assert_eq!(errors.len(), 1, "one error for the tenant:\n{log}");
+    w.kill();
+    assert!(
+        std::fs::read(&main).expect("main.db") == before,
+        "the file changed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_control_or_outbox_file_stops_the_start() {
+    let mut w = World::start(google::Config::default(), &[]).await;
+    w.kill();
+    let outbox = w.data().join("tenants").join(&w.tenant).join("outbox.db");
+    for path in [outbox, w.data().join("control.db")] {
+        let bump = |by: i64| {
+            let c = rusqlite::Connection::open(&path).expect("open");
+            let n = c.execute("UPDATE meta SET v = v + ?1 WHERE k = 'schema'", [by]);
+            assert_eq!(n.expect("schema"), 1, "{}", path.display());
+        };
+        bump(1);
+        let mut c = Command::new(BIN);
+        c.args(["serve", "--config"]).arg(&w.config);
+        let node = Daemon::spawn(c).expect("run musubi-syncd");
+        // `None` once the process closed its stderr, so with its whole log.
+        let up = tokio::task::block_in_place(|| node.wait_line("listening on", LONG));
+        let log = node.into_log();
+        assert_eq!(up, None, "{}: {log}", path.display());
+        assert!(log.contains("is newer than supported"), "{log}");
+        bump(-1);
+    }
 }

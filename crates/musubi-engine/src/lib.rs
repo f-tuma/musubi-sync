@@ -10,7 +10,7 @@
 //! Every committed page is reported to the [`CommitSink`] given at
 //! construction; the HTTP layer connects it to its change bus.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,7 +34,7 @@ use musubi_model::{
     Event, ItemId, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task,
     TenantId, TenantStore, TokenVault,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 mod accept;
 mod asof;
@@ -55,9 +55,9 @@ mod task_index;
 mod writer;
 
 pub use accept::{Acceptance, Body, Proposal, Submitted};
-pub use deliver::RecordLog;
 pub use deliver::resolve::{Resolve, Resolved, candidates, deleted_candidates};
 pub use deliver::status::MutationStatus;
+pub use deliver::{Durable, RecordLog};
 pub use overlay::OVERLAY_CAP;
 
 use writer::Writer;
@@ -351,6 +351,15 @@ fn scheduled(p: &dyn Provider, col: &CollectionState) -> bool {
 }
 
 impl<S: Storage> Engine<S> {
+    /// When a read of `col` last worked: the stored time, or a newer one of
+    /// this process that had nothing to write with it.
+    pub fn synced_at(&self, col: &CollectionState) -> Option<Timestamp> {
+        let map = self.inner.collections.lock();
+        let map = map.unwrap_or_else(|e| e.into_inner());
+        let seen = map.get(&col.id).and_then(|rt| rt.synced_at);
+        col.status.synced_at.max(seen)
+    }
+
     /// The channel of the participants of events in `col` (plan 5.5, proposal
     /// 14.6): `provider` where its provider delivers invitations, else
     /// `none`. Phase 3 has no local participants.
@@ -544,12 +553,40 @@ struct AccountRt {
     limiter: Arc<dyn Limiter>,
     /// `limits.max_concurrency_per_account` (plan 7.4); `None` without a limit.
     running: Option<Arc<Semaphore>>,
+    /// Jobs turned away because of that limit, longest wait first.
+    waiting: VecDeque<JobSpec>,
     blocked_until: Option<Timestamp>,
-    unauthorized: bool,
+    /// The reconnect revision ([`Engine::account_writes`]) at which the last
+    /// job was refused as `Unauthorized`; `None` after one that worked.
+    unauthorized: Option<u64>,
+    /// The reconnect revision at which the account's collections got (or are
+    /// getting) the reason of its mark `ReauthRequired`: until a reconnect no
+    /// job that still runs replaces it.
+    refused: Option<u64>,
+    /// Held while a discovery stores the collections it found and while a
+    /// refused account gets its reason on each of them and then its mark: no
+    /// collection is added to a marked account without the reason.
+    listing: Arc<tokio::sync::Mutex<()>>,
     /// Discoveries started since the engine started.
     discoveries: u64,
     /// The start number (of `discoveries`) of the last discovery that worked.
     discovered: u64,
+}
+
+impl AccountRt {
+    /// A slot for `job` (`None` without a limit), else the job waits. Both under
+    /// the lock of the accounts: a slot given back later finds the job.
+    fn slot(&mut self, job: &JobSpec) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        self.waiting.retain(|w| w.kind != job.kind);
+        let Some(running) = &self.running else {
+            return Ok(None);
+        };
+        let slot = running.clone().try_acquire_owned();
+        if slot.is_err() {
+            self.waiting.push_back(job.clone());
+        }
+        slot.map(Some)
+    }
 }
 
 /// In-memory per-collection state: full reads ended since the last delta
@@ -577,6 +614,9 @@ struct CollectionRt {
     /// finished one. The stored cursor may be of the middle of one, which it
     /// only resumes.
     listed_to: Option<Option<Cursor>>,
+    /// End of the last delta that worked. Newer than the stored
+    /// `CollectionStatus::synced_at` while deltas find nothing to write.
+    synced_at: Option<Timestamp>,
 }
 
 /// The guard of [`Engine::account_writes`].
@@ -639,12 +679,12 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
-    /// Starts discovery of an account left in `Connecting` by the OAuth
-    /// callback. Discovery moves it to `Active` and schedules its collections.
-    pub async fn connect(&self, account: AccountId) -> Result<(), EngineError> {
-        let rec = self.account(account).await?.ok_or(StoreError::NotFound)?;
-        self.enqueue(discover_job(rec.tenant, account, self.now()))
-            .await
+    /// The discovery a sign-in of `rec` queues, due now: it moves a new account
+    /// from `Connecting` to `Active` and schedules the account's collections. It
+    /// is stored in one transaction with the sign-in: without it nothing of the
+    /// account would run.
+    pub fn discovery(&self, rec: &AccountRecord) -> JobSpec {
+        discover_job(rec.tenant, rec.id, self.now())
     }
 
     /// The lock over account writes, held by a reconnect (`POST

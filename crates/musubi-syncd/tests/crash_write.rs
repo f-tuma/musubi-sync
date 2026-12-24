@@ -4,7 +4,8 @@
 //! few creates and updates (some of them with a same-field change at the
 //! provider first, so the losing value lands in `conflicts`; some with the
 //! provider's answer lost after its commit, so delivery is uncertain) and
-//! kills the node at a named crash point or right after the `k`-th acknowledged mutation. The
+//! kills the node at a named crash point, right after the `k`-th acknowledged mutation, or
+//! right after a client was answered `synced`, before the outcome is in the accept log. The
 //! restarted node gets every request again under the same key; once all of
 //! them ended, the provider check holds: every acknowledged mutation's
 //! entity is on exactly one object of its provider, no UID is there twice,
@@ -41,6 +42,9 @@ const POINTS: [&str; 6] = [
     "project-committed",
 ];
 
+/// What a round of [`Kill::Synced`] reached: its outcome was not in the outbox.
+const UNWRITTEN: &str = "synced before its outcome was written";
+
 /// How often the mark of a parked node is looked for.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -48,11 +52,17 @@ const POLL: Duration = Duration::from_millis(20);
 enum Kill {
     /// Right after the `k`-th acknowledged mutation of the round.
     Acked(usize),
+    /// Right after the first request answered `synced`: its outcome still
+    /// waits for the next sync of the log.
+    Synced,
     /// At the `n`-th hit of a crash point.
     Point(&'static str, u64),
 }
 
 fn plan(round: u64, rng: &mut Rng) -> Kill {
+    if round % 6 == 3 {
+        return Kill::Synced;
+    }
     if round.is_multiple_of(3) {
         return Kill::Acked(1 + rng.below(4) as usize);
     }
@@ -97,7 +107,7 @@ async fn writes_survive_sigkill_without_duplicates_or_orphans() {
     println!("crash_write: ends {ends:?}, {conflicts} conflicts, kills {reached:?}");
     if rounds >= 50 {
         assert!(conflicts > 0, "the load made no conflict");
-        for p in POINTS {
+        for p in POINTS.into_iter().chain([UNWRITTEN]) {
             assert!(reached.contains(p), "no kill at {p}; reached {reached:?}");
         }
     }
@@ -114,13 +124,14 @@ async fn round(
 ) -> Option<&'static str> {
     let env = match kill {
         Kill::Point(name, n) => vec![("MUSUBI_CRASH_AT", format!("{name}:{n}"))],
-        Kill::Acked(_) => Vec::new(),
+        Kill::Acked(_) | Kill::Synced => Vec::new(),
     };
     ws.w.serve(&env);
     let reqs = load(ws, rng, made, r).await;
     let mut acked = BTreeSet::new();
+    let mut synced = None;
     let hit = {
-        let send = send(ws, &reqs, kill, &mut acked);
+        let send = send(ws, &reqs, kill, &mut acked, &mut synced);
         let parked = parked(ws, kill);
         tokio::select! {
             () = send => None,
@@ -128,6 +139,16 @@ async fn round(
         }
     };
     ws.w.kill();
+    let unwritten = synced.is_some_and(|i: usize| {
+        ws.outbox_db()
+            .query_row(
+                "SELECT d.state = 'sent' FROM deliveries d JOIN mutations m ON m.pos = d.mutation
+                 WHERE m.idem_key = ?1",
+                [&reqs[i].key],
+                |r| r.get(0),
+            )
+            .expect("delivery")
+    });
     ws.w.serve(&[]);
     let mut landed = Vec::new();
     for (i, q) in reqs.iter().enumerate() {
@@ -144,6 +165,11 @@ async fn round(
         assert_eq!(s, 200, "round {r}: {} ended {v}", q.key);
         let state = v["state"].as_str().unwrap_or_default();
         assert!(
+            synced != Some(i) || state == "synced",
+            "round {r}: {} was synced and ended {v}",
+            q.key
+        );
+        assert!(
             state == "synced" || state == "conflict",
             "round {r}: {} ended {v}",
             q.key
@@ -159,7 +185,7 @@ async fn round(
         }
     }
     ws.landed(&landed);
-    hit
+    if unwritten { Some(UNWRITTEN) } else { hit }
 }
 
 /// The round's requests: creates in either provider, and updates of known
@@ -210,8 +236,15 @@ async fn load(ws: &Writes, rng: &mut Rng, made: &[Made], r: u64) -> Vec<Request>
 }
 
 /// Sends every request once, then waits for their deliveries; returns at
-/// once after the `k`-th acknowledgement for [`Kill::Acked`].
-async fn send(ws: &Writes, reqs: &[Request], kill: Kill, acked: &mut BTreeSet<usize>) {
+/// once after the `k`-th acknowledgement for [`Kill::Acked`], and after the
+/// first request answered `synced`, put in `synced`, for [`Kill::Synced`].
+async fn send(
+    ws: &Writes,
+    reqs: &[Request],
+    kill: Kill,
+    acked: &mut BTreeSet<usize>,
+    synced: &mut Option<usize>,
+) {
     for (i, q) in reqs.iter().enumerate() {
         let Ok((s, _)) = ws.post(q, "").await else {
             continue;
@@ -224,13 +257,18 @@ async fn send(ws: &Writes, reqs: &[Request], kill: Kill, acked: &mut BTreeSet<us
         }
     }
     // The node may park or die under these; the answers after the restart count.
-    for q in reqs {
-        let _ = ws.post(q, "?wait=all&timeout_ms=30000").await;
+    for (i, q) in reqs.iter().enumerate() {
+        let answer = ws.post(q, "?wait=all&timeout_ms=30000").await;
+        if matches!(kill, Kill::Synced) && matches!(&answer, Ok((200, v)) if v["state"] == "synced")
+        {
+            *synced = Some(i);
+            return;
+        }
     }
 }
 
 /// Returns once the node parked at the crash point of `kill`; never for
-/// [`Kill::Acked`].
+/// the other kills.
 async fn parked(ws: &Writes, kill: Kill) -> &'static str {
     let Kill::Point(name, _) = kill else {
         return std::future::pending().await;

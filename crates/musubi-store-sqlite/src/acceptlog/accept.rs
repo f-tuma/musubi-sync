@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use jiff::{SignedDuration, Timestamp};
-use musubi_model::TenantId;
 use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind, Pos};
+use musubi_model::{Chain, TenantId};
 
 use super::applier::{Applier, Seg};
 use super::lru::Lru;
@@ -329,6 +329,14 @@ impl Acceptor {
             .with(tenant, |_| self.live_log(tenant)?.submit(cmd))
     }
 
+    /// As [`record`](Self::record) for a record nothing waits for
+    /// ([`AcceptLog::submit_later`]).
+    pub fn record_later(&self, cmd: Cmd) -> Result<Pos, AcceptLogError> {
+        let tenant = cmd.tenant;
+        self.slots
+            .with(tenant, |_| self.live_log(tenant)?.submit_later(cmd))
+    }
+
     /// The log, for a submit under the lock of `tenant`, which must be live.
     /// Under that lock because the applier passes it once it sees a tombstone:
     /// from then on nobody submits for the tenant.
@@ -420,7 +428,7 @@ impl Acceptor {
 impl Drop for Acceptor {
     fn drop(&mut self) {
         if let Err(e) = self.stop() {
-            tracing::error!("closing the acceptor: {e}");
+            tracing::error!("closing the acceptor: {}", Chain(&e));
         }
     }
 }

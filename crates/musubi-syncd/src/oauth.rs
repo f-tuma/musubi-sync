@@ -249,16 +249,11 @@ pub(crate) async fn callback(
             // A running job of the account stores no account field over these.
             let mut writes = a.engine.account_writes();
             writes.reconnected(rec.id);
-            a.control.upsert_account(&rec)?;
-            a.control
-                .write_tokens(rec.id, &a.sealer.seal(rec.tenant, rec.id, &tokens))?;
+            let tokens = a.sealer.seal(rec.tenant, rec.id, &tokens);
+            let discovery = a.engine.discovery(&rec);
+            a.control.sign_in(&rec, &tokens, None, &discovery)?;
             Ok(rec)
         })
         .await?;
-    // Discovers a new account (`connecting` → `active`) or rediscovers a reconnected one.
-    app.engine
-        .connect(rec.id)
-        .await
-        .map_err(|e| ApiError::internal(&e))?;
     Ok(Json(json!({ "account": rec.id, "state": rec.state })))
 }

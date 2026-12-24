@@ -285,7 +285,7 @@ async fn startup_queues_maintain_without_a_discovery() {
     for _ in 0..50 {
         h.fake.fail(Op::Discover, SyncError::Transient("down".into()));
     }
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     assert_eq!(maintain_jobs(&h), []);
     h.engine.queue_maintain(vec![TENANT]).await.unwrap();
     h.engine.queue_maintain(vec![TENANT]).await.unwrap();
@@ -371,7 +371,7 @@ async fn a_revivable_delete_outlives_the_retention() {
                 outcome: Some(serde_json::value::to_raw_value(&json!({ "reason": reason })).unwrap()),
             };
             let cmd = Cmd { tenant: TENANT, kind: CmdKind::Outcome, body: failed.encode().unwrap() };
-            records(&log, &h)(cmd).unwrap();
+            records(&log, &h)(cmd, musubi_engine::Durable::Now).unwrap();
             if gone {
                 h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
                 next_poll(&h).await;
@@ -440,9 +440,9 @@ async fn an_open_conflict_outlives_its_entity_and_mutation() {
 fn pruned_at_once(h: &H, log: &Log) {
     let col = h.col("cal1");
     let (inner, storage) = (records(log, h), h.storage.clone());
-    h.engine.record_log(Arc::new(move |cmd: Cmd| {
+    h.engine.record_log(Arc::new(move |cmd: Cmd, durable| {
         let outcome = matches!(cmd.kind, CmdKind::Outcome);
-        let pos = inner(cmd)?;
+        let pos = inner(cmd, durable)?;
         if outcome {
             let mut s = storage.open(TENANT)?;
             s.apply_page(&PageWrite {
@@ -451,6 +451,7 @@ fn pruned_at_once(h: &H, log: &Log) {
                 read: None,
                 last: true,
                 cursor: None,
+                synced_at: None,
                 upserts: Vec::new(),
                 unchanged: Vec::new(),
                 removals: vec![RemoteKey("a".into())],

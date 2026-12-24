@@ -345,6 +345,7 @@ pub fn page(col: CollectionId, upserts: Vec<ItemWrite>) -> PageWrite {
         read: None,
         last: false,
         cursor: None,
+        synced_at: None,
         upserts,
         unchanged: Vec::new(),
         removals: Vec::new(),

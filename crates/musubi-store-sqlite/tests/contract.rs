@@ -84,6 +84,171 @@ fn page_is_written_whole_or_not_at_all() {
     assert_eq!(c.cursor, Some(Cursor(b"c1".to_vec())));
 }
 
+/// The end of a delta is stored with its last page or not at all, and it
+/// clears the error of the sync before.
+#[test]
+fn the_state_of_a_sync_is_written_with_its_last_page() {
+    let (dir, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let failed = CollectionStatus {
+        coverage: Coverage::Full,
+        error: Some(CollectionError {
+            message: "cut off".into(),
+            at: common::t(1),
+            permanent: false,
+        }),
+        synced_at: Some(common::t(0)),
+        full_read_at: Some(common::t(0)),
+    };
+    t.set_collection_state(col, &failed).unwrap();
+
+    // A page inside the sync leaves the state of the one before.
+    let mut p = page(col, vec![event("a", "1", 0)]);
+    p.cursor = Some(Cursor(b"c1".to_vec()));
+    t.apply_page(&p).unwrap();
+    assert_eq!(t.collections().unwrap()[0].status, failed);
+
+    // The last page fails after its rows, before its state.
+    let raw =
+        rusqlite::Connection::open(dir.path().join(format!("tenants/{TENANT}/main.db"))).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER boom BEFORE UPDATE OF synced_at ON collections
+         BEGIN SELECT RAISE(ABORT, 'boom'); END",
+    )
+    .unwrap();
+    let mut p = page(col, vec![event("b", "1", 1)]);
+    p.last = true;
+    p.synced_at = Some(common::t(2));
+    assert!(t.apply_page(&p).is_err());
+    assert_eq!(live_keys(&t, col, &["a", "b"]), ["a"]);
+    assert_eq!(t.collections().unwrap()[0].status, failed);
+    raw.execute_batch("DROP TRIGGER boom").unwrap();
+
+    t.apply_page(&p).unwrap();
+    assert_eq!(live_keys(&t, col, &["a", "b"]), ["a", "b"]);
+    let done = CollectionStatus {
+        error: None,
+        synced_at: Some(common::t(2)),
+        ..failed
+    };
+    let c = t.collections().unwrap().pop().unwrap();
+    assert_eq!(c.status, done);
+    assert_eq!(c.cursor, Some(Cursor(b"c1".to_vec())));
+}
+
+/// A page without anything new leaves the WAL as it is; a new cursor, an
+/// active read or an error to clear is something new.
+#[test]
+fn a_page_without_a_change_writes_nothing() {
+    let (dir, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let open = || {
+        rusqlite::Connection::open(dir.path().join(format!("tenants/{TENANT}/main.db"))).unwrap()
+    };
+    // A reader keeps the frames from being overwritten after a checkpoint.
+    let raw = open();
+    raw.execute_batch("BEGIN; SELECT count(*) FROM meta;")
+        .unwrap();
+    let mut p = page(col, vec![event("a", "1", 0)]);
+    p.cursor = Some(Cursor(b"c1".to_vec()));
+    p.last = true;
+    p.synced_at = Some(common::t(1));
+    t.apply_page(&p).unwrap();
+    let synced = |t: &musubi_store_sqlite::SqliteTenant| {
+        let c = t.collections().unwrap().pop().unwrap();
+        (c.cursor.unwrap().0, c.status.synced_at)
+    };
+
+    // Its frames: the file may be longer, with room for the next ones.
+    let size = || -> i64 {
+        open()
+            .query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| r.get(1))
+            .unwrap()
+    };
+    let mut before = size();
+    assert!(before > 0);
+    p.upserts.clear();
+    p.unchanged = keys(&["a"]);
+    p.removals = keys(&["unknown"]);
+    for cursor in [Some(Cursor(b"c1".to_vec())), None] {
+        p.cursor = cursor;
+        p.synced_at = Some(common::t(2));
+        t.apply_page(&p).unwrap();
+        assert_eq!(size(), before);
+        assert_eq!(synced(&t), (b"c1".to_vec(), Some(common::t(1))));
+    }
+
+    let mut wrote = |t: &musubi_store_sqlite::SqliteTenant, at: i64| {
+        assert!(size() > before);
+        before = size();
+        assert_eq!(synced(t), (b"c2".to_vec(), Some(common::t(at))));
+    };
+    p.cursor = Some(Cursor(b"c2".to_vec()));
+    t.apply_page(&p).unwrap();
+    wrote(&t, 2);
+    let mut status = t.collections().unwrap()[0].status.clone();
+    status.error = Some(CollectionError {
+        message: "cut off".into(),
+        at: common::t(3),
+        permanent: true,
+    });
+    t.set_collection_state(col, &status).unwrap();
+    wrote(&t, 2);
+    p.synced_at = Some(common::t(4));
+    t.apply_page(&p).unwrap();
+    wrote(&t, 4);
+    assert_eq!(t.collections().unwrap()[0].status.error, None);
+    p.synced_at = None;
+    p.read = Some(ReadId(1));
+    t.apply_page(&p).unwrap();
+    wrote(&t, 4);
+    assert!(t.collections().unwrap()[0].read_complete);
+}
+
+/// The occurrences of a changed item are the new ones, those it had already
+/// under their old rows.
+#[test]
+fn only_changed_occurrences_are_rewritten() {
+    let (dir, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let raw =
+        rusqlite::Connection::open(dir.path().join(format!("tenants/{TENANT}/main.db"))).unwrap();
+    let rows = || -> Vec<(i64, i64)> {
+        raw.prepare("SELECT start, rowid FROM occurrences ORDER BY start, rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let with = |version: &str, hours: &[i64]| {
+        let mut w = series("s", 0, 0, None);
+        w.validator = Validator(version.into());
+        w.raw.body = version.into();
+        w.raw_hash = w.raw.hash();
+        w.occurrences.rows = hours.iter().map(|h| row(*h, Some(*h))).collect();
+        w
+    };
+    let starts = |r: &[(i64, i64)]| r.iter().map(|r| r.0).collect::<Vec<_>>();
+    t.apply_page(&page(col, vec![with("1", &[0, 24, 48])]))
+        .unwrap();
+    let first = rows();
+    assert_eq!(starts(&first), [t_us(0), t_us(24), t_us(48)]);
+
+    t.apply_page(&page(col, vec![with("2", &[0, 24, 48])]))
+        .unwrap();
+    assert_eq!(rows(), first);
+
+    // One goes, one comes, and two equal ones are two rows.
+    t.apply_page(&page(col, vec![with("3", &[0, 48, 72, 72])]))
+        .unwrap();
+    let third = rows();
+    assert_eq!(starts(&third), [t_us(0), t_us(48), t_us(72), t_us(72)]);
+    assert_eq!(third[..2], [first[0], first[2]]);
+    t.apply_page(&page(col, vec![with("4", &[72])])).unwrap();
+    assert_eq!(starts(&rows()), [t_us(72)]);
+}
+
 fn t_us(h: i64) -> i64 {
     t(h).as_microsecond()
 }
@@ -808,6 +973,40 @@ fn collection_status_round_trips() {
         t.set_collection_state(other, &full),
         Err(StoreError::NotFound)
     ));
+}
+
+#[test]
+fn collection_errors_are_set_together_or_not_at_all() {
+    let (_d, _s, mut t) = setup();
+    let cols = [collection(&mut t, "a"), collection(&mut t, "b")];
+    let mut want = CollectionStatus {
+        coverage: Coverage::Full,
+        error: None,
+        synced_at: Some(common::t(2)),
+        full_read_at: Some(common::t(1)),
+    };
+    for col in cols {
+        t.set_collection_state(col, &want).unwrap();
+    }
+    let stored = |t: &dyn TenantStore| -> Vec<_> {
+        let all = t.collections().unwrap();
+        all.into_iter().map(|c| c.status).collect()
+    };
+    let e = CollectionError {
+        message: "endpoint_moved".into(),
+        at: common::t(3),
+        permanent: true,
+    };
+    let absent = musubi_model::CollectionId::from_u128(1);
+    assert!(matches!(
+        t.set_collection_errors(&[cols[0], absent], &e),
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(stored(&t), [want.clone(), want.clone()]);
+
+    t.set_collection_errors(&cols, &e).unwrap();
+    want.error = Some(e);
+    assert_eq!(stored(&t), [want.clone(), want]);
 }
 
 #[test]

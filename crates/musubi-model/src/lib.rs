@@ -34,8 +34,10 @@
 //!   [`Credentials`]).
 //! - [`error`]: [`SyncError`], [`StoreError`], [`PushRejected`].
 //! - [`time`]: the half-open [`TimeWindow`].
+//! - [`chain`]: an error with its causes ([`Chain`]), for logs.
 
 pub mod capability;
+pub mod chain;
 pub mod contact;
 pub mod control;
 pub mod error;
@@ -55,6 +57,7 @@ pub mod time;
 pub mod write;
 
 pub use capability::ProviderDescriptor;
+pub use chain::Chain;
 pub use contact::{ContactCard, ContactGroupCard};
 pub use control::{ControlStore, Credentials, TokenVault};
 pub use error::{PushRejected, ReauthReason, StoreError, SyncError};

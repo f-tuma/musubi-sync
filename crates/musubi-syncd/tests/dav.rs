@@ -246,7 +246,6 @@ async fn a_redirect_during_sync_requires_reauthorisation_and_reconnect_resumes()
     );
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
-    // The engine marks the account before the collections.
     until("endpoint_moved", async || {
         let moved = collections(&n, &t)
             .await
@@ -256,6 +255,11 @@ async fn a_redirect_during_sync_requires_reauthorisation_and_reconnect_resumes()
     })
     .await;
     assert_eq!(outside(&d), 0);
+    let v = account(&n, &t, &id).await;
+    let error = &v["error"];
+    assert_eq!(error["message"], "endpoint_moved", "{v}");
+    assert_eq!(error["permanent"], true, "{v}");
+    assert!(error["at"].is_string(), "{v}");
 
     // The user confirms the password again: the same account, active.
     let mut body = generic(&d, "secret");
@@ -267,6 +271,7 @@ async fn a_redirect_during_sync_requires_reauthorisation_and_reconnect_resumes()
         (&json!(id), &json!("active")),
         "{v}"
     );
+    assert_eq!(v["error"], Value::Null, "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -363,7 +368,11 @@ async fn a_connect_cut_short_before_its_endpoint_is_finished_by_the_next() {
 async fn reconnect_during_discovery(n: &Node, t: &Tenant, d: &FakeDav, id: &str, mut body: Value) {
     d.hold_next(Req::Method("PROPFIND"), 1);
     let account: AccountId = id.parse().expect("id");
-    n.app.engine().connect(account).await.expect("connect");
+    let control = n.app.control();
+    let rec = control.account(account).expect("read").expect("account");
+    control
+        .enqueue(&n.app.engine().discovery(&rec))
+        .expect("queue");
     let app = n.app.clone();
     let run = tokio::spawn(async move { run_jobs(app.engine()).await });
     within(PATIENCE, "the held discovery", d.reached(1)).await;
@@ -1297,7 +1306,6 @@ async fn a_rejected_icloud_password_asks_for_a_new_app_specific_password() {
     d.set_password("changed");
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
-    // The engine marks the account before it records the reason.
     let v = until("rejected", async || {
         let rejected = collections(&n, &t)
             .await
@@ -1328,7 +1336,6 @@ async fn a_rejected_icloud_password_asks_for_a_new_app_specific_password() {
     );
     let (s, v) = n.call("POST", "/v1/interest", Some(&t.read), None).await;
     assert_eq!(s, 204, "{v}");
-    // The engine marks the account before the collections.
     let v = until("endpoint_moved", async || {
         let moved = collections(&n, &t)
             .await

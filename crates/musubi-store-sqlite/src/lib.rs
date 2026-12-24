@@ -120,12 +120,24 @@ fn connect_new(path: &Path, synchronous: &str, autocheckpoint: u32) -> Result<Co
     configure(Connection::open(path)?, synchronous, autocheckpoint)
 }
 
+/// The size a longer WAL is cut to when it starts over.
+pub(crate) const WAL_KEPT_BYTES: u64 = 4 << 20;
+
 fn configure(c: Connection, synchronous: &str, autocheckpoint: u32) -> Result<Connection> {
     c.busy_timeout(BUSY_TIMEOUT)?;
+    // To the last step: the switch of a new file commits after the row with the
+    // new mode, and `execute_batch` and `query_row` stop at the row.
+    let mode = c
+        .prepare("PRAGMA journal_mode=WAL")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if mode != ["wal"] {
+        return Err(corrupt(format!("journal mode {mode:?} instead of WAL")));
+    }
     c.execute_batch(&format!(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous={synchronous}; PRAGMA temp_store=MEMORY;
+        "PRAGMA synchronous={synchronous}; PRAGMA temp_store=MEMORY;
          PRAGMA cache_size=-32768; PRAGMA mmap_size=268435456;
-         PRAGMA journal_size_limit=4194304; PRAGMA wal_autocheckpoint={autocheckpoint};"
+         PRAGMA journal_size_limit={WAL_KEPT_BYTES}; PRAGMA wal_autocheckpoint={autocheckpoint};"
     ))?;
     c.set_prepared_statement_cache_capacity(64);
     Ok(c)
@@ -225,6 +237,17 @@ mod tests {
         assert!(!path.exists());
         drop(connect_new(&path, "NORMAL", 1000).unwrap());
         connect(&path, "NORMAL", 1000).unwrap();
+    }
+
+    /// SQLite answers `wal` before it commits the switch: a full disk at that
+    /// commit must not leave a file in rollback mode behind an `Ok`.
+    #[test]
+    fn a_failed_switch_to_wal_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Connection::open(d.path().join("main.db")).unwrap();
+        c.commit_hook(Some(|| true)).unwrap();
+        let e = configure(c, "NORMAL", 1000).unwrap_err();
+        assert!(matches!(e.0, StoreError::Backend(_)), "{:?}", e.0);
     }
 
     /// An outbox closes without writing its file, the next one to open it finds

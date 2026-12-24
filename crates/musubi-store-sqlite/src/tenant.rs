@@ -19,13 +19,13 @@ use musubi_model::store::{
     ItemState, ItemView, ItemWrite, Mutation, OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView,
     OccurrenceWrite, PageWrite, PlacementView, PlacementWrite, Pos, ProjectionState,
     ProjectionWrite, PruneClock, PruneInfo, PruneStage, PruneStep, RangeCursor, RangePage,
-    RangeQuery, SeriesRef, StoreStats, TenantStore, Versions,
+    RangeQuery, SeriesRef, SeriesSpan, StoreStats, TenantStore, Versions,
 };
 use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde_json::value::RawValue;
 
-use crate::outbox::{OutboxStep, pos_sql};
+use crate::outbox::{Confirmed, OutboxStep, pos_sql};
 use crate::prune;
 use crate::schema::LONG_SPAN;
 use crate::storage::SqliteTenant;
@@ -136,7 +136,90 @@ fn random_id(c: &Connection) -> Result<[u8; 16]> {
         .query_row([], |r| r.get(0))?)
 }
 
-/// Occurrence rows of `item`; their `kind` is the item's.
+/// What identifies an occurrence row of an entity besides the entity:
+/// start, end, rid, floating, done, collection, item and kind.
+type StoredOccurrence = (i64, i64, i64, bool, bool, [u8; 16], [u8; 16], String);
+
+/// Makes `rows` the occurrences of `entity`. A row that is there already stays
+/// as it is: each one written changes a page of the table and of every index.
+fn replace_occurrences(
+    c: &Connection,
+    entity: [u8; 16],
+    item: [u8; 16],
+    col: [u8; 16],
+    rows: &[OccurrenceRow],
+) -> Result<()> {
+    let stored: Vec<(i64, StoredOccurrence)> = c
+        .prepare_cached(
+            "SELECT rowid, start, end, rid, floating, done, collection, item, kind
+             FROM occurrences WHERE entity = ?1",
+        )?
+        .query_map([entity], |r| {
+            let row = (
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            );
+            Ok((r.get(0)?, row))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if stored.is_empty() {
+        return insert_occurrences(c, entity, item, col, rows);
+    }
+    let kind = item_kind(c, item)?;
+    let mut there: HashMap<StoredOccurrence, Vec<i64>> = HashMap::new();
+    for (rowid, row) in stored {
+        there.entry(row).or_default().push(rowid);
+    }
+    let mut missing = Vec::new();
+    for r in rows {
+        let row = (
+            us(r.start),
+            us(r.end),
+            r.recurrence_id.map_or(NO_RID, us),
+            r.floating,
+            r.done,
+            col,
+            item,
+            kind.clone(),
+        );
+        if there.get_mut(&row).and_then(Vec::pop).is_none() {
+            missing.push(*r);
+        }
+    }
+    let mut drop = c.prepare_cached("DELETE FROM occurrences WHERE rowid = ?1")?;
+    for rowid in there.into_values().flatten() {
+        drop.execute([rowid])?;
+    }
+    insert_occurrences(c, entity, item, col, &missing)
+}
+
+fn item_kind(c: &Connection, item: [u8; 16]) -> Result<String> {
+    Ok(c.prepare_cached("SELECT kind FROM items WHERE id = ?1")?
+        .query_row([item], |r| r.get(0))?)
+}
+
+/// Writes the series columns of `entity` if they change.
+fn set_series(c: &Connection, entity: [u8; 16], s: Option<SeriesSpan>) -> Result<()> {
+    c.prepare_cached(
+        "UPDATE entities SET series_first = ?2, series_last = ?3, indexed_until = ?4
+         WHERE id = ?1 AND (series_first, series_last, indexed_until) IS NOT (?2, ?3, ?4)",
+    )?
+    .execute(params![
+        entity,
+        s.map(|s| us(s.first)),
+        s.and_then(|s| s.last).map(us),
+        s.map(|s| us(s.indexed_until))
+    ])?;
+    Ok(())
+}
+
+/// Adds occurrence rows of `item`; their `kind` is the item's.
 fn insert_occurrences(
     c: &Connection,
     entity: [u8; 16],
@@ -147,9 +230,7 @@ fn insert_occurrences(
     if rows.is_empty() {
         return Ok(());
     }
-    let kind: String = c
-        .prepare_cached("SELECT kind FROM items WHERE id = ?1")?
-        .query_row([item], |r| r.get(0))?;
+    let kind = item_kind(c, item)?;
     // `range` over every kind relies on it: no other kind has rows to leak.
     debug_assert!(
         OCCURRENCE_KINDS.iter().any(|k| k.as_str() == kind),
@@ -311,17 +392,8 @@ fn upsert(
         Some(e) => (e.id, update_item(c, j, &e, w, mark)?),
         None => insert_item(c, j, col, w, mark)?,
     };
-    let s = w.occurrences.series;
-    c.prepare_cached(
-        "UPDATE entities SET series_first = ?2, series_last = ?3, indexed_until = ?4 WHERE id = ?1",
-    )?
-    .execute(params![
-        entity,
-        s.map(|s| us(s.first)),
-        s.and_then(|s| s.last).map(us),
-        s.map(|s| us(s.indexed_until))
-    ])?;
-    insert_occurrences(c, entity, item, col, &w.occurrences.rows)
+    set_series(c, entity, w.occurrences.series)?;
+    replace_occurrences(c, entity, item, col, &w.occurrences.rows)
 }
 
 /// The correlation columns `uid` and `recurrence_id` of `w`.
@@ -332,8 +404,31 @@ fn correlation(w: &ItemWrite) -> (Option<&str>, Option<i64>) {
     }
 }
 
-/// Writes `w` over the stored item `e`, reviving it when it was deleted, and
-/// drops its occurrences. Returns its entity.
+/// Writes the correlation columns of `item` if they change: naming a column in
+/// an `UPDATE` rewrites the page of its index even for an equal value.
+fn set_correlation(c: &Connection, item: [u8; 16], w: &ItemWrite) -> Result<()> {
+    let (uid, rid) = correlation(w);
+    c.prepare_cached(
+        "UPDATE items SET uid = ?2, recurrence_id = ?3
+         WHERE id = ?1 AND (uid, recurrence_id) IS NOT (?2, ?3)",
+    )?
+    .execute(params![item, uid, rid])?;
+    Ok(())
+}
+
+/// Writes that `entity` lives as a `kind`, if that changes; else as
+/// [`set_correlation`].
+fn set_live(c: &Connection, entity: [u8; 16], kind: &str) -> Result<()> {
+    c.prepare_cached(
+        "UPDATE entities SET kind = ?2, tombstone = 0, deleted_at = NULL
+         WHERE id = ?1 AND (kind, tombstone) IS NOT (?2, 0)",
+    )?
+    .execute(params![entity, kind])?;
+    Ok(())
+}
+
+/// Writes `w` over the stored item `e`, reviving it when it was deleted.
+/// Returns its entity.
 fn update_item(
     c: &Connection,
     j: &mut Journal,
@@ -341,12 +436,11 @@ fn update_item(
     w: &ItemWrite,
     mark: Option<i64>,
 ) -> Result<[u8; 16]> {
-    let (uid, rid) = correlation(w);
     let (kind, observed) = (w.kind.as_str(), w.canonical.as_deref().map(RawValue::get));
     c.prepare_cached(
         "UPDATE items SET kind = ?2, validator = ?3, raw_hash = ?4, schema_version = ?5,
-           mapping_version = ?6, observed = ?7, uid = ?8, recurrence_id = ?9,
-           tombstone = 0, deleted_at = NULL, seen = coalesce(?10, seen), provisional = 0
+           mapping_version = ?6, observed = ?7,
+           tombstone = 0, deleted_at = NULL, seen = coalesce(?8, seen), provisional = 0
          WHERE id = ?1",
     )?
     .execute(params![
@@ -357,21 +451,18 @@ fn update_item(
         w.schema_version,
         w.mapping_version,
         observed,
-        uid,
-        rid,
         mark
     ])?;
+    set_correlation(c, e.id, w)?;
     let op = if e.tombstone {
         ChangeOp::Created
     } else {
         ChangeOp::Updated
     };
     let seq = j.record(ChangeTarget::Entity(EntityId::from_bytes(e.entity)), op);
-    c.prepare_cached(
-        "UPDATE entities SET kind = ?2, rev = rev + 1, seq = ?3, tombstone = 0, deleted_at = NULL
-         WHERE id = ?1",
-    )?
-    .execute(params![e.entity, kind, seq as i64])?;
+    c.prepare_cached("UPDATE entities SET rev = rev + 1, seq = ?2 WHERE id = ?1")?
+        .execute(params![e.entity, seq as i64])?;
+    set_live(c, e.entity, kind)?;
     if e.tombstone {
         let p: [u8; 16] = c
             .prepare_cached(
@@ -384,8 +475,6 @@ fn update_item(
             ChangeOp::Created,
         );
     }
-    c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
-        .execute([e.entity])?;
     Ok(e.entity)
 }
 
@@ -473,6 +562,7 @@ fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
     }
     let mark = st.active;
     let now = Timestamp::now();
+    let before = c.total_changes();
     let mut j = Journal::new(c)?;
     for w in &p.upserts {
         upsert(c, &mut j, col, w, mark)?;
@@ -510,17 +600,26 @@ fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
         project_entity(c, &mut j, e, false, now)?;
     }
     conflict_rows(c, &mut j, &p.conflicts)?;
+    let seq = j.flush(c, now)?;
+    let wrote = c.total_changes() != before;
     c.prepare_cached(
-        "UPDATE collections SET cursor = coalesce(?2, cursor), active_read = ?3, read_complete = ?4
-         WHERE id = ?1",
+        "UPDATE collections SET cursor = coalesce(?2, cursor), active_read = ?3,
+           read_complete = ?4, synced_at = coalesce(?5, synced_at),
+           err_message = iif(?5 IS NULL, err_message, NULL),
+           err_at = iif(?5 IS NULL, err_at, NULL),
+           err_permanent = iif(?5 IS NULL, err_permanent, NULL)
+         WHERE id = ?1 AND (?6 OR active_read IS NOT ?3 OR read_complete <> ?4
+           OR (?2 IS NOT NULL AND cursor IS NOT ?2)
+           OR (?5 IS NOT NULL AND err_message IS NOT NULL))",
     )?
     .execute(params![
         col,
         p.cursor.as_ref().map(|c| &c.0),
         st.active,
-        st.complete
+        st.complete,
+        p.synced_at.map(us),
+        wrote
     ])?;
-    let seq = j.flush(c, now)?;
     // Everything of the page is written but not committed.
     #[cfg(feature = "crash-points")]
     crate::crash::point("apply-page", true);
@@ -716,23 +815,11 @@ fn redecode(c: &Connection, j: &mut Journal, col: [u8; 16], w: &ItemWrite) -> Re
         return Ok(());
     };
     let observed = w.canonical.as_deref().map(RawValue::get);
-    let (uid, rid) = match &w.correlation {
-        Some(k) => (Some(k.uid.as_str()), k.recurrence_id.map(us)),
-        None => (None, None),
-    };
     c.prepare_cached(
-        "UPDATE items SET schema_version = ?2, mapping_version = ?3, observed = ?4, uid = ?5,
-           recurrence_id = ?6
-         WHERE id = ?1",
+        "UPDATE items SET schema_version = ?2, mapping_version = ?3, observed = ?4 WHERE id = ?1",
     )?
-    .execute(params![
-        item,
-        w.schema_version,
-        w.mapping_version,
-        observed,
-        uid,
-        rid
-    ])?;
+    .execute(params![item, w.schema_version, w.mapping_version, observed])?;
+    set_correlation(c, item, w)?;
     if old.as_deref() != observed {
         let seq = j.record(
             ChangeTarget::Entity(EntityId::from_bytes(entity)),
@@ -741,19 +828,8 @@ fn redecode(c: &Connection, j: &mut Journal, col: [u8; 16], w: &ItemWrite) -> Re
         c.prepare_cached("UPDATE entities SET rev = rev + 1, seq = ?2 WHERE id = ?1")?
             .execute(params![entity, seq as i64])?;
     }
-    let s = w.occurrences.series;
-    c.prepare_cached(
-        "UPDATE entities SET series_first = ?2, series_last = ?3, indexed_until = ?4 WHERE id = ?1",
-    )?
-    .execute(params![
-        entity,
-        s.map(|s| us(s.first)),
-        s.and_then(|s| s.last).map(us),
-        s.map(|s| us(s.indexed_until))
-    ])?;
-    c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
-        .execute([entity])?;
-    insert_occurrences(c, entity, item, col, &w.occurrences.rows)
+    set_series(c, entity, w.occurrences.series)?;
+    replace_occurrences(c, entity, item, col, &w.occurrences.rows)
 }
 
 /// Wall time read as UTC, placed in `zone`.
@@ -1621,6 +1697,25 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn set_collection_errors(
+        &mut self,
+        cols: &[CollectionId],
+        e: &CollectionError,
+    ) -> Result<(), StoreError> {
+        Ok(self.shared.write(|c| {
+            let mut st = c.prepare_cached(
+                "UPDATE collections SET err_message = ?2, err_at = ?3, err_permanent = ?4
+                 WHERE id = ?1",
+            )?;
+            for col in cols {
+                if st.execute(params![col.to_bytes(), e.message, us(e.at), e.permanent])? == 0 {
+                    return Err(StoreError::NotFound.into());
+                }
+            }
+            Ok(())
+        })?)
+    }
+
     fn extend_occurrences(&mut self, w: &OccurrenceWrite) -> Result<(), StoreError> {
         Ok(self.shared.write(|c| {
             for ext in &w.extensions {
@@ -1691,7 +1786,8 @@ impl TenantStore for SqliteTenant {
     }
 
     fn outstanding(&self, entity: EntityId) -> Result<Vec<Mutation>, StoreError> {
-        self.shared.outbox(|o| o.outstanding(entity))
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.outstanding(&confirmed, entity))
     }
 
     fn insert_deliveries(
@@ -1719,7 +1815,13 @@ impl TenantStore for SqliteTenant {
     }
 
     fn project(&mut self, w: &ProjectionWrite) -> Result<Seq, StoreError> {
-        let seq = self.shared.write(|c| project(c, w))?;
+        let recorded = if w.placements.iter().any(|p| !p.settled.is_empty()) {
+            let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+            self.shared.outbox(|o| o.recorded(&confirmed))?
+        } else {
+            Vec::new()
+        };
+        let seq = self.shared.write(|c| project(c, w, &recorded))?;
         // `main.db` has the projection; the caller has not seen it yet.
         #[cfg(feature = "crash-points")]
         crate::crash::point("project-committed", true);
@@ -1727,12 +1829,21 @@ impl TenantStore for SqliteTenant {
     }
 
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError> {
-        let projected = Pos(self.shared.read(|c| meta(c, "projected"))? as u64);
-        self.shared.outbox(|o| o.due_deliveries(projected, limit))
+        let (projected, confirmed) = self
+            .shared
+            .read(|c| Ok((Pos(meta(c, "projected")? as u64), Confirmed::read(c)?)))?;
+        self.shared
+            .outbox(|o| o.due_deliveries(&confirmed, projected, limit))
+    }
+
+    fn unrecorded(&self) -> Result<Vec<(Pos, PlacementId)>, StoreError> {
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.unrecorded(&confirmed))
     }
 
     fn sent_deliveries(&self, kind: EntityKind) -> Result<Vec<DueDelivery>, StoreError> {
-        self.shared.outbox(|o| o.sent_deliveries(kind))
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.sent_deliveries(&confirmed, kind))
     }
 
     fn mutation(&self, pos: Pos) -> Result<Option<Mutation>, StoreError> {
@@ -1740,7 +1851,9 @@ impl TenantStore for SqliteTenant {
     }
 
     fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError> {
-        self.shared.outbox(|o| o.deliveries_of(mutation))
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared
+            .outbox(|o| o.deliveries_of(&confirmed, mutation))
     }
 
     fn lost_in_restore(&self, pos: Pos) -> Result<bool, StoreError> {
@@ -1748,7 +1861,8 @@ impl TenantStore for SqliteTenant {
     }
 
     fn revivable(&self) -> Result<Vec<DueDelivery>, StoreError> {
-        self.shared.outbox(|o| o.revivable())
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.revivable(&confirmed))
     }
 
     fn conflicts(&self, entity: EntityId) -> Result<Vec<(u64, ConflictRow)>, StoreError> {
@@ -1835,8 +1949,11 @@ pub(crate) fn read_again(c: &mut Connection, now: Timestamp) -> Result<(usize, u
     Ok((placements.len(), collections))
 }
 
-/// [`TenantStore::project`] in the writer's transaction.
-fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
+/// [`TenantStore::project`] in the writer's transaction. `recorded` are the
+/// rows of `settled_deliveries` the outbox no longer needs ([`Outbox::recorded`]).
+///
+/// [`Outbox::recorded`]: crate::outbox::Outbox::recorded
+fn project(c: &Connection, w: &ProjectionWrite, recorded: &[(i64, String)]) -> Result<Seq> {
     if let Some(t) = w.through
         && t.0 <= meta(c, "projected")? as u64
     {
@@ -1849,6 +1966,13 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     }
     for p in &w.placements {
         placement_write(c, &mut j, p, now)?;
+        settled(c, p)?;
+    }
+    for (mutation, placement) in recorded {
+        c.prepare_cached(
+            "DELETE FROM settled_deliveries WHERE mutation = ?1 AND hex(placement) = ?2",
+        )?
+        .execute(params![mutation, placement])?;
     }
     conflict_rows(c, &mut j, &w.conflicts)?;
     if let Some(t) = w.through {
@@ -1861,6 +1985,23 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     #[cfg(feature = "crash-points")]
     crate::crash::point("project", true);
     Ok(seq)
+}
+
+/// Writes [`PlacementWrite::settled`], also when the placement itself is gone:
+/// the provider has confirmed the delivery either way.
+fn settled(c: &Connection, p: &PlacementWrite) -> Result<()> {
+    let mut st = c.prepare_cached(
+        "INSERT OR REPLACE INTO settled_deliveries(mutation, placement, sent_at)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    for s in &p.settled {
+        st.execute(params![
+            pos_sql(s.mutation.0)?,
+            p.placement.to_bytes(),
+            us(s.sent_at)
+        ])?;
+    }
+    Ok(())
 }
 
 /// Inserts `rows` into `conflicts`, with the mutations each settles into
@@ -1990,7 +2131,7 @@ fn placement_write(
         // counts it seen, so a listing taken before our write cannot tombstone it.
         c.prepare_cached(
             "UPDATE items SET validator = ?2, raw_hash = ?3, schema_version = ?4,
-               mapping_version = ?5, provisional = 0, key = ?6,
+               mapping_version = ?5, provisional = 0,
                seen = coalesce((SELECT active_read FROM collections WHERE id = items.collection), seen)
              WHERE id = ?1",
         )?
@@ -1999,9 +2140,10 @@ fn placement_write(
             o.validator.0,
             hash.0,
             o.schema_version,
-            o.mapping_version,
-            o.key.0
+            o.mapping_version
         ])?;
+        c.prepare_cached("UPDATE items SET key = ?2 WHERE id = ?1 AND key <> ?2")?
+            .execute(params![item, o.key.0])?;
     }
     if p.gone {
         let item_live = c
@@ -2171,11 +2313,9 @@ fn project_entity(
                     ChangeOp::Updated
                 };
                 let seq = j.record(ChangeTarget::Entity(e.entity), op);
-                c.prepare_cached(
-                    "UPDATE entities SET kind = ?2, rev = ?3, seq = ?4, tombstone = 0, deleted_at = NULL
-                     WHERE id = ?1",
-                )?
-                .execute(params![id, kind, rev, seq as i64])?;
+                c.prepare_cached("UPDATE entities SET rev = ?2, seq = ?3 WHERE id = ?1")?
+                    .execute(params![id, rev, seq as i64])?;
+                set_live(c, id, kind)?;
                 c.prepare_cached("UPDATE items SET observed = ?2 WHERE entity = ?1")?
                     .execute(params![id, doc.get()])?;
             }
@@ -2204,19 +2344,10 @@ fn project_entity(
             }
         }
     }
-    c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
-        .execute([id])?;
-    let s = e.occurrences.series;
-    c.prepare_cached(
-        "UPDATE entities SET series_first = ?2, series_last = ?3, indexed_until = ?4 WHERE id = ?1",
-    )?
-    .execute(params![
-        id,
-        s.map(|s| us(s.first)),
-        s.and_then(|s| s.last).map(us),
-        s.map(|s| us(s.indexed_until))
-    ])?;
+    set_series(c, id, e.occurrences.series)?;
     if e.canonical.is_none() || e.occurrences.rows.is_empty() {
+        c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
+            .execute([id])?;
         return Ok(());
     }
     let (item, col): ([u8; 16], [u8; 16]) = c
@@ -2227,7 +2358,7 @@ fn project_entity(
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .ok_or_else(|| corrupt(format!("entity {} without a placement", e.entity)))?;
-    insert_occurrences(c, id, item, col, &e.occurrences.rows)
+    replace_occurrences(c, id, item, col, &e.occurrences.rows)
 }
 
 #[cfg(test)]
