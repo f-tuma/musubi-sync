@@ -302,6 +302,15 @@ pub trait TenantStore: Send {
         s: &CollectionStatus,
     ) -> Result<(), StoreError>;
 
+    /// Sets the error of all of `cols` in one transaction and nothing else of
+    /// their status. `NotFound`, with none of them changed, if one does not
+    /// exist.
+    fn set_collection_errors(
+        &mut self,
+        cols: &[CollectionId],
+        e: &CollectionError,
+    ) -> Result<(), StoreError>;
+
     /// Replaces [`CollectionState::push_resource`] of `col` (the Google
     /// calendar `resourceId`, written after the first successful watch).
     /// Never cleared except by [`TenantStore::purge_collection`].

@@ -372,7 +372,11 @@ async fn reconnect_during_discovery(n: &Node, t: &Tenant, d: &FakeDav, id: &str,
     let before = d.count("PROPFIND");
     d.fail(Req::Method("PROPFIND"), Fault::Delay(HOLD), 1);
     let account: AccountId = id.parse().expect("id");
-    n.app.engine().connect(account).await.expect("connect");
+    let control = n.app.control();
+    let rec = control.account(account).expect("read").expect("account");
+    control
+        .enqueue(&n.app.engine().discovery(&rec))
+        .expect("queue");
     let app = n.app.clone();
     let run = tokio::spawn(async move { run_jobs(app.engine()).await });
     until("the held discovery", async || {

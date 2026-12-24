@@ -159,7 +159,13 @@ impl H {
 
     /// Connects and runs `span` of simulated time in `STEP`s.
     async fn run(&self, span: Duration) {
-        self.engine.connect(ACCOUNT).await.expect("connect");
+        let rec = self
+            .control
+            .account(ACCOUNT)
+            .expect("read")
+            .expect("account");
+        let discovery = self.engine.discovery(&rec);
+        self.control.enqueue(&discovery).expect("queue");
         self.advance(span, STEP).await;
     }
 

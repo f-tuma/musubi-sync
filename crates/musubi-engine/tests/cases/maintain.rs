@@ -285,7 +285,7 @@ async fn startup_queues_maintain_without_a_discovery() {
     for _ in 0..50 {
         h.fake.fail(Op::Discover, SyncError::Transient("down".into()));
     }
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     assert_eq!(maintain_jobs(&h), []);
     h.engine.queue_maintain(vec![TENANT]).await.unwrap();
     h.engine.queue_maintain(vec![TENANT]).await.unwrap();

@@ -425,7 +425,6 @@ impl<S: Storage + 'static> Engine<S> {
         e: &EngineError,
     ) -> Result<(), EngineError> {
         let id = rec.id;
-        let cols = self.collections(rec.tenant).await?;
         // The reason's stable name (`endpoint_moved`, `rejected`) on every
         // collection of the account, also when a discovery raised it.
         let code = match e {
@@ -435,23 +434,33 @@ impl<S: Storage + 'static> Engine<S> {
             _ => None,
         }
         .unwrap_or_else(|| "rejected".into());
-        // A `missing_scope` marker stays: it keeps the collection's
-        // retry guard over the reconnect.
-        for c in cols.iter().filter(|c| {
-            c.account == rec.id
-                && !c.gone
-                && c.status
-                    .error
-                    .as_ref()
-                    .is_none_or(|e| e.message != MISSING_SCOPE)
-        }) {
-            let reason = self.error(code.clone(), true);
-            self.write_status(rec.tenant, c.id, |s| s.error = Some(reason))
-                .await?;
-        }
+        let reason = self.error(code, true);
+        // One transaction, as `listing` is held; none for the next refused job
+        // of the account. A `missing_scope` marker stays: it keeps the
+        // collection's retry guard over the reconnect.
+        let new = reason.clone();
+        self.write(rec.tenant, move |s| {
+            let lacks = |c: &CollectionState| match &c.status.error {
+                Some(has) => {
+                    has.message != MISSING_SCOPE
+                        && (&has.message, has.permanent) != (&new.message, new.permanent)
+                }
+                None => true,
+            };
+            let cols: Vec<_> = s
+                .collections()?
+                .iter()
+                .filter(|c| c.account == id && !c.gone && lacks(c))
+                .map(|c| c.id)
+                .collect();
+            if cols.is_empty() {
+                return Ok(());
+            }
+            s.set_collection_errors(&cols, &new)
+        })
+        .await?;
         // A reconnect since the job started wins (it queued a discovery, whose
         // reads clear the reason); a running removal stays `Removing`.
-        let reason = self.error(code, true);
         let marked = self.write_account(id, rev, move |c, _| {
             let state = c.account(id)?.map(|r| r.state);
             if matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
@@ -1823,29 +1832,20 @@ impl<S: Storage + 'static> Engine<S> {
         f: impl FnOnce(&mut CollectionStatus) + Send + 'static,
     ) -> Result<(), EngineError> {
         let refused = self.refused(account);
-        self.write_status(tenant, id, move |s| {
-            let stored = s.error.clone();
-            f(s);
-            let marker = s.error.as_ref().is_some_and(|e| e.message == MISSING_SCOPE);
-            if !marker && refused() {
-                s.error = stored;
-            }
-        })
-        .await
-    }
-
-    async fn write_status(
-        &self,
-        tenant: TenantId,
-        id: CollectionId,
-        f: impl FnOnce(&mut CollectionStatus) + Send + 'static,
-    ) -> Result<(), EngineError> {
         self.write(tenant, move |s| {
             let Some(col) = s.collections()?.into_iter().find(|c| c.id == id) else {
                 return Ok(());
             };
             let mut status = col.status;
+            let stored = status.error.clone();
             f(&mut status);
+            let marker = status
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message == MISSING_SCOPE);
+            if !marker && refused() {
+                status.error = stored;
+            }
             s.set_collection_state(id, &status)
         })
         .await

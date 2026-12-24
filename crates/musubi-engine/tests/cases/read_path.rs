@@ -6,7 +6,7 @@ async fn connect_commits_the_window_before_the_full_read() {
     h.put_at("c-soon", 20);
     h.fake.hold_full_reads();
 
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -247,7 +247,7 @@ async fn change_before_the_channel_opened_arrives_without_a_notification() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().subscribe == 1).await;
@@ -289,7 +289,7 @@ async fn full_read_cut_off_after_its_end_still_schedules_the_collection() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     // The full read has ended and committed; the process dies in its
@@ -316,7 +316,7 @@ async fn leased_job_runs_again_after_restart_and_never_twice_at_once() {
         h.put_at(k, 1);
     }
     h.fake.hold_full_reads();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -383,7 +383,7 @@ async fn reauth_raised_by_a_discovery_is_recorded_with_its_reason() {
             reason: ReauthReason::EndpointMoved,
         },
     );
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(
         h.control.account(ACCOUNT).unwrap().unwrap().state,
@@ -1026,7 +1026,7 @@ async fn busy_collection_neither_blocks_the_lane_nor_runs_twice() {
     h.engine.on_push(&ch).await.unwrap();
     h.advance(Duration::from_secs(1));
     idle_for(Duration::from_millis(40)).await;
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     until(|| h.fake.calls().discover == before.discover + 1).await;
 
     h.fake.release_full_reads();
@@ -1192,7 +1192,7 @@ async fn unauthorized_twice_in_a_row_requires_sign_in() {
 async fn removal_during_a_discovery_leaves_nothing_behind() {
     let h = H::new();
     h.fake.hold(Op::Discover);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().discover == 1).await;
@@ -1223,7 +1223,7 @@ async fn channel_opened_while_the_account_is_removed_is_stopped() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().subscribe == 1).await;
@@ -1251,7 +1251,7 @@ async fn channel_opened_while_the_account_is_paused_is_stopped() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().subscribe == 1).await;

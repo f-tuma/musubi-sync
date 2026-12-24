@@ -483,7 +483,7 @@ async fn per_account_concurrency_limit_blocks_a_third_job() {
     h.fake.add_collection(meta("cal2"));
     h.fake.add_collection(meta("cal3"));
     h.fake.hold_full_reads();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let _running = h.engine.start();
 
     // The clock moves on, so a job turned away (also while the discovery
@@ -810,7 +810,7 @@ async fn incomplete_kind_is_rediscovered_after_a_quiet_period() {
     // Re-consent: an immediate discovery, not after the quiet period.
     let discover = h.fake.calls().discover;
     h.fake.set_incomplete(vec![]);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(h.fake.calls().discover, discover + 1);
     let every = Duration::try_from(discover_due(&h).unwrap() - h.clock_now()).unwrap();
@@ -840,7 +840,7 @@ async fn incomplete_kind_keeps_its_stored_missing_state() {
     // contacts are recorded, tasks stay missing and parked.
     h.fake.set_unauthorized(vec![EntityKind::Contact]);
     h.fake.set_incomplete(vec![EntityKind::Task]);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     let mut missing = h.control.missing(ACCOUNT).unwrap();
     missing.sort_by_key(|k| format!("{k:?}"));
@@ -854,7 +854,7 @@ async fn incomplete_kind_keeps_its_stored_missing_state() {
     // Probe works and grants Tasks again: cleared.
     h.fake.set_unauthorized(vec![]);
     h.fake.set_incomplete(vec![]);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert!(h.control.missing(ACCOUNT).unwrap().is_empty());
     assert!(h.collection("tasks").unwrap().status.error.is_none());
@@ -869,7 +869,7 @@ async fn kind_both_unauthorized_and_incomplete_is_unauthorized() {
 
     h.fake.set_unauthorized(vec![EntityKind::Task]);
     h.fake.set_incomplete(vec![EntityKind::Task]);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(h.control.missing(ACCOUNT).unwrap(), [EntityKind::Task]);
     assert!(!h.collection("tasks").unwrap().gone);
@@ -947,7 +947,7 @@ async fn discovery_does_not_store_its_endpoint_over_a_reconnect() {
     h.fake.set_endpoint(Some(origins("https://old.test")));
     let discover = h.fake.calls().discover;
     h.fake.hold(Op::Discover);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().discover == discover + 1).await;
@@ -966,7 +966,7 @@ async fn discovery_does_not_activate_an_account_over_a_reconnect() {
     // while the same principal connects again (plan 5.5: a connect cut short).
     let h = H::new();
     h.fake.hold(Op::Discover);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().discover == 1).await;
@@ -977,7 +977,7 @@ async fn discovery_does_not_activate_an_account_over_a_reconnect() {
     assert_eq!(state(), AccountState::Connecting);
 
     // The reconnect's own discovery activates it.
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(state(), AccountState::Active);
 }
@@ -1010,7 +1010,7 @@ async fn read_stores_neither_tokens_nor_reauth_over_a_reconnect() {
 
     // The refresh waits on the provider while the account is reconnected.
     reconnect(&h, "new", None);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.fake.release(Op::Refresh);
     run.await.unwrap().unwrap();
     assert_eq!(refresh_token(&h), "new");
@@ -1048,7 +1048,7 @@ async fn reauth_keeps_the_missing_scope_guard_over_a_reconnect() {
             reason: ReauthReason::Rejected,
         },
     );
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(
         h.control.account(ACCOUNT).unwrap().unwrap().state,
@@ -1059,7 +1059,7 @@ async fn reauth_keeps_the_missing_scope_guard_over_a_reconnect() {
 
     // The rediscovery after the reconnect leaves the kind parked.
     reconnect(&h, "new", None);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(marker("tasks"), musubi_engine::MISSING_SCOPE);
     assert_eq!(h.sync_due("tasks"), None, "parked");

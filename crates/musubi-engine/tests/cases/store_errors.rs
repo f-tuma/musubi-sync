@@ -40,7 +40,7 @@ async fn a_failed_lease_extension_leaves_the_job_running() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold_full_reads();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -61,7 +61,7 @@ async fn a_job_is_given_up_before_a_lease_that_cannot_be_extended_ends() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold_full_reads();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -91,7 +91,7 @@ async fn a_sleeping_lane_takes_a_given_up_job_over_as_its_lease_ends() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold_full_reads();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let _running = h.engine.start();
     until(|| h.fake.calls().full_reads == 1).await;
 
@@ -117,7 +117,7 @@ async fn a_job_is_given_up_before_its_lease_ends_while_an_extension_hangs() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold_full_reads();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -145,7 +145,7 @@ async fn a_slow_lease_extension_does_not_put_off_the_next() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold_full_reads();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -194,7 +194,7 @@ async fn reauth_marks_the_account_only_with_its_reason_on_the_collections() {
         .unwrap();
     main.execute("UPDATE collections SET meta = 'damaged'", []).unwrap();
     refuse();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(state(), AccountState::Active, "the job runs again");
 
@@ -341,7 +341,7 @@ async fn a_failed_mark_does_not_repeat_the_retry_for_a_hiccup() {
     // A job that works would forget the refusal.
     settle(&h).await;
     let main = refuse_reasons(&h);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     for _ in 0..2 {
         assert_eq!(unauthorized_round(&h).await, (AccountState::Active, 2));
         h.advance(Duration::from_secs(60));
@@ -358,7 +358,7 @@ async fn a_reconnect_gets_its_own_retry_for_a_hiccup() {
     h.connect_and_sync().await;
     // A job that works would forget the refusal.
     settle(&h).await;
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     assert_eq!(unauthorized_round(&h).await, (AccountState::Active, 2));
     h.engine.account_writes().reconnected(ACCOUNT);
     h.advance(Duration::from_secs(60));
@@ -381,7 +381,7 @@ async fn a_collection_found_while_the_account_is_marked_has_the_reason() {
         tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
     };
     h.fake.hold(Op::Discover);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let discovery = run();
     h.fake.reached(Op::Discover, 1).await;
 
@@ -413,6 +413,74 @@ async fn a_collection_found_while_the_account_is_marked_has_the_reason() {
         assert_eq!(error.as_deref(), Some("endpoint_moved"), "{:?}", c.remote.remote);
     }
     assert_eq!(account_error(&h), Some(("endpoint_moved".into(), true)));
+}
+
+/// Two syncs of the account are refused at once. The reasons of both
+/// collections are stored together or not at all, and only once.
+#[tokio::test]
+async fn the_reasons_of_a_refused_account_are_one_write() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.fake.add_collection(meta("cal2"));
+    h.connect_and_sync().await;
+    settle(&h).await;
+    let main = h.sqlite(&format!("tenants/tenants/{TENANT}/main.db"));
+    // A page moves the cursor, and may set the error to what it was.
+    main.execute_batch(
+        "CREATE TABLE reasons (id BLOB);
+         CREATE TRIGGER count_reasons AFTER UPDATE OF err_message ON collections
+         WHEN new.err_message IS NOT NULL AND new.cursor IS old.cursor
+         BEGIN INSERT INTO reasons VALUES (new.id); END;
+         CREATE TRIGGER no_second BEFORE INSERT ON reasons
+         WHEN EXISTS (SELECT 1 FROM reasons)
+         BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;",
+    )
+    .unwrap();
+    let reasons = || -> i64 {
+        let count = "SELECT count(*) FROM reasons";
+        main.query_row(count, [], |r| r.get(0)).unwrap()
+    };
+    let state = || h.control.account(ACCOUNT).unwrap().unwrap().state;
+    // Two pages of each: the first is held, the second is refused.
+    let refuse = async |keys: [&str; 3]| {
+        for (key, days) in keys.into_iter().zip(2..) {
+            h.put_at(key, days);
+            let start = h.clock_now() + SignedDuration::from_hours(24 * days);
+            h.put("cal2", key, "v1", &single(key, start), None);
+        }
+        h.fake.hold(Op::Page);
+        h.advance(h.config.poll_every_push + Duration::from_secs(1));
+        // Each run takes one job at a time.
+        let syncs = [h.engine.clone(), h.engine.clone()].map(|engine| {
+            tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
+        });
+        h.fake.reached(Op::Page, 2).await;
+        for _ in 0..2 {
+            let reason = ReauthReason::EndpointMoved;
+            h.fake.fail(Op::Page, SyncError::ReauthRequired { reason });
+        }
+        let pages = h.fake.calls().pages;
+        h.fake.release(Op::Page);
+        for sync in syncs {
+            sync.await.unwrap();
+        }
+        assert_eq!(h.fake.calls().pages, pages + 2);
+    };
+
+    refuse(["b", "c", "d"]).await;
+    assert_eq!((state(), reasons()), (AccountState::Active, 0));
+    assert_eq!(shown(&h), None);
+
+    main.execute_batch("DROP TRIGGER no_second").unwrap();
+    h.advance(Duration::from_secs(60));
+    h.engine.run_until_idle().await.unwrap();
+    main.execute_batch("DELETE FROM reasons").unwrap();
+    refuse(["e", "f", "g"]).await;
+    assert_eq!((state(), reasons()), (AccountState::ReauthRequired, 2));
+    for c in h.store().collections().unwrap() {
+        let error = c.status.error.map(|e| e.message);
+        assert_eq!(error.as_deref(), Some("endpoint_moved"), "{:?}", c.remote.remote);
+    }
 }
 
 /// The message on `cal1`, if it has an error.
@@ -449,7 +517,7 @@ async fn a_sync_over_the_mark(failure: Option<SyncError>) -> H {
 
     let reason = ReauthReason::EndpointMoved;
     h.fake.fail(Op::Discover, SyncError::ReauthRequired { reason });
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let discovery = run();
     let state = || h.control.account(ACCOUNT).unwrap().unwrap().state;
     until(|| state() == AccountState::ReauthRequired).await;
@@ -475,7 +543,7 @@ async fn a_sync_that_ends_after_the_mark_keeps_the_reason() {
     rec.state = AccountState::Active;
     h.engine.account_writes().reconnected(ACCOUNT);
     h.control.upsert_account(&rec).unwrap();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!((shown(&h), account_error(&h)), (None, None));
 }
@@ -498,7 +566,7 @@ async fn an_account_shows_the_permanent_error_of_its_discovery_until_one_works()
     assert_eq!(account_error(&h), None);
 
     h.fake.fail(Op::Discover, SyncError::Permanent("no such home".into()));
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(account_error(&h), Some(("no such home".into(), true)));
     let state = h.control.account(ACCOUNT).unwrap().unwrap().state;

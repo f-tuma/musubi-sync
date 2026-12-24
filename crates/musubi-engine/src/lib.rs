@@ -650,13 +650,6 @@ impl<S: Storage + 'static> Engine<S> {
         discover_job(rec.tenant, rec.id, self.now())
     }
 
-    /// Queues the discovery of a stored account ([`Engine::discovery`]).
-    pub async fn connect(&self, account: AccountId) -> Result<(), EngineError> {
-        let rec = self.account(account).await?.ok_or(StoreError::NotFound)?;
-        self.enqueue(discover_job(rec.tenant, account, self.now()))
-            .await
-    }
-
     /// The lock over account writes, held by a reconnect (`POST
     /// /v1/accounts/dav` with `account`, the OAuth callback) while it stores
     /// the account's tokens, endpoint or state, after

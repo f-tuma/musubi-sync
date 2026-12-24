@@ -1621,6 +1621,25 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn set_collection_errors(
+        &mut self,
+        cols: &[CollectionId],
+        e: &CollectionError,
+    ) -> Result<(), StoreError> {
+        Ok(self.shared.write(|c| {
+            let mut st = c.prepare_cached(
+                "UPDATE collections SET err_message = ?2, err_at = ?3, err_permanent = ?4
+                 WHERE id = ?1",
+            )?;
+            for col in cols {
+                if st.execute(params![col.to_bytes(), e.message, us(e.at), e.permanent])? == 0 {
+                    return Err(StoreError::NotFound.into());
+                }
+            }
+            Ok(())
+        })?)
+    }
+
     fn extend_occurrences(&mut self, w: &OccurrenceWrite) -> Result<(), StoreError> {
         Ok(self.shared.write(|c| {
             for ext in &w.extensions {
