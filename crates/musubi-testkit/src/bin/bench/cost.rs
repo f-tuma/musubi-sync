@@ -26,9 +26,9 @@ pub(super) struct Usage {
     /// Bytes handed to `write`, `writev` and `pwrite`: files, thread wake-ups
     /// and vectored socket writes, but not `send`.
     wrote: u64,
-    /// Length of the WAL of each `main.db`. Read before `wrote`, so no zeros
-    /// are in a length and not in there.
-    wals: BTreeMap<PathBuf, u64>,
+    /// Length of the WAL of each `main.db`, the same before and after `wrote`
+    /// was read, so zeros are in both or in neither. `None` if they never were.
+    wals: Option<BTreeMap<PathBuf, u64>>,
     /// Bytes the kernel sent to the block device for the node.
     disk: u64,
 }
@@ -46,10 +46,38 @@ pub(super) fn field(text: &str, field: &str) -> u64 {
         .expect(field)
 }
 
+/// Readings of [`settled`] before it gives up.
+const READINGS: usize = 100;
+
+/// The first `value` read between two equal `lengths`, and those lengths;
+/// `None` with the last value if they differed in all [`READINGS`].
+fn settled<L: PartialEq, V>(
+    mut lengths: impl FnMut() -> L,
+    mut value: impl FnMut() -> V,
+) -> (Option<L>, V) {
+    let mut before = lengths();
+    for left in (0..READINGS).rev() {
+        let v = value();
+        let after = lengths();
+        if after == before {
+            return (Some(after), v);
+        }
+        if left == 0 {
+            return (None, v);
+        }
+        before = after;
+    }
+    unreachable!("the last reading returns")
+}
+
 impl Usage {
     pub(super) fn now(n: &Node) -> Self {
-        let mut wals = paths(n);
-        wals.retain(|p, _| p.ends_with("main.db-wal"));
+        let wals = || {
+            let mut wals = paths(n);
+            wals.retain(|p, _| p.ends_with("main.db-wal"));
+            wals
+        };
+        let (wals, io) = settled(wals, || proc_file(n, "io"));
         let stat = proc_file(n, "stat");
         // Fields after the parenthesised name; utime and stime are 14 and 15.
         let (_, rest) = stat.rsplit_once(") ").expect("stat");
@@ -59,7 +87,6 @@ impl Usage {
             .take(2)
             .map(|v| v.parse::<u64>().expect("ticks"))
             .sum();
-        let io = proc_file(n, "io");
         let up = std::fs::read_to_string("/proc/uptime").expect("uptime");
         Self {
             at: Instant::now(),
@@ -95,9 +122,12 @@ fn zeros(n: &Node, from: &Usage, to: &Usage) -> Result<f64, &'static str> {
     if !ahead.ok_or("cannot compare: the node does not say whether it writes zeros ahead")? {
         return Ok(0.0);
     }
+    let (Some(from), Some(to)) = (&from.wals, &to.wals) else {
+        return Err("cannot compare: a WAL grew at every reading");
+    };
     let mut sum = 0;
-    for (path, len) in &to.wals {
-        let was = from.wals.get(path).copied().unwrap_or(0);
+    for (path, len) in to {
+        let was = from.get(path).copied().unwrap_or(0);
         sum += zeros_ahead(path, was, *len)
             .expect("WAL")
             .ok_or("cannot compare: zeros written ahead not told from frames")?;
@@ -746,4 +776,37 @@ pub(super) async fn c5(o: &Opts) -> Vec<Row> {
     let r = Remote::Radicale(Box::new(Radicale::start().await));
     let l = dav_load(o, r, s.cols, s.objects, 5.0).await;
     operations("C5", "Radicale", l, &s).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{READINGS, settled};
+    use std::cell::Cell;
+
+    /// A WAL that grows while the counter is read is read again, so its zeros
+    /// are in both numbers.
+    #[test]
+    fn a_reading_during_growth_is_not_taken() {
+        let (len, wrote) = (Cell::new(0), Cell::new(0));
+        let mut left = 3;
+        let got = settled(
+            || len.get(),
+            || {
+                if left > 0 {
+                    left -= 1;
+                    len.set(len.get() + 10);
+                    wrote.set(wrote.get() + 10);
+                }
+                wrote.get()
+            },
+        );
+        assert_eq!(got, (Some(30), 30));
+    }
+
+    #[test]
+    fn a_wal_that_always_grows_gives_no_lengths() {
+        let len = Cell::new(0);
+        let (lengths, _) = settled(|| len.get(), || len.set(len.get() + 1));
+        assert_eq!((lengths, len.get()), (None, READINGS));
+    }
 }
