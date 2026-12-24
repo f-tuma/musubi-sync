@@ -33,6 +33,9 @@ fn crash_child() {
         return;
     };
     let s = SqliteStorage::new(Path::new(&dir), 1).unwrap();
+    if std::env::var_os("MUSUBI_CRASH_AHEAD").is_some() {
+        s.write_ahead_everywhere();
+    }
     let mut tn = s.open(TENANT).unwrap();
     let col = tn.collections().unwrap()[0].id;
     let mut n = last_page(&tn);
@@ -66,6 +69,8 @@ fn kill_mid_apply_page() {
         let mut child = Command::new(&exe)
             .args(["crash_child", "--exact", "--nocapture", "--test-threads=1"])
             .env("MUSUBI_CRASH_DIR", d.path())
+            // Every other child writes its WAL ahead on every file system.
+            .envs((round % 2 == 1).then_some(("MUSUBI_CRASH_AHEAD", "1")))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();

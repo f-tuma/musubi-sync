@@ -2,4 +2,8 @@
 # Phase 0 storage condition 1: SQLite without the global memory-statistics mutex
 # (proposal 4.3). Read by libsqlite3-sys when it builds the bundled SQLite;
 # K1 verifies it through `PRAGMA compile_options`.
-LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
+#
+# HAVE_FDATASYNC: without it SQLite's `fdatasync` is `fsync`, and a commit that
+# overwrites the WAL also waits for the file system's journal to store the
+# file's times. Such a commit is what `wal.rs` arranges for.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0 -DHAVE_FDATASYNC"

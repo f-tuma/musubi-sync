@@ -37,7 +37,9 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavio
 use crate::lost::{LostOutboxes, never_had_outbox, projected};
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
-use crate::wal::{Bell, CHECKPOINT_AFTER, Wal, wal_hard};
+use crate::wal::{
+    Bell, CHECKPOINT_AFTER, Wal, cut_to_frames, gains_from_ahead, wal_end, wal_hard, write_ahead,
+};
 use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, connect_new, sync_dir};
 
 const CKPT_WAIT: Duration = Duration::from_millis(10);
@@ -65,6 +67,8 @@ struct Inner {
     /// What the checkpointer sleeps on.
     bell: Arc<Bell>,
     checkpoint_after: Duration,
+    /// Set only by the tests' `write_ahead_everywhere`, false without it.
+    ahead_everywhere: AtomicBool,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
     lost: LostOutboxes,
 }
@@ -112,6 +116,7 @@ impl SqliteStorage {
             open: Mutex::default(),
             bell: Arc::default(),
             checkpoint_after: after,
+            ahead_everywhere: AtomicBool::new(false),
             outbox_writer: Arc::default(),
             lost: LostOutboxes::default(),
         });
@@ -149,6 +154,14 @@ impl SqliteStorage {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(w);
     }
+
+    /// Tenants opened from now on write their WAL ahead on every file system,
+    /// not only where it saves a flush: for the tests of it, which run on any.
+    /// The node has no such switch.
+    #[cfg(feature = "crash-points")]
+    pub fn write_ahead_everywhere(&self) {
+        self.inner.ahead_everywhere.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for SqliteStorage {
@@ -183,6 +196,7 @@ impl Inner {
                     &self.dir(t),
                     self.bell.clone(),
                     self.checkpoint_after,
+                    self.ahead_everywhere.load(Ordering::Relaxed),
                 )?);
                 o = self.open_mut();
                 // A concurrent open of the same tenant may have won; keep one writer.
@@ -547,6 +561,9 @@ struct Writer {
     conn: Connection,
     /// No reset before this instant unless the WAL reaches this size.
     next_reset: (Instant, u64),
+    /// Whether the WAL is written ahead: not where nothing is gained, nor
+    /// after it failed once.
+    ahead: bool,
 }
 
 /// Checkpoint metrics since the tenant was opened (phase-0 condition 8).
@@ -564,7 +581,12 @@ pub(crate) struct Stats {
 impl Shared {
     /// Opens and, if older, migrates a tenant file. A newer file is
     /// `SchemaTooNew` before any pragma or write touches it.
-    fn open(dir: &Path, bell: Arc<Bell>, checkpoint_after: Duration) -> Result<Self> {
+    fn open(
+        dir: &Path,
+        bell: Arc<Bell>,
+        checkpoint_after: Duration,
+        ahead_everywhere: bool,
+    ) -> Result<Self> {
         let main = dir.join("main.db");
         if !main.exists() {
             return Err(StoreError::NotFound.into());
@@ -583,7 +605,8 @@ impl Shared {
         let mut conn = connect(&main, "FULL", TENANT_AUTOCHECKPOINT)?;
         migrate(&mut conn, MAIN_MIGRATIONS)?;
         let wal_path = dir.join("main.db-wal");
-        let size = fs::metadata(&wal_path).map_or(0, |m| m.len());
+        let size = wal_end(&conn)?;
+        let ahead = ahead_everywhere || gains_from_ahead(dir)?;
         Ok(Self {
             dir: dir.to_owned(),
             main,
@@ -593,6 +616,7 @@ impl Shared {
             writer: Mutex::new(Writer {
                 conn,
                 next_reset: (Instant::now(), 0),
+                ahead,
             }),
             readers: Mutex::default(),
             outbox: Mutex::default(),
@@ -669,7 +693,12 @@ impl Shared {
             tx.commit()?;
             Ok(r)
         })()?;
-        let size = self.wal_size();
+        let len = self.wal_size();
+        // The page is committed, so nothing below fails it.
+        let size = wal_end(&w.conn).unwrap_or_else(|e| {
+            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL taken for full");
+            len
+        });
         if self.wal().committed(Instant::now(), size) {
             // The commit is in the WAL and the checkpointer does not know.
             #[cfg(feature = "crash-points")]
@@ -677,10 +706,16 @@ impl Shared {
             self.bell.ring();
         }
         if size >= wal_hard() && (Instant::now() >= w.next_reset.0 || size >= w.next_reset.1) {
-            // The page is committed; a failed reset only delays the next one.
+            // A failed reset only delays the next one.
             if let Err(e) = self.truncate(&mut w, size) {
                 tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL reset failed");
             }
+        } else if w.ahead
+            && let Err(e) = write_ahead(&self.wal_path, len, size)
+        {
+            // Without room ahead the next commits are only slower.
+            w.ahead = false;
+            tracing::warn!(error = %e, dir = %self.dir.display(), "WAL not written ahead");
         }
         Ok(r)
     }
@@ -782,6 +817,15 @@ impl Drop for Shared {
         }
         // The last connection to close decides, so each is told.
         let writer = self.writer.get_mut().unwrap_or_else(|p| p.into_inner());
+        // Whoever holds the lock has the tenant open, and cuts the file at its own close.
+        let cut = writer
+            .conn
+            .busy_timeout(Duration::ZERO)
+            .map_err(Error::from)
+            .and_then(|()| cut_to_frames(&writer.conn, &self.wal_path));
+        if let Err(e) = cut {
+            tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL not cut at close");
+        }
         let readers = self.readers.get_mut().unwrap_or_else(|p| p.into_inner());
         for c in std::iter::once(&writer.conn).chain(readers.iter()) {
             if let Err(e) = c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true) {

@@ -33,6 +33,8 @@ mod h1;
 mod prune;
 #[path = "powerloss/verify.rs"]
 mod verify;
+#[path = "powerloss/wal.rs"]
+mod wal;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader};

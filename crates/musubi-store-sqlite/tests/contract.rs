@@ -142,10 +142,11 @@ fn the_state_of_a_sync_is_written_with_its_last_page() {
 fn a_page_without_a_change_writes_nothing() {
     let (dir, _s, mut t) = setup();
     let col = collection(&mut t, "cal");
-    let wal = dir.path().join(format!("tenants/{TENANT}/main.db-wal"));
+    let open = || {
+        rusqlite::Connection::open(dir.path().join(format!("tenants/{TENANT}/main.db"))).unwrap()
+    };
     // A reader keeps the frames from being overwritten after a checkpoint.
-    let raw =
-        rusqlite::Connection::open(dir.path().join(format!("tenants/{TENANT}/main.db"))).unwrap();
+    let raw = open();
     raw.execute_batch("BEGIN; SELECT count(*) FROM meta;")
         .unwrap();
     let mut p = page(col, vec![event("a", "1", 0)]);
@@ -158,7 +159,12 @@ fn a_page_without_a_change_writes_nothing() {
         (c.cursor.unwrap().0, c.status.synced_at)
     };
 
-    let size = || std::fs::metadata(&wal).unwrap().len();
+    // Its frames: the file may be longer, with room for the next ones.
+    let size = || -> i64 {
+        open()
+            .query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| r.get(1))
+            .unwrap()
+    };
     let mut before = size();
     assert!(before > 0);
     p.upserts.clear();
