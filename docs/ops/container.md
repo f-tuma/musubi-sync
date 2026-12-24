@@ -25,6 +25,9 @@ label, and the build fails without it.
 - **`data_dir` = `/data`**, a volume. The accept log defaults to
   `/data/accept-log`, so one volume holds the whole node state. Run a single
   container per volume: `musubi.lock` refuses a second node.
+  Do not leave it in the container's own layer: besides being lost with the
+  container, on overlayfs a commit waits for two disk flushes where on a volume
+  on ext4 or XFS it mostly waits for one.
 - **`listen` = `0.0.0.0:8080`**, the exposed port. There is no health route;
   any HTTP answer (e.g. `401` from `GET /v1/collections`) shows the node is up.
 - **User** `musubi`, uid and gid `10001`. A named volume takes the image's
@@ -102,19 +105,24 @@ A closed outbox keeps its `outbox.db-wal`, and a closed tenant its `main.db-wal`
 `.db` file does not have yet: copy, move or put back the two together, also with the node stopped.
 Plan disk space for these files:
 
-- A closed tenant keeps at most 256 KB of `main.db-wal`, plus a `main.db-shm` of 32 KB; one that grew
-  more is moved into `main.db` and removed when the tenant is closed. The 64 tenants that stay open
-  keep up to 8 MB each, more during an import.
+- A closed tenant keeps at most 256 KB of changes in `main.db-wal`, plus a `main.db-shm` of 32 KB; one
+  with more is moved into `main.db` and removed when the tenant is closed. On ext4 and XFS the file
+  also holds room for the next changes, so it is up to 512 KB long. The 64 tenants that stay open keep
+  up to 8 MB each, more during an import.
 - A closed outbox keeps at most 256 KB, plus an `outbox.db-shm` of 32 KB. While the node is busy, up to
   nine more than `open_outboxes` stay open until it has time to shorten their files. When more wait,
   or a reader holds the file at that moment, the file keeps its size (up to about 4 MB) until the next
   time the outbox is closed or the accept log rotates (hourly, sooner after 64 MB).
 - An open outbox that is written a lot keeps about 4 MB until the rotation.
+- On ext4 and XFS the accept log keeps up to 1 MB of zeros behind its last record while the node runs.
+  They are cut off when it stops, after a kill at the next start.
 
 Measured for the outboxes with 512 tenants and 64 open outboxes: at most 148 MB when all write in
 turn, and 357 MB when 64 of them write a lot. A higher `open_outboxes` allows about 4 MB for each busy
 tenant: about 2 GB with 512 busy ones all open. On a small disk keep it low. Measured for `main.db`
-with 512 tenants that write in turn: 135 MB.
+with 512 tenants that write in turn: 135 MB. For small tenants these files are bigger than their
+`main.db`. Plan up to about 0.3 MB for each closed tenant and 8 MB for each open one: about 3.3 GB
+with 10,000 tenants.
 
 ## Backup and restore
 

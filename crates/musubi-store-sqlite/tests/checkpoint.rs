@@ -19,6 +19,15 @@ use rusqlite::Connection;
 
 /// How long most tests leave a commit in the WAL.
 const AFTER: Duration = Duration::from_secs(1);
+/// Longer than any test.
+const LONG: Duration = Duration::from_secs(600);
+
+/// A storage that writes its WALs ahead, whatever the file system here.
+fn opened(dir: &Path, capacity: usize, after: Duration) -> SqliteStorage {
+    let s = SqliteStorage::with_checkpoint_after(dir, capacity, after).unwrap();
+    s.write_ahead_everywhere();
+    s
+}
 
 fn moved(dir: &Path, t: TenantId) -> bool {
     let shm = dir.join("tenants").join(t.to_string()).join("main.db-shm");
@@ -43,7 +52,7 @@ fn write(tn: &mut SqliteTenant, n: u32) {
 #[test]
 fn a_wal_with_nothing_new_is_left_alone() {
     let d = TempDir::new();
-    let s = SqliteStorage::with_checkpoint_after(d.path(), 64, AFTER).unwrap();
+    let s = opened(d.path(), 64, AFTER);
     let mut open: Vec<_> = (1..=64)
         .map(|i| {
             let t = TenantId::from_u128(i);
@@ -82,7 +91,7 @@ fn a_wal_with_nothing_new_is_left_alone() {
 #[test]
 fn frames_a_reader_held_back_are_moved_once_it_ends() {
     let d = TempDir::new();
-    let s = SqliteStorage::with_checkpoint_after(d.path(), 1, AFTER).unwrap();
+    let s = opened(d.path(), 1, AFTER);
     s.create_tenant(TENANT).unwrap();
     let mut tn = s.open(TENANT).unwrap();
     collection(&mut tn, "a");
@@ -111,7 +120,8 @@ fn frames_a_reader_held_back_are_moved_once_it_ends() {
 #[test]
 fn a_wal_left_by_an_earlier_run_is_moved_after_open() {
     let d = TempDir::new();
-    let s = storage(d.path());
+    let s = opened(d.path(), 8, LONG);
+    s.create_tenant(TENANT).unwrap();
     let mut tn = s.open(TENANT).unwrap();
     collection(&mut tn, "a");
     write(&mut tn, 0);
@@ -126,7 +136,7 @@ fn a_wal_left_by_an_earlier_run_is_moved_after_open() {
         )
         .unwrap();
     }
-    let s = SqliteStorage::with_checkpoint_after(copy.path(), 2, AFTER).unwrap();
+    let s = opened(copy.path(), 2, AFTER);
     // Once all of another tenant is moved the checkpointer sleeps for good.
     let other = TenantId::from_u128(99);
     s.create_tenant(other).unwrap();
@@ -152,7 +162,8 @@ fn header(dir: &Path) -> Vec<u8> {
 #[test]
 fn a_small_wal_collects_commits_and_is_moved_once_it_grows() {
     let d = TempDir::new();
-    let s = storage(d.path());
+    let s = opened(d.path(), 8, LONG);
+    s.create_tenant(TENANT).unwrap();
     let mut tn = s.open(TENANT).unwrap();
     let col = collection(&mut tn, "a");
     let first = header(d.path());
@@ -173,16 +184,21 @@ fn a_small_wal_collects_commits_and_is_moved_once_it_grows() {
 #[test]
 fn a_small_wal_stays_at_the_close_and_the_next_open_goes_on_with_it() {
     let d = TempDir::new();
-    let s = storage(d.path());
+    let s = opened(d.path(), 8, LONG);
+    s.create_tenant(TENANT).unwrap();
     let mut tn = s.open(TENANT).unwrap();
     let col = collection(&mut tn, "a");
     write(&mut tn, 0);
     let _ = tn.stats().unwrap(); // a reader to close too
     let first = header(d.path());
+    let open = std::fs::metadata(wal(d.path())).unwrap().len();
+    assert!(open >= 256 << 10, "{open} bytes: not written ahead");
     drop((tn, s));
     assert_eq!(header(d.path()), first, "the close removed the WAL");
+    let kept = std::fs::metadata(wal(d.path())).unwrap().len();
+    assert!(kept < 256 << 10, "{kept} bytes: the close kept the room");
 
-    let s = SqliteStorage::new(d.path(), 1).unwrap();
+    let s = opened(d.path(), 1, LONG);
     let mut tn = s.open(TENANT).unwrap();
     write(&mut tn, 1);
     assert_eq!(tn.stats().unwrap().items, 2);
@@ -193,14 +209,14 @@ fn a_small_wal_stays_at_the_close_and_the_next_open_goes_on_with_it() {
     tn.apply_page(&page(col, items)).unwrap();
     drop((tn, s));
     assert!(!wal(d.path()).exists());
-    let s = SqliteStorage::new(d.path(), 1).unwrap();
+    let s = opened(d.path(), 1, LONG);
     assert_eq!(s.open(TENANT).unwrap().stats().unwrap().items, 10);
 }
 
 #[test]
 fn a_wal_with_everything_moved_is_removed_by_the_close() {
     let d = TempDir::new();
-    let s = SqliteStorage::with_checkpoint_after(d.path(), 1, AFTER).unwrap();
+    let s = opened(d.path(), 1, AFTER);
     s.create_tenant(TENANT).unwrap();
     let mut tn = s.open(TENANT).unwrap();
     collection(&mut tn, "a");
@@ -214,4 +230,44 @@ fn a_wal_with_everything_moved_is_removed_by_the_close() {
     }
     drop((tn, s));
     assert!(!wal(d.path()).exists());
+}
+
+/// Tenants closed by one thread while others open and commit to them: each
+/// close cuts the room of a WAL another may just write to.
+#[test]
+fn tenants_closed_and_written_at_once_lose_no_commit() {
+    const THREADS: usize = 4;
+    const COMMITS: usize = 150;
+    let d = TempDir::new();
+    let s = opened(d.path(), 1, LONG);
+    let tenants = [TenantId::from_u128(1), TenantId::from_u128(2)];
+    let cols = tenants.map(|t| {
+        s.create_tenant(t).unwrap();
+        collection(&mut s.open(t).unwrap(), "a")
+    });
+    std::thread::scope(|scope| {
+        for th in 0..THREADS {
+            let s = &s;
+            scope.spawn(move || {
+                for i in 0..COMMITS {
+                    let k = (th + i) % 2;
+                    let item = big(&format!("t{th}i{i}"), 20_000 + (i % 7) * 9_000);
+                    let mut tn = s.open(tenants[k]).unwrap();
+                    tn.apply_page(&page(cols[k], vec![item])).unwrap();
+                }
+            });
+        }
+    });
+    drop(s);
+    let s = opened(d.path(), 2, LONG);
+    for t in tenants {
+        let items = s.open(t).unwrap().stats().unwrap().items;
+        assert_eq!(items, (THREADS * COMMITS / 2) as u64, "{t}");
+        let main = d.path().join(format!("tenants/{t}/main.db"));
+        let ok: String = Connection::open(main)
+            .unwrap()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok", "{t}");
+    }
 }

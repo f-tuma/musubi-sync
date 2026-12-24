@@ -745,6 +745,8 @@ where its steps run. Set `HOST` there, and `APP` on `$HOST` as soon as step 4 ga
      -v /etc/musubi-pilot-a/config.json:/etc/musubi-syncd/config.json:ro \
      "$APP" restore --config /etc/musubi-syncd/config.json --from /backup
    ```
+   The backup is mounted read-only on purpose: `backup` writes its databases without a WAL, and `restore` opens them
+   read-only. A directory without `backup-complete.json`, such as a plain copy of a data volume, is refused.
    It must print `restored control.db and N tenants … (restore marker M)`, and then which lost changes
    it knows by key: note that line for step 10. If it refuses the copied log as behind the backup or
    damaged, add `--discard-log`; the restore then knows no keys, as without a log.
