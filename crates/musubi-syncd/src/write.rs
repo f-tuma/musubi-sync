@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use musubi_engine::{
-    Body, EngineError, MutationStatus, Proposal, Resolve, Resolved, Submitted, candidates,
+    Body, Durable, EngineError, MutationStatus, Proposal, Resolve, Resolved, Submitted, candidates,
     deleted_candidates,
 };
 use musubi_model::control::Scope;
@@ -65,11 +65,13 @@ pub(crate) fn open_acceptor(
     let acceptor = Arc::new(Acceptor::open(control.clone(), o).map_err(|e| e.to_string())?);
     storage.set_outbox_writer(acceptor.outbox_writer());
     let log = Arc::downgrade(&acceptor);
-    engine.record_log(Arc::new(move |cmd| {
+    engine.record_log(Arc::new(move |cmd, durable| {
         let a = log.upgrade().ok_or(EngineError::Stopped)?;
-        a.record(cmd)
-            .and_then(Ticket::wait)
-            .map_err(|e| StoreError::Backend(e.into()).into())
+        match durable {
+            Durable::Now => a.record(cmd).and_then(Ticket::wait),
+            Durable::Later => a.record_later(cmd),
+        }
+        .map_err(|e| StoreError::Backend(e.into()).into())
     }));
     Ok(acceptor)
 }

@@ -224,6 +224,8 @@ impl Acceptor {
             lost: o.lost.clone(),
             log_dir,
             outboxes: Lru::new(o.open_outboxes),
+            unfolded: Vec::new(),
+            since_fold: 0,
             slots: slots.clone(),
             segs,
             fed: head,
@@ -325,6 +327,14 @@ impl Acceptor {
         let tenant = cmd.tenant;
         self.slots
             .with(tenant, |_| self.live_log(tenant)?.submit(cmd))
+    }
+
+    /// As [`record`](Self::record) for a record nothing waits for
+    /// ([`AcceptLog::submit_later`]).
+    pub fn record_later(&self, cmd: Cmd) -> Result<Pos, AcceptLogError> {
+        let tenant = cmd.tenant;
+        self.slots
+            .with(tenant, |_| self.live_log(tenant)?.submit_later(cmd))
     }
 
     /// The log, for a submit under the lock of `tenant`, which must be live.

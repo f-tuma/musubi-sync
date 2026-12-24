@@ -223,7 +223,7 @@ impl App {
                         created_key: Some(musubi_google::created_key),
                         exceptions: Some(musubi_google::exceptions),
                         own_address: Some(musubi_google::own_address),
-                        master: Some(musubi_google::master),
+                        excerpt: Some(musubi_google::excerpt),
                     },
                 )
                 .with(dav.clone(), dav_codecs())
@@ -430,7 +430,7 @@ fn dav_codecs() -> Codecs {
         // discovered, so no CalDAV reply is written yet; store it per account
         // when CalDAV RSVP is verified live (T14).
         own_address: None,
-        master: Some(musubi_ical::master),
+        excerpt: Some(musubi_ical::excerpt),
     }
 }
 

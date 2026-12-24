@@ -10,7 +10,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::Result;
 
 /// `MAIN_MIGRATIONS[i]` takes a tenant file from version `i` to `i + 1`.
-pub(crate) const MAIN_MIGRATIONS: &[&str] = &[MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4, MAIN_V5, MAIN_V6];
+pub(crate) const MAIN_MIGRATIONS: &[&str] = &[
+    MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4, MAIN_V5, MAIN_V6, MAIN_V7,
+];
 
 /// Schema version this binary writes.
 pub(crate) const MAIN_VERSION: u32 = MAIN_MIGRATIONS.len() as u32;
@@ -132,6 +134,18 @@ const MAIN_V6: &str = r#"
 ALTER TABLE items ADD COLUMN versions TEXT;
 ALTER TABLE items ADD COLUMN check_at INTEGER;
 CREATE INDEX items_check ON items(collection, check_at) WHERE check_at IS NOT NULL;
+"#;
+
+/// Version 7: the deliveries the provider confirmed, each written with the
+/// provider's state (`musubi_model::store::Settled`). `mutation` is a position
+/// of the accept log, which is never used again, and `sent_at` (µs since the
+/// epoch) that of the `Sent` the provider answered: a row speaks for that send
+/// of that delivery and for no other. It proves the delivery `synced` until
+/// the outbox has its `Outcome`; the next rows written remove it then.
+const MAIN_V7: &str = r#"
+CREATE TABLE settled_deliveries(
+  mutation INTEGER NOT NULL, placement BLOB NOT NULL, sent_at INTEGER NOT NULL,
+  PRIMARY KEY(mutation, placement)) WITHOUT ROWID;
 "#;
 
 /// Occurrences longer than this (7 days, µs) are found through `occurrences_long`
@@ -486,10 +500,11 @@ mod tests {
             MAIN_V4,
             MAIN_V5,
             MAIN_V6,
+            MAIN_V7,
             "ALTER TABLE raw ADD COLUMN extra INTEGER NOT NULL DEFAULT 7",
         ];
         migrate(&mut c, &next).unwrap();
-        assert_eq!(main_version(&c).unwrap(), 7);
+        assert_eq!(main_version(&c).unwrap(), 8);
         let extra: i64 = c
             .query_row("SELECT extra FROM raw", [], |r| r.get(0))
             .unwrap();
@@ -499,8 +514,8 @@ mod tests {
         assert!(matches!(
             err.0,
             StoreError::SchemaTooNew {
-                found: 7,
-                supported: 6
+                found: 8,
+                supported: 7
             }
         ));
     }
@@ -590,7 +605,7 @@ mod tests {
             [],
         )
         .unwrap();
-        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..6]).unwrap();
         assert_eq!(main_version(&c).unwrap(), 6);
         let kept: i64 = c
             .query_row(
@@ -607,6 +622,36 @@ mod tests {
             StoreError::SchemaTooNew {
                 found: 6,
                 supported: 5
+            }
+        ));
+    }
+
+    /// `MAIN_V7` keeps the placements of a `MAIN_V6` file and knows no
+    /// confirmed delivery. A binary that knows only `MAIN_V6` refuses the
+    /// result.
+    #[test]
+    fn v7_adds_settled_deliveries_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..6]).unwrap();
+        c.execute(
+            "INSERT INTO conflict_mutations(pos, conflict) VALUES (5, 1)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 7);
+        let count = |t: &str| -> i64 {
+            c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("conflict_mutations"), 1);
+        assert_eq!(count("settled_deliveries"), 0);
+        let err = migrate(&mut c, &MAIN_MIGRATIONS[..6]).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 7,
+                supported: 6
             }
         ));
     }

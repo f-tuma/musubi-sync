@@ -494,6 +494,7 @@ pub(crate) fn page(
         read: None,
         last: false,
         cursor: None,
+        synced_at: None,
         upserts,
         unchanged,
         removals,

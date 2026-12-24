@@ -475,7 +475,7 @@ Engine drží v paměti u kolekce počítadlo `quiet` (čtení za sebou bez změ
 
 ### 7.4 Souběžnost na účet
 
-`limits.max_concurrency_per_account` (kapitola 3.5) omezí počet běžících úloh `Sync` a `Discover` jednoho účtu. Úloha nad limitem se nezačne a vrátí se do fronty s `due` + 1 s. Dnes engine drží jen „jedna úloha na kolekci a jedno zjišťování na účet"; to platí dál.
+`limits.max_concurrency_per_account` (kapitola 3.5) omezí počet běžících úloh `Sync` a `Discover` jednoho účtu. Úloha nad limitem se nezačne a vrátí se do fronty s `due` + 1 s; skončí-li dřív jiná úloha účtu, spustí se hned ta, která čeká nejdéle. Dnes engine drží jen „jedna úloha na kolekci a jedno zjišťování na účet"; to platí dál.
 
 ## 8. Konformační sada
 
@@ -781,7 +781,7 @@ Měření K9: D1, D2 a D4 měří binárka `crates/musubi-testkit/src/bin/bench.
 | 30 dní `kind=task&done=false` | ~4 570 | 0,1 ms | 68,0 / 66,1 ms | měří se |
 | velikost `main.db` | | 11,0 MB | 137,0 MB (WAL 4,2 MB) | měří se |
 
-`kind=event` stojí stejně s úkoly i bez nich, protože jde přes index `occurrences_kind_time` (12.4, R1). Dotazy přes úkoly vracejí tisíce výskytů: polovinu času tvoří kanonický JSON (verze jen s id je zhruba dvakrát rychlejší) a zbytek je asi 8 µs na výskyt v pěti stránkách HTTP. Malé měřítko (495 + 5 událostí, 500 úkolů) běží v `bench-smoke` (`bench --smoke`) se smoke mezí 10× pro `kind=event`, jako ostatní časové řádky.
+`kind=event` stojí stejně s úkoly i bez nich, protože jde přes index `occurrences_kind_time` (12.4, R1). Dotazy přes úkoly vracejí tisíce výskytů: polovinu času tvoří kanonický JSON (verze jen s id je zhruba dvakrát rychlejší) a zbytek je asi 8 µs na výskyt v pěti stránkách HTTP. Malé měřítko (495 + 5 událostí, 500 úkolů) běží v `bench-smoke` (`bench --smoke`) s mezí pro `kind=event` podle faktorů v kapitole 6.5 plánu fáze 1.
 
 Latence u DAV, Tasks a People je omezená dotazováním. Cíl „do 500 ms od oznámení" pro ně neplatí, protože oznámení neexistuje. D4 to ukáže čísly (riziko 11 v kapitole 11.3 návrhu).
 

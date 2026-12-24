@@ -252,9 +252,9 @@ async fn a_crash_between_a_synthetic_sent_and_its_outcome() {
     h.advance(h.config.poll_every_push + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
     let inner = records(&log, &h);
-    h.engine.record_log(Arc::new(move |cmd: Cmd| match cmd.kind {
+    h.engine.record_log(Arc::new(move |cmd: Cmd, durable| match cmd.kind {
         CmdKind::Outcome => Err(EngineError::Stopped),
-        _ => inner(cmd),
+        _ => inner(cmd, durable),
     }));
     h.engine.deliver(TENANT).await.unwrap();
     let row = h.store().deliveries_of(m).unwrap().remove(0);
@@ -767,12 +767,12 @@ async fn a_revived_edit_is_sent_after_an_incoming_change() {
         state: DeliveryState::Failed,
         outcome: Some(serde_json::value::to_raw_value(&json!({ "reason": "missing_scope" })).unwrap()),
     };
-    records(&log, &h)(Cmd {
+    let cmd = Cmd {
         tenant: TENANT,
         kind: CmdKind::Outcome,
         body: failed.encode().unwrap(),
-    })
-    .unwrap();
+    };
+    records(&log, &h)(cmd, musubi_engine::Durable::Now).unwrap();
     change_remote(&h, "a", "v2", |d| d["description"] = json!("theirs"));
     h.advance(h.config.poll_every_push + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
@@ -788,9 +788,9 @@ async fn the_worker_wakes_on_projection() {
     let log = Log::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let inner = records(&log, &h);
-    h.engine.record_log(Arc::new(move |cmd: Cmd| {
+    h.engine.record_log(Arc::new(move |cmd: Cmd, durable| {
         let outcome = matches!(cmd.kind, CmdKind::Outcome);
-        let pos = inner(cmd)?;
+        let pos = inner(cmd, durable)?;
         if outcome {
             let _ = tx.send(tokio::time::Instant::now());
         }

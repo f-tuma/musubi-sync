@@ -120,6 +120,9 @@ fn connect_new(path: &Path, synchronous: &str, autocheckpoint: u32) -> Result<Co
     configure(Connection::open(path)?, synchronous, autocheckpoint)
 }
 
+/// The size a longer WAL is cut to when it starts over.
+pub(crate) const WAL_KEPT_BYTES: u64 = 4 << 20;
+
 fn configure(c: Connection, synchronous: &str, autocheckpoint: u32) -> Result<Connection> {
     c.busy_timeout(BUSY_TIMEOUT)?;
     // To the last step: the switch of a new file commits after the row with the
@@ -134,7 +137,7 @@ fn configure(c: Connection, synchronous: &str, autocheckpoint: u32) -> Result<Co
     c.execute_batch(&format!(
         "PRAGMA synchronous={synchronous}; PRAGMA temp_store=MEMORY;
          PRAGMA cache_size=-32768; PRAGMA mmap_size=268435456;
-         PRAGMA journal_size_limit=4194304; PRAGMA wal_autocheckpoint={autocheckpoint};"
+         PRAGMA journal_size_limit={WAL_KEPT_BYTES}; PRAGMA wal_autocheckpoint={autocheckpoint};"
     ))?;
     c.set_prepared_statement_cache_capacity(64);
     Ok(c)

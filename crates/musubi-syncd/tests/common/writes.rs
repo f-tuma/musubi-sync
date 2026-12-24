@@ -710,18 +710,35 @@ impl Writes {
     }
 
     /// The accepted mutations by `Idempotency-Key`, with the states of their
-    /// deliveries: a write nobody asked for would be one more.
+    /// deliveries: a write nobody asked for would be one more. A `sent` one
+    /// whose mark `main.db` has is `synced`, as for the client. The marks are
+    /// read first: one is removed only after the outbox has the `Outcome`.
     pub fn accepted(&self) -> BTreeMap<String, Vec<String>> {
+        let marks: BTreeSet<(i64, [u8; 16], i64)> = self
+            .w
+            .main_db()
+            .prepare("SELECT mutation, placement, sent_at FROM settled_deliveries")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("marks")
+            .collect::<Result<_, _>>()
+            .expect("marks");
         let db = self.outbox_db();
         let mut q = db
             .prepare(
-                "SELECT m.idem_key, d.state FROM mutations m
+                "SELECT m.idem_key, d.state, d.mutation, d.placement, d.sent_at FROM mutations m
                  LEFT JOIN deliveries d ON d.mutation = m.pos ORDER BY d.id",
             )
             .expect("prepare");
         let mut out = BTreeMap::<_, Vec<String>>::new();
         let rows = q
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))
+            .query_map([], |r| {
+                let state: Option<String> = r.get(1)?;
+                let proven = state.as_deref() == Some("sent")
+                    && marks.contains(&(r.get(2)?, r.get(3)?, r.get(4)?));
+                let state = if proven { Some("synced".into()) } else { state };
+                Ok((r.get::<_, String>(0)?, state))
+            })
             .expect("accepted");
         for row in rows {
             let (key, state): (_, Option<String>) = row.expect("accepted");
@@ -760,7 +777,7 @@ pub const WAIT: Duration = Duration::from_secs(60);
 
 /// The API ids of the Google and the DAV collection of `kind`, once
 /// discovered; the DAV one is at `path`.
-async fn collections(w: &World, kind: &str, path: &str) -> [String; 2] {
+pub async fn collections(w: &World, kind: &str, path: &str) -> [String; 2] {
     let mut sse = Sse::open(&w.api, &w.read).await;
     sse.until("collections of both accounts", WAIT, async || {
         let (_, v) = w

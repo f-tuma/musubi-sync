@@ -13,6 +13,7 @@ jiff.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+musubi-testkit.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 

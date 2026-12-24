@@ -36,6 +36,8 @@ tempfile.workspace = true
 # Tenant files of earlier schemas (src/store.rs).
 rusqlite.workspace = true
 proptest.workspace = true
+# The thread's CPU time (src/cpu.rs).
+rustix.workspace = true
 
 # Needs the musubi-syncd binary and (for Radicale) MUSUBI_RADICALE; run by the
 # CI job `conformance`, not by `cargo test --workspace`.

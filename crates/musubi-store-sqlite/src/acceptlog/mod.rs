@@ -12,9 +12,15 @@
 //! serves recovery only ([`recover`]); no acknowledgement waits for it. When no
 //! command arrives within `commit_idle` after a batch, `C` is written on its own
 //! (idle flush). A full or old segment is sealed with its `C` and followed by a
-//! new one. Any `write` (a short one included) or `fdatasync` error is fatal:
-//! the log stops accepting and every unacknowledged command gets an error,
-//! because a retried write would leave garbage behind later valid writes.
+//! new one. On ext4 and XFS the active segment is longer than its records: the
+//! writer keeps zeros ([`ROOM`]) behind them, which the next writes overwrite.
+//! A command submitted for later ([`AcceptLog::submit_later`]) stays
+//! in memory with its position reserved: it is written and synced with the next
+//! command somebody waits for, after `later` at the latest, and at the close.
+//! Nothing after it is written before it. Any `write` (a short one included) or
+//! `fdatasync` error is fatal: the log stops accepting and every unacknowledged
+//! command gets an error, because a retried write would leave garbage behind
+//! later valid writes.
 
 mod accept;
 mod applier;
@@ -22,6 +28,7 @@ mod format;
 mod lru;
 mod recover;
 mod restore;
+mod segment;
 mod slots;
 mod start;
 #[cfg(test)]
@@ -31,12 +38,13 @@ mod tests;
 mod writer;
 
 use std::fs::{File, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use musubi_model::error::StoreError;
 use musubi_model::store::{Cmd, CmdKind, Pos};
@@ -50,12 +58,14 @@ pub use accept::Hold;
 pub use accept::{
     Accepted, Acceptor, AcceptorOptions, Clock, DEDUP_WINDOW, HoldAt, OPEN_OUTBOXES, OnApplied,
 };
+pub use applier::WAITING_OUTBOXES;
 use format::MAX_BATCH_BYTES;
 pub use recover::Record;
 use recover::Recovered;
 pub(crate) use recover::list_segments;
 pub(crate) use restore::log_keys;
 pub use restore::{RESTORE_GAP, Restore, RestoreMarker, log_head, restore_log};
+pub use segment::ROOM;
 use writer::Writer;
 
 /// Default segment size limit (plan 3.3).
@@ -65,6 +75,10 @@ pub const SEGMENT_AGE: Duration = Duration::from_secs(3600);
 /// Default group window before an idle flush (plan 3.1).
 // shortcut: 1 ms is the plan's unmeasured default; Z4 sets it from measurements.
 pub const COMMIT_IDLE: Duration = Duration::from_millis(1);
+/// Default longest time a command submitted for later is held in memory. It
+/// spans the gap between the writes of a busy node, and keeps what waits for
+/// the log's end (dropped tombstones, pruning) from waiting long.
+pub const LATER: Duration = Duration::from_secs(1);
 
 /// Why the accept log stopped a start or a command. Every variant but
 /// [`AcceptLogError::TooLarge`] means the log is not usable as it is.
@@ -242,6 +256,11 @@ pub struct Options {
     pub segment_age: Duration,
     /// Idle time after a batch before its commit record is written on its own.
     pub commit_idle: Duration,
+    /// Longest time a command submitted for later is held in memory.
+    pub later: Duration,
+    /// Bytes of zeros kept behind the last record; `None` lets the file system
+    /// decide: [`ROOM`] on ext4 and XFS, 0 elsewhere (tests set it).
+    pub room: Option<u64>,
     /// Injected failures (tests).
     #[cfg(feature = "crash-points")]
     pub inject: Inject,
@@ -257,6 +276,8 @@ impl Options {
             segment_bytes: SEGMENT_BYTES,
             segment_age: SEGMENT_AGE,
             commit_idle: COMMIT_IDLE,
+            later: LATER,
+            room: None,
             #[cfg(feature = "crash-points")]
             inject: Inject::default(),
         }
@@ -279,6 +300,8 @@ pub struct Inject {
     pub short_write: Option<u64>,
     /// That `fdatasync` fails.
     pub fail_sync: Option<u64>,
+    /// No room fits on the disk but this many bytes of it.
+    pub disk_full: Option<usize>,
 }
 
 /// What the log did, in order, for tests (feature `crash-points`).
@@ -302,7 +325,8 @@ pub enum Event {
 
 /// The end of the log as recovery finds it: the rows of the table in
 /// docs/plan/phase3.md 3.2 that keep the log. Those that stop the start are
-/// errors. The power-loss test counts them (feature `crash-points`).
+/// errors. Zeros up to the end of the file, the room, count as nothing behind.
+/// The power-loss test counts them (feature `crash-points`).
 #[cfg(feature = "crash-points")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TailState {
@@ -311,8 +335,8 @@ pub enum TailState {
     /// The last batch intact, its commit record missing, nothing behind it.
     NoCommit,
     /// The last batch intact without its commit record, then bytes that are
-    /// no valid record: a torn `C(N)` at the start of the last write, garbage,
-    /// zeros. Cut behind the batch.
+    /// no valid record: a torn `C(N)` at the start of the last write or garbage.
+    /// Cut behind the batch.
     TornAfterBatch,
     /// A valid standalone `C(N)` (idle flush), then a torn write: cut behind batch N.
     CommitThenTornWrite,
@@ -334,8 +358,10 @@ pub enum SyncKind {
     Idle,
     /// The commit record that seals a segment (rotation, recovery, close).
     Seal,
-    /// A new segment's header.
+    /// A new segment's header, with the room behind it.
     Header,
+    /// Room added behind the records.
+    Room,
 }
 
 /// Test instrumentation; empty without the `crash-points` feature.
@@ -386,6 +412,14 @@ impl Probe {
         None
     }
 
+    /// Bytes the disk still takes when room is added, if injected.
+    fn disk_full(&self) -> Option<usize> {
+        #[cfg(feature = "crash-points")]
+        return self.inject.disk_full;
+        #[cfg(not(feature = "crash-points"))]
+        None
+    }
+
     fn fail_sync(&self) -> bool {
         #[cfg(feature = "crash-points")]
         {
@@ -399,13 +433,13 @@ impl Probe {
     }
 }
 
-/// Writes `buf` with exactly one `write` call; a short write is an error.
-fn write_once(f: &mut File, buf: &[u8], probe: &Probe) -> io::Result<()> {
+/// Writes `buf` at `at` with exactly one `write` call; a short write is an error.
+fn write_once(f: &File, buf: &[u8], at: u64, probe: &Probe) -> io::Result<()> {
     if let Some(n) = probe.short_write(buf.len()) {
-        f.write_all(&buf[..n])?;
+        f.write_all_at(&buf[..n], at)?;
         return Err(io::Error::other("injected short write"));
     }
-    let n = f.write(buf)?;
+    let n = f.write_at(buf, at)?;
     if n != buf.len() {
         return Err(io::Error::new(
             io::ErrorKind::WriteZero,
@@ -419,7 +453,12 @@ fn sync(f: &File, kind: SyncKind, probe: &Probe) -> io::Result<()> {
     if probe.fail_sync() {
         return Err(io::Error::other("injected fdatasync failure"));
     }
-    f.sync_data()?;
+    if kind == SyncKind::Seal {
+        // The end of the file changed, and the next segment relies on it.
+        f.sync_all()?;
+    } else {
+        f.sync_data()?;
+    }
     probe.event(Event::Sync(kind));
     Ok(())
 }
@@ -434,6 +473,8 @@ fn sync_dir(dir: &Path, probe: &Probe) -> io::Result<()> {
 /// logs a close error.
 pub struct AcceptLog {
     shared: Arc<Shared>,
+    /// [`Options::later`].
+    later: Duration,
     writer: Option<JoinHandle<Result<(), AcceptLogError>>>,
     _lock: LockFile,
 }
@@ -461,6 +502,9 @@ struct Req {
     pos: u64,
     cmd: Cmd,
     size: usize,
+    /// `None` for a command its caller waits for; otherwise it may be held
+    /// until then.
+    write_by: Option<Instant>,
     reply: SyncSender<Result<(), String>>,
 }
 
@@ -548,11 +592,15 @@ impl Opening {
     fn start(self, feed: Option<Sender<Fed>>) -> Result<(AcceptLog, Recovery), AcceptLogError> {
         let Opening { o, lock, found } = self;
         let probe = Probe::new(&o);
+        let room = match o.room {
+            Some(r) => r,
+            None => segment::room_on(&o.dir)?,
+        };
         let Recovered {
             head,
             segments,
             active,
-        } = found.finish(&o.dir, o.log_id, &probe)?;
+        } = found.finish(&o.dir, o.log_id, room, &probe)?;
         let next = head + 1;
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -566,13 +614,14 @@ impl Opening {
             probe,
             applier_error: Mutex::new(None),
         });
-        let w = Writer::new(shared.clone(), active, next, feed, &o);
+        let w = Writer::new(shared.clone(), active, room, next, feed, &o);
         let writer = std::thread::Builder::new()
             .name("accept-log".into())
             .spawn(move || w.run(rx))?;
         Ok((
             AcceptLog {
                 shared,
+                later: o.later,
                 writer: Some(writer),
                 _lock: lock,
             },
@@ -585,6 +634,18 @@ impl AcceptLog {
     /// Hands `cmd` to the writer and reserves its position. Positions follow
     /// the order of `submit` calls.
     pub fn submit(&self, cmd: Cmd) -> Result<Ticket, AcceptLogError> {
+        self.send(cmd, None)
+    }
+
+    /// As [`submit`](Self::submit) for a command nothing waits for: it becomes
+    /// durable with the next one that is waited for, after [`Options::later`]
+    /// or at the close, whichever comes first. A crash before that loses it, so
+    /// the caller must hold durable proof of what it says elsewhere.
+    pub fn submit_later(&self, cmd: Cmd) -> Result<Pos, AcceptLogError> {
+        Ok(self.send(cmd, Some(Instant::now() + self.later))?.pos())
+    }
+
+    fn send(&self, cmd: Cmd, write_by: Option<Instant>) -> Result<Ticket, AcceptLogError> {
         let size = format::data_len(&cmd);
         let key_ok = match &cmd.kind {
             CmdKind::Accept { idem_key, .. } => idem_key.len() <= usize::from(u16::MAX),
@@ -604,6 +665,7 @@ impl AcceptLog {
                 pos,
                 cmd,
                 size,
+                write_by,
                 reply,
             })
             .is_ok()

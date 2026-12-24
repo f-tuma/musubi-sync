@@ -145,7 +145,7 @@ fn report(id: &'static str, what: String, v: &[Duration], budget: &str) -> Row {
         what: format!("{what}: {} of {}", spread(v), v.len()),
         value: ms(pct(v, 0.99)),
         budget: budget.into(),
-        ok: true,
+        verdict: Verdict::Ok,
     }
 }
 
@@ -219,21 +219,23 @@ pub(super) async fn z1(o: &Opts) -> Vec<Row> {
 /// Between two writes of Z7: past the coalesced delta of the previous
 /// write's echo (`COALESCE`, 150 ms), so a write does not queue behind it
 /// and the sample is one user's write, not a burst.
-const QUIET: Duration = Duration::from_millis(500);
+const QUIET: Duration = Duration::from_millis(250);
+
+/// The syncs a delivered write waits for one after another: the accept, its
+/// projection, `Sent` and the provider's answer.
+const SYNCS: [Sync; 4] = [Sync::Log, Sync::Db, Sync::Log, Sync::Db];
 
 /// The time from `POST` to `synced` of `samples` event creates, one at a
-/// time, `QUIET` apart.
-async fn to_synced(n: &Node, w: &Writer, samples: usize) -> Vec<Duration> {
-    let mut v = Vec::new();
+/// time, `QUIET` apart, and the disk's own part of them.
+async fn to_synced(n: &Node, w: &Writer, samples: usize) -> (Vec<Duration>, disk::Disk) {
+    let (mut node, mut disk) = (Vec::new(), disk::Disk::beside(n, &SYNCS));
     for _ in 0..samples {
         tokio::time::sleep(QUIET).await;
-        v.push(
-            synced(n, w, &create(&w.col, &format!("z{}", next())))
-                .await
-                .0,
-        );
+        disk.probe();
+        let body = create(&w.col, &format!("z{}", next()));
+        node.push(synced(n, w, &body).await.0);
     }
-    v
+    (node, disk)
 }
 
 /// Positions made visible, from `202` to the answer of a listing that waits
@@ -323,26 +325,23 @@ pub(super) async fn z4(o: &Opts) -> Vec<Row> {
 }
 
 /// Z7: the node's own cost of a delivery, from `POST` to `synced` against a
-/// fake Google that answers at once. Smoke takes the full run's 200
-/// samples too: a nearest-rank p99 of fewer than 100 is their maximum, so
-/// one stalled `fdatasync` of a shared runner disk would decide it.
+/// fake Google that answers at once, judged only on a disk fast enough for it
+/// ([`disk`]). The p99 is not decided by one or two stalls: 20 writes are
+/// slower.
 pub(super) async fn z7(o: &Opts) -> Vec<Row> {
-    let samples = 200;
+    let samples = if o.smoke { 200 } else { 2000 };
     let n = unpaced_node(o).await;
     let w = google_writer(&n).await;
     n.full(&w.t, Duration::from_secs(120)).await;
-    let v = to_synced(&n, &w, samples).await;
-    vec![timed(
-        o,
-        "Z7",
-        format!(
-            "POST → synced, instant fake, p99 of {} (p50 {})",
-            v.len(),
-            ms(pct(&v, 0.5))
-        ),
-        pct(&v, 0.99),
-        Duration::from_millis(20),
-    )]
+    let (node, disk) = to_synced(&n, &w, samples).await;
+    let budgets = [
+        ("Z7", 0.5, Duration::from_millis(15)),
+        ("Z7", 0.99, Duration::from_millis(20)),
+    ];
+    let what = format!("POST → synced, instant fake, of {samples}");
+    let mut rows = disk.judged(o, &what, &node, &budgets);
+    rows.push(disk.report("Z7", &node));
+    rows
 }
 
 /// Z8: a conflict. The event is changed at Google (another field) right
@@ -402,6 +401,6 @@ pub(super) async fn z8(o: &Opts) -> Vec<Row> {
         budget: format!(
             "report; {missed} of {samples} merged by the delta first, no 412 (at most half)"
         ),
-        ok: missed * 2 <= samples,
+        verdict: Verdict::of(missed * 2 <= samples),
     }]
 }

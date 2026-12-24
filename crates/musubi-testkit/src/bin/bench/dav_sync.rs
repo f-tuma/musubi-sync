@@ -47,7 +47,7 @@ pub(super) async fn d1(o: &Opts) -> Vec<Row> {
         what,
         value: ms(d),
         budget: budget.into(),
-        ok: true,
+        verdict: Verdict::Ok,
     };
     vec![
         report(
@@ -130,7 +130,7 @@ pub(super) async fn d2(o: &Opts) -> Vec<Row> {
                 what: format!("{level}: requests per hour, unchanged collection ({what}), time ×{scale}"),
                 value: format!("{}{}", rs.len(), if all_cheap { ", each a cheap check" } else { ", NOT all cheap checks" }),
                 budget: format!("≤ {budget}, 1 request per check"),
-                ok: rs.len() as f64 <= budget && all_cheap,
+                verdict: Verdict::of(rs.len() as f64 <= budget && all_cheap),
             });
         }
         if level == "active" {
@@ -140,7 +140,7 @@ pub(super) async fn d2(o: &Opts) -> Vec<Row> {
                 what: format!("{level}: requests per hour, unchanged collection without ETags or ctag (polled at normal bounds), time ×{scale}"),
                 value: rs.len().to_string(),
                 budget: "report".into(),
-                ok: true,
+                verdict: Verdict::Ok,
             });
         }
         rows
@@ -204,6 +204,6 @@ pub(super) async fn d4(o: &Opts) -> Vec<Row> {
         ),
         value: ms(pct(&lat, 1.0)),
         budget: format!("report (bound: {max} s interval + one delta)"),
-        ok: true,
+        verdict: Verdict::Ok,
     }]
 }
