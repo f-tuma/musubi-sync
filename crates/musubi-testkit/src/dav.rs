@@ -361,6 +361,9 @@ struct State {
     draws: u64,
     collections: BTreeMap<String, Collection>,
     faults: Vec<(Req, Fault, u32)>,
+    /// Requests still to be held ([`FakeDav::hold_next`]); dropping the
+    /// sender lets the held ones go on.
+    hold_next: Option<(Req, u32, tokio::sync::watch::Sender<()>)>,
     requests: Vec<Request>,
 }
 

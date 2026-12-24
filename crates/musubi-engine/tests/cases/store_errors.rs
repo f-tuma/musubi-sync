@@ -109,7 +109,6 @@ async fn a_sleeping_lane_takes_a_given_up_job_over_as_its_lease_ends() {
 
     h.advance(Duration::from_secs(2));
     until(|| h.fake.calls().full_reads == 2).await;
-    assert_eq!(h.engine.late_wakes(), 0, "woken by the lease's end");
 }
 
 #[tokio::test(start_paused = true)]

@@ -631,7 +631,10 @@ async fn sealed_account_tokens_do_not_open_in_another_row() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn webhook_rejects_unknown_and_forged_and_enqueues_a_valid_one_fast() {
-    let n = Node::start().await;
+    // The answer waits for one sync of `control.db` (counted in `syncs.rs`). In
+    // memory the limit below judges the node, not a disk busy with other work.
+    let ram = tempfile::tempdir_in("/dev/shm").expect("tempdir");
+    let n = Node::start_with(|c| c["data_dir"] = json!(ram.path())).await;
     let a = n.tenant().await;
     let acc = account(&n, a, 9);
     let (col, _) = n.write(a, acc, "cal", vec![]);

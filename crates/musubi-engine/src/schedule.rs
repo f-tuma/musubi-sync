@@ -33,7 +33,7 @@ use crate::{EngineError, blocking};
 /// again. Each failure is logged.
 const RETRY: Duration = Duration::from_secs(1);
 
-/// The longest sleep of a lane with a free slot.
+/// The longest sleep of a lane with a free slot, unless configured.
 pub(crate) const MAX_SLEEP: Duration = Duration::from_secs(30);
 
 /// A job due for less than this when [`MAX_SLEEP`] ends may still have its wake
@@ -48,7 +48,7 @@ pub(crate) struct LaneLoop<E> {
     /// Jobs running at once, at least 1.
     pub slots: usize,
     pub lease_for: Duration,
-    /// [`MAX_SLEEP`]; `None` in tests, so that a missed wake is never made up.
+    /// [`crate::Config::max_sleep`].
     pub max_sleep: Option<Duration>,
     /// Counts the sleeps that ended only by `max_sleep` with a job due.
     pub late_wakes: Arc<AtomicU64>,

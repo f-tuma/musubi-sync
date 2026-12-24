@@ -21,7 +21,7 @@ use musubi_model::{
 };
 use musubi_syncd::config::Config;
 use musubi_syncd::{App, SyncEngine};
-use musubi_testkit::google::FakeGoogle;
+use musubi_testkit::google::{Endpoint, FakeGoogle};
 use musubi_testkit::harness::{Api, Sse};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -144,6 +144,18 @@ impl Node {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("client"),
+        }
+    }
+
+    /// Asks for the deletion of `t` and gives up once it stops the first push
+    /// channel. That call is held until [`FakeGoogle::release_next`], so the
+    /// deletion runs at least until then.
+    pub async fn give_up_deleting(&self, t: TenantId) {
+        self.google.hold_next(Endpoint::Stop, 1);
+        let path = format!("/v1/admin/tenants/{t}");
+        tokio::select! {
+            r = self.call("DELETE", &path, Some(ADMIN_KEY), None) => panic!("not held: {r:?}"),
+            () = within(PATIENCE, "the deletion", self.google.holding(1)) => {}
         }
     }
 

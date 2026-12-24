@@ -251,7 +251,8 @@ struct Gate {
     in_flight: watch::Sender<usize>,
     max_in_flight: std::sync::atomic::AtomicUsize,
     held: watch::Sender<bool>,
-    /// Writes waiting for [`FakeGoogle::release`].
+    /// Requests waiting for [`FakeGoogle::release`] or
+    /// [`FakeGoogle::release_next`].
     waiting: watch::Sender<usize>,
     /// Held requests end unanswered on release ([`FakeGoogle::drop_held`]).
     dropping: std::sync::atomic::AtomicBool,
@@ -309,6 +310,9 @@ struct State {
     codes: BTreeMap<String, AuthCode>,
     issued: u64,
     faults: Vec<(Endpoint, Fault, u32)>,
+    /// Calls still to be held ([`FakeGoogle::hold_next`]); dropping the
+    /// sender lets the held ones go on.
+    hold_next: Option<(Endpoint, u32, watch::Sender<()>)>,
     /// Writes whose answer is dropped or garbled after the commit.
     lost: Vec<(Endpoint, write::Spoil, u32)>,
     /// Changes a write finds applied just before its precondition check.
@@ -607,6 +611,18 @@ impl FakeGoogle {
         self.inner.gate.held.send_replace(false);
     }
 
+    /// Makes the next `n` requests to `endpoint` wait before they are
+    /// answered, until [`FakeGoogle::release_next`]; other requests go on.
+    pub fn hold_next(&self, endpoint: Endpoint, n: u32) {
+        self.inner.lock().hold_next = Some((endpoint, n, watch::Sender::new(())));
+    }
+
+    /// Lets the requests held by [`FakeGoogle::hold_next`] go on and holds no
+    /// more of them.
+    pub fn release_next(&self) {
+        self.inner.lock().hold_next = None;
+    }
+
     /// Ends the held requests without doing them, as if they never arrived
     /// (they answer `503` to a client that is gone, in a power-loss test),
     /// and stops holding. Returns once none is in flight.
@@ -649,8 +665,9 @@ impl FakeGoogle {
         rx.wait_for(|c| *c >= n).await.expect("gate alive");
     }
 
-    /// Waits until `n` writes wait for [`FakeGoogle::release`]; reads never
-    /// count, unlike [`FakeGoogle::reached`].
+    /// Waits until `n` requests are held by [`FakeGoogle::hold`] or
+    /// [`FakeGoogle::hold_next`]; others never count, unlike in
+    /// [`FakeGoogle::reached`].
     pub async fn holding(&self, n: usize) {
         let mut rx = self.inner.gate.waiting.subscribe();
         // The sender lives in `inner`, which `self` keeps alive.

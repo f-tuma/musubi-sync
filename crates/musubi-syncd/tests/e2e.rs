@@ -4,9 +4,9 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use common::{ADMIN_KEY, Node, next_event, until};
+use common::{ADMIN_KEY, Node, PATIENCE, next_event, until, within};
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::control::AccountState;
 use musubi_model::{AccountId, ControlStore, TokenVault};
@@ -209,24 +209,13 @@ async fn tenant_deletion_outlives_its_request_and_refuses_new_sign_ins() {
     .await;
     let late = consent(&n, &admin).await;
 
-    // Each Google call now takes a second: the deletion stops two channels
-    // one after the other, the late callback redeems its code meanwhile.
-    n.google.set_latency(Duration::from_secs(1));
-    let started = Instant::now();
-    let gave_up = n
-        .http
-        .delete(n.url(&format!("/v1/admin/tenants/{t}")))
-        .bearer_auth(ADMIN_KEY)
-        .timeout(Duration::from_millis(300))
-        .send()
-        .await;
-    assert!(gave_up.is_err(), "the client gives up first: {gave_up:?}");
-    let (s, v) = n.call("GET", &late, None, None).await;
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "the callback finished during the deletion"
-    );
+    // The deletion is held as it stops the first channel; the late callback
+    // redeems its code meanwhile.
+    n.give_up_deleting(t).await;
+    let late = n.call("GET", &late, None, None);
+    let (s, v) = within(PATIENCE, "the callback during the deletion", late).await;
     assert_eq!(s, 404, "a tenant being deleted gets no account: {v}");
+    n.google.release_next();
 
     until("the deletion", async || {
         let (s, _) = n

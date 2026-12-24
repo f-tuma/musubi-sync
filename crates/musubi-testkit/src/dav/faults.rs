@@ -9,8 +9,8 @@ use tokio::sync::watch;
 use super::FakeDav;
 use super::state::split_object;
 
-/// Holds `PUT` and `DELETE` until [`FakeDav::release`] and counts the ones
-/// waiting.
+/// Holds `PUT` and `DELETE` until [`FakeDav::release`] and counts the
+/// requests waiting, those of [`FakeDav::hold_next`] included.
 pub(super) struct Gate {
     held: watch::Sender<bool>,
     in_flight: watch::Sender<usize>,
@@ -60,6 +60,13 @@ impl Gate {
         !self.dropping.load(Ordering::SeqCst)
     }
 
+    /// Waits until the sender of `hold` is dropped, counted in flight.
+    pub(super) async fn wait(&self, mut hold: watch::Receiver<()>) {
+        let _waiting = Waiting::enter(&self.in_flight);
+        // Nothing is sent: it ends when the sender is dropped.
+        let _ = hold.changed().await;
+    }
+
     /// Waits while answers are held, counted as answering.
     pub(super) async fn answer(&self) {
         let mut held = self.answers.subscribe();
@@ -81,6 +88,19 @@ impl FakeDav {
         self.inner.gate.held.send_replace(false);
     }
 
+    /// Makes the next `n` requests matching `req` wait before they are
+    /// handled, counted in flight, until [`FakeDav::release_next`]; other
+    /// requests go on.
+    pub fn hold_next(&self, req: super::Req, n: u32) {
+        self.inner.lock().hold_next = Some((req, n, watch::Sender::new(())));
+    }
+
+    /// Lets the requests held by [`FakeDav::hold_next`] go on and holds no
+    /// more of them.
+    pub fn release_next(&self) {
+        self.inner.lock().hold_next = None;
+    }
+
     /// Ends the held writes without doing them, as if they never arrived
     /// (they answer `503`), and stops holding. Returns once none waits.
     pub async fn drop_held(&self) {
@@ -92,7 +112,7 @@ impl FakeDav {
         self.inner.gate.dropping.store(false, Ordering::SeqCst);
     }
 
-    /// Waits until `n` writes are held.
+    /// Waits until `n` requests are held.
     pub async fn reached(&self, n: usize) {
         let mut rx = self.inner.gate.in_flight.subscribe();
         // The sender lives in `inner`, which `self` keeps alive.
