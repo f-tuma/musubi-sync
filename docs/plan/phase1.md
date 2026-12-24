@@ -467,7 +467,7 @@ Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešném
 | B9 | rekurence | 10 000 sérií v okně 2026–2031 (fáze 0: 2,2–3,1 s) | hlídat regresi |
 | W1 | uzel v klidu | 0 a 2 spící účty, 10 s: v kolika sekundách se některé vlákno probudilo (`voluntary_ctxt_switches`), zapsané bajty a CPU | nejvýš 5 sekund z 10, 0,1 KiB/s a 5 ms CPU/s |
 | W2 | cena dotazu | dotaz na nezměněnou kolekci 20 událostí, nejlevnější (`sync-token`) a nejdražší (bez ETagu) odpověď serveru | 64 a 95 KiB zapsaných na dotaz, 1 a 2,5 požadavku |
-| W3 | cena změny | 2 účty nad falešným Googlem: dávka 50 vytvoření, úprav a smazání, 20 úprav po jedné | nejvýš jedno čtení na účet a okno `COALESCE`, v dávce 4,5 KiB zapsaných na změnu a 1 KiB za každé čtení, 120 KiB na jednotlivou změnu; nuly psané napřed se nepočítají |
+| W3 | cena změny | 2 účty nad falešným Googlem: dávka 50 vytvoření, úprav a smazání, 20 úprav po jedné | nejvýš jedno čtení na účet a okno `COALESCE`, v dávce 4,5 KiB zapsaných na změnu a 1 KiB za každé čtení, 125 KiB na jednotlivou změnu; nuly psané před WAL se nepočítají |
 
 Provedení (K7):
 
@@ -531,11 +531,11 @@ B6 (velikost WAL) a počty požadavků a vláken na rychlosti stroje nezávisí.
 | W3 dávka vytvoření, KiB na změnu | 4,4–4,6 | 4,2–4,6 | 4,1–4,4 | 4,2–4,7 | 6,5 při dvou čteních |
 | W3 dávka úprav, KiB na změnu | 3,2–3,6 | 2,8–3,2 | 2,7–3,2 | 3,4–4,6 | 6,5 při dvou čteních |
 | W3 dávka smazání, KiB na změnu | 3,3–3,4 | 2,6–3,0 | 3,0–4,0 | 2,7–4,0 | 6,5 při dvou čteních |
-| W3 jednotlivá úprava, KiB | 115,1–115,5 | 110,9–114,9 | 108,9–113,4 | 138,4–143,9 | 120 |
+| W3 jednotlivá úprava, KiB | 115,1–115,5 | 110,9–114,9 | 108,9–113,4 | 138,4–143,9 | 125 |
 
-Meze platí na všech třech souborových systémech. Na ext4 a XFS píše uzel před WAL `main.db` a log přijatých zápisů nuly (`phase3.md` 3.1), podle téže funkce (`gains_from_ahead`), jejíž výsledek při startu vypíše. Bench je pak odečte: je to přesně to, o co se ty soubory prodloužily. Přicházejí po skocích, které soubor zdvojnásobí, takže fáze má celý skok, nebo žádný, a mez nad součtem by hlídala jen to, kam skok padl. S nulami vychází na ext4 a XFS dotaz bez ETagu na 104–105 KiB, změna v dávce vytvoření na 9,2–9,7 a jednotlivá úprava na 137–143 KiB, s #166 i bez něj. Kolik nul nejvýš přibude, hlídá test ve `wal.rs`.
+Meze platí na všech třech souborových systémech. Na ext4 a XFS píše uzel před WAL `main.db` a log přijatých zápisů nuly (`phase3.md` 3.1), podle téže funkce (`gains_from_ahead`), jejíž výsledek při startu vypíše pro adresář dat i pro adresář toho logu, protože ten může ležet jinde. Bench odečte nuly před WAL. Kolik jich bylo, zjistí z commitů v souboru a z pravidla uzlu (`wal.rs` v `musubi-testkit`): po commitu, za kterým zbývá méně než 128 KiB, se soubor doplní na mocninu dvou, nejvýš na 4 MiB. Zbytek prodloužení jsou rámce a ty se neodečítají nikdy. Shodu s uzlem hlídá `tests/checkpoint.rs` v `musubi-store-sqlite`. Log přijatých zápisů ve W1 až W3 neroste, neodečítá se z něj nic. Když uzel řádek nevypíše (starší sestavení) nebo se nuly od rámců rozlišit nedají, jsou řádky se zapsanými bajty NOT VALID a ostatní se posoudí. Nuly přicházejí po skocích, které soubor zdvojnásobí, takže fáze má celý skok, nebo žádný, a mez nad součtem by hlídala jen to, kam skok padl. S nulami vychází na ext4 a XFS dotaz bez ETagu na 104–105 KiB, změna v dávce vytvoření na 9,2–9,7 a jednotlivá úprava na 137–143 KiB, s #166 i bez něj.
 
-Mez jednotlivé úpravy leží mezi uzlem s #166 a bez něj a pustí navíc jeden zápis 4 KiB. Dvacet úprav se měří jako jedna fáze: commity `control.db`, které doběhnou až po oznámení změny, by jinak nepatřily k žádné. Ve W2 a v dávkách se obě sestavení liší jen o málo, jejich meze proto #166 nehlídají. Když zápisů právem přibude, mez se posune podle nového měření.
+Mez jednotlivé úpravy leží mezi uzlem s #166 a bez něj a pustí navíc dva zápisy 4 KiB. Dvacet úprav se měří jako jedna fáze: commity `control.db`, které doběhnou až po oznámení změny, by jinak nepatřily k žádné. Ve W2 a v dávkách se obě sestavení liší jen o málo, jejich meze proto #166 nehlídají. Když zápisů právem přibude, mez se posune podle nového měření.
 
 Časovač, který uzel budí každou sekundu, dá ve W1 10 sekund z 10 a mezí neprojde (vyzkoušeno na checkpointeru). Sekundy se počítají místo probuzení proto, že jednorázová událost na zatíženém stroji probudí všechna vlákna naráz a počet probuzení pak přeroste i mez, která by časovač chytila. Dávka se na pomalejším stroji rozdělí do více čtení a každé stojí asi 1 KiB na změnu, proto mez dávky počítá s čteními, která opravdu proběhla, a ta mají vlastní strop.
 

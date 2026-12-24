@@ -39,6 +39,7 @@ pub mod lazyfs;
 pub mod radicale;
 pub mod served;
 pub mod store;
+pub mod wal;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;

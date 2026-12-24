@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use musubi_model::{Storage, TenantId, TenantStore};
 use musubi_store_sqlite::{SqliteStorage, SqliteTenant};
+use musubi_testkit::wal::zeros_ahead;
 use rusqlite::Connection;
 
 /// How long most tests leave a commit in the WAL.
@@ -298,4 +299,39 @@ fn a_tenant_that_closes_and_opens_again_has_its_wal_moved_in_time() {
         opens += 1;
     }
     assert!(opens > 0, "moved by the first close");
+}
+
+/// The bench takes the zeros out of what the node wrote and judges the rest,
+/// so no byte of a frame may count as one: neither of a commit longer than the
+/// room nor past the length up to which there are zeros.
+#[test]
+fn the_zeros_of_a_wal_are_told_from_its_frames() {
+    let d = TempDir::new();
+    let s = opened(d.path(), 1, LONG);
+    s.create_tenant(TENANT).unwrap();
+    let mut tn = s.open(TENANT).unwrap();
+    let col = collection(&mut tn, "a");
+    let wal = wal(d.path());
+    let len = || std::fs::metadata(&wal).unwrap().len();
+    let first = len();
+    let (mut was, mut zeros, mut frames) = (first, 0, 0);
+    for i in 0..90 {
+        // Every tenth is longer than the room, the first with little of it.
+        let size = if i % 10 == 0 { 300 << 10 } else { 40 << 10 };
+        tn.apply_page(&page(col, vec![big(&format!("b{i}"), size)]))
+            .unwrap();
+        let one = zeros_ahead(&wal, was, len()).unwrap().expect("one commit");
+        let grown = len() - was;
+        if was >= 4 << 20 {
+            assert_eq!(one, 0, "zeros past 4 MiB");
+        }
+        zeros += one;
+        frames += grown - one;
+        was = len();
+    }
+    assert!(was > 4 << 20, "{was} bytes: the zeros did not end");
+    assert!(zeros > 0 && frames > was - (4 << 20), "{zeros} {frames}");
+    assert_eq!(zeros_ahead(&wal, first, was).unwrap(), Some(zeros));
+    // A length the commits do not lead to.
+    assert_eq!(zeros_ahead(&wal, first, was - 1).unwrap(), None);
 }

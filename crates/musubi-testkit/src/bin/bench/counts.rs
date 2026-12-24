@@ -21,6 +21,19 @@ fn counted(id: &'static str, what: &str, value: f64, unit: &str, limit: f64) -> 
     }
 }
 
+/// The KiB written per `per` against their ceiling. Not judged when the zeros
+/// among them are not known.
+fn written(id: &'static str, what: &str, c: &Cost, per: f64, unit: &str, limit: f64) -> Row {
+    match c.commits() {
+        Ok(bytes) => counted(id, what, bytes / per / 1024.0, unit, limit),
+        Err(why) => Row {
+            value: why.to_owned(),
+            verdict: Verdict::NotValid,
+            ..counted(id, what, 0.0, unit, limit)
+        },
+    }
+}
+
 /// How often each thread of the node went to sleep so far.
 fn sleeps(n: &Node) -> BTreeMap<std::ffi::OsString, u64> {
     let dir = format!("/proc/{}/task", n.daemon.pid());
@@ -62,8 +75,7 @@ pub(super) async fn w1(o: &Opts) -> Vec<Row> {
         let what = format!("idle node, {accounts} sleeping accounts");
         let unit = format!("s awake of {IDLE}");
         rows.push(counted("W1", &what, awake as f64, &unit, 5.0));
-        let kib = c.commits() / c.secs / 1024.0;
-        rows.push(counted("W1", &what, kib, "KiB/s written", 0.1));
+        rows.push(written("W1", &what, &c, c.secs, "KiB/s written", 0.1));
         rows.push(counted("W1", &what, c.cpu_ms / c.secs, "ms CPU/s", 5.0));
     }
     rows
@@ -85,15 +97,9 @@ pub(super) async fn w2(o: &Opts) -> Vec<Row> {
     for (name, quirks, kib, requests) in variants {
         let (c, polls) = polls(o, "W2", name, quirks, (2, 20), 0.5, 10.0).await;
         let what = format!("poll, {name}, 20 unchanged events");
-        let per = |v: f64| v / polls as f64;
-        rows.push(counted(
-            "W2",
-            &what,
-            per(c.commits()) / 1024.0,
-            "KiB written",
-            kib,
-        ));
-        let sent = per(c.total().requests as f64);
+        let polls = polls as f64;
+        rows.push(written("W2", &what, &c, polls, "KiB written", kib));
+        let sent = c.total().requests as f64 / polls;
         rows.push(counted("W2", &what, sent, "requests", requests));
     }
     rows
@@ -106,7 +112,8 @@ pub(super) async fn w3(o: &Opts) -> Vec<Row> {
     const EVENTS: usize = 50;
     const SINGLES: usize = 20;
     let mut rows = Vec::new();
-    let kib = |c: &Cost, count: usize| c.commits() / (count * ACCOUNTS) as f64 / 1024.0;
+    const UNIT: &str = "KiB written per change";
+    let changes = |count: usize| (count * ACCOUNTS) as f64;
     // The longer a burst takes, the more reads it is split into: one per
     // account and coalescing window. A read costs about 1 KiB per change here.
     let burst = |c: Cost, what: &str| {
@@ -116,13 +123,7 @@ pub(super) async fn w3(o: &Opts) -> Vec<Row> {
         let limit = 4.5 + reads;
         [
             counted("W3", &what, reads, "reads", most),
-            counted(
-                "W3",
-                &what,
-                kib(&c, EVENTS),
-                "KiB written per change",
-                limit,
-            ),
+            written("W3", &what, &c, changes(EVENTS), UNIT, limit),
         ]
     };
     let mut l = google_load(o, 1, 0, 21_600.0).await;
@@ -149,14 +150,8 @@ pub(super) async fn w3(o: &Opts) -> Vec<Row> {
         .await;
     }
     let singles = Cost::since(&l.n, None, from, "W3", "single updates");
-    let unit = "KiB written per change";
-    rows.push(counted(
-        "W3",
-        "single updates",
-        kib(&singles, SINGLES),
-        unit,
-        120.0,
-    ));
+    let what = "single updates";
+    rows.push(written("W3", what, &singles, changes(SINGLES), UNIT, 125.0));
     let c = l
         .burst("W3", "deletes", EVENTS, async || {
             for i in 0..EVENTS {

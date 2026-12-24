@@ -11,13 +11,13 @@
 use std::collections::BTreeMap;
 
 use musubi_testkit::radicale::Radicale;
+use musubi_testkit::wal::zeros_ahead;
 
 use super::wire::{Sum, Wire};
 use super::writes::{Writer, collection, create, next, synced};
 use super::*;
 
 /// The node's counters at one moment.
-#[derive(Clone, Copy)]
 pub(super) struct Usage {
     at: Instant,
     /// Seconds since boot.
@@ -26,9 +26,9 @@ pub(super) struct Usage {
     /// Bytes handed to `write`, `writev` and `pwrite`: files, thread wake-ups
     /// and vectored socket writes, but not `send`.
     wrote: u64,
-    /// Length of the files the node writes ahead with zeros, 0 where it writes
-    /// none: they get longer by the zeros.
-    ahead: u64,
+    /// Length of the WAL of each `main.db`. Read before `wrote`, so no zeros
+    /// are in a length and not in there.
+    wals: BTreeMap<PathBuf, u64>,
     /// Bytes the kernel sent to the block device for the node.
     disk: u64,
 }
@@ -48,6 +48,8 @@ pub(super) fn field(text: &str, field: &str) -> u64 {
 
 impl Usage {
     pub(super) fn now(n: &Node) -> Self {
+        let mut wals = paths(n);
+        wals.retain(|p, _| p.ends_with("main.db-wal"));
         let stat = proc_file(n, "stat");
         // Fields after the parenthesised name; utime and stime are 14 and 15.
         let (_, rest) = stat.rsplit_once(") ").expect("stat");
@@ -69,11 +71,7 @@ impl Usage {
             // USER_HZ is 100 on every Linux ABI Rust supports.
             cpu_ms: ticks * 10,
             wrote: field(&io, "wchar:"),
-            ahead: if n.daemon.writes_ahead() {
-                written_ahead(&files(n))
-            } else {
-                0
-            },
+            wals,
             disk: field(&io, "write_bytes:"),
         }
     }
@@ -86,21 +84,39 @@ pub(super) struct Cost {
     pub(super) wrote: f64,
     disk: f64,
     net: BTreeMap<String, Sum>,
-    /// The part of `wrote` that is zeros written ahead.
-    zeros: f64,
+    /// The part of `wrote` that is zeros written ahead of the WAL of `main.db`,
+    /// or why it is not known.
+    zeros: Result<f64, &'static str>,
+}
+
+/// The zeros the node wrote ahead of its WALs between the two moments.
+fn zeros(n: &Node, from: &Usage, to: &Usage) -> Result<f64, &'static str> {
+    let ahead = n.daemon.writes_wal_ahead();
+    if !ahead.ok_or("cannot compare: the node does not say whether it writes zeros ahead")? {
+        return Ok(0.0);
+    }
+    let mut sum = 0;
+    for (path, len) in &to.wals {
+        let was = from.wals.get(path).copied().unwrap_or(0);
+        sum += zeros_ahead(path, was, *len)
+            .expect("WAL")
+            .ok_or("cannot compare: zeros written ahead not told from frames")?;
+    }
+    Ok(sum as f64)
 }
 
 impl Cost {
     /// The cost since `from`, logged under `id` and `phase`.
     pub(super) fn since(n: &Node, wire: Option<&Wire>, from: Usage, id: &str, phase: &str) -> Self {
         let to = Usage::now(n);
+        let more = |to: u64, from: u64| to.checked_sub(from).expect("a counter went back") as f64;
         let c = Self {
             secs: (to.at - from.at).as_secs_f64(),
-            cpu_ms: (to.cpu_ms - from.cpu_ms) as f64,
-            wrote: (to.wrote - from.wrote) as f64,
-            disk: (to.disk - from.disk) as f64,
+            cpu_ms: more(to.cpu_ms, from.cpu_ms),
+            wrote: more(to.wrote, from.wrote),
+            disk: more(to.disk, from.disk),
             net: wire.map(Wire::take).unwrap_or_default(),
-            zeros: to.ahead.saturating_sub(from.ahead) as f64,
+            zeros: zeros(n, &from, &to),
         };
         let net: Value = c
             .net
@@ -113,7 +129,7 @@ impl Cost {
             "{}",
             json!({
                 "id": id, "phase": phase, "boot": [from.boot, to.boot], "secs": c.secs,
-                "cpu_ms": c.cpu_ms, "wrote": c.wrote, "zeros": c.zeros, "disk": c.disk, "net": net,
+                "cpu_ms": c.cpu_ms, "wrote": c.wrote, "zeros": c.zeros.ok(), "disk": c.disk, "net": net,
                 "rss_kib": field(&mem, "VmRSS:"), "anon_kib": field(&mem, "RssAnon:"),
                 "files": files(n),
             })
@@ -121,10 +137,13 @@ impl Cost {
         c
     }
 
-    /// Bytes written without the zeros. Those come in steps that double the
-    /// file, so a phase has all of a step or none of it.
-    pub(super) fn commits(&self) -> f64 {
-        self.wrote - self.zeros
+    /// Bytes written without the zeros, or why they are not known. The zeros
+    /// come in steps that double the file, so a phase has all of a step or
+    /// none of it.
+    pub(super) fn commits(&self) -> Result<f64, &'static str> {
+        let commits = self.wrote - self.zeros?;
+        assert!(commits >= 0.0, "{commits} bytes written without the zeros");
+        Ok(commits)
     }
 
     pub(super) fn total(&self) -> Sum {
@@ -155,17 +174,18 @@ impl Cost {
     }
 }
 
-/// Length of the WALs of `main.db` and of the segments of the accept log.
-fn written_ahead(files: &BTreeMap<String, u64>) -> u64 {
-    files
-        .iter()
-        .filter(|(name, _)| *name == "main.db-wal" || name.starts_with("seg-"))
-        .map(|(_, len)| len)
-        .sum()
-}
-
 /// Bytes of the data directory by file name, summed over the tenants.
 fn files(n: &Node) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for (path, len) in paths(n) {
+        let name = path.file_name().expect("a file").to_string_lossy();
+        *out.entry(name.into_owned()).or_default() += len;
+    }
+    out
+}
+
+/// Bytes of each file of the data directory.
+fn paths(n: &Node) -> BTreeMap<PathBuf, u64> {
     let mut out = BTreeMap::new();
     let mut dirs = vec![n.dir.path().join("data")];
     while let Some(d) = dirs.pop() {
@@ -175,8 +195,7 @@ fn files(n: &Node) -> BTreeMap<String, u64> {
             if m.is_dir() {
                 dirs.push(e.path());
             } else {
-                *out.entry(e.file_name().to_string_lossy().into_owned())
-                    .or_default() += m.len();
+                out.insert(e.path(), m.len());
             }
         }
     }
@@ -510,7 +529,7 @@ pub(super) async fn polls(
     let mut c = l.quiet(id, name, secs).await;
     c.cpu_ms -= idle.cpu_ms;
     c.wrote -= idle.wrote;
-    c.zeros -= idle.zeros;
+    c.zeros = c.zeros.and_then(|z| Ok(z - idle.zeros?));
     c.disk -= idle.disk;
     // Each poll of the one collection is one request of its cheapest kind.
     let first = c
