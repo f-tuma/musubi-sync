@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::cost::{Cost, field, google_load, polls};
+use super::cost::{Cost, Usage, field, google_load, polls};
 use super::*;
 
 /// Seconds an idle node is watched.
@@ -62,7 +62,7 @@ pub(super) async fn w1(o: &Opts) -> Vec<Row> {
         let what = format!("idle node, {accounts} sleeping accounts");
         let unit = format!("s awake of {IDLE}");
         rows.push(counted("W1", &what, awake as f64, &unit, 5.0));
-        let kib = c.wrote / c.secs / 1024.0;
+        let kib = c.commits() / c.secs / 1024.0;
         rows.push(counted("W1", &what, kib, "KiB/s written", 0.1));
         rows.push(counted("W1", &what, c.cpu_ms / c.secs, "ms CPU/s", 5.0));
     }
@@ -89,7 +89,7 @@ pub(super) async fn w2(o: &Opts) -> Vec<Row> {
         rows.push(counted(
             "W2",
             &what,
-            per(c.wrote) / 1024.0,
+            per(c.commits()) / 1024.0,
             "KiB written",
             kib,
         ));
@@ -106,7 +106,7 @@ pub(super) async fn w3(o: &Opts) -> Vec<Row> {
     const EVENTS: usize = 50;
     const SINGLES: usize = 20;
     let mut rows = Vec::new();
-    let kib = |c: &Cost, count: usize| c.wrote / (count * ACCOUNTS) as f64 / 1024.0;
+    let kib = |c: &Cost, count: usize| c.commits() / (count * ACCOUNTS) as f64 / 1024.0;
     // The longer a burst takes, the more reads it is split into: one per
     // account and coalescing window. A read costs about 1 KiB per change here.
     let burst = |c: Cost, what: &str| {
@@ -139,26 +139,23 @@ pub(super) async fn w3(o: &Opts) -> Vec<Row> {
             .await;
         rows.extend(burst(c, what));
     }
-    let mut singles: Option<Cost> = None;
+    // From the first to the last as one phase: a commit that follows the
+    // notification of a change belongs to no phase of that change.
+    let from = Usage::now(&l.n);
     for rev in 0..SINGLES {
-        let c = l
-            .burst("W3", "single update", 1, async || {
-                l.put(0, 0, rev + 2).await;
-            })
-            .await;
-        match &mut singles {
-            Some(all) => all.wrote += c.wrote,
-            None => singles = Some(c),
-        }
+        l.burst("W3", "single update", 1, async || {
+            l.put(0, 0, rev + 2).await;
+        })
+        .await;
     }
-    let singles = singles.expect("SINGLES > 0");
+    let singles = Cost::since(&l.n, None, from, "W3", "single updates");
     let unit = "KiB written per change";
     rows.push(counted(
         "W3",
         "single updates",
         kib(&singles, SINGLES),
         unit,
-        100.0,
+        120.0,
     ));
     let c = l
         .burst("W3", "deletes", EVENTS, async || {

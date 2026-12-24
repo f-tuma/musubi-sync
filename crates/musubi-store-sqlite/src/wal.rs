@@ -51,8 +51,9 @@ const ROOM: u64 = 128 << 10;
 const EXT4: FsWord = 0xEF53;
 const XFS: FsWord = 0x5846_5342;
 
-/// Whether the file system of `dir` is one of them.
-pub(crate) fn gains_from_ahead(dir: &Path) -> io::Result<bool> {
+/// Whether the file system of `dir` is one of them: the WAL of `main.db` and
+/// the accept log are then written ahead with zeros.
+pub fn gains_from_ahead(dir: &Path) -> io::Result<bool> {
     Ok(matches!(statfs(dir)?.f_type, EXT4 | XFS))
 }
 
@@ -281,6 +282,7 @@ mod tests {
             write_ahead(&wal, was, used).unwrap();
             let room = len();
             grown += u32::from(room > was);
+            assert!(room <= was.max(2 * (used + ROOM)), "{room} for {used}");
             c.execute("INSERT INTO t VALUES (randomblob(60000))", [])
                 .unwrap();
             assert_eq!(len(), room, "the commit made the file longer");

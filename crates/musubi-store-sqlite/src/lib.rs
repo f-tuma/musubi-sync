@@ -50,6 +50,7 @@ pub use control::SqliteControl;
 pub use lockfile::LockFile;
 pub use lost::LostOutboxes;
 pub use storage::{SqliteStorage, SqliteTenant};
+pub use wal::gains_from_ahead;
 
 /// How long a statement waits for a lock before `Busy`.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

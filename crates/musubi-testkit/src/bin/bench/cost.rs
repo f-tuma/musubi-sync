@@ -18,7 +18,7 @@ use super::*;
 
 /// The node's counters at one moment.
 #[derive(Clone, Copy)]
-struct Usage {
+pub(super) struct Usage {
     at: Instant,
     /// Seconds since boot.
     boot: f64,
@@ -26,6 +26,9 @@ struct Usage {
     /// Bytes handed to `write`, `writev` and `pwrite`: files, thread wake-ups
     /// and vectored socket writes, but not `send`.
     wrote: u64,
+    /// Length of the files the node writes ahead with zeros, 0 where it writes
+    /// none: they get longer by the zeros.
+    ahead: u64,
     /// Bytes the kernel sent to the block device for the node.
     disk: u64,
 }
@@ -44,7 +47,7 @@ pub(super) fn field(text: &str, field: &str) -> u64 {
 }
 
 impl Usage {
-    fn now(n: &Node) -> Self {
+    pub(super) fn now(n: &Node) -> Self {
         let stat = proc_file(n, "stat");
         // Fields after the parenthesised name; utime and stime are 14 and 15.
         let (_, rest) = stat.rsplit_once(") ").expect("stat");
@@ -66,6 +69,11 @@ impl Usage {
             // USER_HZ is 100 on every Linux ABI Rust supports.
             cpu_ms: ticks * 10,
             wrote: field(&io, "wchar:"),
+            ahead: if n.daemon.writes_ahead() {
+                written_ahead(&files(n))
+            } else {
+                0
+            },
             disk: field(&io, "write_bytes:"),
         }
     }
@@ -78,11 +86,13 @@ pub(super) struct Cost {
     pub(super) wrote: f64,
     disk: f64,
     net: BTreeMap<String, Sum>,
+    /// The part of `wrote` that is zeros written ahead.
+    zeros: f64,
 }
 
 impl Cost {
     /// The cost since `from`, logged under `id` and `phase`.
-    fn since(n: &Node, wire: Option<&Wire>, from: Usage, id: &str, phase: &str) -> Self {
+    pub(super) fn since(n: &Node, wire: Option<&Wire>, from: Usage, id: &str, phase: &str) -> Self {
         let to = Usage::now(n);
         let c = Self {
             secs: (to.at - from.at).as_secs_f64(),
@@ -90,6 +100,7 @@ impl Cost {
             wrote: (to.wrote - from.wrote) as f64,
             disk: (to.disk - from.disk) as f64,
             net: wire.map(Wire::take).unwrap_or_default(),
+            zeros: to.ahead.saturating_sub(from.ahead) as f64,
         };
         let net: Value = c
             .net
@@ -102,12 +113,18 @@ impl Cost {
             "{}",
             json!({
                 "id": id, "phase": phase, "boot": [from.boot, to.boot], "secs": c.secs,
-                "cpu_ms": c.cpu_ms, "wrote": c.wrote, "disk": c.disk, "net": net,
+                "cpu_ms": c.cpu_ms, "wrote": c.wrote, "zeros": c.zeros, "disk": c.disk, "net": net,
                 "rss_kib": field(&mem, "VmRSS:"), "anon_kib": field(&mem, "RssAnon:"),
                 "files": files(n),
             })
         );
         c
+    }
+
+    /// Bytes written without the zeros. Those come in steps that double the
+    /// file, so a phase has all of a step or none of it.
+    pub(super) fn commits(&self) -> f64 {
+        self.wrote - self.zeros
     }
 
     pub(super) fn total(&self) -> Sum {
@@ -136,6 +153,15 @@ impl Cost {
             verdict: Verdict::Ok,
         }
     }
+}
+
+/// Length of the WALs of `main.db` and of the segments of the accept log.
+fn written_ahead(files: &BTreeMap<String, u64>) -> u64 {
+    files
+        .iter()
+        .filter(|(name, _)| *name == "main.db-wal" || name.starts_with("seg-"))
+        .map(|(_, len)| len)
+        .sum()
 }
 
 /// Bytes of the data directory by file name, summed over the tenants.
@@ -484,6 +510,7 @@ pub(super) async fn polls(
     let mut c = l.quiet(id, name, secs).await;
     c.cpu_ms -= idle.cpu_ms;
     c.wrote -= idle.wrote;
+    c.zeros -= idle.zeros;
     c.disk -= idle.disk;
     // Each poll of the one collection is one request of its cheapest kind.
     let first = c

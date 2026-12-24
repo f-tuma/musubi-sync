@@ -13,6 +13,7 @@ use tokio::net::TcpStream;
 const HEAD: usize = 8192;
 
 /// One request and the size of its exchange (heads and bodies, before TLS).
+#[derive(Default)]
 struct Exchange {
     head: Vec<u8>,
     up: u64,
@@ -48,7 +49,9 @@ enum Link {
 
 #[derive(Default)]
 struct Shared {
-    log: Mutex<Vec<Exchange>>,
+    /// Every exchange from its first byte on: a connection may stay idle after
+    /// its last one, which must not wait for the next.
+    log: Mutex<Vec<Arc<Mutex<Exchange>>>>,
     link: Mutex<Link>,
 }
 
@@ -110,6 +113,7 @@ impl Wire {
         }
         let mut out = BTreeMap::<String, Sum>::new();
         for e in self.shared.log().drain(..) {
+            let e = e.lock().expect("exchange");
             out.entry(label(&e.head)).or_default().add(Sum {
                 requests: 1,
                 up: e.up,
@@ -132,7 +136,7 @@ impl Wire {
 }
 
 impl Shared {
-    fn log(&self) -> MutexGuard<'_, Vec<Exchange>> {
+    fn log(&self) -> MutexGuard<'_, Vec<Arc<Mutex<Exchange>>>> {
         self.log.lock().expect("proxy log")
     }
 
@@ -168,32 +172,34 @@ async fn forward(mut client: TcpStream, target: SocketAddr, shared: Arc<Shared>)
     client.set_nodelay(true).expect("nodelay");
     server.set_nodelay(true).expect("nodelay");
     let (mut up, mut down) = (vec![0; 65536], vec![0; 65536]);
-    let mut cur: Option<Exchange> = None;
+    let mut cur: Option<Arc<Mutex<Exchange>>> = None;
     loop {
         // An error on either side ends the connection for both, as a close does.
         tokio::select! {
             n = client.read(&mut up) => {
                 let Ok(n @ 1..) = n else { break };
                 if starts_request(&up[..n]) {
-                    shared.log().extend(cur.take());
-                    cur = Some(Exchange { head: Vec::new(), up: 0, down: 0 });
+                    cur = Some(Arc::default());
+                    shared.log().extend(cur.clone());
                 }
-                let e = cur.as_mut().expect("a connection begins with a request");
-                e.up += n as u64;
-                let keep = n.min(HEAD - e.head.len());
-                e.head.extend_from_slice(&up[..keep]);
+                {
+                    let e = cur.as_ref().expect("a connection begins with a request");
+                    let mut e = e.lock().expect("exchange");
+                    e.up += n as u64;
+                    let keep = n.min(HEAD - e.head.len());
+                    e.head.extend_from_slice(&up[..keep]);
+                }
                 if server.write_all(&up[..n]).await.is_err() { break }
             }
             n = server.read(&mut down) => {
                 let Ok(n @ 1..) = n else { break };
-                if let Some(e) = cur.as_mut() {
-                    e.down += n as u64;
+                if let Some(e) = &cur {
+                    e.lock().expect("exchange").down += n as u64;
                 }
                 if client.write_all(&down[..n]).await.is_err() { break }
             }
         }
     }
-    shared.log().extend(cur);
 }
 
 /// The kind of request: the method with a `REPORT`'s root element or a
@@ -249,6 +255,29 @@ mod tests {
     async fn refused(w: &Wire) {
         let mut c = TcpStream::connect(w.addr).await.expect("proxy");
         assert_eq!(c.read(&mut [0]).await.expect("closed"), 0);
+    }
+
+    /// The connection stays open and idle between the two phases.
+    #[tokio::test]
+    async fn an_exchange_counts_in_the_phase_it_ran_in() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let w = Wire::start(l.local_addr().expect("addr"));
+        let mut c = TcpStream::connect(w.addr).await.expect("proxy");
+        let (mut s, _) = l.accept().await.expect("accept");
+        for method in ["PUT", "DELETE"] {
+            let request = format!("{method} / HTTP/1.1\r\n\r\n");
+            c.write_all(request.as_bytes()).await.expect("request");
+            let mut got = vec![0; request.len()];
+            s.read_exact(&mut got).await.expect("request");
+            s.write_all(b"ok").await.expect("answer");
+            c.read_exact(&mut [0; 2]).await.expect("answer");
+            let net = w.take();
+            assert_eq!(net.keys().collect::<Vec<_>>(), [method]);
+            let e = net[method];
+            assert_eq!((e.requests, e.up, e.down), (1, request.len() as u64, 2));
+        }
     }
 
     #[tokio::test]

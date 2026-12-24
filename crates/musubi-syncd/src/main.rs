@@ -117,6 +117,10 @@ async fn serve(c: Config) -> Result<(), String> {
         .await
         .map_err(|e| format!("{}: {e}", c.listen))?;
     let stop = stop_signal()?;
+    let ahead = musubi_store_sqlite::gains_from_ahead(&c.data_dir)
+        .map_err(|e| format!("{}: {e}", c.data_dir.display()))?;
+    // The bench takes these zeros out of W1–W3 (docs/plan/phase1.md 6.5).
+    eprintln!("musubi-syncd: logs written ahead: {ahead}");
     eprintln!("musubi-syncd: listening on {}", c.listen);
     let (stopping, mut stopped) = tokio::sync::watch::channel(false);
     let server = axum::serve(listener, app.router()).with_graceful_shutdown(async move {

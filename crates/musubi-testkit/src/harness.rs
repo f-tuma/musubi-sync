@@ -146,6 +146,16 @@ impl Daemon {
         .expect("log waiter")
     }
 
+    /// Whether the node started by [`Self::serve`] writes zeros ahead of its
+    /// logs, which it says before it listens.
+    pub fn writes_ahead(&self) -> bool {
+        const SAYS: &str = "musubi-syncd: logs written ahead: ";
+        let line = self.wait_line(SAYS, Duration::ZERO);
+        let line = line.expect("the node says whether it writes ahead");
+        let (_, ahead) = line.split_once(SAYS).expect("the line has it");
+        ahead.parse().expect("true or false")
+    }
+
     /// The last `n` stderr lines.
     pub fn tail(&self, n: usize) -> String {
         let log = self.log.0.lock().expect("log");
