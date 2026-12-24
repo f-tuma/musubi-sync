@@ -12,6 +12,7 @@ publish = false
 jiff.workspace = true
 musubi-model.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +37,16 @@ required-features = ["crash-points"]
 [[test]]
 name = "restore_crash"
 # kill -9 of a restore at its crash points, then the rerun (plan 3.5).
+required-features = ["crash-points"]
+
+[[test]]
+name = "checkpoint"
+# Writes the WAL ahead on every file system.
+required-features = ["crash-points"]
+
+[[test]]
+name = "crash"
+# kill -9 in the middle of `apply_page`, with the WAL written ahead and without.
 required-features = ["crash-points"]
 
 [[test]]

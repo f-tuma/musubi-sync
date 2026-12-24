@@ -17,6 +17,9 @@ use common::*;
 use musubi_model::{Storage, TenantStore};
 use musubi_store_sqlite::SqliteStorage;
 
+/// How long the runs here leave a commit in the WAL.
+const AFTER: Duration = Duration::from_secs(1);
+
 const POINTS: [&str; 3] = ["checkpoint-ring", "checkpoint-start", "checkpoint-moved"];
 
 /// Writes one item a page until killed, saying each page's number once it is
@@ -28,7 +31,10 @@ fn checkpoint_crash_child() {
         return;
     };
     let dir = Path::new(&dir);
-    let s = SqliteStorage::new(dir, 1).unwrap();
+    let s = SqliteStorage::with_checkpoint_after(dir, 1, AFTER).unwrap();
+    if std::env::var_os("MUSUBI_CC_AHEAD").is_some() {
+        s.write_ahead_everywhere();
+    }
     let mut tn = s.open(TENANT).unwrap();
     let col = tn.collections().unwrap()[0].id;
     let shm = dir.join(format!("tenants/{TENANT}/main.db-shm"));
@@ -51,13 +57,15 @@ fn a_kill_at_each_point_loses_nothing_and_the_next_run_moves_the_wal() {
     std::thread::scope(|s| {
         for point in POINTS {
             for hit in 1..=3 {
-                s.spawn(move || kill_at(point, hit));
+                s.spawn(move || kill_at(point, hit, false));
+                s.spawn(move || kill_at(point, hit, true));
             }
         }
     });
 }
 
-fn kill_at(point: &str, hit: u32) {
+/// `ahead`: the child writes its WAL ahead on every file system.
+fn kill_at(point: &str, hit: u32, ahead: bool) {
     let d = TempDir::new();
     {
         let s = storage(d.path());
@@ -72,6 +80,7 @@ fn kill_at(point: &str, hit: u32) {
         ])
         .env("MUSUBI_CC_DIR", d.path())
         .env("MUSUBI_CRASH_AT", format!("{point}:{hit}"))
+        .envs(ahead.then_some(("MUSUBI_CC_AHEAD", "1")))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -92,7 +101,7 @@ fn kill_at(point: &str, hit: u32) {
     child.wait().unwrap();
     assert!(reached, "{point}:{hit}: the child ended first");
 
-    let s = SqliteStorage::new(d.path(), 1).unwrap();
+    let s = SqliteStorage::with_checkpoint_after(d.path(), 1, AFTER).unwrap();
     let tn = s.open(TENANT).unwrap();
     let items = tn.stats().unwrap().items;
     assert!(items >= said, "{point}:{hit}: {items} of {said} pages");
@@ -103,5 +112,5 @@ fn kill_at(point: &str, hit: u32) {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(tn.stats().unwrap().items, items);
-    println!("{point}:{hit}: {items} pages, {said} said");
+    println!("{point}:{hit} ahead={ahead}: {items} pages, {said} said");
 }

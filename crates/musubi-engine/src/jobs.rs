@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use musubi_model::capability::{DeltaSupport, PushSupport};
 use musubi_model::control::{
     AccountRecord, AccountState, AccountTokens, ChannelRecord, ChannelState, Credentials, Job,
@@ -23,9 +23,9 @@ use musubi_model::store::{
     OccurrenceWrite, PageWrite, PruneClock, PruneInfo, PruneStep, SeriesExtension,
 };
 use musubi_model::{
-    AccountId, ChangePage, CollectionId, ControlStore, Cursor, Provider, ReadId, ReauthReason,
-    RemoteKey, RemoteObject, Seq, Storage, StoreError, SyncError, TenantId, TenantStore,
-    TimeWindow, TokenVault,
+    AccountId, ChangePage, CollectionId, ControlStore, Cursor, EntityKind, Provider, ReadId,
+    ReauthReason, RemoteKey, RemoteObject, Seq, Storage, StoreError, SyncError, TenantId,
+    TenantStore, TimeWindow, TokenVault,
 };
 use secrecy::SecretString;
 use tokio::sync::Semaphore;
@@ -59,6 +59,17 @@ struct Listing {
     read: Option<ReadId>,
     /// When it began; `None` if it goes on where another one stopped.
     began: Option<Timestamp>,
+}
+
+/// How a sync that worked ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// A full read.
+    Full,
+    /// A delta that listed the whole collection.
+    Listed,
+    /// A delta. Its last page stored the state ([`PageWrite::synced_at`]).
+    Delta,
 }
 
 /// What becomes of a job after it ran.
@@ -714,12 +725,15 @@ impl<S: Storage + 'static> Engine<S> {
             self.ctl(move |c| c.set_missing(account, &kinds)).await?;
         }
         self.with_rt(rec, |rt| rt.discovered = rt.discovered.max(number));
-        let cols: Vec<_> = self
+        let mut cols: Vec<_> = self
             .collections(tenant)
             .await?
             .into_iter()
             .filter(|c| c.account == account)
             .collect();
+        // Calendars are queued first: the account's requests are spaced, so a
+        // new account shows its events before its tasks and contacts are read.
+        cols.sort_by_key(|c| c.remote.kind != EntityKind::Event);
         for col in cols.iter().filter(|c| c.gone) {
             // A job still on it: the next discovery drops it.
             let Ok(_lock) = self.lock(col.id).try_lock_owned() else {
@@ -950,7 +964,7 @@ impl<S: Storage + 'static> Engine<S> {
         self.run_checks(tenant, cx, &col).await?;
         if let Some(r) = col.active_read {
             if col.read_complete {
-                return self.finish(rec, cx, &col, r, true).await;
+                return self.finish(rec, cx, &col, r, Ended::Full).await;
             }
             if !background {
                 return self.ensure_full(tenant, rec.id, id).await;
@@ -964,12 +978,12 @@ impl<S: Storage + 'static> Engine<S> {
                 }
                 res => res.map(|_| r)?,
             };
-            return self.finish(rec, cx, &col, r, true).await;
+            return self.finish(rec, cx, &col, r, Ended::Full).await;
         }
         let wants_full = col.cursor.is_none() || col.status.coverage != Coverage::Full;
         if background && wants_full {
             let r = self.full_read(tenant, cx, &col).await?;
-            return self.finish(rec, cx, &col, r, true).await;
+            return self.finish(rec, cx, &col, r, Ended::Full).await;
         }
         // A background job with no full read left is one whose finish
         // committed before a crash took its `synced`: the delta below
@@ -1018,12 +1032,12 @@ impl<S: Storage + 'static> Engine<S> {
                     }
                 }
                 let r = self.full_read(tenant, cx, &col).await?;
-                self.finish(rec, cx, &col, r, true).await
+                self.finish(rec, cx, &col, r, Ended::Full).await
             }
             // The delta listed the whole collection (`Pass::Full`, a ctag
             // change): what it did not list is gone, as after a full read.
-            Ok(Some(r)) => self.finish(rec, cx, &col, r, false).await,
-            Ok(None) => self.synced(rec, cx, &col, false).await,
+            Ok(Some(r)) => self.finish(rec, cx, &col, r, Ended::Listed).await,
+            Ok(None) => self.synced(rec, cx, &col, Ended::Delta).await,
             Err(e) => Err(e),
         }
     }
@@ -1208,12 +1222,19 @@ impl<S: Storage + 'static> Engine<S> {
             rt.hashed |= hashed;
         });
         let end = (last && pass != Pass::Window).then(|| cursor.clone());
+        // The end of a full listing is `finish`, once its deletions are done.
+        // In the precision of the store, so that memory and row compare equal.
+        let synced_at = (last && delta && listing.read.is_none()).then(|| {
+            let now = self.now();
+            now - SignedDuration::from_nanos(i64::from(now.subsec_nanosecond() % 1000))
+        });
         let w = PageWrite {
             collection: id,
             pass,
             read: listing.read,
             last,
             cursor,
+            synced_at,
             upserts,
             unchanged,
             removals,
@@ -1222,6 +1243,9 @@ impl<S: Storage + 'static> Engine<S> {
             versions: Vec::new(),
         };
         let seq = self.commit_page(tenant, cx, col, w, asof).await?.0;
+        if synced_at.is_some() {
+            self.with_col(id, |rt| rt.synced_at = synced_at);
+        }
         if end.is_some() {
             self.with_col(id, |rt| rt.listed_to = end);
             self.listing_ended(tenant, id);
@@ -1303,7 +1327,7 @@ impl<S: Storage + 'static> Engine<S> {
         cx: &Cx,
         col: &CollectionState,
         r: ReadId,
-        full: bool,
+        ended: Ended,
     ) -> Result<(), EngineError> {
         let (tenant, id) = (rec.tenant, col.id);
         let missing = self.read(tenant, move |s| s.unseen_count(id, r)).await?;
@@ -1332,7 +1356,7 @@ impl<S: Storage + 'static> Engine<S> {
         }
         self.write(tenant, move |s| s.finish_full_read(id, r))
             .await?;
-        self.synced(rec, cx, col, full).await
+        self.synced(rec, cx, col, ended).await
     }
 
     /// [`Provider::fetch`] in calls of at most `limits.max_batch` refs.
@@ -1361,9 +1385,10 @@ impl<S: Storage + 'static> Engine<S> {
         rec: &AccountRecord,
         cx: &Cx,
         col: &CollectionState,
-        full: bool,
+        ended: Ended,
     ) -> Result<(), EngineError> {
         let now = self.now();
+        let full = ended == Ended::Full;
         let c = &self.inner.config;
         let no_delta = delta_support(&*cx.provider, col) == Some(DeltaSupport::None);
         let (full_reads, full_only, quiet, hashed) = self.with_col(col.id, |rt| {
@@ -1397,15 +1422,18 @@ impl<S: Storage + 'static> Engine<S> {
                 permanent: false,
             }
         });
-        self.set_status(rec.tenant, col.id, move |s| {
-            if full {
-                s.coverage = Coverage::Full;
-                s.full_read_at = Some(now);
-            }
-            s.synced_at = Some(now);
-            s.error = error;
-        })
-        .await?;
+        // A delta has no error to store: `full_reads` is 0 after it.
+        if ended != Ended::Delta {
+            self.set_status(rec.tenant, col.id, move |s| {
+                if full {
+                    s.coverage = Coverage::Full;
+                    s.full_read_at = Some(now);
+                }
+                s.synced_at = Some(now);
+                s.error = error;
+            })
+            .await?;
+        }
         let push = self.ensure_channel(rec, cx, col).await?;
         let adaptive = || self.adaptive(rec.tenant, quiet, hashed);
         let every = match push {
@@ -1717,11 +1745,13 @@ impl<S: Storage + 'static> Engine<S> {
         id: CollectionId,
         f: impl FnOnce(&mut CollectionStatus) + Send + 'static,
     ) -> Result<(), EngineError> {
+        let seen = self.with_col(id, |rt| rt.synced_at);
         self.write(tenant, move |s| {
             let Some(col) = s.collections()?.into_iter().find(|c| c.id == id) else {
                 return Ok(());
             };
             let mut status = col.status;
+            status.synced_at = status.synced_at.max(seen);
             f(&mut status);
             s.set_collection_state(id, &status)
         })

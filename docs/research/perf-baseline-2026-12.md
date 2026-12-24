@@ -191,6 +191,7 @@ In order of gain against effort and risk. The numbers are names and stay as firs
 
 **3. Quiet poll in fewer commits**
 - Goal: a poll that found nothing writes nothing to `main.db` and costs one synced commit in `control.db`.
+- Status: the first step is done, and a delta that brings a change stores `synced_at` in the commit of its last page. Not measured again with C2.
 - Change, first step: when a page brings no change and the same cursor, and no full read is active, skip its commit. Keep `synced_at` in `CollectionRt` and store it with the next real write. The API reads it from there, else it would show an old time.
 - Change, second step: `ControlStore::complete_and_enqueue(job, next)` in one transaction.
 - Done means: C2 with sync-token at 2 syncs per poll after the first step and 1 after the second.
@@ -250,6 +251,7 @@ In order of gain against effort and risk. The numbers are names and stay as firs
 - Done means: `fdatasync` calls per API create and p50 for a few values of `commit_idle`, for the owner to choose from.
 - Must not break: `202` only after a sync; `Sent` durable before the request leaves; the idle flush; recovery's tail scan stays bounded.
 - Test: the LazyFS power-loss suite and `crash_links`-style kill points, with the chosen value.
+- Measured on 2026-12-23, update against an instant fake Google (Z7, 200 writes), one run each. Under load, 10 ms instead of 1 ms saved a tenth of the idle flushes (3.19 to 2.84 per write); the syncs of the batches stay. On the quiet machine 5 ms gave p50 11.7 ms instead of 12.2 ms. That is little for a window five times as long, so the recommendation is to keep 1 ms.
 
 **11. `lease_due` reads first**
 - Goal: asking for work costs a cached read when there is none.
@@ -283,7 +285,8 @@ Five smoke runs in a row on the loaded machine (measured; the runs shared it wit
 - **Where:** a step in `scripts/ci/steps.toml` once #132 is merged, in the `bench` group next to `bench-smoke`: `target/release/bench --smoke --only C1,C2,C3,C4`. C1 to C4 at smoke size take about 60 s, nearly all of it waiting; the build is shared with `bench-smoke`.
 - **How:** give the `Row`s of these groups budgets like the other benchmarks have; a value over its budget fails `bench` already. No retries, no comparison with an earlier run.
 - **Thresholds** are ceilings to lower with each proposal: when one lands, set its limit to about 1.3 times the new value in the same change.
-- **Syncs are not covered by this gate**, and written bytes do not stand in for them: a commit writes the same page with `synchronous=NORMAL` and with `FULL`, so a sync more or less does not show. Count them in the release run, with `perf stat -e syscalls:sys_enter_fdatasync,syscalls:sys_enter_fsync` where root is available (this machine allows it only to root) or else with `strace` limited to those two calls.
+- **Commits per operation** are counted exactly by `crates/musubi-engine/tests/cases/cost.rs` (a delivered edit, a notification, a sync), on every run of the engine tests and under any load. One commit more fails it.
+- **Syncs are not covered by this gate**, and written bytes do not stand in for them: a commit writes the same page with `synchronous=NORMAL` and with `FULL`, so a sync more or less does not show. The commit counts above do not see a commit that changes from `NORMAL` to `FULL` either. Count the syncs in the release run, with `perf stat -e syscalls:sys_enter_fdatasync,syscalls:sys_enter_fsync` where root is available (this machine allows it only to root) or else with `strace` limited to those two calls.
 - **Release only:** the full C1 to C5, under `heavy --measure`, compared by eye with this report.
 
 ## 7. Open points
