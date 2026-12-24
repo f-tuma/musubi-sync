@@ -49,6 +49,7 @@ mod overlay;
 mod project;
 mod reapply;
 mod redecode;
+mod restore;
 mod schedule;
 mod series;
 mod storable;

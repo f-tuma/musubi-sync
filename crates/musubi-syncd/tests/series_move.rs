@@ -561,3 +561,85 @@ async fn a_refused_occurrence_is_named_and_never_reported_synced() {
     let want = ["Standup", "Review", "Standup", "Standup", "Standup"];
     assert_eq!(titles(&w).await, want);
 }
+
+/// Restores our version of the only conflict of the series `id`, twice with
+/// one key as a client that lost the answer does, and waits for Google.
+async fn restore(w: &World, id: &str) {
+    let list = format!("/v1/conflicts?entity={id}");
+    let v = get(&w.api, &w.read, &list).await;
+    let rows = v["conflicts"].as_array().expect("conflicts");
+    assert_eq!(rows.len(), 1, "{v}");
+    let cid = rows[0]["id"].as_str().expect("id").to_owned();
+    let send = async || {
+        let url = format!("{}/v1/conflicts/{cid}/resolve", w.api.base);
+        let sent = w.api.http.post(url).bearer_auth(&w.admin);
+        let sent = sent.header("Idempotency-Key", "restore");
+        let sent = sent.json(&json!({ "action": "restore" })).send().await;
+        let sent = sent.expect("send");
+        let s = sent.status().as_u16();
+        (s, sent.json::<Value>().await.expect("json"))
+    };
+    let (s, v) = send().await;
+    assert_eq!(s, 202, "{v}");
+    let mutation = v["mutation"].as_str().expect("mutation").to_owned();
+    let (s, v) = send().await;
+    assert_eq!((s, &v["error"]), (409, &json!("resolved")), "{v}");
+    let path = format!("/v1/mutations/{mutation}");
+    let ended = |v: &Value| v["state"] != "pending" && v["state"] != "sent";
+    let v = until("the end of the restore", async || {
+        Some(get(&w.api, &w.read, &path).await).filter(ended)
+    })
+    .await;
+    assert_eq!(v["state"], "synced", "{v}");
+    let v = get(&w.api, &w.read, &list).await;
+    assert_eq!(v["conflicts"], json!([]), "{v}");
+}
+
+/// Our version of an occurrence comes back whole, whatever `theirs` made of
+/// the event Google keeps for it: that event is ours again, and it is the
+/// only one of its day.
+async fn restored_over(theirs: impl FnOnce(&mut Value)) {
+    let (w, col) = google_calendar().await;
+    let (id, path) = standup(&w, &col).await;
+    let cal = w.fake.primary();
+    renamed(&w, &id, &path, |first| {
+        let mut event = on_23_november(first);
+        theirs(&mut event);
+        w.fake.put_event(&cal, event);
+    })
+    .await;
+    restore(&w, &id).await;
+
+    let held = w.fake.snapshot(&cal);
+    assert_eq!(held.len(), 3, "{held:#?}");
+    let ours: Vec<&Value> = held.values().filter(|e| e["summary"] == "Demo").collect();
+    assert_eq!(ours.len(), 1, "{held:#?}");
+    assert_eq!(ours[0]["status"], "confirmed", "{held:#?}");
+    assert!(ours[0].get("description").is_none(), "{held:#?}");
+    let mondays = november(["02T09", "09T09", "16T09", "23T09", "30T09"]);
+    assert_eq!(occurrences(&w.api, &w.read).await, mondays);
+    let want = ["Daily", "Review", "Daily", "Demo", "Daily"];
+    assert_eq!(titles(&w).await, want);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn our_version_of_an_occurrence_renamed_at_google_is_restored() {
+    restored_over(|e| e["summary"] = json!("Theirs")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn our_version_of_an_occurrence_moved_at_google_is_restored() {
+    restored_over(|e| {
+        e["description"] = json!("Moved");
+        for at in ["start", "end"] {
+            let time = e[at]["dateTime"].as_str().expect("a time");
+            e[at]["dateTime"] = json!(time.replace("T09:", "T15:"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn our_version_of_an_occurrence_cancelled_at_google_is_restored() {
+    restored_over(|e| e["status"] = json!("cancelled")).await;
+}

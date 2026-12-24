@@ -544,7 +544,9 @@ paths:
       summary: Close a conflict (admin scope)
       description: |
         `dismiss` keeps what won (`200`). `restore` accepts a new update
-        mutation that sets the field back to `ours` (needs `Idempotency-Key`;
+        mutation that sets the field back to `ours`; where the provider keeps
+        the changed occurrence of a series as an event of its own, it is a
+        mutation of that event (needs `Idempotency-Key`;
         `202` with `mutation` and `position`; `422 not_restorable` for a
         whole-entity conflict). `409 resolved` once closed, a retry of a
         restore that went through included. `404 not_found` when a closed

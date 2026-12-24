@@ -569,8 +569,9 @@ pub(crate) struct ConflictResolveRequest {
 
 /// `POST /v1/conflicts/{id}/resolve`: closes an open conflict; `restore`
 /// first accepts a new mutation that sets the field to the value that lost
-/// (`Idempotency-Key` required, `202` with the mutation). `409` once closed,
-/// a retry of a restore that went through included.
+/// ([`musubi_engine::Engine::restoring`]; `Idempotency-Key` required, `202`
+/// with the mutation). `409` once closed, a retry of a restore that went
+/// through included.
 pub(crate) async fn resolve_conflict(
     State(app): State<Arc<App>>,
     caller: Caller,
@@ -603,26 +604,9 @@ pub(crate) async fn resolve_conflict(
                 "the conflict is about the whole entity; write it anew",
             ));
         }
-        let current = app
-            .engine
-            .entity(tenant, row.entity)
-            .await?
-            .filter(|e| !e.tombstone)
-            .ok_or_else(ApiError::not_found)?;
-        let value = match &row.ours {
-            Some(v) => serde_json::from_str(v.get()).map_err(|e| ApiError::internal(&e))?,
-            None => Value::Null,
-        };
-        let mut patch = PatchObject::new();
-        patch.insert(row.field.clone(), value);
+        let p = app.engine.restoring(tenant, &row).await?;
+        let p = p.ok_or_else(ApiError::not_found)?;
         let hash = sha256(format!("conflict {cid} restore").as_bytes());
-        let p = Proposal {
-            entity: row.entity,
-            kind: current.kind,
-            op: MutationOp::Update,
-            base_rev: Some(current.rev),
-            patch,
-        };
         let (pos, _) = accept(&app, tenant, key, hash, p).await?;
         out["mutation"] = json!(id(pos));
         out["position"] = json!(id(pos));
