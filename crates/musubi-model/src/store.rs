@@ -1020,6 +1020,9 @@ pub struct SeriesExtension {
     pub rows: Vec<OccurrenceRow>,
     /// New horizon.
     pub indexed_until: Timestamp,
+    /// End of the last occurrence ([`SeriesSpan::last`]), computed again from the
+    /// canonical form, so a series stored before the end was known gets it here.
+    pub last: Option<Timestamp>,
 }
 
 /// The kinds whose items have occurrences, and so the kinds a range returns.

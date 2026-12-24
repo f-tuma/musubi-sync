@@ -236,3 +236,48 @@ async fn main_v3_migration_redecodes_tasks_once_offline() {
     assert_eq!(engine.redecode(TENANT).await.unwrap(), 0);
     assert_eq!(h.task_rows(from, to), tasks);
 }
+
+#[tokio::test]
+async fn ended_series_leave_the_index_extension() {
+    let h = task_harness(|c| c.index_forward = Duration::from_secs(30 * 86_400));
+    let daily = |uid: &str, count: u32| {
+        ev(json!({
+            "uid": uid, "start": day_at(&h, 1, "10:00:00"), "timeZone": "Etc/UTC",
+            "duration": "PT15M", "recurrenceRules": [format!("FREQ=DAILY;COUNT={count}")]
+        }))
+    };
+    h.put("cal1", "short", "v1", &daily("short", 5), None);
+    h.put("cal1", "long", "v1", &daily("long", 45), None);
+    h.connect_and_sync().await;
+    let (short, long) = (h.entity_of("cal1", "short"), h.entity_of("cal1", "long"));
+    let due = |h: &H| -> Vec<EntityId> {
+        let refs = h.store().series_to_extend(Timestamp::MAX, 10).unwrap();
+        refs.into_iter().map(|s| s.entity).collect()
+    };
+    // Ended within the 30 days indexed at the first sync: never extended.
+    assert_eq!(due(&h), [long]);
+
+    // A store written before the end was known has no end for either series.
+    let main_db = h._dir.0.join("tenants/tenants").join(TENANT.to_string()).join("main.db");
+    let c = rusqlite::Connection::open(main_db).unwrap();
+    c.execute("UPDATE entities SET series_last = NULL", []).unwrap();
+    let mut both = due(&h);
+    both.sort();
+    let mut want = vec![short, long];
+    want.sort();
+    assert_eq!(both, want);
+
+    // The next extension computes the ends again: the short series drops out,
+    // the long one once its horizon passes its 45th occurrence.
+    h.advance(Duration::from_secs(10 * 86_400));
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(due(&h), [long]);
+    h.advance(Duration::from_secs(10 * 86_400));
+    h.engine.run_until_idle().await.unwrap();
+    assert!(due(&h).is_empty());
+    let tail = h.range(utc(&day_at(&h, 20, "00:00:00")), utc(&day_at(&h, 40, "00:00:00")));
+    assert!(tail.unindexed.is_empty());
+    let last = utc(&day_at(&h, 45 - 20, "10:00:00"));
+    assert_eq!(tail.occurrences.last().map(|o| o.start), Some(last));
+    assert!(tail.occurrences.iter().all(|o| o.entity == long));
+}

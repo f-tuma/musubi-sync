@@ -312,6 +312,29 @@ pub fn expand(
     Ok(out)
 }
 
+/// End of the last occurrence of `series`, from its full expansion, when every RRULE ends
+/// (`COUNT` or `UNTIL`); `None` for an unbounded series. RDATEs, overrides moved past the last
+/// generated occurrence and long durations all count, so no occurrence ends later. A series
+/// whose every occurrence is excluded ends at the key of DTSTART. Errors as [`expand`] over
+/// all time, e.g. [`RecurrenceError::TooManyOccurrences`] for more than `limit` occurrences.
+pub fn last_end(series: &Series, limit: usize) -> Result<Option<Timestamp>, RecurrenceError> {
+    for rule in &series.rules {
+        let (parsed, until) =
+            vendor::rrule::parse_rule(rule).map_err(|e| RecurrenceError::InvalidRule {
+                rule: rule.clone(),
+                reason: e.to_string(),
+            })?;
+        if parsed.get_count().is_none() && until.is_none() {
+            return Ok(None);
+        }
+    }
+    let all = expand(series, Timestamp::MIN..Timestamp::MAX, limit)?;
+    match all.iter().map(|i| i.end).max() {
+        Some(end) => Ok(Some(end)),
+        None => Edge { series }.key(series.start).map(Some),
+    }
+}
+
 /// An override with its moments resolved to keys and local times.
 struct Resolved {
     rid: Timestamp,
