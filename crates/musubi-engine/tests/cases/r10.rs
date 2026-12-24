@@ -14,7 +14,7 @@ async fn a_hand_over_conflict_settles_its_delivery_without_the_stale_mark() {
         Codecs {
             event: Some(DecodeFn::of::<CanonicalCodec>()),
             event_write: Some(musubi_engine::WriteFn::of::<Event, CanonicalCodec>()),
-            exceptions: Some(handed),
+            exceptions: Some(HANDED),
             ..Codecs::default()
         },
     );

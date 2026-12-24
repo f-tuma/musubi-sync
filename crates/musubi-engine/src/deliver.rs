@@ -35,14 +35,14 @@ use musubi_model::patch;
 use musubi_model::placement::Delivery;
 use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::store::{
-    CanonicalJson, CollectionState, DeliveryState, DueDelivery, EntityView, Include, ItemView,
-    MAX_CMD_BODY, MutationOp, Pos, SentBody,
+    CanonicalJson, CollectionState, DeliveryState, DueDelivery, EntityView, ExceptionWrite,
+    Include, ItemView, MAX_CMD_BODY, MutationOp, Pos, SentBody,
 };
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
 use musubi_model::{
-    AccountId, CollectionRef, MutationError, PlacementId, Raw, RemoteKey, RemoteObject, Storage,
-    StoreError, SyncError, TenantId, TenantStore, Validator,
+    AccountId, CollectionRef, PlacementId, Raw, RemoteKey, RemoteObject, Storage, StoreError,
+    SyncError, TenantId, TenantStore, Validator,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -62,7 +62,7 @@ use crate::edits::Change;
 use crate::jobs::Cx;
 use crate::storable::{Refused, Sending, Theirs, unstamped};
 use crate::{
-    Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, gone_ok, ingest, project, storable,
+    Engine, EngineError, MISSING_SCOPE, WriteFn, blocking, exceptions, gone_ok, ingest, storable,
 };
 use candidates::Since;
 pub use record::{Durable, RecordLog};
@@ -863,6 +863,7 @@ impl<S: Storage + 'static> Engine<S> {
             },
             None => None,
         };
+        self.record_exceptions(r, &req, t).await?;
         let sent = Arc::new(Sent {
             req,
             target,
@@ -984,6 +985,9 @@ impl<S: Storage + 'static> Engine<S> {
         if matches!(sent.req.op, WriteOp::Delete { .. }) {
             return self.delivered(tenant, p, t, None, true, None, cx).await;
         }
+        if let Some(step) = self.hand_over(r, cx, &sent.req, t).await? {
+            return Ok(step);
+        }
         let object = match object {
             Some(o) if !refetch => o,
             _ => {
@@ -1041,9 +1045,6 @@ impl<S: Storage + 'static> Engine<S> {
                 o
             }
         };
-        if let Some(step) = self.hand_over(r, cx, &sent.req, t).await? {
-            return Ok(step);
-        }
         // The update changed more than we sent (Google asks every attendee
         // of a moved meeting again, T9): the rest is an incoming change.
         if matches!(sent.req.op, WriteOp::Update { .. })
@@ -1058,23 +1059,43 @@ impl<S: Storage + 'static> Engine<S> {
             .await
     }
 
-    /// The occurrences the applied series update `req` made exceptions of
-    /// their own at the provider ([`crate::Codecs::exceptions`]) come in as
-    /// their own items, as an ingest makes them, and leave the series entity
-    /// ([`project::hand_over`]) once every accepted mutation of it is
-    /// projected, so none escapes its check; `t` holds the deliveries `req`
-    /// carried (in `resolve_unsure` the live ones). An exception the provider
-    /// does not have, or that a read failing for good (`Permanent`, logged)
-    /// cannot bring, is none: its occurrence stays in the series. `None` once
-    /// handed over; else the step the rows take, storing neither the
-    /// exceptions nor the series' change. Any other failed read of the
-    /// exceptions goes the way of an error of `locate` (`locate_error`, one
-    /// token refresh first). The projection lagging, or an edit of the series
-    /// accepted between the wait and the write on both attempts, waits: the
-    /// rows stay `sent`, and `resolve_unsure` hands the exceptions of the
-    /// sent write (kept in the accept log) over again once `locate` finds it
-    /// applied.
-    // shortcut: until that retry, and for an exception the read missed or could not read but a later page lists, a sync ingests the exceptions as items while our overrides stay in the series, so such an occurrence shows twice; and where `locate` finds no match (Google reads the series without its instances) the write is resent, which Google refuses if an instance changed since (`patch_instances`). Record the pending hand-over in `main.db` for ingest to apply if either is seen in practice.
+    /// Records the occurrences the write `req` of the rows of `t` makes
+    /// objects of their own before it goes out ([`exceptions::sending`]).
+    async fn record_exceptions(
+        &self,
+        r: &Ready<'_>,
+        req: &WriteRequest,
+        t: &Target,
+    ) -> Result<(), EngineError> {
+        let (Some(ex), Some(m)) = (r.codecs.exceptions, t.rows.iter().map(|x| x.mutation).max())
+        else {
+            return Ok(());
+        };
+        let (list, codecs) = ((ex.of)(req), r.codecs);
+        let (p, col, e) = (r.p, r.col.id, r.t.entity.id);
+        self.write(r.tenant, move |s| {
+            let rows = exceptions::rows(s, col, &codecs)?;
+            let w = exceptions::sending(&rows, p, e, m, list);
+            if w.is_empty() {
+                return Ok(());
+            }
+            s.write_exceptions(&w)
+        })
+        .await
+    }
+
+    /// The occurrences the applied series update `req` made objects of their
+    /// own at the provider come in as their own items and leave the series
+    /// ([`crate::project::commit_page`]); `t` holds the deliveries `req` carried (in
+    /// `resolve_unsure` the live ones). They are recorded as written first
+    /// ([`exceptions::written`]): one the provider does not show yet, or that
+    /// a read failing for good (`Permanent`, logged) cannot bring, stays in
+    /// the series until a page brings it, and holds no delivery. `None` once
+    /// all that were read are handed over; else the step the rows take. Any
+    /// other failed read goes the way of an error of `locate`
+    /// (`locate_error`, one token refresh first). While an edit of the series
+    /// is not projected, the rows wait `sent`, and `resolve_unsure` comes
+    /// back here with the write the accept log keeps.
     async fn hand_over(
         &self,
         r: &Ready<'_>,
@@ -1082,77 +1103,48 @@ impl<S: Storage + 'static> Engine<S> {
         req: &WriteRequest,
         t: &Target,
     ) -> Result<Option<Step>, EngineError> {
-        let handed = cx.codecs.exceptions.map(|f| f(req)).unwrap_or_default();
-        if handed.is_empty() {
+        let list = cx.codecs.exceptions.map(|x| (x.of)(req));
+        let list = list.unwrap_or_default();
+        let last = t.rows.iter().map(|x| x.mutation).max();
+        let Some(m) = last.filter(|_| !list.is_empty()) else {
+            return Ok(None);
+        };
+        let (tenant, p, id, e) = (r.tenant, r.p, r.col.id, r.t.entity.id);
+        let codecs = cx.codecs;
+        let (keys, known) = self
+            .write(tenant, move |s| {
+                let rows = exceptions::rows(s, id, &codecs)?;
+                let left = exceptions::written(&rows, p, e, m, &list);
+                let keys: Vec<RemoteKey> = left.iter().map(|x| x.key.clone()).collect();
+                if !left.is_empty() {
+                    let left: Vec<_> = left.into_iter().map(ExceptionWrite::Put).collect();
+                    s.write_exceptions(&left)?;
+                }
+                let known = s.items_by_remote(id, &keys)?;
+                Ok((keys, known))
+            })
+            .await?;
+        if keys.is_empty() {
             return Ok(None);
         }
-        let keys: Vec<RemoteKey> = handed.iter().map(|(key, _)| key.clone()).collect();
-        let refs = asof::refs(r.col, keys.iter().cloned());
-        let (tenant, id, e) = (r.tenant, r.col.id, r.t.entity.id);
-        let ours: Vec<Pos> = t.rows.iter().map(|x| x.mutation).collect();
-        // Once more when a sync recorded an exception since it was asked for,
-        // or an edit was accepted between the wait and the write; a second
-        // one leaves the delivery `sent` for the next round.
-        for _ in 0..2 {
-            let at = keys.clone();
-            let known = self
-                .read(tenant, move |s| s.items_by_remote(id, &at))
-                .await?;
-            let asof = AsOf::known(&known);
-            let objects = match self.read_applied(r, cx, refs.clone()).await {
-                Ok(v) => v,
-                // The write is applied: its occurrences stay in the series, as
-                // for an exception the provider does not have.
-                Err(EngineError::Sync(SyncError::Permanent(m))) => {
-                    tracing::warn!(%tenant, placement = %r.p, error = %m, "the exceptions of an applied write cannot be read; they stay in the series");
-                    return Ok(None);
-                }
-                Err(e) => return self.locate_error(r, t, e).await.map(Some),
-            };
-            let rids: Vec<String> = handed
-                .iter()
-                .filter(|(key, _)| objects.iter().any(|o| o.key == *key))
-                .map(|(_, rid)| rid.clone())
-                .collect();
-            if rids.is_empty() {
+        let asof = AsOf::known(&known);
+        let objects = match self.read_applied(r, cx, asof::refs(r.col, keys)).await {
+            Ok(v) => v,
+            Err(EngineError::Sync(SyncError::Permanent(m))) => {
+                tracing::warn!(%tenant, placement = %p, error = %m, "the exceptions of an applied write cannot be read; they stay in the series until a sync lists them");
                 return Ok(None);
             }
-            let (codecs, index, now) = (cx.codecs, self.index(), self.now());
-            let (upserts, unchanged) =
-                blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
-            let mut w = page(r.col.id, upserts, unchanged, Vec::new());
-            let ov = self.inner.overlays.of(tenant);
-            let last = ov.lock().last(e).map(|x| x.pos);
-            if let Some(pos) = last {
-                match self.wait_projected(tenant, pos).await {
-                    Ok(()) => {}
-                    Err(EngineError::Mutation(MutationError::ProjectionLagging { .. })) => {
-                        return Ok(Some(Step::Wait));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            let (ours, flight) = (ours.clone(), self.in_flight(tenant));
-            let done = self
-                .write(tenant, move |s| {
-                    if !asof::judge(s, &mut w, &asof, now)?.is_empty() {
-                        return Ok(None);
-                    }
-                    let done = project::hand_over(
-                        s, tenant, e, &rids, &ours, &mut w, &codecs, &ov, &flight, now, index,
-                    )?;
-                    Ok(done.then(|| asof::next_check(&w)))
-                })
-                .await?;
-            if let Some(check) = done {
-                if let Some(at) = check {
-                    self.check_at(tenant, cx, id, at).await?;
-                }
-                return Ok(None);
-            }
-            tracing::debug!(%tenant, placement = %r.p, "changed while its exceptions were read");
+            Err(e) => return self.locate_error(r, t, e).await.map(Some),
+        };
+        if objects.is_empty() {
+            return Ok(None);
         }
-        Ok(Some(Step::Wait))
+        let index = self.index();
+        let (upserts, unchanged) =
+            blocking(move || Ok(ingest::prepare(objects, known, &codecs, index))).await?;
+        let w = page(id, upserts, unchanged, Vec::new());
+        let done = self.try_commit_page(tenant, cx, r.col, w, asof).await?;
+        Ok(done.is_none().then_some(Step::Wait))
     }
 
     /// Reads `refs` after a write the provider applied, refreshing the token

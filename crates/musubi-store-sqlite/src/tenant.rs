@@ -1277,7 +1277,11 @@ impl TenantStore for SqliteTenant {
     }
 
     fn write_exceptions(&mut self, w: &[ExceptionWrite]) -> Result<(), StoreError> {
-        Ok(self.shared.write(|c| exceptions::write(c, w))?)
+        self.shared.write(|c| exceptions::write(c, w))?;
+        // The rows are committed; the caller has not seen it yet.
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("exceptions-written", true);
+        Ok(())
     }
 
     fn stray_exceptions(&self, col: CollectionId) -> Result<Vec<ItemView>, StoreError> {
@@ -1606,7 +1610,13 @@ impl TenantStore for SqliteTenant {
     }
 
     fn apply_page(&mut self, p: &PageWrite) -> Result<Seq, StoreError> {
-        Ok(self.shared.write(|c| apply_page(c, p))?)
+        let seq = self.shared.write(|c| apply_page(c, p))?;
+        // `main.db` has the occurrences the page took over from their series.
+        #[cfg(feature = "crash-points")]
+        if !p.exceptions.is_empty() {
+            crate::crash::point("exceptions-handed", true);
+        }
+        Ok(seq)
     }
 
     fn redecode(&mut self, col: CollectionId, items: &[ItemWrite]) -> Result<Seq, StoreError> {

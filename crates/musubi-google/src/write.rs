@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex, Weak};
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::provider::Provider;
 use musubi_model::remote::RemoteRef;
+use musubi_model::store::CanonicalJson;
 use musubi_model::{
     AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId,
     ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, StoreError, SyncError,
@@ -283,16 +284,17 @@ struct Instance {
     after: Map<String, Value>,
 }
 
-/// The exceptions an applied series update `req` made of its occurrences
-/// ([`INSTANCES`]), each its own event now: its key and the
-/// `recurrenceOverrides` member it takes over from the series. The
-/// engine's `Codecs::exceptions`.
-pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String)> {
+/// The occurrences the series update `req` makes events of their own
+/// ([`INSTANCES`]): the engine's `Exceptions::of`, each the event's key, the
+/// `recurrenceOverrides` member it takes over from the series and the content
+/// it is to have, as [`holds`] compares it.
+pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String, CanonicalJson)> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Entry {
         id: String,
         recurrence_id: String,
+        after: Map<String, Value>,
     }
     let WriteOp::Update { target, body, .. } = &req.op else {
         return Vec::new();
@@ -308,9 +310,23 @@ pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String)> {
         .into_iter()
         .map(|e| {
             let key = RemoteKey(format!("{}_{}", target.key.0, e.id));
-            (key, e.recurrence_id)
+            let after = serde_json::value::to_raw_value(&e.after).expect("a JSON object");
+            (key, e.recurrence_id, after)
         })
         .collect()
+}
+
+/// Whether the event `raw` has the content `wanted` of [`exceptions`]. A
+/// cancelled one has none.
+pub fn holds(raw: &Raw, wanted: &CanonicalJson) -> bool {
+    let wanted = serde_json::from_str::<Map<String, Value>>(wanted.get());
+    object(raw).is_ok_and(|m| wanted.is_ok_and(|w| content(&m) == Some(w)))
+}
+
+/// The comparable view of an instance ([`event_view`]), none once cancelled.
+fn content(m: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let cancelled = m.get("status").and_then(Value::as_str) == Some("cancelled");
+    (!cancelled).then(|| event_view(m)).flatten()
 }
 
 /// The outcome of a write of a delivery that already wrote (`wrote`) an
@@ -806,8 +822,7 @@ impl GoogleProvider {
             let seen = now
                 .as_ref()
                 .and_then(|o| object(&o.raw).ok())
-                .filter(|m| m.get("status") != Some(&"cancelled".into()))
-                .and_then(|m| event_view(&m));
+                .and_then(|m| content(&m));
             if seen.as_ref() == Some(&i.after) {
                 continue;
             }
