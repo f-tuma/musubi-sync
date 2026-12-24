@@ -765,7 +765,7 @@ impl<S: Storage + 'static> Engine<S> {
             };
         // Under the account lock the state cannot become `Removing` meanwhile:
         // `remove_account` waits for it. Under `listing` it cannot become
-        // `ReauthRequired` until the collections are stored.
+        // `ReauthRequired` until the collections and how it ended are stored.
         let listing = self.rt(rec).listing;
         let listing = listing.lock().await;
         let state = self.account(account).await?.map(|r| r.state);
@@ -800,12 +800,12 @@ impl<S: Storage + 'static> Engine<S> {
             complete,
         };
         self.write(tenant, move |s| s.apply_discovery(&d)).await?;
-        drop(listing);
         if complete {
             let kinds = missing.clone();
             self.ctl(move |c| c.set_missing(account, &kinds)).await?;
         }
         self.discovery_error(account, cx.rev, broke_off).await?;
+        drop(listing);
         self.with_rt(rec, |rt| rt.discovered = rt.discovered.max(number));
         let cols: Vec<_> = self
             .collections(tenant)

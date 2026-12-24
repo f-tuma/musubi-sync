@@ -461,7 +461,8 @@ impl FakeProvider {
 
     /// Calls of `op` from now on are counted, then wait until
     /// [`FakeProvider::release`]. A held `Page`, `Fetch` or `Locate` has its
-    /// answer already: what changes meanwhile is not in it.
+    /// answer already: what changes meanwhile is not in it. A held `Discover`
+    /// has only its scripted failure.
     pub fn hold(&self, op: Op) {
         let mut s = self.lock();
         s.gates.insert(op, Arc::new(tokio::sync::Semaphore::new(0)));
@@ -1004,8 +1005,9 @@ impl Provider for FakeProvider {
     }
 
     async fn discover(&self, _cx: &AccountCx) -> Result<Discovery, SyncError> {
-        self.enter(Op::Discover)?;
+        let failed = self.enter(Op::Discover);
         self.gate(Op::Discover).await;
+        failed?;
         let s = self.lock();
         let mut d = Discovery::new(
             s.collections

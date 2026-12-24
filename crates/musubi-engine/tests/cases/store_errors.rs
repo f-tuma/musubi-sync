@@ -557,6 +557,36 @@ async fn a_sync_that_fails_after_the_mark_keeps_the_reason() {
     }
 }
 
+/// A discovery that fails only after a refused sync marked the account.
+#[tokio::test]
+async fn a_discovery_that_fails_after_the_mark_keeps_the_reason() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    settle(&h).await;
+    let run = || {
+        let engine = h.engine.clone();
+        tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
+    };
+    h.fake.hold(Op::Discover);
+    h.fake.fail(Op::Discover, SyncError::Transient("down".into()));
+    h.connect();
+    let discovery = run();
+    h.fake.reached(Op::Discover, 1).await;
+
+    let reason = ReauthReason::EndpointMoved;
+    h.fake.fail(Op::Page, SyncError::ReauthRequired { reason });
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    run().await.unwrap();
+    let state = || h.control.account(ACCOUNT).unwrap().unwrap().state;
+    let moved = Some(("endpoint_moved".into(), true));
+    assert_eq!((state(), account_error(&h)), (AccountState::ReauthRequired, moved.clone()));
+
+    h.fake.release(Op::Discover);
+    discovery.await.unwrap();
+    assert_eq!((state(), account_error(&h)), (AccountState::ReauthRequired, moved));
+}
+
 /// No collection shows how a discovery ended: the account does.
 #[tokio::test]
 async fn an_account_shows_the_permanent_error_of_its_discovery_until_one_works() {
