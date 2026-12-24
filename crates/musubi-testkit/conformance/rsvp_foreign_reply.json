@@ -1,0 +1,13 @@
+{
+  "name": "rsvp_foreign_reply",
+  "description": "A reply for another attendee is refused as not_own_attendee before it is accepted; nothing reaches the provider.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "put", "ref": "m", "object": {"kind": "event", "title": "Invitation", "day": 3, "organizer": "org@example.test", "attendees": [{"email": "{me}"}, {"email": "ann@example.test", "status": "accepted"}]}},
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "update", "ref": "m", "patch": {"participants/ann@example.test/participationStatus": "declined"}, "status": 422, "error": "not_own_attendee"},
+    {"op": "expect", "remote": [{"ref": "m", "attendees": {"{me}": "needs-action", "ann@example.test": "accepted"}}], "converged": true},
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+  ]
+}

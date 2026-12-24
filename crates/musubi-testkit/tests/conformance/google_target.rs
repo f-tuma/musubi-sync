@@ -7,12 +7,29 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use jiff::Timestamp;
-use musubi_testkit::conformance::{Fault, Kind, Object, Skip, Target};
+use musubi_testkit::conformance::{Fault, Kind, Meeting, Object, Reply, Skip, Target};
 use musubi_testkit::google::{self, Change, Endpoint, FakeGoogle};
 use musubi_testkit::harness::{self, Api};
 use serde_json::{Value, json};
 
-use super::render::{day, timed};
+use super::render::{address, day, timed};
+
+/// A Google `dateTime` as a UTC `YYYYMMDDTHHMMSS`: with an offset, or
+/// without one in a UTC `timeZone` (the scenarios use no other zone).
+fn utc(at: &str, zone: Option<&str>) -> Result<String, String> {
+    let ts = match at.parse::<Timestamp>() {
+        Ok(ts) => ts,
+        Err(_) if matches!(zone, Some("UTC" | "Etc/UTC" | "GMT")) => {
+            let civil: jiff::civil::DateTime = at.parse().map_err(|e| format!("{at}: {e}"))?;
+            civil
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .map_err(|e| format!("{at}: {e}"))?
+                .timestamp()
+        }
+        Err(e) => return Err(format!("{at} in {zone:?}: {e}")),
+    };
+    Ok(ts.strftime("%Y%m%dT%H%M%S").to_string())
+}
 
 /// The fake Google: events, tasks and contacts; faults in Google's error
 /// shape. Handles: `e\n<calendar>\n<id>`, `t\n<list>\n<id>`,
@@ -81,6 +98,8 @@ impl Target for GoogleTarget {
                 minutes,
                 all_day,
                 unknown,
+                organizer,
+                attendees,
             } => {
                 let (start, end) = if *all_day {
                     (
@@ -97,6 +116,25 @@ impl Target for GoogleTarget {
                 let mut ev = json!({ "summary": title, "start": start, "end": end });
                 if let Some(u) = unknown {
                     ev["extendedProperties"] = json!({ "private": { "x-musubi-unknown": u } });
+                }
+                let me = self.g.primary();
+                let organizer = organizer.as_deref().map(|o| address(o, &me));
+                if let Some(o) = &organizer {
+                    ev["organizer"] = json!({ "email": o, "self": *o == me });
+                }
+                if !attendees.is_empty() {
+                    ev["attendees"] = attendees
+                        .iter()
+                        .map(|a| {
+                            let email = address(&a.email, &me);
+                            json!({
+                                "email": email,
+                                "responseStatus": a.status.google(),
+                                "self": email == me,
+                                "organizer": organizer.as_ref() == Some(&email),
+                            })
+                        })
+                        .collect();
                 }
                 let cal = match old.as_slice() {
                     [_, c, id] => {
@@ -324,5 +362,26 @@ impl Target for GoogleTarget {
 
     fn home(&self, kind: Kind) -> Result<String, Skip> {
         self.home_of(kind)
+    }
+
+    /// The primary calendar's id, the account's address.
+    fn me(&self) -> String {
+        self.g.primary()
+    }
+
+    fn meeting(&self, body: &str) -> Result<Meeting, String> {
+        let v: Value = serde_json::from_str(body).map_err(|e| format!("{e}: {body}"))?;
+        let start = match v["start"]["dateTime"].as_str() {
+            None => None,
+            Some(at) => Some(utc(at, v["start"]["timeZone"].as_str())?),
+        };
+        let mut attendees = BTreeMap::new();
+        for a in v["attendees"].as_array().into_iter().flatten() {
+            let email = a["email"].as_str().ok_or_else(|| format!("attendee {a}"))?;
+            let status = a["responseStatus"].as_str().unwrap_or("needsAction");
+            let reply = Reply::parse(status).ok_or_else(|| format!("attendee {a}"))?;
+            attendees.insert(email.to_ascii_lowercase(), reply);
+        }
+        Ok(Meeting { start, attendees })
     }
 }

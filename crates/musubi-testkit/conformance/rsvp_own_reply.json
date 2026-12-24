@@ -1,0 +1,20 @@
+{
+  "name": "rsvp_own_reply",
+  "description": "The invitee answers through the write API: only its own attendee's reply changes at the provider, conditionally, and the echo leaves the node unchanged.",
+  "kinds": ["event"],
+  "skip": {
+    "dav-generic": "the node knows no own address on CalDAV yet (S9), so it cannot tell the own attendee and refuses the reply as not_own_attendee",
+    "dav-icloud": "the node knows no own address on CalDAV yet (S9), so it cannot tell the own attendee and refuses the reply as not_own_attendee",
+    "radicale": "the node knows no own address on CalDAV yet (S9), so it cannot tell the own attendee and refuses the reply as not_own_attendee"
+  },
+  "steps": [
+    {"op": "put", "ref": "m", "object": {"kind": "event", "title": "Invitation", "day": 3, "organizer": "org@example.test", "attendees": [{"email": "{me}"}, {"email": "ann@example.test", "status": "accepted"}]}},
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "update", "ref": "m", "patch": {"participants/{me}/participationStatus": "accepted"}},
+    {"op": "expect", "mutations": {"m": {"state": "synced"}}, "remote": [{"ref": "m", "attendees": {"{me}": "accepted", "ann@example.test": "accepted"}}], "conflicts": {"m": 0}, "converged": true},
+    {"op": "write", "action": "update", "ref": "m", "patch": {"participants/{me}/participationStatus": "tentative"}},
+    {"op": "expect", "mutations": {"m": {"state": "synced"}}, "remote": [{"ref": "m", "attendees": {"{me}": "tentative", "ann@example.test": "accepted"}}], "conflicts": {"m": 0}, "converged": true},
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+  ]
+}
