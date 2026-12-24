@@ -173,6 +173,14 @@ pub(super) struct Load {
     accounts: Vec<Tenant>,
 }
 
+/// The fakes and the node stop one after the other, so the node may still
+/// call a provider that is gone.
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.wire.stop();
+    }
+}
+
 /// The node's configuration with every bound of the interest-free level at
 /// `every` seconds.
 fn polling(every: f64) -> Value {
