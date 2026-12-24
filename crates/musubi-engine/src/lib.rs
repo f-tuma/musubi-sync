@@ -1239,6 +1239,13 @@ mod tests {
 
     const TENANT: TenantId = TenantId::from_u128(0x7e);
 
+    /// The tests of the engine run without this bound, so only this one sees
+    /// a node that lost it.
+    #[test]
+    fn a_sleep_of_a_node_ends_after_30_seconds() {
+        assert_eq!(Config::default().max_sleep, Some(Duration::from_secs(30)));
+    }
+
     fn collection(name: String) -> RemoteCollection {
         RemoteCollection::new(
             CollectionRef(name.clone()),
