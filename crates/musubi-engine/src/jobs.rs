@@ -1,7 +1,7 @@
 //! Job bodies: account gating and tokens, discovery, the collection read
 //! state machine, push channels and the occurrence index horizon.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
@@ -211,19 +211,17 @@ impl<S: Storage + 'static> Engine<S> {
                 count: false,
             };
         };
-        // `max_concurrency_per_account` (plan 7.4): over it, back in a second.
-        let running = match work {
-            Work::Renew(_) => None,
-            _ => self.rt(&rec).running,
+        // `max_concurrency_per_account` (plan 7.4): over it, back when a job of
+        // the account ends, in a second at the latest.
+        let slot = match work {
+            Work::Renew(_) => Ok(None),
+            _ => self.with_rt(&rec, |rt| rt.slot(&job.spec)),
         };
-        let _slot = match running.map(Semaphore::try_acquire_owned) {
-            Some(Err(_)) => {
-                return Outcome::Retry {
-                    due: after(self.now(), BUSY_WAIT),
-                    count: false,
-                };
-            }
-            slot => slot,
+        let Ok(slot) = slot else {
+            return Outcome::Retry {
+                due: after(self.now(), BUSY_WAIT),
+                count: false,
+            };
         };
         let res = match self.cx(&rec, rev, false).await {
             Ok(cx) => match self.work(&rec, &cx, job, &work).await {
@@ -247,7 +245,7 @@ impl<S: Storage + 'static> Engine<S> {
             },
             Err(e) => Err(e),
         };
-        match res {
+        let outcome = match res {
             Ok(()) => {
                 self.with_rt(&rec, |rt| rt.unauthorized = false);
                 self.account_answers(rec.tenant, account);
@@ -262,6 +260,22 @@ impl<S: Storage + 'static> Engine<S> {
                 }
                 self.failed(job, &rec, &work, e, rev).await
             }
+        };
+        if let Some(slot) = slot {
+            drop(slot);
+            self.next_waiting(&rec).await;
+        }
+        outcome
+    }
+
+    /// Makes the job that waits longest for a slot of the account due.
+    async fn next_waiting(&self, rec: &AccountRecord) {
+        let Some(spec) = self.with_rt(rec, |rt| rt.waiting.pop_front()) else {
+            return;
+        };
+        let due = self.now();
+        if let Err(e) = self.enqueue(JobSpec { due, ..spec }).await {
+            tracing::warn!(account = %rec.id, error = %e, "a job waiting for its account stays until its retry");
         }
     }
 
@@ -627,6 +641,7 @@ impl<S: Storage + 'static> Engine<S> {
                 limiter: Arc::new(Pacer::new(limit(|l| l.requests_per_minute))),
                 running: limit(|l| l.max_concurrency_per_account)
                     .map(|n| Arc::new(Semaphore::new(n.max(1) as usize))),
+                waiting: VecDeque::new(),
                 blocked_until: None,
                 unauthorized: false,
                 discoveries: 0,
