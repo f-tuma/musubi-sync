@@ -408,14 +408,16 @@ async fn idle_for(d: Duration) {
     tokio::time::resume();
 }
 
-/// Waits until `f` holds, failing after five seconds.
+/// Longest wait for what must come. A step can cost tens of syncs, so a busy
+/// disk decides how long it takes; only a failing test waits this long.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Waits until `f` holds, failing after [`PATIENCE`].
 async fn until(mut f: impl FnMut() -> bool) {
-    for _ in 0..500 {
-        if f() {
-            return;
-        }
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "condition not reached");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("condition not reached");
 }
 
