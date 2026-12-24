@@ -10,7 +10,7 @@
 //! Every committed page is reported to the [`CommitSink`] given at
 //! construction; the HTTP layer connects it to its change bus.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use http::Uri;
 use jiff::Timestamp;
+use jiff::civil::DateTime;
 use musubi_model::capability::{ProviderId, SchedulingMode};
 use musubi_model::control::{
     AccountRecord, AccountState, Alarm, ChannelRecord, Job, JobKind, JobSpec, Lane,
@@ -178,14 +179,15 @@ pub struct Codecs {
     /// collection: its own attendee there may change its reply (plan 5.5,
     /// K8). `None`, or a collection it gives none for: no reply is written.
     pub own_address: Option<OwnAddressFn>,
-    /// The content of a series without its exceptions, so that a mutation
-    /// that concerns none is checked without reading them. `None`, or an
-    /// object it gives none for: the whole content is read.
-    pub master: Option<MasterFn>,
+    /// The content of a series without its exceptions but those that may be
+    /// at the given times, in the zone of the series, so that a mutation is
+    /// checked without reading the exceptions it does not concern. `None`, or
+    /// an object it gives none for: the whole content is read.
+    pub excerpt: Option<ExcerptFn>,
 }
 
-/// [`Codecs::master`].
-pub type MasterFn = fn(&Raw) -> Option<Raw>;
+/// [`Codecs::excerpt`].
+pub type ExcerptFn = fn(&Raw, &BTreeSet<DateTime>) -> Option<Raw>;
 
 /// [`Codecs::exceptions`].
 pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String)>;

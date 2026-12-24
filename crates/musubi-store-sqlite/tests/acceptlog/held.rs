@@ -5,15 +5,15 @@ use musubi_store_sqlite::acceptlog::{Hold, HoldAt};
 use super::*;
 
 /// Far longer than any hold takes: only a broken applier gets there.
-const STUCK: Duration = Duration::from_secs(60);
+pub(super) const STUCK: Duration = Duration::from_secs(60);
 
 /// A node whose applier pauses once. Fields drop in order: `release` goes
 /// before the acceptor, whose drop joins the applier, so a failed assertion
 /// lets the applier go on and ends the test.
-struct Held {
-    release: Sender<()>,
+pub(super) struct Held {
+    pub(super) release: Sender<()>,
     reached: Receiver<Pos>,
-    a: Acceptor,
+    pub(super) a: Acceptor,
 }
 
 impl Held {
@@ -21,7 +21,7 @@ impl Held {
         Held::open_with(n, n.options(), at)
     }
 
-    fn open_with(n: &Node, mut o: AcceptorOptions, at: HoldAt) -> Held {
+    pub(super) fn open_with(n: &Node, mut o: AcceptorOptions, at: HoldAt) -> Held {
         let (reached_tx, reached) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         o.hold = Some(Hold {
@@ -38,7 +38,7 @@ impl Held {
     }
 
     /// The record the applier is held at.
-    fn reached(&self) -> Pos {
+    pub(super) fn reached(&self) -> Pos {
         self.reached.recv_timeout(STUCK).expect("the applier held")
     }
 }
