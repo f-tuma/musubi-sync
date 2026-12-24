@@ -7,14 +7,15 @@ use std::sync::Arc;
 use musubi_model::patch;
 use musubi_model::placement::Delivery;
 use musubi_model::store::{
-    CanonicalJson, Cmd, CmdKind, DeliveryState, DueDelivery, Include, OutcomeBody, PlacementWrite,
-    Pos, ProjectionWrite, Settled, StoredObject,
+    Answer, CanonicalJson, Cmd, CmdKind, DeliveryState, DueDelivery, Include, OutcomeBody,
+    PlacementWrite, Pos, ProjectionWrite, Settled, StoredObject,
 };
 use musubi_model::{
     PlacementId, RemoteObject, Storage, StoreError, TenantId, TenantStore, Validator,
 };
 
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::{BATCH, Seen, Step, Stored, Target, echo, lock, version};
 use crate::asof::written;
@@ -84,7 +85,8 @@ impl<S: Storage + 'static> Engine<S> {
         }
         for r in &t.rows {
             if confirmed.iter().any(|s| s.mutation == r.mutation) {
-                self.confirmed(tenant, r.mutation, p).await?;
+                self.confirmed(tenant, r.mutation, p, DeliveryState::Synced, None)
+                    .await?;
             } else {
                 self.settle(
                     tenant,
@@ -240,42 +242,49 @@ impl<S: Storage + 'static> Engine<S> {
         };
         rows.iter()
             .filter_map(|r| {
+                let sent_at = sent_at(r)?;
                 Some(Settled {
                     mutation: r.mutation,
-                    sent_at: sent_at(r)?,
+                    answer: Answer::Applied { sent_at },
                 })
             })
             .collect()
     }
 
-    /// Records `synced` for deliveries to `p` that `main.db` confirms and a
-    /// crash left without their `Outcome`. Nothing is asked of the provider.
+    /// Records the end of deliveries to `p` that `main.db` has and a crash left
+    /// without their `Outcome`. Nothing is asked of the provider.
     /// The caller holds `p` busy.
     pub(super) async fn record_confirmed(
         &self,
         tenant: TenantId,
         p: PlacementId,
     ) -> Result<(), EngineError> {
-        for (m, q) in self.read(tenant, |s| s.unrecorded()).await? {
-            if q == p && !outcome_seen(&lock(&self.inner.delivery.seen), tenant, m, p) {
-                self.confirmed(tenant, m, p).await?;
+        for r in self.read(tenant, |s| s.unrecorded()).await? {
+            let m = r.mutation;
+            if r.placement == p && !outcome_seen(&lock(&self.inner.delivery.seen), tenant, m, p) {
+                let o = (r.outcome.map(RawValue::from_string).transpose()).map_err(|e| {
+                    StoreError::Corrupt(format!("outcome of mutation {}: {e}", m.0))
+                })?;
+                self.confirmed(tenant, m, p, r.state, o).await?;
             }
         }
         Ok(())
     }
 
-    /// Records `synced` for a delivery `main.db` has the [`Settled`] of.
+    /// Records the end of a delivery `main.db` has the [`Settled`] of.
     async fn confirmed(
         &self,
         tenant: TenantId,
         mutation: Pos,
         placement: PlacementId,
+        state: DeliveryState,
+        outcome: Option<CanonicalJson>,
     ) -> Result<(), EngineError> {
         let body = OutcomeBody {
             mutation,
             placement,
-            state: DeliveryState::Synced,
-            outcome: None,
+            state,
+            outcome,
         };
         self.outcome(tenant, body, Durable::Later).await
     }

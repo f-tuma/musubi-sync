@@ -230,25 +230,36 @@ fn sent_of_kind() -> String {
 fn deliveries_sql(filter: &str) -> String {
     format!(
         "SELECT d.id, d.mutation, d.placement, d.remote_key,
-           CASE WHEN {CONFIRMED} THEN 'synced' ELSE d.state END, d.attempts, d.sent_at,
-           m.entity, m.kind,
+           CASE WHEN NOT {CONFIRMED} THEN d.state
+                WHEN {REFUSAL} IS NULL THEN 'synced' ELSE 'failed' END,
+           d.attempts, d.sent_at, m.entity, m.kind,
            COALESCE(json_extract(CAST(d.outcome AS TEXT), '$.stale'), 0),
-           CAST(d.sent AS TEXT), CAST(d.outcome AS TEXT)
+           CAST(d.sent AS TEXT),
+           COALESCE(CASE WHEN {CONFIRMED} THEN {REFUSAL} END, CAST(d.outcome AS TEXT))
          FROM deliveries d JOIN mutations m ON m.pos = d.mutation WHERE {filter}"
     )
 }
 
-/// SQL: `main.db` has the provider's answer to the last `Sent` of the
-/// delivery `d` ([`Confirmed`], parameter `?1`).
-const CONFIRMED: &str = "(d.state = 'sent' AND EXISTS (SELECT 1 FROM json_each(?1) c
+/// SQL: `main.db` ends the delivery `d` ([`Confirmed`], parameter `?1`): it has
+/// the provider's answer to its last `Sent`, or its refusal, also of one that
+/// was never sent or was revived.
+const CONFIRMED: &str = "EXISTS (SELECT 1 FROM json_each(?1) c
      WHERE json_extract(c.value, '$[0]') = d.mutation
        AND json_extract(c.value, '$[1]') = hex(d.placement)
-       AND json_extract(c.value, '$[2]') = d.sent_at))";
+       AND (d.state = 'sent' AND json_extract(c.value, '$[2]') = d.sent_at
+            OR d.state IN ('pending', 'sent', 'uncertain', 'failed')
+               AND json_extract(c.value, '$[3]') IS NOT NULL))";
 
-/// The rows of `settled_deliveries` in `main.db`, for [`CONFIRMED`]: a JSON
-/// list of `[mutation, hex of the placement, sent_at]`. Read before the outbox
-/// that is asked about them: a row is removed only once the outbox has the
-/// outcome.
+/// SQL: the outcome `main.db` refuses the delivery `d` with, NULL without one.
+const REFUSAL: &str = "(SELECT json_extract(c.value, '$[3]') FROM json_each(?1) c
+     WHERE json_extract(c.value, '$[0]') = d.mutation
+       AND json_extract(c.value, '$[1]') = hex(d.placement)
+       AND json_extract(c.value, '$[3]') IS NOT NULL)";
+
+/// The rows of `settled_deliveries` and `refused_deliveries` in `main.db`, for
+/// [`CONFIRMED`]: a JSON list of `[mutation, hex of the placement, sent_at,
+/// outcome]`, with one of the last two. Read before the outbox that is asked
+/// about them: a row is removed only once the outbox has the outcome.
 #[derive(Debug, Clone)]
 pub struct Confirmed(String);
 
@@ -256,8 +267,10 @@ impl Confirmed {
     pub(crate) fn read(c: &Connection) -> Result<Confirmed> {
         let json = c
             .prepare_cached(
-                "SELECT json_group_array(json_array(mutation, hex(placement), sent_at))
-                 FROM settled_deliveries",
+                "SELECT json_group_array(json_array(mutation, hex(placement), sent_at, outcome))
+                 FROM (SELECT mutation, placement, sent_at, NULL AS outcome FROM settled_deliveries
+                       UNION ALL
+                       SELECT mutation, placement, NULL, outcome FROM refused_deliveries)",
             )?
             .query_row([], |r| r.get(0))?;
         Ok(Confirmed(json))
@@ -589,7 +602,7 @@ impl Outbox {
         Ok(self.mutations(
             &format!(
                 "WHERE entity = ?2 AND EXISTS (SELECT 1 FROM deliveries d WHERE d.mutation = pos
-                   AND (d.state IN ('pending', 'sent', 'uncertain') AND NOT {CONFIRMED} OR {}))
+                   AND (d.state IN ('pending', 'sent', 'uncertain') OR {}) AND NOT {CONFIRMED})
                  ORDER BY pos",
                 revived(3)
             ),
@@ -701,37 +714,33 @@ impl Outbox {
     /// ([`TenantStore::unrecorded`]).
     ///
     /// [`TenantStore::unrecorded`]: musubi_model::store::TenantStore::unrecorded
-    pub fn unrecorded(&self, confirmed: &Confirmed) -> Result<Vec<(Pos, PlacementId)>, StoreError> {
-        let r = (|| -> Result<_> {
-            let mut st = self.c.prepare_cached(&format!(
-                "SELECT d.mutation, d.placement FROM deliveries d
-                 WHERE d.state IN ('pending', 'sent', 'uncertain') AND {CONFIRMED}
-                 ORDER BY d.mutation, d.id"
-            ))?;
-            let rows = st.query_map([&confirmed.0], |r| {
-                Ok((
-                    Pos(r.get::<_, i64>(0)? as u64),
-                    PlacementId::from_bytes(r.get(1)?),
-                ))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })();
-        Ok(r?)
+    pub fn unrecorded(&self, confirmed: &Confirmed) -> Result<Vec<DueDelivery>, StoreError> {
+        self.deliveries(
+            &format!(
+                "d.mutation IN (SELECT json_extract(value, '$[0]') FROM json_each(?1))
+                   AND (d.state IN ('pending', 'sent', 'uncertain') OR {}) AND {CONFIRMED}
+                 ORDER BY d.mutation, d.id",
+                revived(2)
+            ),
+            params![confirmed.0, revivable_json()?],
+        )
     }
 
     /// The rows of `confirmed` nothing needs any more, as `(mutation, hex of
-    /// the placement)`: the delivery has ended here or is pruned. One whose
-    /// `Sent` is not applied yet is still needed.
+    /// the placement)`: the delivery has ended here for good or is pruned. One
+    /// whose `Sent` is not applied yet is still needed.
     pub(crate) fn recorded(&self, confirmed: &Confirmed) -> Result<Vec<(i64, String)>, StoreError> {
         let r = (|| -> Result<_> {
-            let mut st = self.c.prepare_cached(
+            let mut st = self.c.prepare_cached(&format!(
                 "SELECT json_extract(c.value, '$[0]') AS m, json_extract(c.value, '$[1]') AS p
                  FROM json_each(?1) c
                  WHERE NOT EXISTS (SELECT 1 FROM deliveries d
                    WHERE d.mutation = m AND hex(d.placement) = p
-                     AND d.state IN ('pending', 'sent', 'uncertain'))",
-            )?;
-            let rows = st.query_map([&confirmed.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                     AND (d.state IN ('pending', 'sent', 'uncertain') OR {}))",
+                revived(2)
+            ))?;
+            let p = params![confirmed.0, revivable_json()?];
+            let rows = st.query_map(p, |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })();
         Ok(r?)
@@ -770,7 +779,10 @@ impl Outbox {
     /// [`TenantStore::revivable`]: musubi_model::store::TenantStore::revivable
     pub fn revivable(&self, confirmed: &Confirmed) -> Result<Vec<DueDelivery>, StoreError> {
         self.deliveries(
-            &format!("{} ORDER BY d.mutation, d.id", revived(2)),
+            &format!(
+                "{} AND NOT {CONFIRMED} ORDER BY d.mutation, d.id",
+                revived(2)
+            ),
             params![confirmed.0, revivable_json()?],
         )
     }

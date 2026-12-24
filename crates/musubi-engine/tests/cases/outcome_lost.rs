@@ -3,7 +3,7 @@
 // everything the log was asked to sync stay.
 
 use musubi_engine::Durable;
-use musubi_model::store::{PlacementWrite, ProjectionWrite, Settled};
+use musubi_model::store::{Answer, PlacementWrite, ProjectionWrite, Settled};
 
 /// The records the log holds for its next sync: not in the outbox either, as
 /// the applier gets durable batches only.
@@ -46,7 +46,7 @@ fn outcomes(log: &Log, m: Pos) -> Vec<DeliveryState> {
 async fn ends_from_main_db(h: &mut H, log: &Log, ms: &[Pos]) {
     let before = h.fake.calls();
     power_lost(h, log);
-    let waiting: Vec<Pos> = h.store().unrecorded().unwrap().iter().map(|(m, _)| *m).collect();
+    let waiting: Vec<Pos> = h.store().unrecorded().unwrap().iter().map(|r| r.mutation).collect();
     assert_eq!(waiting, ms);
     for _ in 0..2 {
         for m in ms {
@@ -151,7 +151,7 @@ async fn an_answer_lost_with_its_outcome_is_located() {
                 versions: None,
                 delivered_hash: None,
                 delivery: None,
-                settled: vec![Settled { mutation, sent_at }],
+                settled: vec![Settled { mutation, answer: Answer::Applied { sent_at } }],
             }],
         };
         h.store().project(&w).unwrap();
@@ -168,6 +168,51 @@ async fn an_answer_lost_with_its_outcome_is_located() {
     let calls = h.fake.calls();
     assert_eq!((calls.apply, calls.locate), (before.apply, before.locate + 1));
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+}
+
+/// A refusal and the entity without the refused edit are one step: whoever
+/// reads before the outcome is recorded sees both, and so does the node that
+/// starts after a kill there. It records that refusal and sends nothing.
+#[tokio::test]
+async fn a_refusal_and_the_entity_without_the_edit_are_one_step() {
+    let (mut h, e, rev, log) = delivering().await;
+    let title = stored(&h, e).canonical.unwrap().get().to_owned();
+    let m = projected(&h, &log, retitle(e, rev, "refused")).await;
+    let (now, store) = (records(&log, &h), Mutex::new(h.store()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let between = seen.clone();
+    h.engine.record_log(Arc::new(move |cmd: Cmd, durable| {
+        if cmd.kind != CmdKind::Outcome {
+            return now(cmd, durable);
+        }
+        // The step before is done; the power goes before the outcome.
+        let s = store.lock().unwrap();
+        let state = s.deliveries_of(m)?[0].state;
+        let doc = s.entity(e, Include::default())?.unwrap().canonical.unwrap();
+        let waits = s.outstanding(e)?.len();
+        between.lock().unwrap().push((state, doc.get().to_owned(), waits));
+        Err(EngineError::Stopped)
+    }));
+    h.fake.script_apply(ApplyOutcome::rejected(Rejection::Other("no".into())));
+    let _ = h.engine.deliver(TENANT).await;
+    let want = (DeliveryState::Failed, title.clone(), 0);
+    assert_eq!(*seen.lock().unwrap(), [want]);
+    assert_eq!(outcomes(&log, m), []);
+
+    let before = h.fake.calls();
+    power_lost(&mut h, &log);
+    for _ in 0..2 {
+        h.engine.deliver(TENANT).await.unwrap();
+        let row = h.store().deliveries_of(m).unwrap().remove(0);
+        assert_eq!(row.state, DeliveryState::Failed);
+        let o: serde_json::Value = serde_json::from_str(&row.outcome.unwrap()).unwrap();
+        assert_eq!(o["reason"], "rejected", "{o}");
+        assert_eq!(outcomes(&log, m), [DeliveryState::Failed], "recorded once");
+        assert_eq!(stored(&h, e).canonical.unwrap().get(), title);
+    }
+    let calls = h.fake.calls();
+    assert_eq!((calls.apply, calls.locate), (before.apply, before.locate), "never sent again");
+    assert_eq!(h.store().unrecorded().unwrap(), []);
 }
 
 /// Every other end of a delivery is in no other file: it never waits.

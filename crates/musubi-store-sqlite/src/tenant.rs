@@ -14,13 +14,13 @@ use musubi_model::kind::EntityKind;
 use musubi_model::placement::{Delivery, Direction, Origin, Projection, Role};
 use musubi_model::remote::{Cursor, MediaType, Raw, RawHash, RemoteKey, Validator};
 use musubi_model::store::{
-    CanonicalJson, CollectionError, CollectionState, CollectionStatus, ConflictRow, Correlation,
-    Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery, EntityProjection, EntityView,
-    ExceptionWrite, Include, ItemState, ItemView, ItemWrite, Mutation, OCCURRENCE_KINDS,
-    OccurrenceRow, OccurrenceView, OccurrenceWrite, PageWrite, PendingException, PlacementView,
-    PlacementWrite, Pos, ProjectionState, ProjectionWrite, PruneClock, PruneInfo, PruneStage,
-    PruneStep, RangeCursor, RangePage, RangeQuery, SeriesRef, SeriesSpan, StoreStats, TenantStore,
-    Versions,
+    Answer, CanonicalJson, CollectionError, CollectionState, CollectionStatus, ConflictRow,
+    Correlation, Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery, EntityProjection,
+    EntityView, ExceptionWrite, Include, ItemState, ItemView, ItemWrite, Mutation,
+    OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView, OccurrenceWrite, PageWrite, PendingException,
+    PlacementView, PlacementWrite, Pos, ProjectionState, ProjectionWrite, PruneClock, PruneInfo,
+    PruneStage, PruneStep, RangeCursor, RangePage, RangeQuery, SeriesRef, SeriesSpan, StoreStats,
+    TenantStore, Versions,
 };
 use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -1844,7 +1844,15 @@ impl TenantStore for SqliteTenant {
         let seq = self.shared.write(|c| project(c, w, &recorded))?;
         // `main.db` has the projection; the caller has not seen it yet.
         #[cfg(feature = "crash-points")]
-        crate::crash::point("project-committed", true);
+        {
+            crate::crash::point("project-committed", true);
+            let refused =
+                |s: &musubi_model::store::Settled| matches!(s.answer, Answer::Refused { .. });
+            // The outcomes of the refusal are not recorded yet.
+            if w.placements.iter().flat_map(|p| &p.settled).any(refused) {
+                crate::crash::point("refused", true);
+            }
+        }
         Ok(seq)
     }
 
@@ -1856,7 +1864,7 @@ impl TenantStore for SqliteTenant {
             .outbox(|o| o.due_deliveries(&confirmed, projected, limit))
     }
 
-    fn unrecorded(&self) -> Result<Vec<(Pos, PlacementId)>, StoreError> {
+    fn unrecorded(&self) -> Result<Vec<DueDelivery>, StoreError> {
         let confirmed = self.shared.read(|c| Confirmed::read(c))?;
         self.shared.outbox(|o| o.unrecorded(&confirmed))
     }
@@ -1970,7 +1978,8 @@ pub(crate) fn read_again(c: &mut Connection, now: Timestamp) -> Result<(usize, u
 }
 
 /// [`TenantStore::project`] in the writer's transaction. `recorded` are the
-/// rows of `settled_deliveries` the outbox no longer needs ([`Outbox::recorded`]).
+/// rows of `settled_deliveries` and `refused_deliveries` the outbox no longer
+/// needs ([`Outbox::recorded`]).
 ///
 /// [`Outbox::recorded`]: crate::outbox::Outbox::recorded
 fn project(c: &Connection, w: &ProjectionWrite, recorded: &[(i64, String)]) -> Result<Seq> {
@@ -1989,10 +1998,12 @@ fn project(c: &Connection, w: &ProjectionWrite, recorded: &[(i64, String)]) -> R
         settled(c, p)?;
     }
     for (mutation, placement) in recorded {
-        c.prepare_cached(
-            "DELETE FROM settled_deliveries WHERE mutation = ?1 AND hex(placement) = ?2",
-        )?
-        .execute(params![mutation, placement])?;
+        for table in ["settled_deliveries", "refused_deliveries"] {
+            c.prepare_cached(&format!(
+                "DELETE FROM {table} WHERE mutation = ?1 AND hex(placement) = ?2"
+            ))?
+            .execute(params![mutation, placement])?;
+        }
     }
     conflict_rows(c, &mut j, &w.conflicts)?;
     if let Some(t) = w.through {
@@ -2008,18 +2019,23 @@ fn project(c: &Connection, w: &ProjectionWrite, recorded: &[(i64, String)]) -> R
 }
 
 /// Writes [`PlacementWrite::settled`], also when the placement itself is gone:
-/// the provider has confirmed the delivery either way.
+/// the delivery has ended either way.
 fn settled(c: &Connection, p: &PlacementWrite) -> Result<()> {
-    let mut st = c.prepare_cached(
+    let mut applied = c.prepare_cached(
         "INSERT OR REPLACE INTO settled_deliveries(mutation, placement, sent_at)
          VALUES (?1, ?2, ?3)",
     )?;
+    let mut refused = c.prepare_cached(
+        "INSERT OR REPLACE INTO refused_deliveries(mutation, placement, outcome)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    let id = p.placement.to_bytes();
     for s in &p.settled {
-        st.execute(params![
-            pos_sql(s.mutation.0)?,
-            p.placement.to_bytes(),
-            us(s.sent_at)
-        ])?;
+        let m = pos_sql(s.mutation.0)?;
+        match &s.answer {
+            Answer::Applied { sent_at } => applied.execute(params![m, id, us(*sent_at)])?,
+            Answer::Refused { outcome } => refused.execute(params![m, id, outcome])?,
+        };
     }
     Ok(())
 }

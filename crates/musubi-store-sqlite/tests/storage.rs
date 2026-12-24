@@ -82,7 +82,7 @@ fn older_file_migrates_and_newer_is_refused_untouched() {
         s.open(new),
         Err(StoreError::SchemaTooNew {
             found: 99,
-            supported: 8
+            supported: 9
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -437,7 +437,7 @@ fn phase1_tenant_file_migrates_to_last_version() {
         .unwrap()
         .query_row("SELECT v FROM meta WHERE k = 'schema'", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(schema, 8);
+    assert_eq!(schema, 9);
     assert_eq!(tn.stats().unwrap().items, 2);
     assert_eq!(tn.range(&all(10)).unwrap().occurrences.len(), 1);
     let tasks = tn
@@ -452,9 +452,10 @@ fn phase1_tenant_file_migrates_to_last_version() {
     );
 }
 
-/// Takes a `MAIN_V8` file back to `MAIN_V3`. Keep in step with
+/// Takes a `MAIN_V9` file back to `MAIN_V3`. Keep in step with
 /// `musubi_testkit::store::downgrade_to_main_v3`, which this crate cannot use.
-const TO_V3: &str = "DROP TABLE pending_exceptions;
+const TO_V3: &str = "DROP TABLE refused_deliveries;
+     DROP TABLE pending_exceptions;
      DROP TABLE settled_deliveries;
      DROP INDEX items_check;
      ALTER TABLE items DROP COLUMN check_at;
@@ -467,10 +468,10 @@ const TO_V3: &str = "DROP TABLE pending_exceptions;
      UPDATE meta SET v = 3 WHERE k = 'schema';";
 
 /// docs/plan/phase3.md K1: a `MAIN_V3` tenant file with data migrates to
-/// `MAIN_V8` on open and keeps every row; a version-9 file is refused and
+/// `MAIN_V9` on open and keeps every row; a version-10 file is refused and
 /// stays byte-identical.
 #[test]
-fn main_v3_file_migrates_to_v8_and_v9_is_refused_untouched() {
+fn main_v3_file_migrates_to_v9_and_v10_is_refused_untouched() {
     let d = TempDir::new();
     let path = main_db(d.path(), TENANT);
     {
@@ -498,16 +499,17 @@ fn main_v3_file_migrates_to_v8_and_v9_is_refused_untouched() {
         assert_eq!(tn.stats().unwrap().items, 2);
     }
     assert_eq!(tables(&path), v4, "migration keeps every row");
-    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 8.into());
+    assert_eq!(one("SELECT v FROM meta WHERE k = 'schema'"), 9.into());
     assert_eq!(one("SELECT v FROM meta WHERE k = 'projected'"), 0.into());
     assert_eq!(one("SELECT count(*) FROM conflicts"), 0.into());
     assert_eq!(one("SELECT count(*) FROM conflict_mutations"), 0.into());
     assert_eq!(one("SELECT count(*) FROM settled_deliveries"), 0.into());
     assert_eq!(one("SELECT count(*) FROM pending_exceptions"), 0.into());
+    assert_eq!(one("SELECT count(*) FROM refused_deliveries"), 0.into());
 
     {
         let c = Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 9 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 10 WHERE k = 'schema'", [])
             .unwrap();
         c.pragma_update(None, "journal_mode", "DELETE").unwrap();
     }
@@ -516,8 +518,8 @@ fn main_v3_file_migrates_to_v8_and_v9_is_refused_untouched() {
     assert!(matches!(
         s.open(TENANT),
         Err(StoreError::SchemaTooNew {
-            found: 9,
-            supported: 8
+            found: 10,
+            supported: 9
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");

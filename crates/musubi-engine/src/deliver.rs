@@ -35,8 +35,8 @@ use musubi_model::patch;
 use musubi_model::placement::Delivery;
 use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::store::{
-    CanonicalJson, CollectionState, DeliveryState, DueDelivery, EntityView, ExceptionWrite,
-    Include, ItemView, MAX_CMD_BODY, MutationOp, Pos, SentBody,
+    Answer, CanonicalJson, CollectionState, DeliveryState, DueDelivery, EntityView, ExceptionWrite,
+    Include, ItemView, MAX_CMD_BODY, MutationOp, PlacementWrite, Pos, SentBody, Settled,
 };
 use musubi_model::store::{Cmd, CmdKind, reserved_key};
 use musubi_model::write::{ApplyOutcome, Located, Rejection, WriteBase, WriteOp, WriteRequest};
@@ -159,15 +159,23 @@ fn forget_shown(
     seen: &mut HashMap<(TenantId, Pos, PlacementId), Seen>,
     tenant: TenantId,
     listed: &[DueDelivery],
-    unrecorded: &[(Pos, PlacementId)],
+    unrecorded: &[DueDelivery],
 ) {
+    let is = |r: &DueDelivery, m: &Pos, p: &PlacementId| (r.mutation, r.placement) == (*m, *p);
     seen.retain(|(t, m, p), seen| {
         *t != tenant
-            || unrecorded.contains(&(*m, *p))
-            || listed
-                .iter()
-                .any(|r| (r.mutation, r.placement) == (*m, *p) && *seen != Seen::Done(r.state))
+            || unrecorded.iter().any(|r| is(r, m, p))
+            || (listed.iter()).any(|r| is(r, m, p) && *seen != Seen::Done(r.state))
     });
+}
+
+/// The outcome of a `failed` delivery (plan 5.2).
+fn failure(reason: &str, message: Option<String>) -> Value {
+    let mut o = json!({ "reason": reason });
+    if let Some(m) = message {
+        o["message"] = Value::String(m);
+    }
+    o
 }
 
 /// What one attempt at a placement left.
@@ -424,8 +432,8 @@ impl<S: Storage + 'static> Engine<S> {
             let seen = lock(&d.seen);
             unrecorded
                 .iter()
-                .filter(|(m, p)| !record::outcome_seen(&seen, tenant, *m, *p))
-                .map(|(_, p)| *p)
+                .filter(|r| !record::outcome_seen(&seen, tenant, r.mutation, r.placement))
+                .map(|r| r.placement)
                 .collect()
         };
         let mut placements: Vec<PlacementId> = Vec::new();
@@ -1436,7 +1444,10 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// The deliveries failed for good: `reason`, and the entity goes back to
-    /// the provider's state when nothing else of it is on its way.
+    /// the provider's state when nothing else of it is on its way. Both in one
+    /// transaction of `main.db`, before the outcome is recorded: nobody sees
+    /// the refused edit in the entity of a failed mutation, nor does a crash
+    /// leave it there.
     async fn reject(
         &self,
         tenant: TenantId,
@@ -1445,13 +1456,29 @@ impl<S: Storage + 'static> Engine<S> {
         reason: &str,
         msg: Option<String>,
     ) -> Result<Step, EngineError> {
-        let step = self.fail(tenant, p, t, reason, msg).await?;
-        if t.entity.placements.len() == 1 {
-            let settled: Vec<Pos> = t.rows.iter().map(|r| r.mutation).collect();
-            // Settled, an entity the provider deleted may be pruned by now.
-            gone_ok(self.compensate_settled(tenant, t.entity.id, settled).await)?;
+        if t.entity.placements.len() != 1 {
+            return self.fail(tenant, p, t, reason, msg).await;
         }
-        Ok(step)
+        let o = failure(reason, msg);
+        let settled = t.rows.iter().map(|r| Settled {
+            mutation: r.mutation,
+            answer: Answer::Refused {
+                outcome: o.to_string(),
+            },
+        });
+        let w = PlacementWrite {
+            placement: p,
+            stored: None,
+            gone: false,
+            versions: None,
+            delivered_hash: None,
+            delivery: Some(Delivery::Failed),
+            settled: settled.collect(),
+        };
+        self.compensate_with(tenant, t.entity.id, Some(w)).await?;
+        self.settle(tenant, p, &t.rows, DeliveryState::Failed, Some(o))
+            .await?;
+        Ok(Step::GivenUp)
     }
 
     /// The mutations being delivered.
@@ -1633,10 +1660,7 @@ impl<S: Storage + 'static> Engine<S> {
         reason: &str,
         message: Option<String>,
     ) -> Result<Step, EngineError> {
-        let mut o = json!({ "reason": reason });
-        if let Some(m) = message {
-            o["message"] = Value::String(m);
-        }
+        let o = failure(reason, message);
         self.settle(tenant, p, &t.rows, DeliveryState::Failed, Some(o))
             .await?;
         if t.item.is_some() {
@@ -1887,7 +1911,7 @@ mod tests {
         forget_shown(&mut seen, a, &[row(1, p, DeliveryState::Pending)], &[]);
         assert!(seen.contains_key(&key), "the outcome is not applied yet");
         // `main.db` ends it, so it is not due; the outbox still has it `sent`.
-        forget_shown(&mut seen, a, &[], &[(Pos(1), p)]);
+        forget_shown(&mut seen, a, &[], &[row(1, p, DeliveryState::Synced)]);
         assert!(seen.contains_key(&key), "the outcome is not applied yet");
         // Applied: the outbox no longer lists it.
         forget_shown(&mut seen, a, &[], &[]);

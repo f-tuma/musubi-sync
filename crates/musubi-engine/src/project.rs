@@ -25,8 +25,8 @@ use musubi_model::remote::MediaType;
 use musubi_model::store::{
     CanonicalJson, CollectionState, ConflictRow, DeliveryWrite, EntityProjection, ExceptionState,
     Include, ItemView, Mutation, MutationOp, Occurrences, PageWrite, PendingException,
-    PlacementView, Pos, ProjectionWrite, ProvisionalItem, created_item, created_placement,
-    reserved_key,
+    PlacementView, PlacementWrite, Pos, ProjectionWrite, ProvisionalItem, created_item,
+    created_placement, reserved_key,
 };
 use musubi_model::{
     CollectionId, EntityId, EntityKind, MutationError, PlacementId, Raw, RemoteKey, Seq,
@@ -102,17 +102,19 @@ pub(crate) fn project<T: TenantStore>(
 /// applies, and the overlay applies its own again over the new state. An
 /// entity whose item is still provisional (a create the provider never
 /// confirmed) starts from nothing, so without such a mutation it is
-/// tombstoned. Mutations in `settled` (answered, their outcome not yet in
-/// the outbox) are not applied. Moves no watermark.
+/// tombstoned. The mutations `refused` ends are not applied and end in the
+/// same transaction. Moves no watermark.
 pub(crate) fn compensate<T: TenantStore>(
     store: &mut T,
     tenant: TenantId,
     entity: EntityId,
-    settled: &[Pos],
+    refused: Option<PlacementWrite>,
     decode: impl FnOnce(ItemView) -> Option<CanonicalJson>,
     overlay: &overlay::Tenant,
     index: Index,
 ) -> Result<(), StoreError> {
+    let settled = refused.iter().flat_map(|p| &p.settled);
+    let settled: Vec<Pos> = settled.map(|s| s.mutation).collect();
     let replay = |m: &Mutation, _: &PatchObject, _: &Fold| {
         Ok(match settled.contains(&m.pos) {
             true => Replay::Skip,
@@ -120,10 +122,19 @@ pub(crate) fn compensate<T: TenantStore>(
         })
     };
     let finish = |_: &overlay::State, _: &mut Option<CanonicalJson>| Ok(Some(Vec::new()));
+    let into = Into::Projection(refused.into_iter().collect());
     recompute(
-        store, tenant, entity, decode, overlay, index, replay, finish, None,
+        store, tenant, entity, decode, overlay, index, replay, finish, into,
     )
     .map(drop)
+}
+
+/// The transaction [`recompute`] writes the entity and its conflicts in.
+enum Into<'a> {
+    /// Its own, with what a delivery learnt of the entity's placements.
+    Projection(Vec<PlacementWrite>),
+    /// That of the page, with its [`rebase_page`].
+    Page(&'a mut PageWrite, Rebased),
 }
 
 /// What [`recompute`] does with one outstanding mutation.
@@ -143,8 +154,7 @@ enum Replay {
 /// overlay's lock; `finish` returns conflicts to write too, or `None` to
 /// write nothing (and so `None` is returned). The
 /// occurrences the series gave away stay away, whatever its mutations say
-/// ([`exceptions::handed`]). With `page` (a page and its [`rebase_page`]), the entity and its conflicts are
-/// written in the page's transaction. A mutation that no longer applies, or
+/// ([`exceptions::handed`]). A mutation that no longer applies, or
 /// `Stale`, is a conflict, as in `fold`. Returns those. Moves no watermark.
 #[allow(clippy::too_many_arguments)]
 fn recompute<T: TenantStore>(
@@ -159,7 +169,7 @@ fn recompute<T: TenantStore>(
         &overlay::State,
         &mut Option<CanonicalJson>,
     ) -> Result<Option<Vec<ConflictRow>>, StoreError>,
-    page: Option<(&mut PageWrite, Rebased)>,
+    into: Into<'_>,
 ) -> Result<Option<Vec<Pos>>, StoreError> {
     let Some(mut e) = load(store, entity)? else {
         return Err(StoreError::NotFound);
@@ -216,8 +226,8 @@ fn recompute<T: TenantStore>(
     e.rev = rev + 1;
     let (doc, rev) = (e.canonical.clone(), e.rev);
     let projection = e.into_projection(entity, index)?;
-    match page {
-        Some((w, rebased)) => {
+    match into {
+        Into::Page(w, rebased) => {
             w.merged.push(projection);
             w.conflicts.extend(conflicts);
             store.apply_page(w)?;
@@ -226,12 +236,12 @@ fn recompute<T: TenantStore>(
             }
             stale.extend(rebased.stale);
         }
-        None => {
+        Into::Projection(placements) => {
             store.project(&ProjectionWrite {
                 through: None,
                 entities: vec![projection],
                 conflicts,
-                placements: Vec::new(),
+                placements,
             })?;
         }
     }
@@ -367,9 +377,9 @@ fn hand_over<T: TenantStore>(
         }
         Ok(Some(conflicts))
     };
-    let page = Some((w, rebased));
+    let into = Into::Page(w, rebased);
     recompute(
-        store, tenant, entity, decode, overlay, index, replay, finish, page,
+        store, tenant, entity, decode, overlay, index, replay, finish, into,
     )
 }
 
