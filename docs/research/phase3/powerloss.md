@@ -60,6 +60,8 @@ Předtím čtyři lokální běhy po 200 kolech před rebase (první bez `restor
 - Úložiště, seed `1797998110294522031`: 69 `clear`, 58 `torn`, 34 `kill`, 33 `acks`, 5 `restore`, 1 `restore` přerušená, 0 `hung`; 7987 přijetí, 5379 `Sent`, 2706 `Outcome`, H1 zopakoval 33 přijetí.
 - Celý uzel (kapitola 5a), seed `1797998335994085864`: 57 `acks`, 55 `held`, 51 `lost`, 37 `seen`; 603 potvrzených vytvoření, 41 bez odpovědi, všech 51 ztracených odesláno znovu.
 
+**Opakování pro nasazovaný commit pilotu A** (2026-12-23, `e7fdabd`; od `028b7dd` na `main` se liší jen testem `crates/musubi-testkit/tests/google_server/push.rs`; `scripts/ci.sh --nightly --only powerloss`, 318 s): **200 kol úložiště i 200 kol celého uzlu bez nálezu.** Úložiště: 6638 přijetí, 4177 odeslaných, 2100 `synced`, 0 `hung`. Celý uzel: 549 potvrzených vytvoření, 55 ztracených odesláno znovu, všech 7 bodů pádu.
+
 Tabulka níže je z původního běhu.
 
 ### Stavy podle řádků tabulky 3.2
@@ -178,6 +180,14 @@ Při `kill -9` v `acceptlog-after-write` zůstane bez odpovědi jen dávka, kter
 | ext4 | výchozí | 432 | 70 | 1 (1) | 4321, `NoBatch` | 236 | 139 | 47 | 9 | 1 | 55 s |
 | XFS | výchozí | 432 | 62 | 2 (1) | 1685, `NoCommit` | 265 | 132 | 35 | 0 | 0 | 66 s |
 | btrfs | `nodatacow` | 237 | 68 | 1 (1) | 4945, `NoBatch` | 119 | 88 | 30 | 0 | 0 | 31 s |
+
+**Opakování pro nasazovaný commit pilotu A** (2026-12-23, `e7fdabd`; od `028b7dd` na `main` se liší jen testem `crates/musubi-testkit/tests/google_server/push.rs`): **na všech třech FS bez nálezu**, výchozí varianta i H1. Outbox se od předchozího běhu zavírá bez checkpointu (#147).
+
+| FS | FUA bodů | potvrzených přijetí | FUA bodů s H1 | potvrzených přijetí s H1 |
+| --- | --- | --- | --- | --- |
+| ext4 | 904 | 137 | 348 | 63 |
+| XFS | 834 | 143 | 324 | 65 |
+| btrfs `nodatacow` | 457 | 162 | 165 | 65 |
 
 ### Varianta WAL=1
 

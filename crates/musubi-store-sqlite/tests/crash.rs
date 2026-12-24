@@ -40,7 +40,7 @@ fn crash_child() {
     let col = tn.collections().unwrap()[0].id;
     let mut n = last_page(&tn);
     // libtest prints "test crash_child ... " before this, without a newline.
-    println!("ready");
+    println!();
     loop {
         n += 1;
         let mut items: Vec<_> = (0..PER_PAGE)
@@ -50,6 +50,7 @@ fn crash_child() {
         let mut p = page(col, items);
         p.cursor = Some(Cursor(n.to_string().into_bytes()));
         tn.apply_page(&p).unwrap();
+        println!("page {n}");
     }
 }
 
@@ -73,40 +74,46 @@ fn kill_mid_apply_page() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let out = BufReader::new(child.stdout.take().unwrap());
-        assert!(
-            out.lines().any(|l| l.unwrap().ends_with("ready")),
-            "child did not start"
-        );
         rng = rng
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
-        std::thread::sleep(Duration::from_millis(1 + (rng >> 33) % 30));
+        // The child reports each page once it is applied: the round waits for
+        // one to three of them, however slow the machine is.
+        let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+        let applied = out
+            .by_ref()
+            .filter_map(|l| l.unwrap().strip_prefix("page ")?.parse::<u64>().ok())
+            .nth((rng >> 33) as usize % 3)
+            .expect("the child ended by itself");
+        // The kill hits a random moment of the pages after them.
+        std::thread::sleep(Duration::from_micros((rng >> 40) % 15_000));
         child.kill().unwrap(); // SIGKILL
         child.wait().unwrap();
+        drop(out); // not before: the child ends at a closed pipe
 
         let s = SqliteStorage::new(d.path(), 1).unwrap();
         let tn = s.open(TENANT).unwrap();
         let c = last_page(&tn);
         let st = tn.stats().unwrap();
-        let want = PER_PAGE * c + u64::from(c > 0);
+        let want = PER_PAGE * c + 1;
         assert_eq!(
             (st.items, st.entities),
             (want, want),
             "round {round}: cursor {c}"
         );
-        assert!(c >= pages && st.head >= head, "round {round}: went back");
+        assert!(
+            applied > pages && c >= applied && st.head > head,
+            "round {round}: cursor {c}, {applied} applied, {pages} before"
+        );
         // The cursor and the page's items were committed together.
-        if c > 0 {
-            let shared = tn
-                .items_by_remote(tn.collections().unwrap()[0].id, &keys(&["shared"]))
-                .unwrap();
-            assert_eq!(
-                shared[0].validator,
-                Validator(format!("shared@{c}")),
-                "round {round}"
-            );
-        }
+        let shared = tn
+            .items_by_remote(tn.collections().unwrap()[0].id, &keys(&["shared"]))
+            .unwrap();
+        assert_eq!(
+            shared[0].validator,
+            Validator(format!("shared@{c}")),
+            "round {round}"
+        );
         let new = journal(&tn, head);
         assert!(new.windows(2).all(|w| w[0].seq < w[1].seq));
         assert!(new.iter().all(|ch| ch.seq > head && ch.seq <= st.head));
@@ -132,13 +139,7 @@ fn kill_mid_apply_page() {
     let mut want: std::collections::HashSet<_> = (1..=pages)
         .flat_map(|n| (0..PER_PAGE).map(move |i| format!("p{n}-{i}")))
         .collect();
-    if pages > 0 {
-        want.insert("shared".into());
-    }
+    want.insert("shared".into());
     assert_eq!(all, want);
-    assert!(
-        pages > u64::from(rounds) / 2,
-        "children made too little progress: {pages} pages"
-    );
     println!("{rounds} kills, {pages} whole pages, head {head:?}");
 }

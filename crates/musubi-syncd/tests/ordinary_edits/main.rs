@@ -15,11 +15,17 @@
 //! it is written ([`ends`]). A third: no edit of a series brings
 //! a cancelled occurrence back or takes a change from one that is still
 //! there ([`exceptions`]).
+//!
+//! Accept checks an edit of one exception without the others of its series:
+//! how little it reads is counted ([`reads`]), and that it finds the same as
+//! the check of the whole is compared ([`short_check`]).
 
 mod edits;
 mod ends;
 mod exceptions;
+mod reads;
 mod shapes;
+mod short_check;
 mod world;
 
 use std::collections::{BTreeMap, BTreeSet};

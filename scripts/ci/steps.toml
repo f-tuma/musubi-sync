@@ -308,33 +308,34 @@ cargo bench --no-run --locked -p musubi-google -p musubi-recurrence -p musubi-ic
 cargo bench --no-run --locked -p musubi-store-sqlite --features crash-points --bench acceptlog
 '''
 
+# No `timing` step: its limits are loose enough for a busy machine, so it always passes
+# or fails (docs/plan/phase1.md 6.5).
 # `bench` runs the musubi-syncd binary next to it.
 [[step]]
 name = "bench-smoke"
 group = "bench"
 modes = ["full"]
-timing = true
 timeout_minutes = 20
 needs = ["bench-build"]
 run = "target/release/bench --smoke"
 
 # B8, B9 and D3 are crate benches: musubi-testkit may not depend on google, recurrence or ical.
+# No `timing` step: they are judged by the CPU time of their own thread, in which waiting
+# for a CPU does not count.
 [[step]]
 name = "bench-smoke-crates"
 group = "bench"
 modes = ["full"]
-timing = true
 needs = ["bench-build"]
-budget_exit = 101 # a missed budget is a failed assertion
 env = { MUSUBI_BENCH_SMOKE = "1" }
 run = "cargo bench --locked -p musubi-google -p musubi-recurrence -p musubi-ical --benches"
 
-# K0, K10: Z1, Z4, Z5 and the Z6 start over the accept path, small scale; report only.
+# K0, K10: Z1, Z4, Z5 and the Z6 start over the accept path, small scale; report only,
+# so there is nothing load could make fail.
 [[step]]
 name = "bench-smoke-acceptlog"
 group = "bench"
 modes = ["full"]
-timing = true
 needs = ["bench-build"]
 env = { MUSUBI_BENCH_SMOKE = "1" }
 run = "cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
@@ -347,6 +348,7 @@ modes = ["nightly"]
 timing = true
 timeout_minutes = 180
 needs = ["bench-build"]
+invalid_exit = 3 # the disk was too slow to judge a budget
 run = "target/release/bench"
 
 [[step]]
