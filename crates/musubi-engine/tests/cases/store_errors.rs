@@ -201,11 +201,7 @@ async fn reauth_marks_the_account_only_with_its_reason_on_the_collections() {
     main.execute("UPDATE collections SET meta = ?1", [meta]).unwrap();
 
     // The reason cannot be written.
-    main.execute_batch(
-        "CREATE TRIGGER no_reason BEFORE UPDATE OF err_message ON collections
-         BEGIN SELECT RAISE(ABORT, 'disk trouble'); END",
-    )
-    .unwrap();
+    refuse_reasons(&h);
     refuse();
     h.advance(Duration::from_secs(60));
     h.engine.run_until_idle().await.unwrap();
@@ -253,4 +249,167 @@ async fn a_store_error_while_reauth_is_recorded_backs_the_placement_off() {
     refused(Op::Locate).await;
     let state = h.control.account(ACCOUNT).unwrap().unwrap().state;
     assert_eq!(state, AccountState::ReauthRequired);
+}
+
+/// No error can be recorded on a collection until `DROP TRIGGER no_reason`.
+fn refuse_reasons(h: &H) -> rusqlite::Connection {
+    let main = h.sqlite(&format!("tenants/tenants/{TENANT}/main.db"));
+    main.execute_batch(
+        "CREATE TRIGGER no_reason BEFORE UPDATE OF err_message ON collections
+         BEGIN SELECT RAISE(ABORT, 'disk trouble'); END",
+    )
+    .unwrap();
+    main
+}
+
+/// A sync that ends for good with `e` ends only with `message` recorded.
+async fn ends_with_its_reason(e: impl Fn() -> SyncError, message: &str) {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    settle(&h).await;
+    let main = refuse_reasons(&h);
+    // A discovery would queue the sync again, and hide that it was lost.
+    h.fake.set_unauthorized(vec![EntityKind::Event]);
+    let discovered = h.fake.calls().discover;
+
+    h.fake.fail(Op::Page, e());
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    assert!(h.sync_due("cal1").is_some(), "the job runs again");
+    assert_eq!(h.fake.calls().discover, discovered);
+
+    main.execute_batch("DROP TRIGGER no_reason").unwrap();
+    h.fake.fail(Op::Page, e());
+    h.advance(Duration::from_secs(60));
+    h.engine.run_until_idle().await.unwrap();
+    let error = h.collection("cal1").unwrap().status.error.unwrap();
+    assert_eq!((error.message.as_str(), error.permanent), (message, true));
+    assert_eq!(h.sync_due("cal1"), None);
+}
+
+#[tokio::test]
+async fn a_permanent_error_ends_the_job_only_with_its_reason() {
+    ends_with_its_reason(|| SyncError::Permanent("gone for good".into()), "gone for good").await;
+}
+
+#[tokio::test]
+async fn a_missing_scope_ends_the_job_only_with_its_marker() {
+    let kind = EntityKind::Event;
+    ends_with_its_reason(|| SyncError::MissingScope { kind }, "missing_scope").await;
+}
+
+/// The marker keeps a failed placement back until the permission returns.
+#[tokio::test]
+async fn a_missing_scope_fails_the_placement_only_with_its_marker() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    let main = refuse_reasons(&h);
+    let kind = EntityKind::Event;
+    h.fake.fail(Op::Apply, SyncError::MissingScope { kind });
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 1);
+    assert_ne!(states(&h, m), vec![DeliveryState::Failed]);
+
+    main.execute_batch("DROP TRIGGER no_reason").unwrap();
+    h.fake.fail(Op::Apply, SyncError::MissingScope { kind });
+    h.fake.fail(Op::Locate, SyncError::MissingScope { kind });
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    let error = h.collection("cal1").unwrap().status.error.unwrap();
+    assert_eq!(error.message, "missing_scope");
+}
+
+/// Runs the due jobs with every sign-in of a discovery refused; returns the
+/// account's state and the calls it took.
+async fn unauthorized_round(h: &H) -> (AccountState, u32) {
+    // The call and the one after a token refresh.
+    h.fake.fail(Op::Discover, SyncError::Unauthorized);
+    h.fake.fail(Op::Discover, SyncError::Unauthorized);
+    let before = h.fake.calls().discover;
+    h.engine.run_until_idle().await.unwrap();
+    let state = h.control.account(ACCOUNT).unwrap().unwrap().state;
+    (state, h.fake.calls().discover - before)
+}
+
+/// The retry for a provider hiccup is given once, not once per failed write.
+#[tokio::test]
+async fn a_failed_mark_does_not_repeat_the_retry_for_a_hiccup() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    // A job that works would forget the refusal.
+    settle(&h).await;
+    let main = refuse_reasons(&h);
+    h.engine.connect(ACCOUNT).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(unauthorized_round(&h).await, (AccountState::Active, 2));
+        h.advance(Duration::from_secs(60));
+    }
+    main.execute_batch("DROP TRIGGER no_reason").unwrap();
+    assert_eq!(unauthorized_round(&h).await, (AccountState::ReauthRequired, 2));
+}
+
+/// A refusal of the old sign-in does not count against the new one.
+#[tokio::test]
+async fn a_reconnect_gets_its_own_retry_for_a_hiccup() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    // A job that works would forget the refusal.
+    settle(&h).await;
+    h.engine.connect(ACCOUNT).await.unwrap();
+    assert_eq!(unauthorized_round(&h).await, (AccountState::Active, 2));
+    h.engine.account_writes().reconnected(ACCOUNT);
+    h.advance(Duration::from_secs(60));
+    assert_eq!(unauthorized_round(&h).await, (AccountState::Active, 2));
+    h.advance(Duration::from_secs(60));
+    assert_eq!(unauthorized_round(&h).await, (AccountState::ReauthRequired, 2));
+}
+
+/// A discovery that signed in just before the refusal finds a new collection
+/// while the reasons are written.
+#[tokio::test]
+async fn a_collection_found_while_the_account_is_marked_has_the_reason() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    settle(&h).await;
+    h.fake.add_collection(meta("cal2"));
+    let run = || {
+        let engine = h.engine.clone();
+        tokio::spawn(async move { engine.run_until_idle().await.unwrap() })
+    };
+    h.fake.hold(Op::Discover);
+    h.engine.connect(ACCOUNT).await.unwrap();
+    let discovery = run();
+    h.fake.reached(Op::Discover, 1).await;
+
+    // The refused sync waits for `main.db` with the reason of `cal1`, then the
+    // discovery with `cal2`. Neither shows from outside that it waits: with
+    // too short a pause the test still holds, it only tries another order.
+    let main = h.sqlite(&format!("tenants/tenants/{TENANT}/main.db"));
+    main.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let pages = h.fake.calls().pages;
+    let reason = ReauthReason::EndpointMoved;
+    h.fake.fail(Op::Page, SyncError::ReauthRequired { reason });
+    // A sync of `cal2` would clear its reason.
+    h.fake.hold(Op::Page);
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    let sync = run();
+    until(|| h.fake.calls().pages > pages).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.fake.release(Op::Discover);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    main.execute_batch("COMMIT").unwrap();
+
+    let state = || h.control.account(ACCOUNT).unwrap().unwrap().state;
+    until(|| state() == AccountState::ReauthRequired).await;
+    sync.await.unwrap();
+    h.fake.release(Op::Page);
+    discovery.await.unwrap();
+    for c in h.store().collections().unwrap() {
+        let error = c.status.error.map(|e| e.message);
+        assert_eq!(error.as_deref(), Some("endpoint_moved"), "{:?}", c.remote.remote);
+    }
 }

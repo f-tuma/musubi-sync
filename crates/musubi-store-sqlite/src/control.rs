@@ -209,6 +209,34 @@ impl SqliteControl {
         })
     }
 
+    /// Stores a sign-in in one transaction: the account, its `tokens`, its
+    /// `endpoint` (`None` keeps the stored one) and `discovery`, the job that
+    /// starts or resumes the account's reads.
+    pub fn sign_in(
+        &self,
+        a: &AccountRecord,
+        tokens: &SealedTokens,
+        endpoint: Option<&Endpoint>,
+        discovery: &JobSpec,
+    ) -> Result<(), StoreError> {
+        let endpoint = endpoint
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(crate::Error::from)?;
+        let (_, lane) = self.write(|c| {
+            upsert_account(c, a)?;
+            found(c.execute(
+                "UPDATE accounts SET tokens = ?2, endpoint = coalesce(?3, endpoint) WHERE id = ?1",
+                params![a.id.to_bytes(), tokens.0, endpoint],
+            )?)?;
+            enqueue(c, discovery)
+        })?;
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("sign-in-committed", true);
+        self.wakers.wake(lane);
+        Ok(())
+    }
+
     fn set_meta(&self, k: &str, v: i64) -> Result<(), StoreError> {
         self.write(|c| {
             c.execute(
@@ -385,6 +413,77 @@ fn job_account(c: &Connection, kind: &JobKind) -> Result<Option<[u8; 16]>> {
     })
 }
 
+/// Inserts or updates the account `a`.
+fn upsert_account(c: &Connection, a: &AccountRecord) -> Result<()> {
+    // An account never moves to another tenant: the same id there is `AlreadyExists`.
+    let n = c
+        .execute(
+            "INSERT INTO accounts(id, tenant, provider, subject, state) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET provider = ?3, subject = ?4, state = ?5
+             WHERE tenant = ?2",
+            params![
+                a.id.to_bytes(),
+                a.tenant.to_bytes(),
+                a.provider.0,
+                a.subject,
+                enum_text(&a.state)?
+            ],
+        )
+        .map_err(unique)?;
+    if n == 0 {
+        return Err(StoreError::AlreadyExists.into());
+    }
+    Ok(())
+}
+
+/// Queues `job`, or moves the queued one with its dedup key forward; returns
+/// the job with its lane, to wake after the commit.
+fn enqueue(c: &Connection, job: &JobSpec) -> Result<(JobId, Lane)> {
+    let tenant = job.tenant.to_bytes();
+    if let Some(key) = &job.dedup {
+        // An unleased job, else one whose lease expired (its holder gets
+        // `LeaseLost`). `enqueue` has no `now`, so expiry is by the wall clock.
+        let existing: Option<(i64, String, i64, bool)> = c
+            .prepare_cached(
+                "SELECT id, lane, due, lease IS NOT NULL FROM jobs
+                 WHERE tenant = ?1 AND dedup = ?2 AND (lease IS NULL OR lease_until <= ?3)
+                 ORDER BY lease IS NOT NULL, id LIMIT 1",
+            )?
+            .query_row(params![tenant, key, us(Timestamp::now())], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        if let Some((id, lane, due, leased)) = existing {
+            // A job already queued no later stays as it is. Its row is
+            // from a synced commit (only leases commit with NORMAL), and
+            // a transaction that wrote nothing does no I/O.
+            if leased || due > us(job.due) {
+                c.prepare_cached(
+                    "UPDATE jobs SET due = min(due, ?2), lease = NULL, lease_until = NULL
+                     WHERE id = ?1",
+                )?
+                .execute(params![id, us(job.due)])?;
+            }
+            // The job keeps its lane, which may be another than asked for.
+            return Ok((JobId(id as u64), parse_enum(lane)?));
+        }
+    }
+    c.execute(
+        "INSERT INTO jobs(tenant, account, lane, kind, priority, due, dedup)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            tenant,
+            job_account(c, &job.kind)?,
+            enum_text(&job.lane)?,
+            serde_json::to_string(&job.kind)?,
+            job.priority,
+            us(job.due),
+            job.dedup
+        ],
+    )?;
+    Ok((JobId(c.last_insert_rowid() as u64), job.lane))
+}
+
 impl ControlStore for SqliteControl {
     fn insert_tenant(&self, t: TenantId) -> Result<(), StoreError> {
         self.write(|c| {
@@ -449,26 +548,7 @@ impl ControlStore for SqliteControl {
     }
 
     fn upsert_account(&self, a: &AccountRecord) -> Result<(), StoreError> {
-        self.write(|c| {
-            // An account never moves to another tenant: the same id there is `AlreadyExists`.
-            let n = c.execute(
-                "INSERT INTO accounts(id, tenant, provider, subject, state) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET provider = ?3, subject = ?4, state = ?5
-                 WHERE tenant = ?2",
-                params![
-                    a.id.to_bytes(),
-                    a.tenant.to_bytes(),
-                    a.provider.0,
-                    a.subject,
-                    enum_text(&a.state)?
-                ],
-            )
-            .map_err(unique)?;
-            if n == 0 {
-                return Err(StoreError::AlreadyExists.into());
-            }
-            Ok(())
-        })
+        self.write(|c| upsert_account(c, a))
     }
 
     fn account(&self, id: AccountId) -> Result<Option<AccountRecord>, StoreError> {
@@ -662,51 +742,7 @@ impl ControlStore for SqliteControl {
     }
 
     fn enqueue(&self, job: &JobSpec) -> Result<JobId, StoreError> {
-        let (id, lane) = self.write(|c| {
-            let tenant = job.tenant.to_bytes();
-            if let Some(key) = &job.dedup {
-                // An unleased job, else one whose lease expired (its holder gets
-                // `LeaseLost`). `enqueue` has no `now`, so expiry is by the wall clock.
-                let existing: Option<(i64, String, i64, bool)> = c
-                    .prepare_cached(
-                        "SELECT id, lane, due, lease IS NOT NULL FROM jobs
-                         WHERE tenant = ?1 AND dedup = ?2 AND (lease IS NULL OR lease_until <= ?3)
-                         ORDER BY lease IS NOT NULL, id LIMIT 1",
-                    )?
-                    .query_row(params![tenant, key, us(Timestamp::now())], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                    })
-                    .optional()?;
-                if let Some((id, lane, due, leased)) = existing {
-                    // A job already queued no later stays as it is. Its row is
-                    // from a synced commit (only leases commit with NORMAL), and
-                    // a transaction that wrote nothing does no I/O.
-                    if leased || due > us(job.due) {
-                        c.prepare_cached(
-                            "UPDATE jobs SET due = min(due, ?2), lease = NULL, lease_until = NULL
-                             WHERE id = ?1",
-                        )?
-                        .execute(params![id, us(job.due)])?;
-                    }
-                    // The job keeps its lane, which may be another than asked for.
-                    return Ok((JobId(id as u64), parse_enum(lane)?));
-                }
-            }
-            c.execute(
-                "INSERT INTO jobs(tenant, account, lane, kind, priority, due, dedup)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    tenant,
-                    job_account(c, &job.kind)?,
-                    enum_text(&job.lane)?,
-                    serde_json::to_string(&job.kind)?,
-                    job.priority,
-                    us(job.due),
-                    job.dedup
-                ],
-            )?;
-            Ok((JobId(c.last_insert_rowid() as u64), job.lane))
-        })?;
+        let (id, lane) = self.write(|c| enqueue(c, job))?;
         self.wakers.wake(lane);
         Ok(id)
     }

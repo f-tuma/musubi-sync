@@ -538,7 +538,13 @@ struct AccountRt {
     /// `limits.max_concurrency_per_account` (plan 7.4); `None` without a limit.
     running: Option<Arc<Semaphore>>,
     blocked_until: Option<Timestamp>,
-    unauthorized: bool,
+    /// The reconnect revision ([`Engine::account_writes`]) at which the last
+    /// job was refused as `Unauthorized`; `None` after one that worked.
+    unauthorized: Option<u64>,
+    /// Held while a discovery stores the collections it found and while a
+    /// refused account gets its reason on each of them and then its mark: no
+    /// collection is added to a marked account without the reason.
+    listing: Arc<tokio::sync::Mutex<()>>,
     /// Discoveries started since the engine started.
     discoveries: u64,
     /// The start number (of `discoveries`) of the last discovery that worked.
@@ -632,8 +638,15 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
-    /// Starts discovery of an account left in `Connecting` by the OAuth
-    /// callback. Discovery moves it to `Active` and schedules its collections.
+    /// The discovery a sign-in of `rec` queues, due now: it moves a new account
+    /// from `Connecting` to `Active` and schedules the account's collections. It
+    /// is stored in one transaction with the sign-in: without it nothing of the
+    /// account would run.
+    pub fn discovery(&self, rec: &AccountRecord) -> JobSpec {
+        discover_job(rec.tenant, rec.id, self.now())
+    }
+
+    /// Queues the discovery of a stored account ([`Engine::discovery`]).
     pub async fn connect(&self, account: AccountId) -> Result<(), EngineError> {
         let rec = self.account(account).await?.ok_or(StoreError::NotFound)?;
         self.enqueue(discover_job(rec.tenant, account, self.now()))

@@ -238,7 +238,7 @@ impl<S: Storage + 'static> Engine<S> {
         };
         match res {
             Ok(()) => {
-                self.with_rt(&rec, |rt| rt.unauthorized = false);
+                self.with_rt(&rec, |rt| rt.unauthorized = None);
                 self.account_answers(rec.tenant, account);
                 if let Work::Sync(c) = work {
                     self.with_col(c, |r| r.rediscovered = None);
@@ -284,16 +284,18 @@ impl<S: Storage + 'static> Engine<S> {
             // `Unauthorized` right after a refresh may be a provider hiccup:
             // one counted retry before the user is asked to sign in again.
             EngineError::Sync(SyncError::Unauthorized)
-                if !self.with_rt(rec, |rt| std::mem::replace(&mut rt.unauthorized, true)) =>
+                if self.with_rt(rec, |rt| rt.unauthorized.replace(rev)) != Some(rev) =>
             {
                 self.record_error(rec.tenant, col, e.to_string(), false)
                     .await;
                 self.retry(job, e)
             }
             EngineError::Sync(SyncError::ReauthRequired { .. } | SyncError::Unauthorized) => {
-                self.with_rt(rec, |rt| rt.unauthorized = false);
                 match self.require_reauth(rec, rev, &e).await {
-                    Ok(()) => Outcome::Done,
+                    Ok(()) => {
+                        self.with_rt(rec, |rt| rt.unauthorized = None);
+                        Outcome::Done
+                    }
                     Err(e) => self.retry(job, e),
                 }
             }
@@ -308,8 +310,12 @@ impl<S: Storage + 'static> Engine<S> {
             // Not retried until a discovery finds the kind authorised again.
             EngineError::Sync(SyncError::MissingScope { kind }) => {
                 tracing::warn!(collection = ?col, %kind, "missing permission; rediscovering");
-                self.record_error(rec.tenant, col, MISSING_SCOPE.into(), true)
-                    .await;
+                if let Err(e) = self
+                    .set_error(rec.tenant, col, MISSING_SCOPE.into(), true)
+                    .await
+                {
+                    return self.retry(job, e);
+                }
                 match self
                     .enqueue(discover_job(rec.tenant, rec.id, self.now()))
                     .await
@@ -360,9 +366,10 @@ impl<S: Storage + 'static> Engine<S> {
             }
             EngineError::Sync(SyncError::Permanent(err)) => {
                 tracing::warn!(job = job.id.0, collection = ?col, error = %err, "permanent provider error");
-                self.record_error(rec.tenant, col, err.to_string(), true)
-                    .await;
-                Outcome::Done
+                match self.set_error(rec.tenant, col, err.to_string(), true).await {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => self.retry(job, e),
+                }
             }
             e => {
                 self.record_error(rec.tenant, col, e.to_string(), false)
@@ -387,6 +394,8 @@ impl<S: Storage + 'static> Engine<S> {
         e: &EngineError,
     ) -> Result<(), EngineError> {
         let id = rec.id;
+        let listing = self.rt(rec).listing;
+        let _listing = listing.lock().await;
         let cols = self.collections(rec.tenant).await?;
         if self.revision(id) != rev {
             return Ok(());
@@ -410,7 +419,8 @@ impl<S: Storage + 'static> Engine<S> {
                     .as_ref()
                     .is_none_or(|e| e.message != MISSING_SCOPE)
         }) {
-            self.set_error(rec.tenant, c.id, code.clone(), true).await?;
+            self.set_error(rec.tenant, Some(c.id), code.clone(), true)
+                .await?;
         }
         // A reconnect since the job started wins (it queued a discovery, whose
         // reads clear the reason); a running removal stays `Removing`.
@@ -455,19 +465,22 @@ impl<S: Storage + 'static> Engine<S> {
         message: String,
         permanent: bool,
     ) {
-        let Some(col) = col else { return };
         if let Err(e) = self.set_error(tenant, col, message, permanent).await {
-            tracing::warn!(collection = %col, error = %e, "recording sync error failed");
+            tracing::warn!(collection = ?col, error = %e, "recording sync error failed");
         }
     }
 
-    async fn set_error(
+    /// Records an error on `col`; nothing for a job without a collection. A
+    /// caller that then gives up (its job ends, its delivery fails) runs again
+    /// after an error of this: nothing else would record it.
+    pub(crate) async fn set_error(
         &self,
         tenant: TenantId,
-        col: CollectionId,
+        col: Option<CollectionId>,
         message: String,
         permanent: bool,
     ) -> Result<(), EngineError> {
+        let Some(col) = col else { return Ok(()) };
         let at = self.now();
         self.set_status(tenant, col, move |s| {
             s.error = Some(CollectionError {
@@ -628,7 +641,8 @@ impl<S: Storage + 'static> Engine<S> {
                 running: limit(|l| l.max_concurrency_per_account)
                     .map(|n| Arc::new(Semaphore::new(n.max(1) as usize))),
                 blocked_until: None,
-                unauthorized: false,
+                unauthorized: None,
+                listing: Arc::default(),
                 discoveries: 0,
                 discovered: 0,
             }
@@ -672,7 +686,10 @@ impl<S: Storage + 'static> Engine<S> {
                 Err(e) => return Err(e.into()),
             };
         // Under the account lock the state cannot become `Removing` meanwhile:
-        // `remove_account` waits for it.
+        // `remove_account` waits for it. Under `listing` it cannot become
+        // `ReauthRequired` until the collections are stored.
+        let listing = self.rt(rec).listing;
+        let listing = listing.lock().await;
         let state = self.account(account).await?.map(|r| r.state);
         if !matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
             return Ok(());
@@ -705,6 +722,7 @@ impl<S: Storage + 'static> Engine<S> {
             complete,
         };
         self.write(tenant, move |s| s.apply_discovery(&d)).await?;
+        drop(listing);
         if complete {
             let kinds = missing.clone();
             self.ctl(move |c| c.set_missing(account, &kinds)).await?;

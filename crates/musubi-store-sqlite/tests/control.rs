@@ -820,3 +820,43 @@ fn endpoint_and_missing_round_trip() {
         assert!(matches!(r, Err(StoreError::NotFound)));
     }
 }
+
+#[test]
+fn a_sign_in_is_stored_whole_with_its_discovery() {
+    let (d, c) = open();
+    let discovery = job(JobKind::Discover { account: A1 }, 0, 5, Some("discover"));
+    let e = Endpoint::new("https://dav.example/", serde_json::Value::Null);
+    let first = SealedTokens(vec![1]);
+    c.sign_in(&account(A1, "s1"), &first, Some(&e), &discovery)
+        .unwrap();
+    // One that fails at its last write, the job, leaves the stored one.
+    let mut refused = account(A1, "s2");
+    refused.state = AccountState::Active;
+    let another = JobSpec {
+        dedup: None,
+        ..discovery.clone()
+    };
+    let db = rusqlite::Connection::open(d.path().join("control.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER no_job BEFORE INSERT ON jobs
+         BEGIN SELECT RAISE(ABORT, 'disk trouble'); END",
+    )
+    .unwrap();
+    let other = Endpoint::new("https://other.example/", serde_json::Value::Null);
+    let second = SealedTokens(vec![2]);
+    c.sign_in(&refused, &second, Some(&other), &another)
+        .unwrap_err();
+    assert_eq!(c.account(A1).unwrap(), Some(account(A1, "s1")));
+    assert_eq!(c.read_tokens(A1).unwrap(), Some(first));
+    assert_eq!(c.endpoint(A1).unwrap(), Some(e.clone()));
+    db.execute_batch("DROP TRIGGER no_job").unwrap();
+
+    // A repeated one keeps the endpoint it does not name, and one discovery.
+    c.sign_in(&account(A1, "s1"), &second, None, &discovery)
+        .unwrap();
+    assert_eq!(c.read_tokens(A1).unwrap(), Some(second));
+    assert_eq!(c.endpoint(A1).unwrap(), Some(e));
+    let jobs = c.lease_due(Lane::Sync, t(5), 10, LEASE).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].spec, discovery);
+}

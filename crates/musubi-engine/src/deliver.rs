@@ -1641,8 +1641,8 @@ impl<S: Storage + 'static> Engine<S> {
             }
             EngineError::Sync(SyncError::MissingScope { .. }) => {
                 if let Some(c) = &t.col {
-                    self.record_error(tenant, Some(c.id), MISSING_SCOPE.into(), true)
-                        .await;
+                    self.set_error(tenant, Some(c.id), MISSING_SCOPE.into(), true)
+                        .await?;
                 }
                 self.enqueue(crate::discover_job(tenant, rec.id, self.now()))
                     .await?;
