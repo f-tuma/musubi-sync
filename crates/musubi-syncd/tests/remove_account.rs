@@ -2,7 +2,8 @@
 //! account in one tenant (`common::writes`). One of them is removed while a
 //! write to it fails at its provider, and the node is killed at each step
 //! of the removal: once the account is `removing`, before and after the
-//! purge of each collection, and before the account row goes. The restarted
+//! purge of each collection, before its tokens are cleared and between
+//! that and the checkpoint that takes them out of the WAL. The restarted
 //! node finishes the removal at once; then the write ended `failed` with
 //! reason `account_removed` and never reaches the provider, nothing of the
 //! account is left in `control.db` (push channels are the engine's
@@ -25,13 +26,15 @@ use musubi_testkit::harness::CRASH_MARK;
 use serde_json::{Value, json};
 
 /// Where the node is killed during a removal; `None` lets it run through.
-const KILLS: [Option<&str>; 6] = [
+const KILLS: [Option<&str>; 7] = [
     None,
     Some("removing-committed:1"),
     Some("purge:1"),
     Some("purge-committed:1"),
     Some("purge:2"),
     Some("account-delete:1"),
+    // Tokens cleared, the WAL not yet checkpointed.
+    Some("account-tokens-cleared:1"),
 ];
 
 /// How soon a restarted node finishes a removal: well before the job left
@@ -41,6 +44,9 @@ const RESUMED: Duration = Duration::from_secs(20);
 /// The line the node logs once an account is gone.
 const REMOVED: &str = "account removed";
 
+/// The line the node logs when a removal stops before its end.
+const STOPPED: &str = "account removal stopped";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_the_google_account_survives_a_kill_at_each_step() {
     rounds(Target::Google).await;
@@ -49,6 +55,52 @@ async fn removing_the_google_account_survives_a_kill_at_each_step() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_the_dav_account_survives_a_kill_at_each_step() {
     rounds(Target::Dav).await;
+}
+
+/// A reader of `control.db` in the way of the checkpoint stops the removal
+/// with the sealed tokens still in the WAL: the account stays `removing`
+/// until a later run checkpoints, and only then is it gone, with its tokens
+/// in neither file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_in_the_way_keeps_the_account_until_its_tokens_are_gone() {
+    let mut ws = Writes::start(&[]).await;
+    let account = account_of(&ws, Target::Google).await;
+    let sealed = sealed(&ws, &account);
+    ws.w.serve(&[]);
+    let reader = ws.w.control_db();
+    reader.execute_batch("BEGIN").expect("begin");
+    let n: i64 = reader
+        .query_row("SELECT count(*) FROM accounts", [], |r| r.get(0))
+        .expect("read");
+    assert!(n > 0);
+    let path = format!("/v1/accounts/{account}");
+    let (s, v) = (ws.w.api.call("DELETE", &path, Some(&ws.w.admin), None))
+        .await
+        .expect("delete");
+    assert_eq!((s, &v["state"]), (202, &json!("removing")), "{v}");
+    let stopped = ws.w.node().wait_any_async(&[STOPPED], WAIT).await;
+    assert!(stopped.is_some(), "no {STOPPED}:\n{}", ws.w.node().tail(40));
+    let v = ws.get(&path).await;
+    assert_eq!(v["state"], "removing", "{v}");
+    assert!(
+        !ws.w.node().tail(200).contains(REMOVED),
+        "removed with the reader in the way"
+    );
+    reader.execute_batch("COMMIT").expect("commit");
+    drop(reader);
+    // The account's job runs the removal again when its lease ends (60 s).
+    removed(&ws, Duration::from_secs(90)).await;
+    let (s, v) = (ws.w.api.call("GET", &path, Some(&ws.w.read), None))
+        .await
+        .expect("account");
+    assert_eq!(s, 404, "{v}");
+    no_sealed(&ws, &sealed);
+    let left = control_rows(&ws, &account);
+    assert!(
+        left.values().all(|n| *n == 0),
+        "left in control.db: {left:?}"
+    );
+    connect(&mut ws, Target::Google).await;
 }
 
 async fn rounds(t: Target) {
@@ -72,14 +124,7 @@ async fn round(ws: &mut Writes, t: Target, i: usize, kill: Option<&str>) {
     let account = account_of(ws, t).await;
     let rows = control_rows(ws, &account);
     assert_eq!(rows["accounts"], 1, "{rows:?}");
-    let sealed: Vec<u8> =
-        ws.w.control_db()
-            .query_row(
-                "SELECT tokens FROM accounts WHERE id = ?1",
-                [account.parse::<AccountId>().expect("id").to_bytes()],
-                |r| r.get(0),
-            )
-            .expect("sealed tokens");
+    let sealed = sealed(ws, &account);
 
     // A write the provider refuses for now: its delivery waits for a retry.
     refuse_writes(ws, t);
@@ -136,12 +181,7 @@ async fn round(ws: &mut Writes, t: Target, i: usize, kill: Option<&str>) {
         .await
         .expect("account");
     assert_eq!(s, 404, "{v}");
-    // As the node leaves them, the WAL included: no checkpoint of the test's.
-    for f in ["control.db", "control.db-wal"] {
-        let bytes = std::fs::read(ws.w.data().join(f)).unwrap_or_default();
-        let copies = bytes.windows(sealed.len()).filter(|w| *w == sealed).count();
-        assert_eq!(copies, 0, "sealed tokens left in {f}");
-    }
+    no_sealed(ws, &sealed);
     let left = control_rows(ws, &account);
     assert!(
         left.values().all(|n| *n == 0),
@@ -211,6 +251,27 @@ fn refuse_writes(ws: &Writes, t: Target) {
             };
             ws.dav.fail(Req::Method("PUT"), fault, u32::MAX);
         }
+    }
+}
+
+/// The sealed tokens of `account` as `control.db` holds them.
+fn sealed(ws: &Writes, account: &str) -> Vec<u8> {
+    ws.w.control_db()
+        .query_row(
+            "SELECT tokens FROM accounts WHERE id = ?1",
+            [account.parse::<AccountId>().expect("id").to_bytes()],
+            |r| r.get(0),
+        )
+        .expect("sealed tokens")
+}
+
+/// `sealed` is in neither `control.db` nor its WAL, as the node leaves them:
+/// no checkpoint of the test's.
+fn no_sealed(ws: &Writes, sealed: &[u8]) {
+    for f in ["control.db", "control.db-wal"] {
+        let bytes = std::fs::read(ws.w.data().join(f)).unwrap_or_default();
+        let copies = bytes.windows(sealed.len()).filter(|w| *w == sealed).count();
+        assert_eq!(copies, 0, "sealed tokens left in {f}");
     }
 }
 

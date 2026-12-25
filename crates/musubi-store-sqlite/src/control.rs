@@ -640,25 +640,32 @@ impl ControlStore for SqliteControl {
     fn delete_account(&self, id: AccountId) -> Result<(), StoreError> {
         #[cfg(feature = "crash-points")]
         crate::crash::point("account-delete", true);
-        let deleted = self.write(|c| {
+        // First the secrets: the row stays, still `Removing`, so a removal
+        // stopped before the checkpoint below is resumed by its job or the
+        // next start and checkpoints then; nothing reports it gone before.
+        let cleared = self.write(|c| {
             let id = id.to_bytes();
-            let n = c.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
-            c.execute("DELETE FROM jobs WHERE account = ?1", [id])?;
+            let n = c.execute("UPDATE accounts SET tokens = NULL WHERE id = ?1", [id])?;
             c.execute("DELETE FROM channels WHERE account = ?1", [id])?;
             c.execute("DELETE FROM oauth_states WHERE account = ?1", [id])?;
             Ok(n)
         })?;
-        // The WAL still holds the pages with the sealed tokens: they go into
-        // the file, where `secure_delete` has zeroed them, and the WAL is
-        // emptied. A reader in the way is `Busy`; the removal runs again
-        // and, finding the account gone, checkpoints again.
+        found(cleared).map_err(StoreError::from)?;
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("account-tokens-cleared", true);
+        // The WAL still holds pages with the sealed tokens: they go into the
+        // file, where `secure_delete` has zeroed them, and the WAL is emptied.
         let busy: i64 = lock(&self.writer)
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
             .map_err(crate::Error::from)?;
         if busy != 0 {
             return Err(StoreError::Busy);
         }
-        found(deleted).map_err(StoreError::from)
+        self.write(|c| {
+            let id = id.to_bytes();
+            c.execute("DELETE FROM jobs WHERE account = ?1", [id])?;
+            found(c.execute("DELETE FROM accounts WHERE id = ?1", [id])?)
+        })
     }
 
     fn set_account_state(&self, id: AccountId, s: AccountState) -> Result<(), StoreError> {
