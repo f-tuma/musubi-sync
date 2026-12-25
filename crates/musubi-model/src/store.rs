@@ -987,7 +987,8 @@ pub struct OccurrenceRow {
 pub struct SeriesSpan {
     /// Start of the first occurrence.
     pub first: Timestamp,
-    /// End of the last occurrence; `None` if unbounded.
+    /// End of the last occurrence; `None` if unbounded or, for an indexed
+    /// series, not reached by `indexed_until` yet.
     pub last: Option<Timestamp>,
     /// Rows exist for all occurrences starting before this instant.
     pub indexed_until: Timestamp,
@@ -1020,6 +1021,10 @@ pub struct SeriesExtension {
     pub rows: Vec<OccurrenceRow>,
     /// New horizon.
     pub indexed_until: Timestamp,
+    /// End of the last occurrence ([`SeriesSpan::last`]) when the series ended
+    /// before `indexed_until`, from the same expansion as `rows`, so a series
+    /// stored before the end was known gets it here.
+    pub last: Option<Timestamp>,
 }
 
 /// The kinds whose items have occurrences, and so the kinds a range returns.
