@@ -11,22 +11,11 @@ use std::path::Path;
 /// named, so a marker may move with its code.
 const ALLOWED: &[(&str, &[&str])] = &[
     (
-        "S3b",
-        &[
-            "shortcut: until that retry, and for an exception the read",
-            "shortcut: our own earlier write of the instance, applied",
-        ],
-    ),
-    (
         "S5b",
         &[
             "shortcut: an item of exceptions only (an invitation to",
             "shortcut: without the recurrence core (the dependency",
         ],
-    ),
-    (
-        "S6",
-        &["shortcut: `last` stays unknown (None), so ended series are"],
     ),
     (
         "S7",

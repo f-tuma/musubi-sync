@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use musubi_model::event::PatchObject;
 use musubi_model::store::{
-    AcceptBody, CanonicalJson, EntityView, Include, MutationOp, Pos, created_placement,
+    AcceptBody, CanonicalJson, EntityView, Include, MutationOp, PlacementWrite, Pos,
+    created_placement,
 };
 use musubi_model::{
     CollectionId, EntityId, EntityKind, ItemId, MutationError, PlacementId, Storage, StoreError,
@@ -250,15 +251,16 @@ impl<S: Storage + 'static> Engine<S> {
     /// (plan K3): its state from its last raw state again, with its
     /// mutations still on their way applied over it.
     pub async fn compensate(&self, tenant: TenantId, entity: EntityId) -> Result<(), EngineError> {
-        self.compensate_settled(tenant, entity, Vec::new()).await
+        self.compensate_with(tenant, entity, None).await
     }
 
-    /// [`Engine::compensate`] without the mutations in `settled`.
-    pub(crate) async fn compensate_settled(
+    /// [`Engine::compensate`] which ends the mutations of `refused` in the
+    /// same transaction.
+    pub(crate) async fn compensate_with(
         &self,
         tenant: TenantId,
         entity: EntityId,
-        settled: Vec<Pos>,
+        refused: Option<PlacementWrite>,
     ) -> Result<(), EngineError> {
         let accounts = self.ctl(move |c| c.accounts(tenant)).await?;
         let cols = self.collections(tenant).await?;
@@ -277,7 +279,7 @@ impl<S: Storage + 'static> Engine<S> {
                     .map(|(_, c)| *c)?;
                 crate::ingest::redecode_write(item, &codecs, index)?.canonical
             };
-            project::compensate(s, tenant, entity, &settled, decode, &ov, index)
+            project::compensate(s, tenant, entity, refused, decode, &ov, index)
         })
         .await
     }
@@ -297,7 +299,7 @@ impl<S: Storage + 'static> Engine<S> {
 /// Suggested wait after `ProjectionLagging`.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 
-const PLACEMENTS: Include = Include {
+pub(crate) const PLACEMENTS: Include = Include {
     placements: true,
     raw: false,
 };

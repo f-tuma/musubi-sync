@@ -595,11 +595,22 @@ paths:
       summary: Close a conflict (admin scope)
       description: |
         `dismiss` keeps what won (`200`). `restore` accepts a new update
-        mutation that sets the field back to `ours` (needs `Idempotency-Key`;
+        mutation that sets the field back to `ours`; where the provider keeps
+        the changed occurrence of a series as an event of its own, it is a
+        mutation of that event (needs `Idempotency-Key`;
         `202` with `mutation` and `position`; `422 not_restorable` for a
-        whole-entity conflict). `409 resolved` once closed, a retry of a
-        restore that went through included. `404 not_found` when a closed
-        conflict was removed after the node's retention (30 days by default);
+        whole-entity conflict, which stays open, and for one about a deleted
+        entity or an occurrence its series no longer has, which it closes;
+        `422 unsupported_field` with `fields` when the occurrences of the
+        series cannot be told from its rule, or a part of `ours` has no place
+        in what the event is now: the conflict stays open;
+        `503 busy` with `Retry-After` (1 to 60 s, by when the node can ask
+        the provider next) while it is not known what the provider has after a
+        deletion: the conflict stays open and the same request
+        works later). `409 resolved` once closed: also a retry of a
+        restore that went through, or of one whose `422 not_restorable`
+        closed the conflict. `404 not_found` when a closed conflict was
+        removed after the node's retention (30 days by default);
         an open one is never removed.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
@@ -1032,7 +1043,8 @@ components:
         `replaying`: the node replays its accept log after a start;
         `projection_lagging`: the projection did not reach `position` within
         2 s; `accept_backpressure`: too many accepted mutations wait for the
-        projection; `stopping`. Retry after `Retry-After` seconds.
+        projection; `busy`: what the request is about is being settled with the
+        provider; `stopping`. Retry after `Retry-After` seconds.
       headers:
         Retry-After: { schema: { type: integer } }
       content:

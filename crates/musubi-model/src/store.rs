@@ -136,6 +136,24 @@ pub trait TenantStore: Send {
         masters: &[RemoteKey],
     ) -> Result<Vec<(RemoteKey, RemoteKey)>, StoreError>;
 
+    /// The key of the exception of the series `master` of `col` (as in
+    /// [`TenantStore::exceptions_of`]) for its occurrence `at`: a live one
+    /// first, else the last one deleted and not pruned yet.
+    fn exception_at(
+        &self,
+        col: CollectionId,
+        master: &RemoteKey,
+        at: Timestamp,
+    ) -> Result<Option<RemoteKey>, StoreError>;
+
+    /// The [`PendingException`]s of the placements in `col`, by placement and
+    /// occurrence. `Corrupt` for a row in a state this version does not know.
+    fn pending_exceptions(&self, col: CollectionId) -> Result<Vec<PendingException>, StoreError>;
+
+    /// Writes `w` in one transaction, for exceptions that change without a
+    /// page of the provider ([`PageWrite::exceptions`]).
+    fn write_exceptions(&mut self, w: &[ExceptionWrite]) -> Result<(), StoreError>;
+
     /// The live items of `col` that are exceptions of a series that is not live
     /// there: its master is tombstoned or was never stored. In key order,
     /// without raw content; provisional items are left out.
@@ -412,15 +430,16 @@ pub trait TenantStore: Send {
     /// at or below the projection watermark, at most `limit` (reads
     /// `outbox.db`). Called by the delivery worker.
     ///
-    /// A `sent` delivery whose [`Settled`] is in `main.db` has ended `synced`,
-    /// here and in every read of deliveries below, also while its `Outcome`
-    /// is not in the outbox.
+    /// A delivery whose [`Settled`] is in `main.db` has ended as [`Answer`]
+    /// says, here and in every read of deliveries below, also while its
+    /// `Outcome` is not in the outbox.
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError>;
 
     /// The deliveries whose [`Settled`] is in `main.db` and whose `Outcome` is
-    /// not in the outbox, in position order: the delivery worker records it,
-    /// so that the outbox can prune them.
-    fn unrecorded(&self) -> Result<Vec<(Pos, PlacementId)>, StoreError>;
+    /// not in the outbox, in position order, with the state and the outcome
+    /// `main.db` ends them with: the delivery worker records it, so that the
+    /// outbox can prune them.
+    fn unrecorded(&self) -> Result<Vec<DueDelivery>, StoreError>;
 
     /// Every delivery in state `sent` of an entity of `kind`, in position
     /// order (reads `outbox.db`): what may have reached the provider without
@@ -615,20 +634,37 @@ pub struct PlacementWrite {
     pub delivered_hash: Option<RawHash>,
     /// New delivery state of the placement.
     pub delivery: Option<Delivery>,
-    /// The deliveries to this placement the provider's answer confirms.
+    /// The deliveries to this placement this write ends.
     pub settled: Vec<Settled>,
 }
 
-/// A delivery the provider confirmed, stored in the transaction of the state
-/// it answered with ([`PlacementWrite::settled`]). Durable with that state, it
-/// proves the delivery `synced` before the `Outcome` in the accept log is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The end of a delivery, stored in the transaction of the state it leaves
+/// ([`PlacementWrite::settled`]): the provider's state after a write, the
+/// entity without the edit after a refusal. Durable with that state, it proves
+/// the end before the `Outcome` in the accept log is, so nobody sees one
+/// without the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settled {
     /// The mutation; its position is never used again.
     pub mutation: Pos,
-    /// [`SentBody::sent_at`] of the send the provider answered, so that it
-    /// proves nothing about another one.
-    pub sent_at: Timestamp,
+    /// How it ended.
+    pub answer: Answer,
+}
+
+/// See [`Settled`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The provider has it: `synced`.
+    Applied {
+        /// [`SentBody::sent_at`] of the send the provider answered, so that it
+        /// proves nothing about another one.
+        sent_at: Timestamp,
+    },
+    /// Refused for good, so never sent again: `failed`.
+    Refused {
+        /// [`OutcomeBody::outcome`], as JSON text.
+        outcome: String,
+    },
 }
 
 /// A provider's state of an item ([`PlacementWrite::stored`]).
@@ -874,6 +910,61 @@ pub struct PageWrite {
     /// New [`Versions`] of items, matched by key once the upserts and
     /// removals are written. An unknown key is ignored.
     pub versions: Vec<(RemoteKey, Versions)>,
+    /// Changes of the pending exceptions the page settles, written with it.
+    pub exceptions: Vec<ExceptionWrite>,
+}
+
+/// A changed occurrence of a series that a write of ours makes an object of its
+/// own at a provider that keeps exceptions apart. Recorded before that write,
+/// it tells which object at the provider the occurrence becomes, until the
+/// object is an item here and the occurrence has left the series.
+#[derive(Debug, Clone)]
+pub struct PendingException {
+    /// The placement of the series.
+    pub placement: PlacementId,
+    /// The entity of the series.
+    pub entity: EntityId,
+    /// The last mutation the write carries: later ones are not in `wanted`.
+    pub mutation: Pos,
+    /// The member of `recurrenceOverrides` the object takes over.
+    pub occurrence: String,
+    /// The provider's key of the object, in the collection of the placement.
+    pub key: RemoteKey,
+    /// The content the provider is to hold there, in the form the codec of the
+    /// provider compares. Whole, so that it holds whatever becomes of the series.
+    pub wanted: CanonicalJson,
+    /// How far it got.
+    pub state: ExceptionState,
+}
+
+/// How far a [`PendingException`] got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExceptionState {
+    /// The write may have reached the provider.
+    Sent,
+    /// The provider confirmed the write; the object is no item here yet.
+    Written,
+    /// The object is an item here and the occurrence left the series, while
+    /// `mutation` may still be replayed over the provider's state.
+    Handed,
+    /// As `Handed`, but the object has someone else's content: ours of the
+    /// occurrence is a conflict.
+    Lost,
+}
+
+/// A change of the pending exceptions.
+#[derive(Debug, Clone)]
+pub enum ExceptionWrite {
+    /// Stores the row, over one of the same placement and occurrence.
+    Put(PendingException),
+    /// Removes the row of `occurrence`; none is fine.
+    Remove {
+        /// The placement of the series.
+        placement: PlacementId,
+        /// The member of `recurrenceOverrides`.
+        occurrence: String,
+    },
 }
 
 /// What is known of the versions an item went through at the provider, kept
@@ -993,7 +1084,8 @@ pub struct OccurrenceRow {
 pub struct SeriesSpan {
     /// Start of the first occurrence.
     pub first: Timestamp,
-    /// End of the last occurrence; `None` if unbounded.
+    /// End of the last occurrence; `None` if unbounded or, for an indexed
+    /// series, not reached by `indexed_until` yet.
     pub last: Option<Timestamp>,
     /// Rows exist for all occurrences starting before this instant.
     pub indexed_until: Timestamp,
@@ -1026,6 +1118,10 @@ pub struct SeriesExtension {
     pub rows: Vec<OccurrenceRow>,
     /// New horizon.
     pub indexed_until: Timestamp,
+    /// End of the last occurrence ([`SeriesSpan::last`]) when the series ended
+    /// before `indexed_until`, from the same expansion as `rows`, so a series
+    /// stored before the end was known gets it here.
+    pub last: Option<Timestamp>,
 }
 
 /// The kinds whose items have occurrences, and so the kinds a range returns.

@@ -67,15 +67,23 @@ const TABLE: &[(&str, &str)] = &[
     ("initial_read", "yyyy"),
     ("kill_mid_page", "yyy-"),
     ("mixed_calendar", "-yyy"),
+    // Plan 5.5. CalDAV knows neither the own address (S9) nor RFC 6638
+    // scheduling: `scenarios::RSVP_SKIPS`.
+    ("organizer_cancel", "yyyy"),
+    ("organizer_invite", "ysss"),
+    ("organizer_invite_unscheduled", "-yyy"),
+    ("organizer_move", "yyyy"),
+    ("organizer_uninvite", "yyyy"),
     ("pagination", "yyyy"),
     ("rate_limited", "yyys"),
     ("reauth", "yyyy"),
+    ("rsvp_foreign_reply", "yyyy"),
+    ("rsvp_own_reply", "ysss"),
     ("unauthorized_kind", "y---"),
     ("unchanged", "yyyy"),
     ("unknown_fields", "yyyy"),
     // The write suite (plan, chapter 8). `s` is a "—" cell of the plan's
-    // table, the reason in the scenario's `skip`. `rsvp_*` and
-    // `organizer_*` (chapter 5.5) are pending K8.
+    // table, the reason in the scenario's `skip`.
     ("write_cancel_occurrence", "yyyy"),
     ("write_coalesce", "yyyy"),
     ("write_collision", "ysss"),

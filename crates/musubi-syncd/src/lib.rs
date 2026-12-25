@@ -69,7 +69,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use jiff::Timestamp;
 use musubi_dav::{DavConfig, DavProvider, DavSetup, Profile};
-use musubi_engine::{Codecs, DecodeFn, Engine, Providers, Turn, TurnFn, WriteFn};
+use musubi_engine::{
+    Codecs, DecodeFn, Engine, Exception, Exceptions, Providers, Turn, TurnFn, WriteFn,
+};
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::control::{ApiKeyHash, Scope};
@@ -222,7 +224,7 @@ impl App {
                         task_write: Some(WriteFn::of::<Task, TasksCodec>()),
                         contact_write: Some(WriteFn::of::<Contact, PeopleCodec>()),
                         created_key: Some(musubi_google::created_key),
-                        exceptions: Some(musubi_google::exceptions),
+                        exceptions: Some(google_exceptions()),
                         own_address: Some(musubi_google::own_address),
                         excerpt: Some(musubi_google::excerpt),
                     },
@@ -420,6 +422,23 @@ impl App {
         tokio::task::spawn_blocking(move || f(&app))
             .await
             .map_err(|e| ApiError::internal(&e))?
+    }
+}
+
+/// How Google keeps the changed occurrences of a series: each an event of its
+/// own.
+pub fn google_exceptions() -> Exceptions {
+    Exceptions {
+        of: |req| {
+            let list = musubi_google::exceptions(req).into_iter();
+            list.map(|(key, occurrence, wanted)| Exception {
+                key,
+                occurrence,
+                wanted,
+            })
+            .collect()
+        },
+        holds: musubi_google::holds,
     }
 }
 
