@@ -607,9 +607,9 @@ pub(crate) async fn resolve_conflict(
         let p = match app.engine.restoring(tenant, &row).await? {
             Restoring::Edit(p) => p,
             // The conflict keeps our version for the same request later.
-            Restoring::Later => {
+            Restoring::Later(wait) => {
                 return Err(ApiError {
-                    retry_after: Some(1),
+                    retry_after: Some(wait.as_secs()),
                     ..ApiError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "busy",

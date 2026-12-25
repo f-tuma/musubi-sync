@@ -2,6 +2,8 @@
 //! (docs/plan/phase3.md 5.2). An occurrence the provider keeps as an object of
 //! its own is an entity of its own: its version goes there.
 
+use std::time::Duration;
+
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use musubi_model::event::PatchObject;
@@ -35,6 +37,13 @@ const OWN: &[&str] = &[
     "useDefaultAlerts",
 ];
 
+/// How soon to ask again while a deletion is on its way to the provider.
+const SOON: Duration = Duration::from_secs(1);
+
+/// The longest a restore is told to wait: a sync may show what the provider
+/// has before the next check of the item.
+const LONGEST: Duration = Duration::from_secs(60);
+
 /// What a restore of the losing value of a conflict comes to.
 #[derive(Debug)]
 pub enum Restoring {
@@ -42,8 +51,9 @@ pub enum Restoring {
     Edit(Proposal),
     /// Not known yet: a deletion is on its way to the provider, or the
     /// provider has not shown since what it keeps. The same restore works, or
-    /// turns out to be [`Restoring::Never`], once it is known.
-    Later,
+    /// turns out to be [`Restoring::Never`], once it is known: ask again after
+    /// this long.
+    Later(Duration),
     /// The entity is deleted, or its series no longer has the occurrence.
     Never,
 }
@@ -68,7 +78,7 @@ impl<S: Storage + 'static> Engine<S> {
         let Some(doc) = live(&entity)? else {
             return Ok(match entity.tombstone && settled {
                 true => Restoring::Never,
-                false => Restoring::Later,
+                false => Restoring::Later(SOON),
             });
         };
         let path = merge::segments(&row.field);
@@ -86,7 +96,7 @@ impl<S: Storage + 'static> Engine<S> {
                     let gone = settled && (now.is_some() || own.tombstone);
                     return Ok(match gone {
                         true => Restoring::Never,
-                        false => Restoring::Later,
+                        false => Restoring::Later(SOON),
                     });
                 }
                 if let Some((own, now)) = now {
@@ -94,7 +104,7 @@ impl<S: Storage + 'static> Engine<S> {
                     return Ok(Restoring::Edit(proposal(&own, op, patch)));
                 }
                 if !dropped(&own) {
-                    return Ok(Restoring::Later);
+                    return Ok(Restoring::Later(wait(&own, self.now())));
                 }
             }
         }
@@ -172,6 +182,15 @@ fn cancelled(doc: &Map) -> bool {
 /// [`Versions::confirmed`]: musubi_model::store::Versions::confirmed
 fn dropped(own: &ItemState) -> bool {
     own.tombstone && own.versions.as_ref().is_none_or(|v| v.confirmed)
+}
+
+/// How long until it may be known what the provider keeps of the occurrence
+/// `own`: until its next check once it is deleted there.
+fn wait(own: &ItemState, now: Timestamp) -> Duration {
+    let marks = own.versions.as_ref().filter(|_| own.tombstone);
+    let check = marks.and_then(|v| v.check_at);
+    let left = check.and_then(|at| Duration::try_from(at.duration_since(now)).ok());
+    left.unwrap_or(SOON).clamp(SOON, LONGEST)
 }
 
 /// Whether one of `conflicts` of the series `e` is about its occurrence `at`.
@@ -318,6 +337,8 @@ fn corrupt(e: serde_json::Error) -> StoreError {
 
 #[cfg(test)]
 mod tests {
+    use musubi_model::store::Versions;
+    use musubi_model::{ItemId, RawHash, RemoteKey, Validator};
     use serde_json::json;
 
     use super::*;
@@ -352,6 +373,36 @@ mod tests {
         ] {
             assert_eq!(has(rid), want, "{rid}");
         }
+    }
+
+    #[test]
+    fn a_restore_waits_for_the_next_check_of_the_deleted_occurrence() {
+        let now = Timestamp::UNIX_EPOCH + 1.hour();
+        let secs = |tombstone: bool, check: Option<i64>| {
+            let own = ItemState {
+                key: RemoteKey("k".into()),
+                item: ItemId::from_u128(1),
+                entity: EntityId::from_u128(1),
+                validator: Validator("1".into()),
+                raw_hash: RawHash([0; 32]),
+                schema_version: 1,
+                mapping_version: 1,
+                tombstone,
+                indexed_until: None,
+                versions: Some(Versions {
+                    check_at: check.map(|s| now + s.seconds()),
+                    ..Versions::default()
+                }),
+            };
+            wait(&own, now).as_secs()
+        };
+        assert_eq!(secs(true, Some(30)), 30);
+        assert_eq!(secs(true, Some(600)), 60);
+        assert_eq!(secs(true, Some(0)), 1);
+        assert_eq!(secs(true, Some(-5)), 1);
+        assert_eq!(secs(true, None), 1);
+        // Not deleted there yet: the check is about what it was before.
+        assert_eq!(secs(false, Some(30)), 1);
     }
 
     #[test]

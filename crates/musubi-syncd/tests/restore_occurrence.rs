@@ -17,8 +17,9 @@ async fn conflicts(w: &World, id: &str) -> Vec<Value> {
     v["conflicts"].as_array().expect("conflicts").clone()
 }
 
-/// Asks to restore our version of the conflict `row`, always with one key.
-async fn ask(w: &World, row: &Value) -> (u16, Value) {
+/// Asks to restore our version of the conflict `row`, always with one key: the
+/// status, the body and the `Retry-After`.
+async fn ask(w: &World, row: &Value) -> (u16, Value, Option<u64>) {
     let cid = row["id"].as_str().expect("id");
     let url = format!("{}/v1/conflicts/{cid}/resolve", w.api.base);
     let sent = w.api.http.post(url).bearer_auth(&w.admin);
@@ -26,9 +27,11 @@ async fn ask(w: &World, row: &Value) -> (u16, Value) {
     let sent = sent.json(&json!({ "action": "restore" })).send().await;
     let sent = sent.expect("send");
     let s = sent.status().as_u16();
+    let after = sent.headers().get("Retry-After");
+    let after = after.map(|v| v.to_str().expect("text").parse().expect("seconds"));
     // Whoever is told to retry is told when.
-    assert_eq!(sent.headers().contains_key("Retry-After"), s == 503);
-    (s, sent.json().await.expect("json"))
+    assert_eq!(after.is_some(), s == 503);
+    (s, sent.json().await.expect("json"), after)
 }
 
 /// Restores our version of the only conflict of the series `id`, twice as a
@@ -37,22 +40,23 @@ async fn ask(w: &World, row: &Value) -> (u16, Value) {
 async fn resolved(w: &World, id: &str) -> (u16, Value) {
     let rows = conflicts(w, id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
-    let first = ask(w, &rows[0]).await;
-    let (s, v) = ask(w, &rows[0]).await;
+    let (status, first, _) = ask(w, &rows[0]).await;
+    let (s, v, _) = ask(w, &rows[0]).await;
     assert_eq!((s, &v["error"]), (409, &json!("resolved")), "{v}");
     assert_eq!(conflicts(w, id).await, [json!(null); 0]);
-    first
+    (status, first)
 }
 
 /// The restore has to wait, however often it is asked for, and the conflict
-/// keeps our version.
-async fn waits(w: &World, id: &str) {
+/// keeps our version. It is told to come back in `after` seconds.
+async fn waits(w: &World, id: &str, after: u64) {
     let rows = conflicts(w, id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["ours"]["title"], "Demo", "{rows:?}");
     for _ in 0..2 {
-        let (s, v) = ask(w, &rows[0]).await;
+        let (s, v, told) = ask(w, &rows[0]).await;
         assert_eq!((s, &v["error"]), (503, &json!("busy")), "{v}");
+        assert_eq!(told, Some(after));
         assert_eq!(conflicts(w, id).await, rows);
     }
 }
@@ -164,6 +168,11 @@ async fn delete(w: &World, id: &str) {
     assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
 }
 
+/// The `Retry-After` while the deletion is on its way to Google, and once only
+/// a sync or the check minutes later shows what Google keeps.
+const ON_ITS_WAY: u64 = 1;
+const UNTIL_A_CHECK: u64 = 60;
+
 const WITHOUT_23RD: [&str; 4] = ["Daily", "Review", "Daily", "Daily"];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -181,7 +190,7 @@ async fn a_restore_during_the_deletion_of_the_occurrence_works_after_it() {
     w.fake.hold_next(google::Endpoint::EventsDelete, 1);
     tokio::join!(deleted(&w), async {
         w.fake.holding(1).await;
-        waits(&w, &id).await;
+        waits(&w, &id, ON_ITS_WAY).await;
         w.fake.release_next();
     });
     comes_back(&w, &id).await;
@@ -194,7 +203,7 @@ async fn a_deleted_occurrence_that_cannot_be_read_back_is_restored_after_a_sync(
     w.fake.fail(google::Endpoint::EventsGet, refused, u32::MAX);
     let own = deleted(&w).await;
     assert_eq!(titles(&w).await, WITHOUT_23RD);
-    waits(&w, &id).await;
+    waits(&w, &id, UNTIL_A_CHECK).await;
     w.fake.clear_faults();
     listed_cancelled(&w, &own).await;
     comes_back(&w, &id).await;
@@ -250,7 +259,7 @@ async fn a_listing_from_before_the_deletion_does_not_show_what_is_kept() {
     })
     .await;
     assert_eq!(titles(&w).await, WITHOUT_23RD);
-    waits(&w, &id).await;
+    waits(&w, &id, UNTIL_A_CHECK).await;
 
     w.fake.release_next();
     listed_cancelled(&w, &own).await;
@@ -277,6 +286,30 @@ async fn a_deleted_occurrence_without_a_conflict_is_not_read_back() {
     assert_eq!(titles(&w).await, ["Daily", "Daily", "Daily"]);
 }
 
+/// A listing that shows an occurrence deleted here may be from before the
+/// deletion: one read tells that Google has it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_occurrence_brought_back_at_google_is_read_once() {
+    let (w, _) = lost_to(|e| e["summary"] = json!("Theirs")).await;
+    let cal = w.fake.primary();
+    let held = w.fake.snapshot(&cal);
+    let review = held.values().find(|e| e["summary"] == "Review");
+    let mut review = review.expect("the occurrence").clone();
+    let own = titled(&w, "Review").await;
+    delete(&w, &own).await;
+    let before = reads(&w);
+
+    review["summary"] = json!("Back");
+    w.fake.put_event(&cal, review);
+    w.fake.clear_faults();
+    let want = ["Daily", "Back", "Daily", "Theirs", "Daily"];
+    until("the occurrence again", async || {
+        (titles(&w).await == want).then_some(())
+    })
+    .await;
+    assert_eq!(reads(&w), before + 1);
+}
+
 /// The deletion is done, and nothing more goes to Google for now.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rate_limit_of_the_read_back_makes_the_account_wait() {
@@ -285,7 +318,7 @@ async fn a_rate_limit_of_the_read_back_makes_the_account_wait() {
     w.fake.fail(google::Endpoint::EventsGet, limited, u32::MAX);
     deleted(&w).await;
     assert_eq!(titles(&w).await, WITHOUT_23RD);
-    waits(&w, &id).await;
+    waits(&w, &id, UNTIL_A_CHECK).await;
     w.fake.clear_faults();
 
     let e = get(&w.api, &w.read, &format!("/v1/entities/{id}")).await;
@@ -306,7 +339,7 @@ async fn our_version_is_lost_once_the_series_is_deleted() {
     w.fake.hold_next(google::Endpoint::EventsDelete, 1);
     tokio::join!(delete(&w, &id), async {
         w.fake.holding(1).await;
-        waits(&w, &id).await;
+        waits(&w, &id, ON_ITS_WAY).await;
         w.fake.release_next();
     });
     is_lost(&w, &id).await;
