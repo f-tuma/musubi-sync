@@ -1791,11 +1791,12 @@ impl<S: Storage + 'static> Engine<S> {
                         continue;
                     };
                     match ingest::extension(kind, json.get(), r.indexed_until, until, row_limit) {
-                        Ok(rows) => out.push(SeriesExtension {
+                        Ok((rows, last)) => out.push(SeriesExtension {
                             entity: r.entity,
                             from: r.indexed_until,
                             rows,
                             indexed_until: until,
+                            last,
                         }),
                         Err(e) => tracing::warn!(entity = %r.entity, error = %e, "series index not extended"),
                     }

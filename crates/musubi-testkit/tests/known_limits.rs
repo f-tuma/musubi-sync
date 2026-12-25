@@ -18,10 +18,6 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "S6",
-        &["shortcut: `last` stays unknown (None), so ended series are"],
-    ),
-    (
         "S7",
         &[
             "shortcut: the follow-up delta after a full read journals",
