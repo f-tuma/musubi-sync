@@ -33,7 +33,8 @@ async fn a_dav_reread_survives_a_kill_and_keeps_ids_and_waiting_edits() {
 }
 
 async fn rounds(t: Target) {
-    let mut ws = Writes::start(&[]).await;
+    // Each round asks right after the full read of the round before.
+    let mut ws = Writes::start_with(&[], |c| c["sync"]["reread_every"] = json!(0.001)).await;
     for (i, kill) in KILLS.into_iter().enumerate() {
         println!("reread: {t:?} round {i}, kill at {kill:?}");
         round(&mut ws, t, i, kill).await;

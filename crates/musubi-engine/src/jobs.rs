@@ -258,7 +258,11 @@ impl<S: Storage + 'static> Engine<S> {
                 if matches!(e, EngineError::Sync(SyncError::Transient(_))) {
                     self.account_fails(account);
                 }
-                self.failed(job, &rec, &work, e, rev).await
+                let outcome = self.failed(job, &rec, &work, e, rev).await;
+                if let (Work::Sync(c), Outcome::Retry { due, .. }) = (&work, &outcome) {
+                    self.with_col(*c, |r| r.retry_at = Some(*due));
+                }
+                outcome
             }
         };
         if let Some(slot) = slot {
@@ -1503,7 +1507,10 @@ impl<S: Storage + 'static> Engine<S> {
         let c = &self.inner.config;
         let no_delta = delta_support(&*cx.provider, col) == Some(DeltaSupport::None);
         let (full_reads, full_only, quiet, hashed) = self.with_col(col.id, |rt| {
-            rt.full_reads = if full { rt.full_reads + 1 } else { 0 };
+            rt.retry_at = None;
+            // A full read on request replaces the cursor on purpose.
+            let asked = full && std::mem::take(&mut rt.reread);
+            rt.full_reads = if full && !asked { rt.full_reads + 1 } else { 0 };
             if !full {
                 // A delta worked: the cursor is usable again.
                 rt.full_only_until = None;
@@ -1611,7 +1618,12 @@ impl<S: Storage + 'static> Engine<S> {
         account: AccountId,
         id: CollectionId,
     ) -> Result<(), EngineError> {
-        let mut job = sync_job(tenant, account, id, Lane::Background, self.now());
+        // Not before the retry of a failed sync of the collection.
+        let due = self.now().max(
+            self.with_col(id, |rt| rt.retry_at)
+                .unwrap_or(Timestamp::MIN),
+        );
+        let mut job = sync_job(tenant, account, id, Lane::Background, due);
         job.dedup = Some(format!("full:{id}"));
         self.enqueue(job).await
     }
