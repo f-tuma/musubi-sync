@@ -433,8 +433,11 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
 /// rule) in the form its body decodes to: the earliest live occurrence is
 /// the base and every other one an override of it. An override at the
 /// base's own key patches the first occurrence alone and is folded into
-/// the base; a cancelled base beside live occurrences becomes an excluded
-/// one. Nothing is lost: the occurrences stay as they are.
+/// the base; a cancelled occurrence beside the base becomes an excluded
+/// one. Nothing is lost: the occurrences stay as they are. With every
+/// occurrence cancelled the item stays: the body decodes with the earliest
+/// as its base, whose members an item that holds it as excluded does not
+/// know (`write::some::same` compares such items).
 fn some_occurrences<T>(c: T) -> T
 where
     T: serde::Serialize + serde::de::DeserializeOwned + super::Item,
@@ -470,10 +473,6 @@ where
         .filter(|(k, _)| !NOT_PATCHED.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let live_beside = gone(&plain) && all.values().any(|o| !dropped(o));
-    if !all.contains_key(&first) && !live_beside {
-        return c;
-    }
     let at_key = |base: &Map, at: DateTime| {
         let mut m = base.clone();
         if m.contains_key("start") {
@@ -481,13 +480,14 @@ where
         }
         Value::Object(m)
     };
-    let mut occurrences: BTreeMap<DateTime, Option<Map>> = BTreeMap::new();
+    // Each occurrence: its members, unless excluded, and whether it is live.
+    let mut occurrences: BTreeMap<DateTime, (Option<Map>, bool)> = BTreeMap::new();
     for (&at, o) in all
         .iter()
         .chain((!all.contains_key(&first)).then_some((&first, &Map::new())))
     {
         if dropped(o) {
-            occurrences.insert(at, None);
+            occurrences.insert(at, (None, false));
             continue;
         }
         let mut v = match at == first {
@@ -500,11 +500,16 @@ where
         let Value::Object(v) = v else {
             return c;
         };
-        occurrences.insert(at, (!gone(&v)).then_some(v));
+        let live = !gone(&v);
+        occurrences.insert(at, (Some(v), live));
     }
-    let Some((&base_at, Some(base))) = occurrences.iter().find(|(_, o)| o.is_some()) else {
+    let live = occurrences.iter().find(|(_, (_, live))| *live);
+    let Some((&base_at, (Some(base), _))) = live else {
         return c;
     };
+    if base_at == first && !all.contains_key(&first) {
+        return c;
+    }
     let mut out: Map = m
         .iter()
         .filter(|(k, _)| NOT_PATCHED.contains(&k.as_str()) && *k != "recurrenceOverrides")
@@ -515,8 +520,8 @@ where
     let mut overrides = Map::new();
     for (at, o) in occurrences.iter().filter(|(at, _)| **at != base_at) {
         let p = match o {
-            None => excluded(),
-            Some(o) => match at_key(base, *at) {
+            (_, false) | (None, _) => excluded(),
+            (Some(o), true) => match at_key(base, *at) {
                 Value::Object(b) => super::diff(&b, o),
                 _ => return c,
             },

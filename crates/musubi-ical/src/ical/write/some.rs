@@ -130,6 +130,35 @@ pub(super) fn edit<T: Writable>(
     Ok((doc.render(changes)?, kept))
 }
 
+/// `got` and `new` are the same item of some occurrences: the same members
+/// shared by all, the same occurrences live with the same members, and the
+/// same ones cancelled,
+/// whatever members those keep. Which one is the base does not matter. An
+/// item every occurrence of which is cancelled decodes with the earliest as
+/// its base, whose members an item that holds it as excluded does not know.
+pub(super) fn same<T: Writable>(got: &Map, new: &Map) -> Res<bool> {
+    let shape = |m: &Map| {
+        let rules = m.get("recurrenceRules").and_then(Value::as_array);
+        m.get("recurrenceId").is_some()
+            && rules.is_none_or(|r| r.is_empty())
+            && m.get("recurrenceIdTimeZone") == m.get("timeZone")
+    };
+    // What every occurrence shares, besides which one is the base.
+    let shared = NOT_PATCHED
+        .iter()
+        .filter(|k| !["recurrenceId", "recurrenceOverrides"].contains(k))
+        .all(|k| got.get(*k) == new.get(*k));
+    if !shape(got) || !shape(new) || !shared {
+        return Ok(false);
+    }
+    let of = |m: &Map| -> Res<Occurrences> {
+        let first = member::<DateTime>(m, "recurrenceId")?
+            .ok_or_else(|| Unsupported::new("no recurrence id"))?;
+        occurrences::<T>(m, first)
+    };
+    Ok(of(got)? == of(new)?)
+}
+
 /// The key of the base occurrence of `item`: that of `old` while its
 /// recurrence id stays, else its recurrence id, read in its zone.
 fn base_key(item: &Map, old: &Map, first: DateTime) -> Res<DateTime> {

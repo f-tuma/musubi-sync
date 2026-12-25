@@ -274,8 +274,9 @@ fn written<T: Writable>(doc: &Doc<ICalendar>, old: &Map, new: &Map, named: Named
     };
     let got: T =
         super::decode(&out).map_err(|e| naming(Unsupported::new(e), || differing(old, &new)))?;
-    let wrong = differing(&obj(&got.project().0)?, &new);
-    if !wrong.is_empty() {
+    let got = obj(&got.project().0)?;
+    let wrong = differing(&got, &new);
+    if !wrong.is_empty() && !some::same::<T>(&got, &new)? {
         return refuse_fields(
             wrong,
             "the patched body does not decode to the patched item",

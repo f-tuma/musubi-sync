@@ -389,6 +389,68 @@ fn the_first_of_two_occurrences_is_edited_alone() {
     );
 }
 
+/// The bodies of `exceptions_only.ics` with the first (3 December), the
+/// second (10 December) or both occurrences cancelled.
+fn cancelled_bodies() -> (String, String, String) {
+    let base = body("exceptions_only.ics");
+    let second = (
+        "ORGANIZER:mailto:alex@example.com\nEND:VEVENT\nBEGIN:VEVENT\n",
+        "ORGANIZER:mailto:alex@example.com\nSTATUS:CANCELLED\nEND:VEVENT\nBEGIN:VEVENT\n",
+    );
+    let first = (
+        "ORGANIZER:mailto:alex@example.com\nEND:VEVENT\nEND:VCALENDAR\n",
+        "ORGANIZER:mailto:alex@example.com\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR\n",
+    );
+    (
+        replaced(&base, &[first]),
+        replaced(&base, &[second]),
+        replaced(&base, &[first, second]),
+    )
+}
+
+/// Once the first occurrence is cancelled the second is the base, and the
+/// body decodes with the earliest live occurrence as the base, or the
+/// earliest of all when none is live. Each occurrence is cancelled and
+/// restored on its own, in either order, and both in one patch.
+#[test]
+fn both_occurrences_are_cancelled_and_restored_in_either_order() {
+    let base = body("exceptions_only.ics");
+    let (no_first, no_second, neither) = cancelled_bodies();
+    let first = "recurrenceOverrides/2026-12-03T15:00:00";
+    let second = "recurrenceOverrides/2026-12-10T15:00:00";
+    let edit = |from: &str, patch: Value, to: &str| {
+        let out = encode(from, patch.clone()).unwrap_or_else(|e| panic!("{patch}: {e:?}"));
+        assert_eq!(out, to, "{patch}");
+        let crlf = encode(&from.replace('\n', "\r\n"), patch.clone())
+            .unwrap_or_else(|e| panic!("CRLF {patch}: {e:?}"));
+        assert_eq!(crlf, to.replace('\n', "\r\n"), "CRLF {patch}");
+    };
+    // The reviewer's cases: the second cancelled after the first, and the
+    // first restored.
+    edit(&no_first, json!({"status": "cancelled"}), &neither);
+    edit(&no_first, json!({second: {"excluded": true}}), &neither);
+    let back = replaced(&base, &[("SUMMARY:Sync\n", "SUMMARY:Back\n")]);
+    edit(&no_first, json!({first: {"title": "Back"}}), &back);
+    // Cancelled one after the other, in either order, and in one patch.
+    edit(&base, json!({first: {"excluded": true}}), &no_first);
+    edit(&base, json!({second: {"excluded": true}}), &no_second);
+    edit(&no_second, json!({"status": "cancelled"}), &neither);
+    edit(
+        &base,
+        json!({first: {"excluded": true}, second: {"excluded": true}}),
+        &neither,
+    );
+    // Restored one after the other, in either order.
+    edit(&neither, json!({"status": "confirmed"}), &no_second);
+    let later = json!({"title": "Sync (later)", "start": "2026-12-10T16:00:00"});
+    edit(&no_second, json!({second: later}), &base);
+    let mut later_live = later.clone();
+    later_live["status"] = json!("confirmed");
+    edit(&neither, json!({second: later_live}), &no_first);
+    let early = json!({"title": "Sync", "start": "2026-12-03T15:00:00"});
+    edit(&no_first, json!({first: early}), &base);
+}
+
 const INVITATIONS: &[&str] = &[
     "exceptions_only.ics",
     "invite_custom_zone.ics",
