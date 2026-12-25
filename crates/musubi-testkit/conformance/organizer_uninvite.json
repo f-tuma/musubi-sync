@@ -1,0 +1,13 @@
+{
+  "name": "organizer_uninvite",
+  "description": "The organizer removes an attendee: the provider holds the meeting without it, the other replies kept, without suppressing invitations.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "put", "ref": "m", "object": {"kind": "event", "title": "Meeting", "day": 3, "organizer": "{me}", "attendees": [{"email": "{me}", "status": "accepted"}, {"email": "ann@example.test", "status": "accepted"}, {"email": "bob@example.test", "status": "declined"}]}},
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "update", "ref": "m", "patch": {"participants/bob@example.test": null}},
+    {"op": "expect", "mutations": {"m": {"state": "synced"}}, "remote": [{"ref": "m", "attendees": {"{me}": "accepted", "ann@example.test": "accepted"}, "lacks": ["SCHEDULE-AGENT"]}], "conflicts": {"m": 0}, "converged": true},
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+  ]
+}

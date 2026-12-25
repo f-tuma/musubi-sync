@@ -141,7 +141,13 @@ impl Target for DavTarget {
             }
         };
         let u = name.split('.').next().unwrap_or_default().to_owned();
-        let body = render(&u, object, &member_uids(object, refs), self.icloud);
+        let body = render(
+            &u,
+            object,
+            &member_uids(object, refs),
+            self.icloud,
+            &self.me(),
+        );
         Ok(self.d.put(&col, &name, &body))
     }
 
@@ -230,5 +236,11 @@ impl Target for DavTarget {
 
     fn home(&self, kind: Kind) -> Result<String, Skip> {
         Ok(self.defaults[&kind].clone())
+    }
+
+    /// The fake has no principal address; the account's user at a test
+    /// domain stands for it.
+    fn me(&self) -> String {
+        "alice@example.test".into()
     }
 }

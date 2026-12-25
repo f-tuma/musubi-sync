@@ -212,7 +212,7 @@ impl Target for RadicaleTarget {
             }
         };
         let u = name.split('.').next().unwrap_or_default().to_owned();
-        let body = render(&u, object, &member_uids(object, refs), false);
+        let body = render(&u, object, &member_uids(object, refs), false, &self.me());
         Ok(self.r.put(&col, &name, &body).await)
     }
 
@@ -313,5 +313,11 @@ impl Target for RadicaleTarget {
 
     fn home(&self, kind: Kind) -> Result<String, Skip> {
         Ok(self.home_of(kind))
+    }
+
+    /// Radicale has no principal address; the user at a test domain stands
+    /// for it.
+    fn me(&self) -> String {
+        format!("{}@example.test", radicale::USER)
     }
 }
