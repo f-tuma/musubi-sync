@@ -619,7 +619,7 @@ pub(crate) async fn resolve_conflict(
                     retry_after: Some(wait.as_secs()),
                     ..ApiError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        "busy",
+                        Code::Busy,
                         "what the provider has after a deletion is not known yet; the conflict stays open, retry",
                     )
                 });
@@ -630,7 +630,7 @@ pub(crate) async fn resolve_conflict(
                 }
                 return Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "not_restorable",
+                    Code::NotRestorable,
                     "what the conflict is about no longer exists; the conflict is closed",
                 ));
             }
