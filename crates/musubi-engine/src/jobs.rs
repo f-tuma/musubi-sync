@@ -1912,7 +1912,7 @@ impl<S: Storage + 'static> Engine<S> {
         self.read(tenant, |s| s.collections()).await
     }
 
-    async fn collection(
+    pub(crate) async fn collection(
         &self,
         tenant: TenantId,
         id: CollectionId,

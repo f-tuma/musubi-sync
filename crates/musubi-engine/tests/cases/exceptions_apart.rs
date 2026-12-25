@@ -2,6 +2,7 @@
 // write of it was on its way, and a write refused after a part of it. Uses
 // `handing` of `hand_over.rs`: the first occurrence of `a` is the object `a_x`.
 
+use musubi_engine::Restoring;
 use musubi_model::store::{CanonicalJson, ConflictRow};
 
 /// As [`handing`], with the series delivered first: the projected update
@@ -10,7 +11,11 @@ async fn handing_one() -> (H, Log, Pos, EntityId, serde_json::Value) {
     let (mut h, e, rev, log) = delivering().await;
     h.engine = h.engine_codecs(h.vault.clone(), handing_codecs());
     h.engine.record_log(records(&log, &h));
-    let rules = json!({ "recurrenceRules": ["FREQ=DAILY;COUNT=3"] });
+    // Whole seconds, unlike the clock's: only such a series can be expanded.
+    let rules = json!({
+        "start": "2030-01-07T09:00:00",
+        "recurrenceRules": ["FREQ=DAILY;COUNT=3"],
+    });
     projected(&h, &log, daily(e, rev, rules)).await;
     h.engine.deliver(TENANT).await.unwrap();
     let mut x = remote(&h, "a");
@@ -163,4 +168,38 @@ async fn an_occurrence_edited_again_after_a_lost_answer_is_taken_over_first() {
     assert_eq!(states(&h, first), vec![DeliveryState::Synced]);
     assert_eq!(states(&h, second), vec![DeliveryState::Conflict]);
     assert_eq!(h.fake.calls().apply, sent, "nothing is left to send");
+}
+
+/// How long a restore of `row` is told to wait.
+async fn told(h: &H, row: &ConflictRow) -> Duration {
+    match h.engine.restoring(TENANT, row).await.unwrap() {
+        Restoring::Later(wait) => wait,
+        done => panic!("not to wait for: {done:?}"),
+    }
+}
+
+/// The check of an occurrence deleted here cannot run while the provider has
+/// asked to wait, so a restore is not told to come back at once.
+#[tokio::test]
+async fn a_restore_waits_as_long_as_the_provider_asked() {
+    let (h, log, _m, e, x) = handing_one().await;
+    edited_during_the_write(&h, &x).await;
+    let row = lost_occurrence(&h, e);
+    let own = h.item("cal1", "a_x").entity;
+    let mut delete = daily(own, stored(&h, own).rev, json!({}));
+    delete.op = MutationOp::Delete;
+    let d = projected(&h, &log, delete).await;
+    let limited = SyncError::RateLimited { retry_after: Some(Duration::from_secs(1200)) };
+    h.fake.fail(Op::Fetch, limited);
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, d), vec![DeliveryState::Synced]);
+
+    assert_eq!(told(&h, &row).await, Duration::from_secs(60));
+    // The check is due since a minute, the provider asked for 9 more.
+    h.advance(Duration::from_secs(660));
+    assert_eq!(told(&h, &row).await, Duration::from_secs(60));
+    h.advance(Duration::from_secs(510));
+    assert_eq!(told(&h, &row).await, Duration::from_secs(30));
+    h.advance(Duration::from_secs(30));
+    assert_eq!(told(&h, &row).await, Duration::from_secs(1));
 }

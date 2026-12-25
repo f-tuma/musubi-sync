@@ -8,7 +8,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use musubi_model::event::PatchObject;
 use musubi_model::patch::Map;
-use musubi_model::store::{ConflictRow, EntityView, Include, ItemState, MutationOp};
+use musubi_model::store::{ConflictRow, EntityView, Include, ItemState, MutationOp, PlacementView};
 use musubi_model::{CalendarEvent, EntityId, EntityKind, MutationError, Storage};
 use musubi_model::{StoreError, TenantId, TenantStore};
 use musubi_recurrence::expand;
@@ -37,7 +37,8 @@ const OWN: &[&str] = &[
     "useDefaultAlerts",
 ];
 
-/// How soon to ask again while a deletion is on its way to the provider.
+/// How soon to ask again when nothing says how long it takes, as while a
+/// deletion is on its way to the provider.
 const SOON: Duration = Duration::from_secs(1);
 
 /// The longest a restore is told to wait: a sync may show what the provider
@@ -76,10 +77,10 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(Restoring::Never);
         };
         let Some(doc) = live(&entity)? else {
-            return Ok(match entity.tombstone && settled {
-                true => Restoring::Never,
-                false => Restoring::Later(SOON),
-            });
+            return match entity.tombstone && settled {
+                true => Ok(Restoring::Never),
+                false => self.later(tenant, row, &entity, None).await,
+            };
         };
         let path = merge::segments(&row.field);
         if let (EntityKind::Event, [first, rid, rest @ ..]) = (entity.kind, path.as_slice())
@@ -94,17 +95,20 @@ impl<S: Storage + 'static> Engine<S> {
                     && !has(&series, zone, rid, at)?
                 {
                     let gone = settled && (now.is_some() || own.tombstone);
-                    return Ok(match gone {
-                        true => Restoring::Never,
-                        false => Restoring::Later(SOON),
-                    });
+                    return match gone {
+                        true => Ok(Restoring::Never),
+                        false => self.later(tenant, row, &entity, None).await,
+                    };
                 }
                 if let Some((own, now)) = now {
                     let (op, patch) = apart(doc, rid, rest, ours, &now)?;
                     return Ok(Restoring::Edit(proposal(&own, op, patch)));
                 }
                 if !dropped(&own) {
-                    return Ok(Restoring::Later(wait(&own, self.now())));
+                    // Before the deletion is there, a check is about what was.
+                    let check = own.versions.filter(|_| own.tombstone);
+                    let check = check.and_then(|v| v.check_at);
+                    return self.later(tenant, row, &entity, check).await;
                 }
             }
         }
@@ -114,6 +118,27 @@ impl<S: Storage + 'static> Engine<S> {
             MutationOp::Update,
             patch,
         )))
+    }
+
+    /// [`Restoring::Later`] for the conflict `row` of `entity`: after `check`,
+    /// the next check of what was deleted, and not while the provider has
+    /// asked to wait, when nothing goes to it.
+    async fn later(
+        &self,
+        tenant: TenantId,
+        row: &ConflictRow,
+        entity: &EntityView,
+        check: Option<Timestamp>,
+    ) -> Result<Restoring, EngineError> {
+        let mut at = check;
+        for p in placements(row, entity) {
+            let col = self.collection(tenant, p.collection).await?;
+            let Some(col) = col else { continue };
+            if let Some(rec) = self.account(col.account).await? {
+                at = at.max(self.rt(&rec).blocked_until);
+            }
+        }
+        Ok(Restoring::Later(wait(at, self.now())))
     }
 
     /// The entity `id`, and whether no edit of it waits for the provider,
@@ -145,9 +170,7 @@ impl<S: Storage + 'static> Engine<S> {
         series: &EntityView,
         at: Timestamp,
     ) -> Result<Option<ItemState>, EngineError> {
-        let mine = |p: &musubi_model::PlacementId| row.placement.is_none_or(|r| r == *p);
-        let items = series.placements.iter().filter(|p| mine(&p.id));
-        let items: Vec<_> = items.map(|p| p.item).collect();
+        let items: Vec<_> = placements(row, series).map(|p| p.item).collect();
         self.read(tenant, move |s| {
             for item in items {
                 let Some(master) = s.item(item, Include::default())? else {
@@ -162,6 +185,13 @@ impl<S: Storage + 'static> Engine<S> {
         })
         .await
     }
+}
+
+/// The placements of `e` that the conflict `row` is about.
+fn placements<'a>(row: &ConflictRow, e: &'a EntityView) -> impl Iterator<Item = &'a PlacementView> {
+    let mine = row.placement;
+    let all = e.placements.iter();
+    all.filter(move |p| mine.is_none_or(|m| m == p.id))
 }
 
 /// The document of `e`, unless it is deleted or cannot be decoded.
@@ -184,12 +214,9 @@ fn dropped(own: &ItemState) -> bool {
     own.tombstone && own.versions.as_ref().is_none_or(|v| v.confirmed)
 }
 
-/// How long until it may be known what the provider keeps of the occurrence
-/// `own`: until its next check once it is deleted there.
-fn wait(own: &ItemState, now: Timestamp) -> Duration {
-    let marks = own.versions.as_ref().filter(|_| own.tombstone);
-    let check = marks.and_then(|v| v.check_at);
-    let left = check.and_then(|at| Duration::try_from(at.duration_since(now)).ok());
+/// How long from `now` until `at`, when the provider can next show what it has.
+fn wait(at: Option<Timestamp>, now: Timestamp) -> Duration {
+    let left = at.and_then(|at| Duration::try_from(at.duration_since(now)).ok());
     left.unwrap_or(SOON).clamp(SOON, LONGEST)
 }
 
@@ -337,8 +364,6 @@ fn corrupt(e: serde_json::Error) -> StoreError {
 
 #[cfg(test)]
 mod tests {
-    use musubi_model::store::Versions;
-    use musubi_model::{ItemId, RawHash, RemoteKey, Validator};
     use serde_json::json;
 
     use super::*;
@@ -376,33 +401,14 @@ mod tests {
     }
 
     #[test]
-    fn a_restore_waits_for_the_next_check_of_the_deleted_occurrence() {
+    fn a_restore_waits_until_the_provider_can_be_asked() {
         let now = Timestamp::UNIX_EPOCH + 1.hour();
-        let secs = |tombstone: bool, check: Option<i64>| {
-            let own = ItemState {
-                key: RemoteKey("k".into()),
-                item: ItemId::from_u128(1),
-                entity: EntityId::from_u128(1),
-                validator: Validator("1".into()),
-                raw_hash: RawHash([0; 32]),
-                schema_version: 1,
-                mapping_version: 1,
-                tombstone,
-                indexed_until: None,
-                versions: Some(Versions {
-                    check_at: check.map(|s| now + s.seconds()),
-                    ..Versions::default()
-                }),
-            };
-            wait(&own, now).as_secs()
-        };
-        assert_eq!(secs(true, Some(30)), 30);
-        assert_eq!(secs(true, Some(600)), 60);
-        assert_eq!(secs(true, Some(0)), 1);
-        assert_eq!(secs(true, Some(-5)), 1);
-        assert_eq!(secs(true, None), 1);
-        // Not deleted there yet: the check is about what it was before.
-        assert_eq!(secs(false, Some(30)), 1);
+        let secs = |at: Option<i64>| wait(at.map(|s| now + s.seconds()), now).as_secs();
+        assert_eq!(secs(Some(30)), 30);
+        assert_eq!(secs(Some(600)), 60);
+        assert_eq!(secs(Some(0)), 1);
+        assert_eq!(secs(Some(-5)), 1);
+        assert_eq!(secs(None), 1);
     }
 
     #[test]

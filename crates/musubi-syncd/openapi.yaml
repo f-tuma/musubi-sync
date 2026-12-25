@@ -553,8 +553,8 @@ paths:
         `422 unsupported_field` with `fields` when the occurrences of the
         series cannot be told from its rule, or a part of `ours` has no place
         in what the event is now: the conflict stays open;
-        `503 busy` with `Retry-After` (1 to 60 s, by when the node asks the
-        provider next) while it is not known what the provider has after a
+        `503 busy` with `Retry-After` (1 to 60 s, by when the node can ask
+        the provider next) while it is not known what the provider has after a
         deletion: the conflict stays open and the same request
         works later). `409 resolved` once closed: also a retry of a
         restore that went through, or of one whose `422 not_restorable`
