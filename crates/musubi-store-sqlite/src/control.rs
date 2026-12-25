@@ -88,6 +88,11 @@ impl SqliteControl {
             return Err(StoreError::SchemaTooNew { found, supported });
         }
         let mut writer = connect_new(path, "FULL", 1000)?;
+        // A removed account's sealed credentials are overwritten, not left
+        // in free pages of the file.
+        writer
+            .pragma_update(None, "secure_delete", "ON")
+            .map_err(crate::Error::from)?;
         crate::schema::migrate_control(&mut writer)?;
         let reader = connect(path, "FULL", 1000)?;
         Ok(Self {
@@ -213,19 +218,32 @@ impl SqliteControl {
     /// Stores a sign-in in one transaction: the account, its `tokens`, its
     /// `endpoint` (`None` keeps the stored one) and `discovery`, the job that
     /// starts or resumes the account's reads. The account's error
-    /// goes.
+    /// goes. `false`, with nothing written, while the stored account is
+    /// `Removing`: its removal would delete what the sign-in stored.
+    #[must_use = "false means the account is being removed and nothing was stored"]
     pub fn sign_in(
         &self,
         a: &AccountRecord,
         tokens: &SealedTokens,
         endpoint: Option<&Endpoint>,
         discovery: &JobSpec,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let endpoint = endpoint
             .map(serde_json::to_string)
             .transpose()
             .map_err(crate::Error::from)?;
-        let (_, lane) = self.write(|c| {
+        let removing = enum_text(&AccountState::Removing)?;
+        let lane = self.write(|c| {
+            let state: Option<String> = c
+                .query_row(
+                    "SELECT state FROM accounts WHERE id = ?1",
+                    [a.id.to_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if state.as_deref() == Some(removing.as_str()) {
+                return Ok(None);
+            }
             upsert_account(c, a)?;
             found(c.execute(
                 "UPDATE accounts SET tokens = ?2, endpoint = coalesce(?3, endpoint),
@@ -233,12 +251,13 @@ impl SqliteControl {
                  WHERE id = ?1",
                 params![a.id.to_bytes(), tokens.0, endpoint],
             )?)?;
-            enqueue(c, discovery)
+            Ok(Some(enqueue(c, discovery)?.1))
         })?;
+        let Some(lane) = lane else { return Ok(false) };
         #[cfg(feature = "crash-points")]
         crate::crash::point("sign-in-committed", true);
         self.wakers.wake(lane);
-        Ok(())
+        Ok(true)
     }
 
     fn set_meta(&self, k: &str, v: i64) -> Result<(), StoreError> {
@@ -596,6 +615,8 @@ impl ControlStore for SqliteControl {
     }
 
     fn delete_account(&self, id: AccountId) -> Result<(), StoreError> {
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("account-delete", true);
         self.write(|c| {
             let id = id.to_bytes();
             found(c.execute("DELETE FROM accounts WHERE id = ?1", [id])?)?;
@@ -617,6 +638,10 @@ impl ControlStore for SqliteControl {
         })?;
         #[cfg(feature = "crash-points")]
         crate::crash::point("account-state-committed", true);
+        #[cfg(feature = "crash-points")]
+        if s == AccountState::Removing {
+            crate::crash::point("removing-committed", true);
+        }
         Ok(())
     }
 

@@ -52,6 +52,7 @@ mod candidates;
 mod echo;
 pub(crate) mod flight;
 mod record;
+mod removed;
 pub mod resolve;
 mod retry;
 pub mod status;
@@ -92,6 +93,8 @@ pub(crate) struct Worker {
     notify: Notify,
     /// Placements with a delivery task running.
     busy: Mutex<HashSet<PlacementId>>,
+    /// Woken whenever a placement leaves `busy` ([`Engine::end_deliveries`]).
+    idle: Notify,
     /// What this process recorded of deliveries the outbox may not show yet
     /// (the applier applies records after they are durable).
     seen: Mutex<HashMap<(TenantId, Pos, PlacementId), Seen>>,
@@ -454,6 +457,7 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(err) => Err(err),
                 };
                 lock(&e.inner.delivery.busy).remove(&p);
+                e.inner.delivery.idle.notify_waiters();
                 match r {
                     Ok(more) => more,
                     Err(err) => {
@@ -624,6 +628,12 @@ impl<S: Storage + 'static> Engine<S> {
         let Some(rec) = self.account(col.account).await? else {
             return self.fail(tenant, p, t, "collection_gone", None).await;
         };
+        // Nothing of an account being removed is sent any more.
+        if rec.state == AccountState::Removing {
+            return self
+                .fail(tenant, p, t, removed::ACCOUNT_REMOVED, None)
+                .await;
+        }
         // Nothing goes out before a new sign-in, so what surely was not sent
         // ends now, as if the credentials had failed it; the sign-in revives it.
         if rec.state == AccountState::ReauthRequired {

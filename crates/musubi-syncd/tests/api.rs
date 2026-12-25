@@ -172,6 +172,7 @@ async fn every_route_checks_credential_scope_and_tenant() {
     assert_eq!(s.0, 204);
 
     let acc = account(&n, a, 77);
+    let leaving = account(&n, a, 78);
     let (col, _) = n.write(a, acc, "cal", vec![event("e1", "1", 1)]);
     let window = "from=2026-01-05T00:00:00Z&to=2026-01-06T00:00:00Z";
     let (_, v) = n.get(&format!("/v1/entities?{window}"), &a_read).await;
@@ -284,6 +285,13 @@ async fn every_route_checks_credential_scope_and_tenant() {
             format!("/v1/accounts/{acc}"),
             None,
             Need::Read,
+        ),
+        r(
+            "DELETE",
+            "/v1/accounts/{id}",
+            format!("/v1/accounts/{leaving}"),
+            None,
+            Need::Admin,
         ),
         r(
             "GET",
@@ -502,7 +510,8 @@ async fn every_route_checks_credential_scope_and_tenant() {
             if rt.template == "/v1/admin/tenants/{id}/stats" {
                 assert_eq!(v["late_wakes"], json!(0), "{what}: {v}");
             }
-            if rt.need == Need::Instance || rt.template == "/v1/conflicts/{id}/resolve" {
+            let once = ["/v1/conflicts/{id}/resolve", "/v1/accounts/{id}"];
+            if rt.need == Need::Instance || (once.contains(&rt.template) && rt.method != "GET") {
                 break; // deletes, backups and dismissals succeed once
             }
         }

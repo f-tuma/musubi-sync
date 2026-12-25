@@ -93,6 +93,8 @@ paths:
         Profile `icloud` takes only `username` (the Apple ID) and `password`
         (an app-specific password) and connects to iCloud's fixed entries; any
         address field is `400 bad_request`. Its `unauthorized` carries `hint`.
+        A connect that finds the account `removing` answers
+        `409 account_removing` and stores nothing.
       requestBody:
         required: true
         content:
@@ -123,6 +125,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
   /v1/interest:
     post:
@@ -147,6 +150,39 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Account" }
         "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      summary: Disconnect the account (admin scope)
+      description: |
+        Removes the account and only it: its collections with their items
+        and entities (journalled as deletions), its stored credentials
+        (tokens, app password, endpoint), its jobs and its push channels,
+        which are stopped at the provider while it still answers. The other
+        accounts of the tenant and their items are not touched.
+
+        Answers `202` with the account in state `removing` once the removal
+        is recorded; it then runs on its own, also after a restart of the
+        node, and the account answers `404` once it is gone. Asking again
+        while it runs answers `202` again.
+
+        From the answer on nothing of the account is sent to its provider.
+        Every delivery to it that has not ended is `failed` with reason
+        `account_removed` before its collection goes; for one that was
+        `sent` or `uncertain`, `message` says that the provider may have the
+        write. A write already on its way when the removal began may still
+        arrive. A sign-in to the account while it is `removing` answers
+        `409 account_removing`; connecting the same provider account after
+        it is gone starts a new account with nothing of the old one.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+      responses:
+        "202":
+          description: The account, `removing`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
   /v1/collections:
     get:
@@ -945,7 +981,7 @@ components:
               placement: { $ref: "#/components/schemas/Id" }
               state: { $ref: "#/components/schemas/DeliveryState" }
               attempts: { type: integer, description: "Sends so far; a Conflict answered by the provider's write makes a second send" }
-              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported (`message` names what the provider cannot store); or why a create is not sent yet: collection_not_listed, until its list was read once after a start" }
+              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported (`message` names what the provider cannot store), account_removed (`DELETE /v1/accounts/{id}`); or why a create is not sent yet: collection_not_listed, until its list was read once after a start" }
               message: { type: [string, "null"] }
               candidates: { type: array, items: { type: string }, description: "Uncertain only: remote keys that may be the write" }
               deleted_candidates: { type: array, items: { type: string }, description: "Uncertain only: those of `candidates` that were deleted at the provider when they were found, so no entity shows them; adopting one deletes the entity" }
