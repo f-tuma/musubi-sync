@@ -1,0 +1,13 @@
+{
+  "name": "organizer_cancel",
+  "description": "The organizer cancels a meeting by deleting it: the provider no longer holds it, invitations are not suppressed (no Google sendUpdates=none), and the node converges.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "put", "ref": "m", "object": {"kind": "event", "title": "Meeting", "day": 3, "organizer": "{me}", "attendees": [{"email": "{me}", "status": "accepted"}, {"email": "ann@example.test", "status": "accepted"}]}},
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "delete", "ref": "m"},
+    {"op": "expect", "mutations": {"m": {"state": "synced"}}, "remote": [{"ref": "m", "count": 0}], "converged": true},
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+  ]
+}

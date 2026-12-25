@@ -1753,8 +1753,14 @@ impl TenantStore for SqliteTenant {
                     continue;
                 };
                 insert_occurrences(c, entity, item, col, &ext.rows)?;
-                c.prepare_cached("UPDATE entities SET indexed_until = ?2 WHERE id = ?1")?
-                    .execute(params![entity, us(ext.indexed_until)])?;
+                c.prepare_cached(
+                    "UPDATE entities SET indexed_until = ?2, series_last = ?3 WHERE id = ?1",
+                )?
+                .execute(params![
+                    entity,
+                    us(ext.indexed_until),
+                    ext.last.map(us)
+                ])?;
             }
             Ok(())
         })?)

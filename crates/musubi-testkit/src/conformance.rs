@@ -56,6 +56,12 @@ use serde_json::{Map, Value};
 
 use crate::harness::Api;
 
+mod fault;
+mod meeting;
+
+pub use fault::{Fault, Field};
+pub use meeting::{At, Attendee, ME, Meeting, Reply};
+
 /// One scenario file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +143,13 @@ pub enum Object {
         /// byte for byte.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unknown: Option<String>,
+        /// The organizer's address (`ORGANIZER`, Google `organizer`); `{me}`
+        /// is the account's own ([`Target::me`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        organizer: Option<String>,
+        /// The attendees (`ATTENDEE`, Google `attendees`), in order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attendees: Vec<Attendee>,
     },
     /// A task (`VTODO`).
     Task {
@@ -299,7 +312,10 @@ fn one() -> u32 {
 
 /// See [`Step::Write`]. The runner keeps the ref's entity id and base
 /// revision; `create` and a patch with `title` (or `name.full`) set the
-/// ref's label.
+/// ref's label. A ref `put` at the provider is found by its label. In the
+/// patch's keys and string values `{me}` is the account's own address
+/// ([`Target::me`]) and `{day:N}` the date `N` days from today (UTC,
+/// `YYYY-MM-DD`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Write {
@@ -329,6 +345,10 @@ pub struct Write {
     /// refused write leaves the ref as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<u16>,
+    /// The `error` code a refusal must carry (`not_own_attendee`, …); needs
+    /// `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     /// `update` with a `title`: post it this many times, the title
     /// suffixed with ` 1`, ` 2`, … (coalescing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -458,6 +478,13 @@ pub struct Remote {
     /// there ([`Target::occurrence`]), and `contains` and `lacks` hold for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<i64>,
+    /// The event starts at this time ([`Target::meeting`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<At>,
+    /// The event's attendees are exactly these addresses (`{me}` the
+    /// account's own), with these replies ([`Target::meeting`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attendees: Option<BTreeMap<String, Reply>>,
 }
 
 fn one_usize() -> usize {
@@ -473,91 +500,6 @@ pub struct RawContains {
     pub reference: String,
     /// The text.
     pub text: String,
-}
-
-/// A provider fault a scenario injects. Targets map it to their own error
-/// shape (Google's JSON errors, plain DAV statuses).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Fault {
-    /// `429` or `503`, optionally with `Retry-After` in seconds.
-    RateLimited {
-        /// HTTP status (`429` or `503`).
-        status: u16,
-        /// `Retry-After` in seconds.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retry_after: Option<u64>,
-    },
-    /// The credentials stop working (`401`) until [`Step::Reconnect`].
-    Unauthorized,
-    /// The account loses the authorization for one kind (a scope the user
-    /// did not grant) while the rest keeps working.
-    UnauthorizedKind {
-        /// The kind.
-        kind: Kind,
-    },
-    /// Every response is delayed.
-    Slow {
-        /// Delay in milliseconds.
-        ms: u64,
-    },
-    /// Every response is delayed by `ms` plus up to `jitter_ms`, a share
-    /// that varies by request (plan Z2).
-    Latency {
-        /// Base delay in milliseconds.
-        ms: u64,
-        /// Extra delay of at most this many milliseconds.
-        jitter_ms: u64,
-    },
-    /// The next writes are done, then the connection closes without an
-    /// answer (a timeout after the provider committed).
-    TimeoutAfterCommit,
-    /// The next conditional write of an object of `kind` finds the object
-    /// changed at the provider just before its precondition check: `field`
-    /// set to `value`. Its validator is stale, so the provider refuses it
-    /// (`412`; Google People `400 FAILED_PRECONDITION`).
-    StaleValidator {
-        /// Kind of the object written.
-        kind: Kind,
-        /// The field the concurrent edit sets.
-        field: Field,
-        /// Its value.
-        value: String,
-    },
-    /// After the next `PUT` of an object of `kind`, the server sets `field`
-    /// to `value` in what it stored, while its answer carries the ETag of
-    /// the body as sent (iCloud, T14).
-    Rewrite {
-        /// Kind of the object written.
-        kind: Kind,
-        /// The field the server sets.
-        field: Field,
-        /// Its value.
-        value: String,
-    },
-    /// The next writes that carry content are refused with `status`
-    /// (`400` or `403`, not a scope or rate error).
-    Rejected {
-        /// HTTP status.
-        status: u16,
-    },
-    /// Every write fails as the account lacks the write scope.
-    MissingWriteScope,
-    /// The next creates that choose the remote id find it taken by an
-    /// object with other content.
-    RemoteIdTaken,
-}
-
-/// A field a provider-side edit changes ([`Fault::StaleValidator`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Field {
-    /// The label: a title (`SUMMARY`, Google `summary`/`title`), a
-    /// contact's full name (`FN`, People `names`).
-    Label,
-    /// The note: `DESCRIPTION`, vCard `NOTE`, Google `description`/`notes`,
-    /// People `biographies`.
-    Note,
 }
 
 /// Why a target cannot run a step; the scenario is reported as skipped.
@@ -675,6 +617,16 @@ pub trait Target: Send {
         }))
     }
 
+    /// The address the account answers invitations under at the provider,
+    /// what a scenario's `{me}` stands for.
+    fn me(&self) -> String;
+
+    /// What the provider's body of an event (from [`Target::remote`]) says
+    /// about the meeting. By default the body is iCalendar.
+    fn meeting(&self, body: &str) -> Result<Meeting, String> {
+        Meeting::of_ical(body)
+    }
+
     /// Handles of the provider's live objects of `kind` labelled `label`
     /// ([`Object::label`]), read without the node.
     async fn find(&mut self, kind: Kind, label: &str) -> Result<Vec<String>, Skip> {
@@ -730,6 +682,8 @@ mod tests {
                     minutes: 60,
                     all_day: false,
                     unknown: None,
+                    organizer: None,
+                    attendees: Vec::new(),
                 },
                 copies: None,
             }
@@ -739,6 +693,23 @@ mod tests {
             panic!("expect")
         };
         assert!(e.converged && e.window_first == ["a"] && e.timeout_ms.is_none());
+        let invited = Scenario::parse(
+            r#"{"name":"n","description":"d","kinds":["event"],"steps":[
+                {"op":"put","ref":"m","object":{"kind":"event","title":"t","day":1,
+                 "organizer":"o@x.test","attendees":[{"email":"{me}"},{"email":"a@x.test","status":"accepted"}]}}]}"#,
+        )
+        .expect("parse");
+        let Step::Put {
+            object: Object::Event { attendees, .. },
+            ..
+        } = &invited.steps[0]
+        else {
+            panic!("put")
+        };
+        assert_eq!(
+            attendees.iter().map(|a| a.status).collect::<Vec<_>>(),
+            [Reply::NeedsAction, Reply::Accepted]
+        );
         for bad in [
             r#"{"name":"n","description":"d","kinds":[],"steps":[],"extra":1}"#,
             r#"{"name":"n","description":"d","kinds":[],"steps":[{"op":"expect","eventually":true}]}"#,
