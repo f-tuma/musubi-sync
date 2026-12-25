@@ -136,6 +136,7 @@ impl<S: Storage + 'static> Engine<S> {
             JobKind::Sync {
                 account,
                 collection,
+                whole: false,
             } => (*account, Work::Sync(*collection)),
             JobKind::RenewChannel { channel } => {
                 let id = channel.clone();
@@ -146,9 +147,10 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(e) => return self.retry(job, e),
                 }
             }
-            JobKind::Reread {
+            JobKind::Sync {
                 account,
                 collection,
+                whole: true,
             } => {
                 return match self
                     .start_reread(job.spec.tenant, *account, *collection)
@@ -341,14 +343,10 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(e) => self.retry(job, e),
                 }
             }
-            EngineError::Sync(SyncError::RateLimited { retry_after }) => {
-                let until = after(self.now(), retry_after.unwrap_or(RATE_LIMIT_WAIT));
-                self.with_rt(rec, |rt| rt.blocked_until = Some(until));
-                Outcome::Retry {
-                    due: until,
-                    count: false,
-                }
-            }
+            EngineError::Sync(SyncError::RateLimited { retry_after }) => Outcome::Retry {
+                due: self.rate_limited(rec, retry_after),
+                count: false,
+            },
             // Not retried until a discovery finds the kind authorised again.
             EngineError::Sync(SyncError::MissingScope { kind }) => {
                 tracing::warn!(collection = ?col, %kind, "missing permission; rediscovering");
@@ -560,6 +558,7 @@ impl<S: Storage + 'static> Engine<S> {
             JobKind::Sync {
                 account,
                 collection,
+                whole: false,
             } => {
                 self.set_status(job.tenant, account, collection, |s| s.error = Some(e))
                     .await
@@ -718,6 +717,18 @@ impl<S: Storage + 'static> Engine<S> {
             Ok(true)
         })
         .await
+    }
+
+    /// The provider asked to wait: no request of the account goes out until
+    /// the time returned.
+    pub(crate) fn rate_limited(
+        &self,
+        rec: &AccountRecord,
+        retry_after: Option<Duration>,
+    ) -> Timestamp {
+        let until = after(self.now(), retry_after.unwrap_or(RATE_LIMIT_WAIT));
+        self.with_rt(rec, |rt| rt.blocked_until = Some(until));
+        until
     }
 
     pub(crate) fn rt(&self, rec: &AccountRecord) -> AccountRt {
@@ -1369,6 +1380,7 @@ impl<S: Storage + 'static> Engine<S> {
             conflicts: Vec::new(),
             merged: Vec::new(),
             versions: Vec::new(),
+            exceptions: Vec::new(),
         };
         let seq = self.commit_page(tenant, cx, col, w, asof).await?.0;
         if synced_at.is_some() {
@@ -1807,11 +1819,12 @@ impl<S: Storage + 'static> Engine<S> {
                         continue;
                     };
                     match ingest::extension(kind, json.get(), r.indexed_until, until, row_limit) {
-                        Ok(rows) => out.push(SeriesExtension {
+                        Ok((rows, last)) => out.push(SeriesExtension {
                             entity: r.entity,
                             from: r.indexed_until,
                             rows,
                             indexed_until: until,
+                            last,
                         }),
                         Err(e) => tracing::warn!(entity = %r.entity, error = %e, "series index not extended"),
                     }
@@ -2000,6 +2013,7 @@ pub(crate) fn sync_job(
         kind: JobKind::Sync {
             account,
             collection,
+            whole: false,
         },
         priority: 0,
         due,

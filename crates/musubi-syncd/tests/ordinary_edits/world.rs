@@ -37,7 +37,7 @@ pub fn codecs(google: bool) -> Codecs {
             event_write: Some(WriteFn::of::<Event, GoogleCodec>()),
             task_write: Some(WriteFn::of::<Task, TasksCodec>()),
             contact_write: Some(WriteFn::of::<Contact, PeopleCodec>()),
-            exceptions: Some(musubi_google::exceptions),
+            exceptions: Some(musubi_syncd::google_exceptions()),
             own_address: Some(musubi_google::own_address),
             excerpt: Some(musubi_google::excerpt),
             ..Codecs::default()

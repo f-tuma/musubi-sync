@@ -88,6 +88,13 @@ fn event_patch(title: &str) -> Value {
     })
 }
 
+fn raw_json(v: &Value) -> Raw {
+    Raw {
+        media_type: MediaType::Json,
+        body: serde_json::to_vec(v).unwrap(),
+    }
+}
+
 fn new_event(title: &str) -> Raw {
     GoogleCodec::encode(None, &EventPatch(map(event_patch(title)))).unwrap()
 }
@@ -352,14 +359,28 @@ async fn calendar_changed_occurrence_is_its_instance() {
     assert_eq!(o, s);
     let id = format!("{}_20261208T080000Z", s.key.0);
     // The engine hands the occurrence over to the instance's own item.
-    let handed = (RemoteKey(id.clone()), "2026-12-08T09:00:00".to_owned());
-    assert_eq!(musubi_google::exceptions(&req), vec![handed]);
+    let handed = musubi_google::exceptions(&req);
+    let [(key, occurrence, wanted)] = &handed[..] else {
+        panic!("{handed:?}");
+    };
+    assert_eq!(
+        (key.0.as_str(), occurrence.as_str()),
+        (id.as_str(), "2026-12-08T09:00:00")
+    );
     let patches = writes(&e.g, "PATCH");
     assert_eq!(patches.len(), 1, "{patches:?}");
     assert!(patches[0].contains(&id), "{patches:?}");
     let inst = &e.g.snapshot("primary")[&id];
     assert_eq!(inst["summary"], "Moved occurrence");
     assert_eq!(inst["recurringEventId"], s.key.0.as_str());
+    // What the instance is to hold is told from any other content of it.
+    let holds = |v: &Value| musubi_google::holds(&raw_json(v), wanted);
+    assert!(holds(inst));
+    for (k, v) in [("summary", "Other"), ("status", "cancelled")] {
+        let mut other = inst.clone();
+        other[k] = v.into();
+        assert!(!holds(&other), "{k}");
+    }
     assert_eq!(
         inst["originalStartTime"]["dateTime"],
         "2026-12-08T09:00:00+01:00"
@@ -467,6 +488,18 @@ async fn calendar_instance_goes_first_then_the_series() {
     );
 }
 
+/// The event of the changed occurrence `id` that a conflict brought.
+fn instance(out: ApplyOutcome, id: &str) -> Value {
+    let ApplyOutcome::Conflict {
+        current: Some(o), ..
+    } = out
+    else {
+        panic!("{out:?}");
+    };
+    assert_eq!(o.key.0, id);
+    body(&o)
+}
+
 #[tokio::test]
 async fn calendar_existing_exception_is_never_written_over() {
     let e = env().await;
@@ -474,7 +507,8 @@ async fn calendar_existing_exception_is_never_written_over() {
     applied(e.apply(&req).await);
     let id = format!("{}_20261208T080000Z", s.key.0);
     // Someone retitles the exception on Google; the old override comes again
-    // with a change of the series (H2): refused, nothing written.
+    // with a change of the series (H2): a conflict with the exception itself,
+    // nothing written.
     let mut theirs = e.g.snapshot("primary")[&id].clone();
     theirs["summary"] = json!("Z");
     e.g.put_event("primary", theirs);
@@ -485,7 +519,8 @@ async fn calendar_existing_exception_is_never_written_over() {
     let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both))).unwrap();
     let before = writes(&e.g, "PATCH").len();
     let out = e.apply(&update(EntityKind::Event, &s, cal(), raw)).await;
-    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    let now = instance(out, &id);
+    assert_eq!(now["summary"], "Z");
     assert_eq!(writes(&e.g, "PATCH").len(), before);
     let snap = e.g.snapshot("primary");
     assert_eq!(snap[&id]["summary"], "Z");
@@ -500,7 +535,7 @@ async fn calendar_existing_exception_is_never_written_over() {
     e.g.put_event("primary", inst);
     let req = occurrence(&s, "2026-12-09T09:00:00", json!({ "title": "Mine" }));
     let out = e.apply(&req).await;
-    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    instance(out, &other);
     e.g.delete_event("primary", &id);
     let out = e
         .apply(&occurrence(
@@ -509,8 +544,67 @@ async fn calendar_existing_exception_is_never_written_over() {
             json!({ "title": "Mine" }),
         ))
         .await;
-    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    assert_eq!(instance(out, &id)["status"], "cancelled");
     assert_eq!(writes(&e.g, "PATCH").len(), before);
+}
+
+/// An exception made between the read of the occurrence and its write is not
+/// written over either: the refused `If-Match` ends as the same conflict.
+#[tokio::test]
+async fn calendar_an_exception_made_before_the_instance_write_is_a_conflict() {
+    let e = env().await;
+    let (s, req) = series_and_moved(&e, "k1").await;
+    let id = format!("{}_20261208T080000Z", s.key.0);
+    e.g.hold_next(Endpoint::EventsPatch, 1);
+    let (out, ()) = tokio::join!(e.apply(&req), async {
+        e.g.holding(1).await;
+        let mut theirs = e.g.snapshot("primary")[&s.key.0].clone();
+        let theirs = theirs.as_object_mut().unwrap();
+        theirs.remove("recurrence");
+        theirs.insert("id".into(), json!(id));
+        theirs.insert("recurringEventId".into(), json!(s.key.0));
+        theirs.insert(
+            "originalStartTime".into(),
+            json!({ "dateTime": "2026-12-08T09:00:00+01:00", "timeZone": "Europe/Prague" }),
+        );
+        theirs.insert(
+            "start".into(),
+            json!({ "dateTime": "2026-12-08T09:00:00+01:00", "timeZone": "Europe/Prague" }),
+        );
+        theirs.insert(
+            "end".into(),
+            json!({ "dateTime": "2026-12-08T09:30:00+01:00", "timeZone": "Europe/Prague" }),
+        );
+        theirs.insert("summary".into(), json!("Z"));
+        e.g.put_event("primary", Value::Object(theirs.clone()));
+        e.g.release_next();
+    });
+    assert_eq!(instance(out, &id)["summary"], "Z");
+    assert_eq!(e.g.snapshot("primary")[&id]["summary"], "Z");
+}
+
+/// A refusal of an occurrence names it.
+#[tokio::test]
+async fn calendar_a_refused_instance_is_named() {
+    let e = env().await;
+    let (s, _) = series_and_moved(&e, "k1").await;
+    let refused = Fault {
+        status: 400,
+        reason: "invalid",
+        message: "Invalid value",
+        ..Fault::forbidden()
+    };
+    e.g.fail(Endpoint::EventsPatch, refused, 1);
+    let req = occurrence(&s, "2026-12-08T09:00:00", json!({ "title": "Mine" }));
+    let out = e.apply(&req).await;
+    let ApplyOutcome::Rejected {
+        rejection: Rejection::Other(why),
+        ..
+    } = &out
+    else {
+        panic!("{out:?}");
+    };
+    assert!(why.starts_with("occurrence 2026-12-08T09:00:00: "), "{why}");
 }
 
 #[tokio::test]

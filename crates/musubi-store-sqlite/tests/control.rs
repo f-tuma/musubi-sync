@@ -206,6 +206,7 @@ fn enqueue_coalesces_unleased_jobs_per_tenant() {
     let sync = JobKind::Sync {
         account: A1,
         collection: CollectionId::from_u128(5),
+        whole: false,
     };
     let a = c
         .enqueue(&job(sync.clone(), 0, 10, Some("sync:5")))
@@ -258,6 +259,7 @@ fn enqueue_commits_only_a_change() {
     let sync = JobKind::Sync {
         account: A1,
         collection: CollectionId::from_u128(5),
+        whole: false,
     };
     let enqueue = |due| c.enqueue(&job(sync.clone(), 0, due, Some("k"))).unwrap();
     let wrote = |due| {
@@ -303,6 +305,7 @@ fn expired_lease_absorbs_and_reschedule_merges_duplicates() {
     let sync = JobKind::Sync {
         account: A1,
         collection: CollectionId::from_u128(5),
+        whole: false,
     };
     let a = c.enqueue(&job(sync.clone(), 0, 0, Some("k"))).unwrap();
     // Leased long ago: the lease has expired by the wall clock.
@@ -332,6 +335,7 @@ fn release_leases_frees_jobs_and_merges_duplicates() {
     let sync = JobKind::Sync {
         account: A1,
         collection: CollectionId::from_u128(5),
+        whole: false,
     };
     let now = jiff::Timestamp::now();
     let a = c.enqueue(&job(sync.clone(), 0, 5, Some("k"))).unwrap();
@@ -420,6 +424,7 @@ fn delete_account_removes_its_jobs_and_channels() {
             JobKind::Sync {
                 account: A1,
                 collection: col,
+                whole: false,
             },
             (),
         ),
@@ -433,6 +438,7 @@ fn delete_account_removes_its_jobs_and_channels() {
             JobKind::Sync {
                 account: A2,
                 collection: col,
+                whole: false,
             },
             (),
         ),
@@ -454,7 +460,8 @@ fn delete_account_removes_its_jobs_and_channels() {
         [
             JobKind::Sync {
                 account: A2,
-                collection: col
+                collection: col,
+                whole: false,
             },
             JobKind::Maintain,
             JobKind::ExtendIndex

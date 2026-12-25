@@ -14,22 +14,23 @@ use musubi_model::kind::EntityKind;
 use musubi_model::placement::{Delivery, Direction, Origin, Projection, Role};
 use musubi_model::remote::{Cursor, MediaType, Raw, RawHash, RemoteKey, Validator};
 use musubi_model::store::{
-    CanonicalJson, CollectionError, CollectionState, CollectionStatus, ConflictRow, Correlation,
-    Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery, EntityProjection, EntityView, Include,
-    ItemState, ItemView, ItemWrite, Mutation, OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView,
-    OccurrenceWrite, PageWrite, PlacementView, PlacementWrite, Pos, ProjectionState,
-    ProjectionWrite, PruneClock, PruneInfo, PruneStage, PruneStep, RangeCursor, RangePage,
-    RangeQuery, SeriesRef, SeriesSpan, StoreStats, TenantStore, Versions,
+    Answer, CanonicalJson, CollectionError, CollectionState, CollectionStatus, ConflictRow,
+    Correlation, Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery, EntityProjection,
+    EntityView, ExceptionWrite, Include, ItemState, ItemView, ItemWrite, Mutation,
+    OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView, OccurrenceWrite, PageWrite, PendingException,
+    PlacementView, PlacementWrite, Pos, ProjectionState, ProjectionWrite, PruneClock, PruneInfo,
+    PruneStage, PruneStep, RangeCursor, RangePage, RangeQuery, SeriesRef, SeriesSpan, StoreStats,
+    TenantStore, Versions,
 };
 use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde_json::value::RawValue;
 
 use crate::outbox::{Confirmed, OutboxStep, pos_sql};
-use crate::prune;
 use crate::schema::LONG_SPAN;
 use crate::storage::SqliteTenant;
 use crate::{Result, corrupt, enum_text, opt_ts, parse_enum, ts, us};
+use crate::{exceptions, prune};
 
 /// `occurrences.rid` of an occurrence without a recurrence id; sorts first, as `None` does.
 const NO_RID: i64 = i64::MIN;
@@ -600,6 +601,7 @@ fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
         project_entity(c, &mut j, e, false, now)?;
     }
     conflict_rows(c, &mut j, &p.conflicts)?;
+    exceptions::write(c, &p.exceptions)?;
     let seq = j.flush(c, now)?;
     let wrote = c.total_changes() != before;
     c.prepare_cached(
@@ -976,8 +978,11 @@ impl Filters {
 }
 
 /// The statement of [`range`]: candidates by index (widened for floating
-/// rows), the exact overlap is the caller's. Binds ?1 and ?2 the widened
-/// window, ?3 the least start, ?4 to ?6 the keyset, from ?7 the collections.
+/// rows), the exact overlap is the caller's. The day of a series that an item
+/// of its own has is left out; so is one whose item was deleted here, until the
+/// provider shows that it keeps none ([`Versions::confirmed`]).
+/// Binds ?1 and ?2 the widened window, ?3 the least start, ?4 to ?6 the
+/// keyset, from ?7 the collections.
 fn candidates_sql(q: &RangeQuery, filters: &Filters) -> String {
     // Every kind with occurrences needs no filter: the merge walks
     // `occurrences_time` and `occurrences_long` in page order. Fewer kinds walk
@@ -1000,7 +1005,8 @@ fn candidates_sql(q: &RangeQuery, filters: &Filters) -> String {
         "{keyset} {occ_kinds} {done} {cols}
            AND NOT (o.rid <> {NO_RID} AND i.uid IS NOT NULL AND EXISTS (
              SELECT 1 FROM items x WHERE x.collection = i.collection AND x.uid = i.uid
-               AND x.recurrence_id = o.rid AND x.tombstone = 0 AND x.id <> i.id))",
+               AND x.recurrence_id = o.rid AND x.id <> i.id
+               AND (x.tombstone = 0 OR json_extract(x.versions, '$.confirmed') = 0)))",
         keyset = if q.after.is_some() {
             "AND (o.start, o.entity, o.rid) > (?4, ?5, ?6)"
         } else {
@@ -1268,6 +1274,36 @@ impl TenantStore for SqliteTenant {
             }
             Ok(out)
         })?)
+    }
+
+    fn exception_at(
+        &self,
+        col: CollectionId,
+        master: &RemoteKey,
+        at: Timestamp,
+    ) -> Result<Option<RemoteKey>, StoreError> {
+        Ok(self.shared.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT key FROM items
+                     WHERE collection = ?1 AND uid = ?2 AND recurrence_id = ?3 AND key <> ?2
+                     ORDER BY tombstone, deleted_at DESC LIMIT 1",
+            )?
+            .query_row(params![col.to_bytes(), master.0, us(at)], |r| r.get(0))
+            .optional()?
+            .map(RemoteKey))
+        })?)
+    }
+
+    fn pending_exceptions(&self, col: CollectionId) -> Result<Vec<PendingException>, StoreError> {
+        Ok(self.shared.read(|c| exceptions::of(c, col))?)
+    }
+
+    fn write_exceptions(&mut self, w: &[ExceptionWrite]) -> Result<(), StoreError> {
+        self.shared.write(|c| exceptions::write(c, w))?;
+        // The rows are committed; the caller has not seen it yet.
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("exceptions-written", true);
+        Ok(())
     }
 
     fn stray_exceptions(&self, col: CollectionId) -> Result<Vec<ItemView>, StoreError> {
@@ -1596,7 +1632,13 @@ impl TenantStore for SqliteTenant {
     }
 
     fn apply_page(&mut self, p: &PageWrite) -> Result<Seq, StoreError> {
-        Ok(self.shared.write(|c| apply_page(c, p))?)
+        let seq = self.shared.write(|c| apply_page(c, p))?;
+        // `main.db` has the occurrences the page took over from their series.
+        #[cfg(feature = "crash-points")]
+        if !p.exceptions.is_empty() {
+            crate::crash::point("exceptions-handed", true);
+        }
+        Ok(seq)
     }
 
     fn redecode(&mut self, col: CollectionId, items: &[ItemWrite]) -> Result<Seq, StoreError> {
@@ -1761,8 +1803,14 @@ impl TenantStore for SqliteTenant {
                     continue;
                 };
                 insert_occurrences(c, entity, item, col, &ext.rows)?;
-                c.prepare_cached("UPDATE entities SET indexed_until = ?2 WHERE id = ?1")?
-                    .execute(params![entity, us(ext.indexed_until)])?;
+                c.prepare_cached(
+                    "UPDATE entities SET indexed_until = ?2, series_last = ?3 WHERE id = ?1",
+                )?
+                .execute(params![
+                    entity,
+                    us(ext.indexed_until),
+                    ext.last.map(us)
+                ])?;
             }
             Ok(())
         })?)
@@ -1852,7 +1900,15 @@ impl TenantStore for SqliteTenant {
         let seq = self.shared.write(|c| project(c, w, &recorded))?;
         // `main.db` has the projection; the caller has not seen it yet.
         #[cfg(feature = "crash-points")]
-        crate::crash::point("project-committed", true);
+        {
+            crate::crash::point("project-committed", true);
+            let refused =
+                |s: &musubi_model::store::Settled| matches!(s.answer, Answer::Refused { .. });
+            // The outcomes of the refusal are not recorded yet.
+            if w.placements.iter().flat_map(|p| &p.settled).any(refused) {
+                crate::crash::point("refused", true);
+            }
+        }
         Ok(seq)
     }
 
@@ -1864,7 +1920,7 @@ impl TenantStore for SqliteTenant {
             .outbox(|o| o.due_deliveries(&confirmed, projected, limit))
     }
 
-    fn unrecorded(&self) -> Result<Vec<(Pos, PlacementId)>, StoreError> {
+    fn unrecorded(&self) -> Result<Vec<DueDelivery>, StoreError> {
         let confirmed = self.shared.read(|c| Confirmed::read(c))?;
         self.shared.outbox(|o| o.unrecorded(&confirmed))
     }
@@ -1978,7 +2034,8 @@ pub(crate) fn read_again(c: &mut Connection, now: Timestamp) -> Result<(usize, u
 }
 
 /// [`TenantStore::project`] in the writer's transaction. `recorded` are the
-/// rows of `settled_deliveries` the outbox no longer needs ([`Outbox::recorded`]).
+/// rows of `settled_deliveries` and `refused_deliveries` the outbox no longer
+/// needs ([`Outbox::recorded`]).
 ///
 /// [`Outbox::recorded`]: crate::outbox::Outbox::recorded
 fn project(c: &Connection, w: &ProjectionWrite, recorded: &[(i64, String)]) -> Result<Seq> {
@@ -1997,10 +2054,12 @@ fn project(c: &Connection, w: &ProjectionWrite, recorded: &[(i64, String)]) -> R
         settled(c, p)?;
     }
     for (mutation, placement) in recorded {
-        c.prepare_cached(
-            "DELETE FROM settled_deliveries WHERE mutation = ?1 AND hex(placement) = ?2",
-        )?
-        .execute(params![mutation, placement])?;
+        for table in ["settled_deliveries", "refused_deliveries"] {
+            c.prepare_cached(&format!(
+                "DELETE FROM {table} WHERE mutation = ?1 AND hex(placement) = ?2"
+            ))?
+            .execute(params![mutation, placement])?;
+        }
     }
     conflict_rows(c, &mut j, &w.conflicts)?;
     if let Some(t) = w.through {
@@ -2016,18 +2075,23 @@ fn project(c: &Connection, w: &ProjectionWrite, recorded: &[(i64, String)]) -> R
 }
 
 /// Writes [`PlacementWrite::settled`], also when the placement itself is gone:
-/// the provider has confirmed the delivery either way.
+/// the delivery has ended either way.
 fn settled(c: &Connection, p: &PlacementWrite) -> Result<()> {
-    let mut st = c.prepare_cached(
+    let mut applied = c.prepare_cached(
         "INSERT OR REPLACE INTO settled_deliveries(mutation, placement, sent_at)
          VALUES (?1, ?2, ?3)",
     )?;
+    let mut refused = c.prepare_cached(
+        "INSERT OR REPLACE INTO refused_deliveries(mutation, placement, outcome)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    let id = p.placement.to_bytes();
     for s in &p.settled {
-        st.execute(params![
-            pos_sql(s.mutation.0)?,
-            p.placement.to_bytes(),
-            us(s.sent_at)
-        ])?;
+        let m = pos_sql(s.mutation.0)?;
+        match &s.answer {
+            Answer::Applied { sent_at } => applied.execute(params![m, id, us(*sent_at)])?,
+            Answer::Refused { outcome } => refused.execute(params![m, id, outcome])?,
+        };
     }
     Ok(())
 }

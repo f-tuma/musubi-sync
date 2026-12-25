@@ -16,19 +16,24 @@ use super::google_target::GoogleTarget;
 use super::radicale_target::RadicaleTarget;
 
 /// The iCalendar or vCard property a [`Field`] of `kind` is.
-fn property(kind: Kind, field: Field) -> &'static str {
+fn property(kind: Kind, field: Field) -> Result<&'static str, Skip> {
     match (kind, field) {
-        (Kind::Contact | Kind::Group, Field::Label) => "FN",
-        (Kind::Contact | Kind::Group, Field::Note) => "NOTE",
-        (_, Field::Label) => "SUMMARY",
-        (_, Field::Note) => "DESCRIPTION",
+        (Kind::Contact | Kind::Group, Field::Label) => Ok("FN"),
+        (Kind::Contact | Kind::Group, Field::Note) => Ok("NOTE"),
+        (_, Field::Label) => Ok("SUMMARY"),
+        (_, Field::Note) => Ok("DESCRIPTION"),
+        (_, Field::Reply) => Err(Skip::because(
+            "a reply is a parameter of one ATTENDEE line, not a property to set",
+        )),
     }
 }
 
 /// The label property of `kind` in `body` equals `label` (unfolded lines,
 /// parameters ignored).
 fn labelled(body: &str, kind: Kind, label: &str) -> bool {
-    let name = property(kind, Field::Label);
+    let Ok(name) = property(kind, Field::Label) else {
+        return false;
+    };
     body.replace("\r\n ", "").lines().any(|l| {
         l.strip_prefix(name)
             .filter(|r| r.starts_with(':') || r.starts_with(';'))
@@ -69,6 +74,7 @@ impl GoogleTarget {
                     (Kind::Event, Field::Note) => {
                         (Endpoint::EventsPatch, json!({ "description": value }))
                     }
+                    (Kind::Event, Field::Reply) => (Endpoint::EventsPatch, self.own_reply(value)?),
                     (Kind::Task, Field::Label) => (Endpoint::TasksPatch, json!({ "title": value })),
                     (Kind::Task, Field::Note) => (Endpoint::TasksPatch, json!({ "notes": value })),
                     (Kind::Contact, Field::Label) => (
@@ -81,6 +87,9 @@ impl GoogleTarget {
                     ),
                     (Kind::Group, _) => {
                         return Err(Skip::because("google serves no contact groups"));
+                    }
+                    (_, Field::Reply) => {
+                        return Err(Skip::because("only events have attendees"));
                     }
                 };
                 g.stale_validators(endpoint, change, times);
@@ -112,6 +121,28 @@ impl GoogleTarget {
             other => return Err(Skip::because(format!("google cannot inject {other:?}"))),
         }
         Ok(())
+    }
+
+    /// The change that sets the own attendee's reply to `value` in the one
+    /// live event the account is invited to: the whole `attendees` list, as
+    /// a patch replaces it.
+    fn own_reply(&self, value: &str) -> Result<Value, Skip> {
+        let me = self.g.primary();
+        let own = |a: &Value| a["email"].as_str() == Some(me.as_str());
+        let mut invited = self
+            .live(Kind::Event)
+            .into_iter()
+            .filter(|(_, v)| v["attendees"].as_array().is_some_and(|l| l.iter().any(own)));
+        let (Some((_, ev)), None) = (invited.next(), invited.next()) else {
+            return Err(Skip::because(
+                "a reply is injected only with exactly one event the account is invited to",
+            ));
+        };
+        let mut attendees = ev["attendees"].as_array().cloned().unwrap_or_default();
+        for a in attendees.iter_mut().filter(|a| own(a)) {
+            a["responseStatus"] = json!(value);
+        }
+        Ok(json!({ "attendees": attendees }))
     }
 
     pub(super) fn home_of(&self, kind: Kind) -> Result<String, Skip> {
@@ -222,7 +253,7 @@ impl DavTarget {
             Fault::StaleValidator { kind, field, value } => d.fail(
                 Req::Any,
                 dav::Fault::StaleValidator {
-                    property: property(*kind, *field).into(),
+                    property: property(*kind, *field)?.into(),
                     value: value.clone(),
                 },
                 times,
@@ -230,7 +261,7 @@ impl DavTarget {
             Fault::Rewrite { kind, field, value } => d.fail(
                 Req::Any,
                 dav::Fault::Rewrite {
-                    property: property(*kind, *field).into(),
+                    property: property(*kind, *field)?.into(),
                     value: value.clone(),
                 },
                 times,
@@ -279,7 +310,7 @@ impl RadicaleTarget {
         let mut f = self.faults.lock().expect("faults");
         match fault {
             Fault::StaleValidator { kind, field, value } => {
-                f.stale = Some((property(*kind, *field).to_owned(), value.clone(), times));
+                f.stale = Some((property(*kind, *field)?.to_owned(), value.clone(), times));
             }
             Fault::Rejected { status } => f.rejected = Some((*status, times)),
             other => return Err(Skip::because(format!("Radicale cannot inject {other:?}"))),

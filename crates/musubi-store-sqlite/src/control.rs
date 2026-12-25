@@ -433,9 +433,7 @@ fn collect<T>(
 /// outlive `delete_account`.
 fn job_account(c: &Connection, kind: &JobKind) -> Result<Option<[u8; 16]>> {
     Ok(match kind {
-        JobKind::Discover { account }
-        | JobKind::Sync { account, .. }
-        | JobKind::Reread { account, .. } => Some(account.to_bytes()),
+        JobKind::Discover { account } | JobKind::Sync { account, .. } => Some(account.to_bytes()),
         JobKind::RenewChannel { channel } => Some(
             c.prepare_cached("SELECT account FROM channels WHERE id = ?1")?
                 .query_row([&channel.0], |r| r.get(0))

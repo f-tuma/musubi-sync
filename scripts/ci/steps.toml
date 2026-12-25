@@ -120,13 +120,14 @@ run = "cargo test -p musubi-syncd --features crash-points --release --locked --t
 # Google and DAV servers (`crash_write`), and replay before ingest after a
 # kill between the two projection steps (`crash_replay`); a conflict
 # row settles its delivery after a kill before the stale marks
-# (`crash_conflict`, R10). A backup keeps its guarantees while it runs (`backup_lock`).
+# (`crash_conflict`, R10); a series update with changed occurrences killed after
+# each of its writes (`crash_exceptions`). A backup keeps its guarantees while it runs (`backup_lock`).
 # One process writes to the accounts of a data directory (`one_writer`).
 [[step]]
 name = "test-crash-write"
 group = "test"
 modes = ["full"]
-run = "cargo test -p musubi-syncd --features crash-points --release --locked --no-fail-fast --test backup_lock --test one_writer --test crash_write --test crash_replay --test crash_conflict -- --nocapture"
+run = "cargo test -p musubi-syncd --features crash-points --release --locked --no-fail-fast --test backup_lock --test one_writer --test crash_write --test crash_replay --test crash_conflict --test crash_exceptions -- --nocapture"
 
 # The TypeScript client (clients/typescript): its types are what openapi.yaml generates,
 # and they check.
@@ -365,7 +366,8 @@ group = "bench"
 modes = ["full"]
 needs = ["bench-build"]
 env = { MUSUBI_BENCH_SMOKE = "1" }
-run = "cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
+# Z7 keeps 512 outboxes open, about 3100 descriptors; the usual soft limit is 1024.
+run = "ulimit -Sn 4096 && cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
 
 # K7 (6.5): full-scale benchmarks against their budgets.
 [[step]]
@@ -394,4 +396,5 @@ group = "bench"
 modes = ["nightly"]
 timing = true
 needs = ["bench-build"]
-run = "cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
+# Z7 keeps 512 outboxes open, about 3100 descriptors; the usual soft limit is 1024.
+run = "ulimit -Sn 4096 && cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"

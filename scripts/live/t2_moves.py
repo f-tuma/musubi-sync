@@ -26,6 +26,8 @@ redacted. A journal of another provider or account is refused.
 Input: one JSON file, mode 0600, never arguments or the environment:
   {"google": {"client_id": "...", "client_secret": "...", "refresh_token": "..."},
    "dav":    {"url": "https://caldav.icloud.com/", "username": "...", "password": "<app password>"}}
+Without `refresh_token` the run opens Google's consent page instead (`google_sign_in.py`); the file
+then has the `public_url` of the client's redirect, as the configuration of a node does.
 Google scopes: `calendar.app.created` (writes only to calendars this client created) and
 `calendar.readonly` (whose the token is, and the leftover scan). Google refuses `events.move`
 under these (docs/research/phase4/live-t2.md); the run records that and goes on. Q1-Q5 need
@@ -62,6 +64,8 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable
 from xml.sax.saxutils import escape
 
+from google_sign_in import OPENER, Abort, access_token
+
 # SHA-256 of the lower-case account name. Nothing else may be written to.
 TEST_ACCOUNTS: dict[str, set[str]] = {
     "google": {"8413a4a49d3c47f3491e49387d6da1a74ab57a93e19e5e51637f9a4342101f9a"},
@@ -69,7 +73,6 @@ TEST_ACCOUNTS: dict[str, set[str]] = {
 }
 PREFIX = "musubi-t2-"
 GOOGLE_API = "https://www.googleapis.com/calendar/v3"
-GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 PACE = 1.0  # seconds between request starts
 MAX_WAIT = 120  # longest Retry-After the run accepts, seconds
 READS = 10  # rounds spent waiting for a change to show
@@ -79,20 +82,6 @@ HEADERS = {"etag", "location", "content-type", "content-length", "retry-after", 
            "last-modified"}
 D = "{DAV:}"
 C = "{urn:ietf:params:xml:ns:caldav}"
-
-
-class Abort(Exception):
-    """The run cannot go on; cleanup still happens."""
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect would carry the credentials to a host nobody checked: it is an answer, not a hop."""
-
-    def redirect_request(self, *_: Any, **__: Any) -> None:
-        return None
-
-
-OPENER = urllib.request.build_opener(NoRedirect)
 
 
 def digest(name: str) -> str:
@@ -181,8 +170,9 @@ class Run:
             self.save(name, record)
 
     def call(self, label: str, method: str, url: str, headers: dict[str, str], body: bytes | None,
-             auth: str) -> Answer:
-        """One request, repeated only on 429/503 as `Retry-After` says. Every attempt is recorded."""
+             auth: str, private: bool = False) -> Answer:
+        """One request, repeated only on 429/503 as `Retry-After` says. Every attempt is recorded,
+        of a `private` one without the body of the answer."""
         for attempt in range(4):
             time.sleep(max(0.0, self.last + PACE - time.monotonic()))
             self.last = time.monotonic()
@@ -201,7 +191,8 @@ class Run:
                             "body": body.decode() if body else None},
                 "status": ans.status,
                 "headers": {k: v for k, v in ans.headers.items() if k.lower() in HEADERS},
-                "body": ans.body.decode("utf-8", "replace"),
+                "body": "not kept: it names the account's own calendars" if private
+                        else ans.body.decode("utf-8", "replace"),
             })
             if self.held is None:
                 self.save(*record)
@@ -257,17 +248,9 @@ def any_row(rounds: list[dict[str, Any]], side: str, test: Callable[[dict[str, A
 
 
 class Google:
-    def __init__(self, run: Run, cfg: dict[str, str]):
+    def __init__(self, run: Run, cfg: dict[str, str], account: str):
         self.run, self.api = run, cfg.get("api_base", GOOGLE_API)
-        form = urllib.parse.urlencode({
-            "grant_type": "refresh_token", "client_id": cfg["client_id"],
-            "client_secret": cfg["client_secret"], "refresh_token": cfg["refresh_token"]}).encode()
-        req = urllib.request.Request(cfg.get("token_uri", GOOGLE_TOKEN), data=form, method="POST")
-        try:
-            with OPENER.open(req, timeout=60) as r:
-                token = json.load(r)["access_token"]
-        except urllib.error.HTTPError as e:
-            raise Abort(f"token refresh failed: {e.code} {e.read()[:200]!r}") from e
+        token = access_token(cfg, account)
         run.secrets.append(token)
         self.auth = "Bearer " + token
 
@@ -276,7 +259,7 @@ class Google:
         return str(need(self.call("identity", "GET", "/users/me/calendarList/primary"), 200).json()["id"])
 
     def call(self, label: str, method: str, path: str, query: dict[str, str] | None = None,
-             body: Any = None) -> Answer:
+             body: Any = None, match: str | None = None) -> Answer:
         # Whatever the token's scope allows, a write goes only into a calendar this run created
         # (its id is in the journal), or creates one of the run's two calendars: by its
         # journalled name, and only while the journal has no id for that name.
@@ -289,10 +272,11 @@ class Google:
         if method != "GET" and not (inside or creates) or (target and target not in ids.values()):
             raise Abort(f"{label}: refusing to write outside this run's calendars")
         url = self.api + path + ("?" + urllib.parse.urlencode(query) if query else "")
-        headers, data = {}, None
+        headers, data = {"If-Match": match} if match else {}, None
         if body is not None:
-            data, headers = json.dumps(body).encode(), {"Content-Type": "application/json"}
-        return self.run.call(label, method, url, headers, data, self.auth)
+            data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+        return self.run.call(label, method, url, headers, data, self.auth,
+                             private=path.startswith("/users/me/calendarList"))
 
     def events(self, cal: str) -> str:
         return f"/calendars/{urllib.parse.quote(cal, safe='')}/events"
@@ -735,7 +719,8 @@ def main(title: str, steps: dict[str, Callable[..., None]]) -> int:
     if stat.S_IMODE(os.stat(args.config).st_mode) & 0o077:
         return refuse(f"{args.config} is readable by others; it must be 0600")
     with open(args.config) as f:
-        cfg = json.load(f)[args.provider]
+        whole = json.load(f)
+    cfg = whole[args.provider] | ({"public_url": whole["public_url"]} if "public_url" in whole else {})
     os.makedirs(args.out, mode=0o700, exist_ok=True)
     if stat.S_IMODE(os.stat(args.out).st_mode) & 0o077:
         return refuse(f"{args.out} is open to others; it must be 0700")
@@ -760,7 +745,7 @@ def main(title: str, steps: dict[str, Callable[..., None]]) -> int:
     failed = None
     try:
         if args.provider == "google":
-            g = Google(run, cfg)
+            g = Google(run, cfg, account)
             who, work, clean = g.identity(), lambda: steps["google"](run, g, args), lambda: google_cleanup(run, g)
         else:
             d = Dav(run, cfg)

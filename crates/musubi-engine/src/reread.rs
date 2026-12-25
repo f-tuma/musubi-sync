@@ -9,7 +9,7 @@
 //! begun, and one that may begin at once forgets the cursor itself. One that
 //! comes while a full read runs, or within
 //! `Config::reread_every` of the end of the last, queues one more read
-//! (`JobKind::Reread`), due when that read has ended and the window has
+//! (a `JobKind::Sync` with `whole`), due when that read has ended and the window has
 //! passed; further requests merge into that job, so at most one waits. The
 //! read is an ordinary sync job, so the account's request slots, its rate
 //! and a provider's `Retry-After` hold, and it waits for the retry of a
@@ -55,7 +55,7 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(())
     }
 
-    /// Runs a `JobKind::Reread`: forgets the collection's delta cursor and
+    /// Runs a `JobKind::Sync` with `whole`: forgets the collection's delta cursor and
     /// queues its full read, or returns when to try again.
     pub(crate) async fn start_reread(
         &self,
@@ -122,9 +122,10 @@ fn reread_job(
     JobSpec {
         tenant,
         lane: Lane::Background,
-        kind: JobKind::Reread {
+        kind: JobKind::Sync {
             account,
             collection,
+            whole: true,
         },
         priority: 0,
         due,

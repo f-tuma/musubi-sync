@@ -812,7 +812,8 @@ async fn webhook_rejects_unknown_and_forged_and_enqueues_a_valid_one_fast() {
         leased[0].spec.kind,
         JobKind::Sync {
             account: acc,
-            collection: col
+            collection: col,
+            whole: false,
         }
     );
 }
