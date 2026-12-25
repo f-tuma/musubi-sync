@@ -221,9 +221,16 @@ paths:
         before (a create the provider has not answered stays).
 
         Answers once the request is stored: a restart of the node still reads
-        the collections whole. A collection already in a full read keeps that
-        read. `full_read_at` of the collection (`GET /v1/collections`) moves
-        once the read finished. Gone collections are left out.
+        the collections whole. `full_read_at` of the collection
+        (`GET /v1/collections`) moves once the read finished. Gone
+        collections are left out.
+
+        Asking again costs no further request to the provider: a collection
+        whose full read is queued, running, or ended less than 60 s ago
+        keeps that read. The read runs as an ordinary sync of the account:
+        its request limits and a provider's `Retry-After` hold, and after a
+        failed sync of the collection it waits for that sync's retry. A read
+        asked for here does not count as a missing delta cursor.
       requestBody:
         required: true
         content:
