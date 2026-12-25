@@ -251,7 +251,9 @@ pub(crate) async fn callback(
             writes.reconnected(rec.id);
             let tokens = a.sealer.seal(rec.tenant, rec.id, &tokens);
             let discovery = a.engine.discovery(&rec);
-            a.control.sign_in(&rec, &tokens, None, &discovery)?;
+            if !a.control.sign_in(&rec, &tokens, None, &discovery)? {
+                return Err(ApiError::account_removing());
+            }
             Ok(rec)
         })
         .await?;

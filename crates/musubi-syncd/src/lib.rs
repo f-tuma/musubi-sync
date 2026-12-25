@@ -47,6 +47,7 @@ mod descriptors;
 mod oauth;
 mod push;
 mod read;
+mod remove;
 pub mod report;
 mod reread;
 mod write;
@@ -284,7 +285,10 @@ impl App {
         let bounded = Router::new()
             .route("/v1/accounts", post(oauth::start))
             .route("/v1/accounts/dav", post(dav::connect))
-            .route("/v1/accounts/{id}", get(read::account))
+            .route(
+                "/v1/accounts/{id}",
+                get(read::account).delete(remove::remove_account),
+            )
             .route("/v1/interest", post(interest))
             .route("/v1/collections", get(read::collections))
             .route("/v1/reread", post(reread::reread))
@@ -574,6 +578,15 @@ impl ApiError {
 
     fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "not found")
+    }
+
+    /// A sign-in that finds its account being removed (`DELETE /v1/accounts/{id}`).
+    fn account_removing() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "account_removing",
+            "the account is being removed; connect it again once it is gone",
+        )
     }
 
     fn too_many(why: &str) -> Self {

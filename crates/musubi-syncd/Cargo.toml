@@ -73,6 +73,10 @@ name = "reread"
 required-features = ["crash-points"]
 
 [[test]]
+name = "remove_account"
+required-features = ["crash-points"]
+
+[[test]]
 name = "crash_replay"
 required-features = ["crash-points"]
 

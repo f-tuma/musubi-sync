@@ -1634,7 +1634,9 @@ impl TenantStore for SqliteTenant {
     }
 
     fn purge_collection(&mut self, col: CollectionId) -> Result<Seq, StoreError> {
-        Ok(self.shared.write(|c| {
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("purge", true);
+        let head = self.shared.write(|c| {
             let id = col.to_bytes();
             read_state(c, id)?;
             let now = Timestamp::now();
@@ -1646,7 +1648,10 @@ impl TenantStore for SqliteTenant {
                 .execute([id])?;
             j.record(ChangeTarget::Collection(col), ChangeOp::Deleted);
             j.flush(c, now)
-        })?)
+        })?;
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("purge-committed", true);
+        Ok(head)
     }
 
     fn drop_cursor(&mut self, col: CollectionId) -> Result<bool, StoreError> {
