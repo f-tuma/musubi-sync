@@ -1,15 +1,12 @@
-//! What CalDAV and CardDAV keep of each field per kind, derived from the
-//! codecs' projections over the shared probes ([`musubi_model::fidelity`]).
+//! What Google Calendar, Tasks and People keep of each field per kind,
+//! derived from the codecs' projections over the shared probes ([`musubi_model::fidelity`]).
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use musubi_model::EntityKind;
 use musubi_model::capability::Fidelity;
 use musubi_model::fidelity::derive;
-use musubi_model::write::CodecWrite;
-use musubi_model::{Contact, EntityKind, Event, Task};
-
-use crate::{GoogleCodec, PeopleCodec, TasksCodec};
 
 type Table = BTreeMap<String, Fidelity>;
 
@@ -18,23 +15,13 @@ type Table = BTreeMap<String, Fidelity>;
 static TABLES: LazyLock<[Table; 3]> = LazyLock::new(|| {
     let table = |t: Result<Table, String>| t.unwrap_or_else(|e| panic!("fidelity: {e}"));
     [
-        table(derive(
-            EntityKind::Event,
-            <GoogleCodec as CodecWrite<Event>>::project,
-        )),
-        table(derive(
-            EntityKind::Task,
-            <TasksCodec as CodecWrite<Task>>::project,
-        )),
-        table(derive(
-            EntityKind::Contact,
-            <PeopleCodec as CodecWrite<Contact>>::project,
-        )),
+        table(derive(EntityKind::Event, crate::project::event)),
+        table(derive(EntityKind::Task, crate::project::task)),
+        table(derive(EntityKind::Contact, crate::project::contact)),
     ]
 });
 
-/// What a CalDAV (events, tasks) or CardDAV (contacts) server keeps of each
-/// field of `kind`; empty for contact groups, which have no probes.
+/// What Google keeps of each field of `kind`; empty for contact groups, which have no probes.
 pub fn fidelity(kind: EntityKind) -> Table {
     match kind {
         EntityKind::Event => TABLES[0].clone(),

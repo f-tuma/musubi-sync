@@ -18,6 +18,10 @@ use super::{Run, Stop};
 /// The compared probes, and the fields not compared with the reason.
 type Probed = (Vec<(Probe, Kept)>, Vec<(&'static str, String)>);
 
+/// The members that make an item a series: created before its occurrences
+/// are changed.
+const RULES: &[&str] = &["recurrenceRules", "excludedRecurrenceRules"];
+
 /// Mutation states a write ends in.
 const ENDED: &[&str] = &["synced", "failed", "conflict", "uncertain", "cancelled"];
 
@@ -65,42 +69,74 @@ impl Run<'_> {
         }
     }
 
-    /// Each probe of `kind` with how the provider kept its field. A create
-    /// the node refuses as `unsupported_field` is [`Kept::Refused`]; one it
-    /// refuses as `no_scheduling_channel` (attendees where the node found no
-    /// way to invite them) is not compared and comes back in the second list
-    /// with the reason.
+    /// Each probe of `kind` with how the provider kept its field, written as
+    /// a client gets there: the plain item is created, with the series when
+    /// the probe sets a rule beside its field, then, once the node has read
+    /// back what the provider stored, updated with every other member the
+    /// probe sets. A create or an update the node refuses as
+    /// `unsupported_field` is [`Kept::Refused`]; an update it refuses as
+    /// `no_scheduling_channel` (attendees where the node found no way to
+    /// invite them) is not compared and comes back in the second list with
+    /// the reason.
     async fn probe(&mut self, kind: Kind, ek: EntityKind) -> Result<Probed, Stop> {
         let fail = Stop::Fail;
         let label = |i: usize| format!("Fidelity {} {i}", kind.api());
         let home = self.target.home(kind)?;
         let collection = self.collection_of(&home).await.map_err(fail)?;
-        let mut sent = Vec::new();
+        let mut created = Vec::new();
         for (i, mut p) in probes(ek, label).into_iter().enumerate() {
             let uid = format!("fidelity-{}-{i}@conformance.musubi.test", kind.api());
             p.doc.insert("uid".into(), json!(uid));
-            let body = json!({ "op": "create", "kind": kind.api(), "collection": collection, "patch": p.doc });
+            let mut doc =
+                plain(ek, &label(i)).ok_or_else(|| fail(format!("{kind:?} has no plain item")))?;
+            doc.insert("uid".into(), json!(uid));
+            let mut set = Map::new();
+            for (k, v) in &p.doc {
+                if doc.get(k) == Some(v) {
+                    continue;
+                }
+                match RULES.contains(&k.as_str()) && k != p.field {
+                    true => doc.insert(k.clone(), v.clone()),
+                    false => set.insert(k.clone(), v.clone()),
+                };
+            }
             let key = format!("fidelity-{}-{i}", kind.api());
+            let body = json!({ "op": "create", "kind": kind.api(), "collection": collection, "patch": doc });
+            let (status, v) = self.mutate(body, &key).await.map_err(fail)?;
+            let entity = match (v["mutation"].as_str(), v["entity"].as_str(), status) {
+                (Some(m), Some(entity), 200..=299) => {
+                    self.ended(m, false).await.map_err(fail)?;
+                    Some(entity.to_owned())
+                }
+                (_, _, 422) if v["error"] == "unsupported_field" => None,
+                _ => return Err(fail(format!("plain {kind:?} {i}: {status} {v}"))),
+            };
+            created.push((i, p, key, entity, set));
+        }
+        // The node's own read of each created item, which the update is
+        // based on (one sync may have begun before the creates ended).
+        let settle = Duration::from_secs(20);
+        self.synced_again(settle).await.map_err(fail)?;
+        self.synced_again(settle).await.map_err(fail)?;
+        let mut sent = Vec::new();
+        for (i, p, key, entity, set) in created {
+            let Some(entity) = entity else {
+                sent.push((i, p, Ok(None)));
+                continue;
+            };
+            let at = self.get(&format!("/v1/entities/{entity}")).await;
+            let rev = at.map_err(fail)?["rev"].clone();
+            let body = json!({ "op": "update", "kind": kind.api(), "entity": entity, "base_rev": rev, "patch": set });
             let (status, v) = self
-                .api
-                .call_with(
-                    "POST",
-                    "/v1/mutations",
-                    Some(&self.admin),
-                    Some(body),
-                    &[("idempotency-key", &key)],
-                )
+                .mutate(body, &format!("{key}-set"))
                 .await
-                .map_err(|e| fail(format!("POST /v1/mutations: {e}")))?;
+                .map_err(fail)?;
             let mutation = match status {
                 200..=299 => match v["mutation"].as_str() {
                     Some(m) => Ok(Some(m.to_owned())),
                     None => return Err(fail(format!("no mutation id in {v}"))),
                 },
-                422 if v["error"] == "unsupported_field" => {
-                    eprintln!("REFUSED {} {}: {v}", p.field, p.doc[p.field]);
-                    Ok(None)
-                }
+                422 if v["error"] == "unsupported_field" => Ok(None),
                 422 if v["error"] == "no_scheduling_channel" => Err(v["message"].to_string()),
                 _ => {
                     return Err(fail(format!(
@@ -124,7 +160,7 @@ impl Run<'_> {
                     continue;
                 }
             };
-            self.ended(&m)
+            self.ended(&m, true)
                 .await
                 .map_err(|e| fail(format!("probe {} {}: {e}", p.field, p.doc[p.field])))?;
             let got = self.read_back(kind, &p).await?;
@@ -139,13 +175,33 @@ impl Run<'_> {
         Ok((out, unchecked))
     }
 
-    /// Waits until mutation `m` ends synced (20 s).
-    async fn ended(&self, m: &str) -> Result<(), String> {
+    /// `POST /v1/mutations` of `body` under idempotency key `key`.
+    async fn mutate(&self, body: Value, key: &str) -> Result<(u16, Value), String> {
+        self.api
+            .call_with(
+                "POST",
+                "/v1/mutations",
+                Some(&self.admin),
+                Some(body),
+                &[("idempotency-key", key)],
+            )
+            .await
+            .map_err(|e| format!("POST /v1/mutations: {e}"))
+    }
+
+    /// Waits until mutation `m` ends synced (20 s), or, when `changed` may
+    /// be, in conflict for `merge`: the provider stored another value than
+    /// the one written, which the node then reads as theirs.
+    async fn ended(&self, m: &str, changed: bool) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let v = self.get(&format!("/v1/mutations/{m}")).await?;
             let state = v["state"].as_str().unwrap_or_default();
-            if state == "synced" {
+            let merged = || {
+                let ds = v["deliveries"].as_array().into_iter().flatten();
+                ds.clone().count() > 0 && ds.clone().all(|d| d["reason"] == "merge")
+            };
+            if state == "synced" || changed && state == "conflict" && merged() {
                 return Ok(());
             }
             if ENDED.contains(&state) || Instant::now() > deadline {

@@ -1210,6 +1210,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "musubi-google",
+ "musubi-ical",
  "musubi-model",
  "proptest",
  "quick-xml",

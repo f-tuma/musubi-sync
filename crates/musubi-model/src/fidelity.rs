@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 
 use crate::capability::Fidelity;
 use crate::kind::EntityKind;
+use crate::patch::Lost;
 
 /// One document of a probe: `field` set on the plain item of its kind.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +125,9 @@ pub fn plain(kind: EntityKind, label: &str) -> Option<Map<String, Value>> {
 /// possible (a rule for an exclusion, a timed due for a zone).
 fn sets(kind: EntityKind) -> Vec<(&'static str, Value)> {
     let weekly = json!(["FREQ=WEEKLY;BYDAY=MO;COUNT=5"]);
+    // The same Mondays, as a daily rule: the occurrences a test fake of a
+    // provider models.
+    let mondays = json!(["FREQ=DAILY;INTERVAL=7;COUNT=5"]);
     let offset =
         |o: &str, to: &str| json!({ "@type": "OffsetTrigger", "offset": o, "relativeTo": to });
     match kind {
@@ -179,14 +183,14 @@ fn sets(kind: EntityKind) -> Vec<(&'static str, Value)> {
                 "recurrenceOverrides",
                 json!({
                     "recurrenceOverrides": { "2027-03-15T09:00:00": { "title": "Fidelity moved", "start": "2027-03-15T11:00:00" } },
-                    "recurrenceRules": weekly,
+                    "recurrenceRules": mondays,
                 }),
             ),
             (
                 "recurrenceOverrides",
                 json!({
                     "recurrenceOverrides": { "2027-03-22T09:00:00": { "excluded": true } },
-                    "recurrenceRules": weekly,
+                    "recurrenceRules": mondays,
                 }),
             ),
             (
@@ -546,12 +550,14 @@ pub fn label(i: usize) -> String {
 }
 
 /// Each probe of `kind` (labelled by [`label`]) with how `project`, a
-/// codec's projection, gives it back. `Err` names a probe that is no
-/// document of `T`, or a plain item `project` does not keep as it is
-/// (members in [`UNPROBED`] aside).
+/// codec's projection with what it does not store as it is, gives it back:
+/// a probe whose value the projection keeps but names, or a part of it, as
+/// lost is [`Kept::Refused`], since the codec refuses to set it. `Err` names a probe
+/// that is no document of `T`, or a plain item `project` does not keep as
+/// it is (members in [`UNPROBED`] aside).
 pub fn projected<T>(
     kind: EntityKind,
-    project: impl Fn(&T) -> T,
+    project: impl Fn(&T) -> (T, Lost),
 ) -> Result<Vec<(Probe, Kept)>, String>
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
@@ -563,9 +569,13 @@ where
     for (i, probe) in probes(kind, label).into_iter().enumerate() {
         let plain = plain(kind, &label(i)).ok_or("no plain item")?;
         let t = read(&plain).ok_or_else(|| format!("{kind:?}: the plain item does not read"))?;
-        let (Some(before), Some(after)) = (object(&t), object(&project(&t))) else {
+        let (after, lost) = project(&t);
+        let (Some(before), Some(after)) = (object(&t), object(&after)) else {
             return Err(format!("{kind:?}: the plain item does not serialise"));
         };
+        if !lost.is_empty() {
+            return Err(format!("{kind:?}: the plain item loses {lost:?}"));
+        }
         let probed = |f: &&String| !UNPROBED.iter().any(|(k, u, _)| *k == kind && u == f);
         let lost = before
             .keys()
@@ -577,8 +587,20 @@ where
         }
         let t = read(&probe.doc)
             .ok_or_else(|| format!("{kind:?}: probe {i} ({}) does not read", probe.field))?;
-        let k = kept(&probe, &label(i), kind, &project(&t))
+        let (after, lost) = project(&t);
+        let k = kept(&probe, &label(i), kind, &after)
             .ok_or_else(|| format!("{kind:?}: probe {i} ({}) does not compare", probe.field))?;
+        let part = format!("{}/", probe.field);
+        let named = lost
+            .changed
+            .iter()
+            .chain(&lost.dropped)
+            .any(|f| f == probe.field || f.starts_with(&part));
+        // Kept by the projection, refused by the codec.
+        let k = match (k, named) {
+            (Kept::Same, true) => Kept::Refused,
+            (k, _) => k,
+        };
         out.push((probe, k));
     }
     Ok(out)
@@ -587,7 +609,7 @@ where
 /// The fidelity of each field of `kind` under `project` ([`projected`]).
 pub fn derive<T>(
     kind: EntityKind,
-    project: impl Fn(&T) -> T,
+    project: impl Fn(&T) -> (T, Lost),
 ) -> Result<BTreeMap<String, Fidelity>, String>
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
@@ -600,193 +622,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use super::*;
-    use crate::{CalendarEvent, CalendarTask, ContactCard};
-
-    /// Every member a full document of the kind serialises, the members of
-    /// a default one included.
-    fn members<T: serde::Serialize + serde::de::DeserializeOwned>(
-        kind: EntityKind,
-    ) -> BTreeSet<String> {
-        let mut all = BTreeSet::new();
-        for p in probes(kind, |i| format!("p{i}")) {
-            let t: T = serde_json::from_value(Value::Object(p.doc.clone()))
-                .unwrap_or_else(|e| panic!("{kind:?} {}: {e}", p.field));
-            if let Value::Object(m) = serde_json::to_value(&t).expect("serialises") {
-                all.extend(m.into_iter().map(|(k, _)| k));
-            }
-        }
-        all
-    }
-
-    fn check<T: serde::Serialize + serde::de::DeserializeOwned>(kind: EntityKind, all: &[&str]) {
-        let probed: BTreeSet<&str> = sets(kind).iter().map(|(f, _)| *f).collect();
-        let unprobed: BTreeSet<&str> = UNPROBED
-            .iter()
-            .filter(|(k, ..)| *k == kind)
-            .map(|(_, f, _)| *f)
-            .collect();
-        assert!(
-            probed.is_disjoint(&unprobed),
-            "{kind:?}: probed and unprobed"
-        );
-        let named: BTreeSet<&str> = probed.union(&unprobed).copied().collect();
-        let want: BTreeSet<&str> = all.iter().copied().collect();
-        assert_eq!(named, want, "{kind:?}: every member is probed or listed");
-        for m in members::<T>(kind) {
-            assert!(
-                want.contains(m.as_str()),
-                "{kind:?}: {m} is neither probed nor listed"
-            );
-        }
-    }
-
-    /// Every member of each canonical form has probes or a reason in
-    /// [`UNPROBED`]; a member added to a form fails here until it has one.
-    #[test]
-    fn every_member_is_probed_or_listed() {
-        check::<CalendarEvent>(
-            EntityKind::Event,
-            &[
-                "uid",
-                "recurrenceId",
-                "recurrenceIdTimeZone",
-                "title",
-                "description",
-                "locations",
-                "start",
-                "timeZone",
-                "timeZones",
-                "duration",
-                "showWithoutTime",
-                "status",
-                "freeBusyStatus",
-                "privacy",
-                "recurrenceRules",
-                "excludedRecurrenceRules",
-                "recurrenceOverrides",
-                "participants",
-                "alerts",
-                "useDefaultAlerts",
-                "created",
-                "updated",
-                "sequence",
-            ],
-        );
-        check::<CalendarTask>(
-            EntityKind::Task,
-            &[
-                "uid",
-                "recurrenceId",
-                "title",
-                "description",
-                "start",
-                "due",
-                "timeZone",
-                "timeZones",
-                "showWithoutTime",
-                "estimatedDuration",
-                "progress",
-                "progressUpdated",
-                "percentComplete",
-                "hidden",
-                "priority",
-                "relatedTo",
-                "recurrenceRules",
-                "recurrenceOverrides",
-                "alerts",
-                "locations",
-                "keywords",
-                "created",
-                "updated",
-                "sequence",
-            ],
-        );
-        check::<ContactCard>(
-            EntityKind::Contact,
-            &[
-                "uid",
-                "kind",
-                "name",
-                "nicknames",
-                "organizations",
-                "titles",
-                "emails",
-                "phones",
-                "addresses",
-                "onlineServices",
-                "links",
-                "notes",
-                "anniversaries",
-                "photos",
-                "updated",
-            ],
-        );
-    }
-
-    #[test]
-    fn the_form_of_a_value_does_not_count() {
-        let p = &probes(EntityKind::Event, |_| "x".into())[2];
-        assert_eq!(p.field, "locations");
-        let mut got: CalendarEvent =
-            serde_json::from_value(Value::Object(p.doc.clone())).expect("reads");
-        let named =
-            |n: &str| serde_json::from_value(json!({ "location": { "name": n } })).expect("reads");
-        got.locations = named("Room 1");
-        assert_eq!(kept(p, "x", EntityKind::Event, &got), Some(Kept::Same));
-        got.locations = named("Room 2");
-        assert_eq!(kept(p, "x", EntityKind::Event, &got), Some(Kept::Changed));
-        got.locations.clear();
-        assert_eq!(kept(p, "x", EntityKind::Event, &got), Some(Kept::Gone));
-        assert_eq!(normal(json!("PT90M")), normal(json!("PT1H30M")));
-        assert_eq!(normal(json!("P1D")), normal(json!("PT24H")));
-        assert_eq!(
-            normal(json!([{ "uri": "a", "pref": null, "label": "" }])),
-            json!([{ "uri": "a" }])
-        );
-    }
-
-    #[test]
-    fn a_field_is_exact_missing_or_approximate_by_its_probes() {
-        let t = fold([
-            ("a", Kept::Same),
-            ("a", Kept::Same),
-            ("b", Kept::Gone),
-            ("b", Kept::Gone),
-            ("c", Kept::Same),
-            ("c", Kept::Gone),
-            ("d", Kept::Changed),
-        ]);
-        assert_eq!(t["a"], Fidelity::Exact);
-        assert_eq!(t["b"], Fidelity::Missing);
-        assert_eq!(t["c"], Fidelity::Approximate);
-        assert_eq!(t["d"], Fidelity::Approximate);
-        use Kept::{Changed, Gone, Refused, Same};
-        assert!(agrees(Fidelity::Exact, &[Same, Same]));
-        assert!(!agrees(Fidelity::Exact, &[Same, Refused]));
-        assert!(agrees(Fidelity::Missing, &[Gone, Refused]));
-        assert!(!agrees(Fidelity::Missing, &[Gone, Same]));
-        assert!(agrees(Fidelity::Approximate, &[Refused, Refused]));
-        assert!(agrees(Fidelity::Approximate, &[Same, Gone]));
-        assert!(agrees(Fidelity::Approximate, &[Changed]));
-        assert!(!agrees(Fidelity::Approximate, &[Same, Same]));
-        assert!(!agrees(Fidelity::Approximate, &[Gone]));
-    }
-
-    #[test]
-    fn the_identity_keeps_every_field() {
-        let exact = |t: BTreeMap<String, Fidelity>| t.values().all(|f| *f == Fidelity::Exact);
-        assert!(exact(
-            derive(EntityKind::Event, CalendarEvent::clone).expect("events")
-        ));
-        assert!(exact(
-            derive(EntityKind::Task, CalendarTask::clone).expect("tasks")
-        ));
-        assert!(exact(
-            derive(EntityKind::Contact, ContactCard::clone).expect("contacts")
-        ));
-    }
-}
+mod tests;

@@ -8,6 +8,9 @@ use musubi_model::{Contact, Event, Task};
 use musubi_testkit::canonical;
 use musubi_testkit::laws::Laws;
 use proptest::prelude::*;
+use vcard3::writable;
+
+mod vcard3;
 
 fn events() -> Laws<Event, IcalCodec> {
     Laws::new(|raw| raw)
@@ -72,12 +75,15 @@ proptest! {
     }
 
     #[test]
-    fn contact_create_is_total(c in canonical::contact()) {
+    fn contact_create_is_total(c in canonical::contact().prop_map(writable)) {
         contacts().create(&c)?;
     }
 
     #[test]
-    fn contact_update_is_total(a in canonical::contact(), mut b in canonical::contact()) {
+    fn contact_update_is_total(
+        a in canonical::contact().prop_map(writable),
+        mut b in canonical::contact().prop_map(writable),
+    ) {
         b.uid = a.uid.clone();
         contacts().update(&a, &b)?;
     }

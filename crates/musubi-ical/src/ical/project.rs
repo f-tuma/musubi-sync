@@ -234,7 +234,7 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
 }
 
 /// What a VEVENT stores of an event, and the pointers of what it does not.
-pub(super) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
+pub(crate) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
     let mut lost = Lost::default();
     let mut c = event_part(c, &mut lost);
     rules(&mut c.recurrence_rules, "recurrenceRules", &mut lost);
@@ -365,7 +365,7 @@ fn event_part(c: &CalendarEvent, lost: &mut Lost) -> CalendarEvent {
 }
 
 /// What a VTODO stores of a task, and the pointers of what it does not.
-pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
+pub(crate) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
     let mut lost = Lost::default();
     let mut c = c.clone();
     // Google only.

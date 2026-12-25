@@ -4,12 +4,9 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use musubi_model::EntityKind;
 use musubi_model::capability::Fidelity;
 use musubi_model::fidelity::derive;
-use musubi_model::write::CodecWrite;
-use musubi_model::{Contact, EntityKind, Event, Task};
-
-use crate::{IcalCodec, VCardCodec};
 
 type Table = BTreeMap<String, Fidelity>;
 
@@ -18,18 +15,9 @@ type Table = BTreeMap<String, Fidelity>;
 static TABLES: LazyLock<[Table; 3]> = LazyLock::new(|| {
     let table = |t: Result<Table, String>| t.unwrap_or_else(|e| panic!("fidelity: {e}"));
     [
-        table(derive(
-            EntityKind::Event,
-            <IcalCodec as CodecWrite<Event>>::project,
-        )),
-        table(derive(
-            EntityKind::Task,
-            <IcalCodec as CodecWrite<Task>>::project,
-        )),
-        table(derive(
-            EntityKind::Contact,
-            <VCardCodec as CodecWrite<Contact>>::project,
-        )),
+        table(derive(EntityKind::Event, crate::ical::project::event)),
+        table(derive(EntityKind::Task, crate::ical::project::task)),
+        table(derive(EntityKind::Contact, crate::vcard::project::contact)),
     ]
 });
 
@@ -46,7 +34,7 @@ pub fn fidelity(kind: EntityKind) -> Table {
 
 #[cfg(test)]
 mod tests {
-    use musubi_model::capability::Fidelity::{Approximate, Missing};
+    use musubi_model::capability::Fidelity::Approximate;
 
     use super::*;
 
@@ -77,7 +65,8 @@ mod tests {
         );
         // Only with a start and no due.
         lossy(EntityKind::Task, &[("estimatedDuration", Approximate)]);
-        lossy(EntityKind::Contact, &[]);
+        // N of vCard 3.0 has no place for surname2 and generation.
+        lossy(EntityKind::Contact, &[("name", Approximate)]);
         assert!(fidelity(EntityKind::ContactGroup).is_empty());
     }
 }

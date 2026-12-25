@@ -19,6 +19,9 @@ use musubi_testkit::laws::Laws;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use serde_json::{Value, json};
+use vcard3::writable;
+
+mod vcard3;
 
 fn step(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
@@ -701,8 +704,8 @@ proptest! {
 
     #[test]
     fn a_contact_edit_leaves_the_rest_of_the_card_alone(
-        a in canonical::contact(),
-        b in canonical::contact(),
+        a in canonical::contact().prop_map(writable),
+        b in canonical::contact().prop_map(writable),
         unread in any::<bool>(),
         edit in card_edit(),
     ) {
