@@ -189,10 +189,16 @@ pub(super) fn reframed<T: Writable>(
             fresh = zone::zone_lines(z, new, T::TEMPLATE.1, None)?.unwrap_or_default();
         }
         changes.extend(zones.drops);
-    } else if let Some((begin, end, lines)) =
-        zone::regenerated(doc, master_comp, T::TEMPLATE.1, old, new)?
-    {
-        changes.push((begin, end + 1, new_lines(lines)));
+    } else {
+        let edited: Vec<_> = (blocks.iter())
+            .map(|(c, b)| (doc.comps[*c].begin, doc.comps[*c].end + 1, b.lines.clone()))
+            .collect();
+        let written = zone::written(doc, &edited);
+        if let Some((begin, end, lines)) =
+            zone::regenerated(doc, master_comp, T::TEMPLATE.1, old, new, &written)?
+        {
+            changes.push((begin, end + 1, new_lines(lines)));
+        }
     }
     for (c, b) in blocks {
         let mut lines = b.lines;

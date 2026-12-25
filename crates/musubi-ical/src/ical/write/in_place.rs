@@ -30,7 +30,26 @@ pub(super) fn edit<T: Writable>(
     let (parts, base) = parts::<T>(&mut cx).map_err(Unsupported::new)?;
     let exceptions = exceptions(&parts, base)?;
     let (old_ov, new_ov) = (overrides(old)?, overrides(new)?);
-    stays_in_place(old, new, old_ov.is_empty() && exceptions.is_empty())?;
+    // An item of exceptions only keys them by their own RECURRENCE-IDs, which
+    // no time of the base moves.
+    let only = parts[base].1.rid.is_some();
+    stays_in_place(
+        old,
+        new,
+        only || (old_ov.is_empty() && exceptions.is_empty()),
+    )?;
+    // Its components are occurrences: a rule in one would make it a series.
+    let rules: Vec<String> = musubi_model::series::RULES
+        .iter()
+        .filter(|k| only && changed(old, new, k))
+        .map(|k| (*k).to_owned())
+        .collect();
+    if !rules.is_empty() {
+        return refuse_fields(rules, "the item holds only some occurrences of a series");
+    }
+    if only {
+        return super::some::edit::<T>(doc, &parts, base, old, new, named);
+    }
     let master_comp = comp(doc, parts[base].0)?;
     let base = &parts[base].1;
     let mut master = doc.block(master_comp);
@@ -75,13 +94,13 @@ pub(super) fn edit<T: Writable>(
     e.render(master_comp, &parts)
 }
 
-fn comp(doc: &Doc<ICalendar>, ast: usize) -> Res<usize> {
+pub(super) fn comp(doc: &Doc<ICalendar>, ast: usize) -> Res<usize> {
     doc.comp_of_ast(ast)
         .ok_or_else(|| Unsupported::new("component not aligned"))
 }
 
 /// The form of a component in `zone` of an item with the base `base`.
-fn form<T>(zone: &Option<Zone>, base: &Part<T>) -> Form {
+pub(super) fn form<T>(zone: &Option<Zone>, base: &Part<T>) -> Form {
     let id = |z: &Option<Zone>| z.as_ref().map(|z| z.id.clone());
     Form {
         zone: zone.clone(),
@@ -91,7 +110,10 @@ fn form<T>(zone: &Option<Zone>, base: &Part<T>) -> Form {
 }
 
 /// The position in `parts` of each exception by its key in the base's zone.
-fn exceptions<T: Writable>(parts: &Parts<T>, base: usize) -> Res<BTreeMap<DateTime, usize>> {
+pub(super) fn exceptions<T: Writable>(
+    parts: &Parts<T>,
+    base: usize,
+) -> Res<BTreeMap<DateTime, usize>> {
     let mut out = BTreeMap::new();
     for (j, (_, p)) in parts.iter().enumerate().filter(|(j, _)| *j != base) {
         let rid = p
@@ -315,11 +337,6 @@ impl<T: Writable> Edit<'_, T> {
 
     /// Writes the date line or the component `write` of `o`.
     fn write(&mut self, o: &Occurrence, write: Write) -> Res<()> {
-        if write != Write::Nothing && self.base.rid.is_some() {
-            // shortcut: an item of exceptions only (an invitation to some occurrences)
-            // has no rule to exclude from or copy; upgrade if such writes are needed.
-            return refuse_fields(vec![o.field.clone()], "the item has no master component");
-        }
         match write {
             Write::Nothing => Ok(()),
             Write::Excluded => self.date(o, "EXDATE"),
@@ -385,9 +402,15 @@ impl<T: Writable> Edit<'_, T> {
             }
             changes.push((last + 1, last + 1, self.added));
         }
-        if let Some((begin, end, lines)) =
-            zone::regenerated(self.doc, master, T::TEMPLATE.1, self.old, self.new)?
-        {
+        let written = zone::written(self.doc, &changes);
+        if let Some((begin, end, lines)) = zone::regenerated(
+            self.doc,
+            master,
+            T::TEMPLATE.1,
+            self.old,
+            self.new,
+            &written,
+        )? {
             let lines = lines.into_iter().map(|text| PLine {
                 text,
                 orig: None,
@@ -402,7 +425,7 @@ impl<T: Writable> Edit<'_, T> {
 
 /// `edit` after checking that only writable members differ; a refusal
 /// names its members under `prefix` (an override's pointer).
-fn edit_checked<T: Writable>(
+pub(super) fn edit_checked<T: Writable>(
     b: &mut Block<ICalendarEntry>,
     f: &Form,
     old: &Map,

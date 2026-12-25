@@ -62,6 +62,13 @@ const NO_ADDRESS: &str =
     "a CalDAV account has no own address yet, so no reply is known to be its own";
 const CANCEL_DELETES: &str = "at Google a cancelled event is a deleted one";
 const NO_MASTER: &str = "the object holds single occurrences without their series";
+const INVITES: &[&str] = &[
+    "invite_custom_zone.ics",
+    "invite_google.ics",
+    "invite_outlook.ics",
+];
+const OTHER_FORM: &str = "an invitation to some occurrences is edited in place; another zone or \
+     date form would rewrite every component of the organizer's";
 
 const REFUSED: &[Refusal] = &[
     Refusal {
@@ -228,6 +235,34 @@ const REFUSED: &[Refusal] = &[
         shapes: &["exceptions_only.ics"],
         fields: &["timeZone"],
         why: NO_MASTER,
+    },
+    Refusal {
+        provider: "iCalendar event",
+        edit: "all day",
+        shapes: INVITES,
+        fields: &["duration", "showWithoutTime", "start", "timeZone"],
+        why: OTHER_FORM,
+    },
+    Refusal {
+        provider: "iCalendar event",
+        edit: "in another zone",
+        shapes: &["invite_custom_zone.ics", "invite_outlook.ics"],
+        fields: &["timeZone"],
+        why: OTHER_FORM,
+    },
+    Refusal {
+        provider: "iCalendar event",
+        edit: "in UTC",
+        shapes: INVITES,
+        fields: &["timeZone"],
+        why: OTHER_FORM,
+    },
+    Refusal {
+        provider: "iCalendar event",
+        edit: "floating",
+        shapes: INVITES,
+        fields: &["timeZone"],
+        why: OTHER_FORM,
     },
 ];
 
