@@ -1,0 +1,18 @@
+{
+  "name": "organizer_invite",
+  "description": "The organizer adds an attendee where the provider delivers invitations: it reaches the provider without its reply and the other replies are kept.",
+  "kinds": ["event"],
+  "skip": {
+    "dav-generic": "the node discovers no RFC 6638 scheduling on CalDAV (plan 5.5), so a new attendee is refused with no_scheduling_channel; organizer_invite_unscheduled covers that",
+    "dav-icloud": "the node discovers no RFC 6638 scheduling on CalDAV (plan 5.5), so a new attendee is refused with no_scheduling_channel; organizer_invite_unscheduled covers that",
+    "radicale": "the node discovers no RFC 6638 scheduling on CalDAV (plan 5.5), so a new attendee is refused with no_scheduling_channel; organizer_invite_unscheduled covers that"
+  },
+  "steps": [
+    {"op": "put", "ref": "m", "object": {"kind": "event", "title": "Meeting", "day": 3, "organizer": "{me}", "attendees": [{"email": "{me}", "status": "accepted"}, {"email": "ann@example.test", "status": "accepted"}]}},
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "update", "ref": "m", "patch": {"participants/cyd@example.test": {"email": "cyd@example.test", "roles": {"attendee": true}, "participationStatus": "needs-action"}}},
+    {"op": "expect", "mutations": {"m": {"state": "synced"}}, "remote": [{"ref": "m", "attendees": {"{me}": "accepted", "ann@example.test": "accepted", "cyd@example.test": "needs-action"}}], "conflicts": {"m": 0}, "converged": true},
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+  ]
+}

@@ -15,7 +15,8 @@ use musubi_model::store::{
 };
 use musubi_model::{CalendarTask, Decoded, EntityKind, Kind, RemoteKey, RemoteObject, StoreError};
 use musubi_recurrence::{
-    Moment, Override, RecurrenceError, Series, expand, recurrence_id, resolve_tzid,
+    Expansion, Moment, Override, RecurrenceError, Series, expand_with_end, recurrence_id,
+    resolve_tzid,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -133,6 +134,21 @@ pub(crate) fn exceptions(objects: &[RemoteObject], codecs: &Codecs) -> Vec<Excep
             })
         })
         .collect()
+}
+
+/// Whether `u` is a cancelled occurrence of a series.
+pub(crate) fn is_cancelled(u: &ItemWrite) -> bool {
+    let of_series = u
+        .correlation
+        .as_ref()
+        .is_some_and(|c| c.recurrence_id.is_some());
+    let event = || {
+        let doc = u.canonical.as_ref()?;
+        serde_json::from_str::<CalendarEvent>(doc.get()).ok()
+    };
+    of_series
+        && u.kind == EntityKind::Event
+        && event().is_some_and(|ev| ev.status == EventStatus::Cancelled)
 }
 
 /// The exceptions `views` as the provider last showed them.
@@ -400,7 +416,8 @@ fn event_occurrences(
 }
 
 /// Index of a series whose first occurrence starts at `start` in `zone`;
-/// `expand(until)` gives the rows of the occurrences starting before `until`.
+/// `expand(until)` gives the rows of the occurrences starting before `until`
+/// and the end of the series when it ended before `until` ([`expand_rows`]).
 ///
 /// A series that cannot be expanded up to the horizon (e.g.
 /// [`RecurrenceError::TooExpensive`]) is indexed up to the largest shorter
@@ -414,7 +431,7 @@ pub(crate) fn index_series(
     zone: Option<&TimeZone>,
     index: Index,
     previous: Option<Timestamp>,
-    expand: impl Fn(Timestamp) -> Result<Vec<OccurrenceRow>, RecurrenceError>,
+    expand: impl Fn(Timestamp) -> Result<(Vec<OccurrenceRow>, Option<Timestamp>), RecurrenceError>,
 ) -> Occurrences {
     let first = match recurrence_id(start, zone) {
         Ok(t) => t,
@@ -431,14 +448,12 @@ pub(crate) fn index_series(
     horizons.dedup();
     for until in horizons {
         match expand(until) {
-            // shortcut: `last` stays unknown (None), so ended series are re-expanded by
-            // every index extension; compute it from COUNT/UNTIL if that shows in profiles.
-            Ok(rows) => {
+            Ok((rows, last)) => {
                 return Occurrences {
                     rows,
                     series: Some(SeriesSpan {
                         first,
-                        last: None,
+                        last,
                         indexed_until: until,
                     }),
                 };
@@ -574,7 +589,7 @@ pub(crate) fn text<'a>(patch: &'a PatchObject, name: &str) -> Option<&'a str> {
 
 /// The event's series: an override moves through `start` and changes its
 /// length through `duration`.
-fn event_series(ev: &CalendarEvent, zone: Option<TimeZone>) -> Series {
+pub(crate) fn event_series(ev: &CalendarEvent, zone: Option<TimeZone>) -> Series {
     series(
         ev.start,
         zone,
@@ -590,15 +605,19 @@ fn event_series(ev: &CalendarEvent, zone: Option<TimeZone>) -> Series {
     )
 }
 
-/// Rows of the occurrences of `series` that start in `[from, until)`, not done.
+/// Rows of the occurrences of `series` that start in `[from, until)`, not
+/// done, and the end of the series when it ended before `until`
+/// ([`Expansion::end`]), from the same walk: an index at `until` that has it
+/// is complete and never extended again.
 pub(crate) fn expand_rows(
     series: &Series,
     from: Timestamp,
     until: Timestamp,
     limit: usize,
-) -> Result<Vec<OccurrenceRow>, RecurrenceError> {
+) -> Result<(Vec<OccurrenceRow>, Option<Timestamp>), RecurrenceError> {
     let floating = series.zone.is_none();
-    Ok(expand(series, from..until, limit)?
+    let Expansion { instances, end } = expand_with_end(series, from..until, limit)?;
+    let rows = instances
         .into_iter()
         .filter(|i| i.start >= from)
         .map(|i| OccurrenceRow {
@@ -608,17 +627,19 @@ pub(crate) fn expand_rows(
             floating,
             done: false,
         })
-        .collect())
+        .collect();
+    Ok((rows, end))
 }
 
-/// Rows extending the index of a stored master of `kind` from `from` to `until`.
+/// Rows extending the index of a stored master of `kind` from `from` to
+/// `until`, and the end of the series when it ended before `until`.
 pub(crate) fn extension(
     kind: EntityKind,
     canonical: &str,
     from: Timestamp,
     until: Timestamp,
     limit: usize,
-) -> Result<Vec<OccurrenceRow>, BoxError> {
+) -> Result<(Vec<OccurrenceRow>, Option<Timestamp>), BoxError> {
     match kind {
         EntityKind::Event => {
             let ev: CalendarEvent = serde_json::from_str(canonical)?;
@@ -729,6 +750,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// One expansion per index: the end of the series comes from the walk
+    /// that gives the rows, never from a second (full) expansion.
+    #[test]
+    fn a_series_is_expanded_once_per_index() {
+        let e = ev(json!({
+            "uid": "u", "start": "2026-03-02T09:00:00", "timeZone": "Europe/Prague",
+            "duration": "PT1H", "recurrenceRules": ["FREQ=DAILY;COUNT=3"]
+        }));
+        let s = event_series(&e, event_zone(&e).unwrap());
+        let calls = std::cell::Cell::new(0);
+        let key = RemoteKey("k".into());
+        let o = index_series(&key, e.start, s.zone.as_ref(), INDEX, None, |until| {
+            calls.set(calls.get() + 1);
+            expand_rows(&s, Timestamp::MIN, until, INDEX.limit)
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(o.rows.len(), 3);
+        let last: Timestamp = "2026-03-04T09:00:00Z".parse().unwrap();
+        assert_eq!(o.series.and_then(|s| s.last), Some(last));
+    }
+
     #[test]
     fn master_rows_carry_recurrence_ids_and_overrides() {
         let e = ev(json!({
@@ -833,7 +875,9 @@ pub(crate) mod tests {
         let (from, until) = (index.horizon, "2026-11-01T00:00:00Z".parse().unwrap());
         let ext = |e: &CalendarEvent| {
             let json = serde_json::to_string(e).unwrap();
-            extension(EntityKind::Event, &json, from, until, 1000).unwrap()
+            let (rows, last) = extension(EntityKind::Event, &json, from, until, 1000).unwrap();
+            assert_eq!(last, None, "an unbounded series has no end");
+            rows
         };
         let (ea, eb) = (ext(&iana), ext(&custom));
         assert_eq!(ea.len(), 214);
