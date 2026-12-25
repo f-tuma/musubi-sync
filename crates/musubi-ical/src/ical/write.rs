@@ -29,6 +29,11 @@
 //! back is edited in place: its `STATUS` goes, its other lines and its
 //! `SEQUENCE` stay.
 //!
+//! An item of exceptions only (an invitation to some occurrences) is edited
+//! the same way, each occurrence in its own component: one that becomes
+//! `excluded` is cancelled in place, and an occurrence it does not hold, a
+//! rule or another zone is refused.
+//!
 //! Another zone or date form, a task's first time and a series that moves
 //! with its exceptions are not edits of single lines: the times are written
 //! first ([`reframe::reframed`]), the exceptions keeping their components

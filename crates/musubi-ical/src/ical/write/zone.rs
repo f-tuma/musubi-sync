@@ -121,11 +121,13 @@ fn reach(
 /// A wall time no occurrence of the series starts after, before `horizon`;
 /// `None` when the series may reach the horizon.
 ///
-/// shortcut: without the recurrence core (the dependency rules keep this
-/// crate on `musubi-model`), the end is read from the rule: UNTIL, or COUNT
-/// times INTERVAL periods where every period has an occurrence (no `BY`
-/// part but `BYDAY` of a weekly rule; monthly and yearly rules on days
-/// 1–28). Other bounded rules count as open, which only checks more years.
+/// The end is read from the rule text (this crate depends on
+/// `musubi-model` only): UNTIL, or COUNT times INTERVAL periods where every
+/// period has an occurrence (no `BY` part but `BYDAY` of a weekly rule;
+/// monthly and yearly rules on days 1–28). It is never before the last
+/// occurrence, which `tests/zone_reach.rs` checks against the expansion of
+/// `musubi-recurrence`. Other bounded rules count as open, which only
+/// covers more years.
 fn series_end(
     from: DateTime,
     tz: &TimeZone,
