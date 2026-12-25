@@ -332,6 +332,12 @@ pub trait TenantStore: Send {
         e: &CollectionError,
     ) -> Result<(), StoreError>;
 
+    /// Forgets the delta cursor of `col`, so its next sync is a full read.
+    /// A full read already under way keeps its resume position and is not
+    /// restarted: `false` then, `true` when a cursor (or none) was dropped.
+    /// `NotFound` if the collection does not exist.
+    fn drop_cursor(&mut self, col: CollectionId) -> Result<bool, StoreError>;
+
     /// Replaces [`CollectionState::push_resource`] of `col` (the Google
     /// calendar `resourceId`, written after the first successful watch).
     /// Never cleared except by [`TenantStore::purge_collection`].

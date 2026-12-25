@@ -49,6 +49,7 @@ mod overlay;
 mod project;
 mod reapply;
 mod redecode;
+mod reread;
 mod restore;
 mod schedule;
 mod series;
@@ -405,6 +406,9 @@ pub struct Config {
     pub poll_every_push: Duration,
     /// Rediscovery of an account's collections.
     pub rediscover_every: Duration,
+    /// How long after a full read a requested one waits
+    /// ([`Engine::reread`]).
+    pub reread_every: Duration,
     /// Moving the occurrence index horizon.
     pub extend_every: Duration,
     /// Pruning of a tenant's store.
@@ -470,6 +474,7 @@ impl Default for Config {
             poll_every: Duration::from_secs(300),
             poll_every_push: Duration::from_secs(3600),
             rediscover_every: Duration::from_secs(6 * 3600),
+            reread_every: Duration::from_secs(60),
             extend_every: DAY,
             maintain_every: DAY,
             retention: 30 * DAY,
@@ -617,6 +622,12 @@ struct CollectionRt {
     /// End of the last delta that worked. Newer than the stored
     /// `CollectionStatus::synced_at` while deltas find nothing to write.
     synced_at: Option<Timestamp>,
+    /// A full read asked for by [`Engine::reread`] waits or runs; the read
+    /// that ends it does not count as a missing delta cursor.
+    reread: bool,
+    /// When the failed sync job of it runs again, until a read works: a
+    /// full read queued meanwhile waits for it too.
+    retry_at: Option<Timestamp>,
 }
 
 /// The guard of [`Engine::account_writes`].
@@ -754,6 +765,7 @@ impl<S: Storage + 'static> Engine<S> {
             kind: JobKind::Sync {
                 account,
                 collection,
+                whole: false,
             },
             priority: 0,
             due: after(now, COALESCE),

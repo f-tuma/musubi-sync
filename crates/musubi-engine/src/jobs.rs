@@ -99,7 +99,7 @@ const REDISCOVER_QUIET: Duration = Duration::from_secs(15 * 60);
 /// kinds changed (an inconsistent provider would loop otherwise).
 const MISSING_SCOPE_RETRY: Duration = Duration::from_secs(15 * 60);
 /// Wait for a job whose collection another job is working on.
-const BUSY_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(1);
 /// Longest backoff of a failing job or of repeated full reads.
 const BACKOFF_CAP: Duration = Duration::from_secs(3600);
 /// A collection whose push channel the provider refused is polled only and
@@ -136,6 +136,7 @@ impl<S: Storage + 'static> Engine<S> {
             JobKind::Sync {
                 account,
                 collection,
+                whole: false,
             } => (*account, Work::Sync(*collection)),
             JobKind::RenewChannel { channel } => {
                 let id = channel.clone();
@@ -145,6 +146,20 @@ impl<S: Storage + 'static> Engine<S> {
                     Ok(_) => return Outcome::Done,
                     Err(e) => return self.retry(job, e),
                 }
+            }
+            JobKind::Sync {
+                account,
+                collection,
+                whole: true,
+            } => {
+                return match self
+                    .start_reread(job.spec.tenant, *account, *collection)
+                    .await
+                {
+                    Ok(None) => Outcome::Done,
+                    Ok(Some(due)) => Outcome::Retry { due, count: false },
+                    Err(e) => self.retry(job, e),
+                };
             }
             JobKind::ExtendIndex => {
                 return match self.extend_index(job.spec.tenant).await {
@@ -258,7 +273,11 @@ impl<S: Storage + 'static> Engine<S> {
                 if matches!(e, EngineError::Sync(SyncError::Transient(_))) {
                     self.account_fails(account);
                 }
-                self.failed(job, &rec, &work, e, rev).await
+                let outcome = self.failed(job, &rec, &work, e, rev).await;
+                if let (Work::Sync(c), Outcome::Retry { due, .. }) = (&work, &outcome) {
+                    self.with_col(*c, |r| r.retry_at = Some(*due));
+                }
+                outcome
             }
         };
         if let Some(slot) = slot {
@@ -539,6 +558,7 @@ impl<S: Storage + 'static> Engine<S> {
             JobKind::Sync {
                 account,
                 collection,
+                whole: false,
             } => {
                 self.set_status(job.tenant, account, collection, |s| s.error = Some(e))
                     .await
@@ -1512,7 +1532,10 @@ impl<S: Storage + 'static> Engine<S> {
         let c = &self.inner.config;
         let no_delta = delta_support(&*cx.provider, col) == Some(DeltaSupport::None);
         let (full_reads, full_only, quiet, hashed) = self.with_col(col.id, |rt| {
-            rt.full_reads = if full { rt.full_reads + 1 } else { 0 };
+            rt.retry_at = None;
+            // A full read on request replaces the cursor on purpose.
+            let asked = full && std::mem::take(&mut rt.reread);
+            rt.full_reads = if full && !asked { rt.full_reads + 1 } else { 0 };
             if !full {
                 // A delta worked: the cursor is usable again.
                 rt.full_only_until = None;
@@ -1614,13 +1637,18 @@ impl<S: Storage + 'static> Engine<S> {
         base.mul_f64(1.0 + 0.1 * f)
     }
 
-    async fn ensure_full(
+    pub(crate) async fn ensure_full(
         &self,
         tenant: TenantId,
         account: AccountId,
         id: CollectionId,
     ) -> Result<(), EngineError> {
-        let mut job = sync_job(tenant, account, id, Lane::Background, self.now());
+        // Not before the retry of a failed sync of the collection.
+        let due = self.now().max(
+            self.with_col(id, |rt| rt.retry_at)
+                .unwrap_or(Timestamp::MIN),
+        );
+        let mut job = sync_job(tenant, account, id, Lane::Background, due);
         job.dedup = Some(format!("full:{id}"));
         self.enqueue(job).await
     }
@@ -1985,6 +2013,7 @@ pub(crate) fn sync_job(
         kind: JobKind::Sync {
             account,
             collection,
+            whole: false,
         },
         priority: 0,
         due,

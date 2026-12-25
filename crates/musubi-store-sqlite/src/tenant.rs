@@ -1691,6 +1691,29 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn drop_cursor(&mut self, col: CollectionId) -> Result<bool, StoreError> {
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("cursor-drop", true);
+        let dropped = self.shared.write(|c| {
+            let n = c
+                .prepare_cached(
+                    "UPDATE collections SET cursor = NULL WHERE id = ?1 AND active_read IS NULL",
+                )?
+                .execute([col.to_bytes()])?;
+            if n == 0 {
+                let known: Option<i64> = c
+                    .prepare_cached("SELECT 1 FROM collections WHERE id = ?1")?
+                    .query_row([col.to_bytes()], |r| r.get(0))
+                    .optional()?;
+                known.ok_or(StoreError::NotFound)?;
+            }
+            Ok(n > 0)
+        })?;
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("cursor-dropped", true);
+        Ok(dropped)
+    }
+
     fn set_push_resource(&mut self, col: CollectionId, resource: &str) -> Result<(), StoreError> {
         Ok(self.shared.write(|c| {
             let n = c

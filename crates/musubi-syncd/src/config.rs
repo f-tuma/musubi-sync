@@ -124,6 +124,9 @@ pub struct SyncSettings {
     pub sleeping: Option<Bounds>,
     /// Rediscovery of an account's collections.
     pub rediscover_every: Option<f64>,
+    /// Seconds after a full read before `POST /v1/reread` begins another;
+    /// default 60.
+    pub reread_every: Option<f64>,
     /// Items per page of a read (below the provider's own cap).
     pub page_size: Option<NonZeroU32>,
     /// Days deleted items and the change journal are kept, 1 to 3650;
@@ -170,6 +173,9 @@ impl SyncSettings {
         }
         if let Some(s) = self.rediscover_every {
             base.rediscover_every = secs("rediscover_every", s)?;
+        }
+        if let Some(s) = self.reread_every {
+            base.reread_every = secs("reread_every", s)?;
         }
         if let Some(d) = self.retention_days {
             if !(1..=3650).contains(&d) {
