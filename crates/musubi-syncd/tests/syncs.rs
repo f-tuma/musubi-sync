@@ -26,6 +26,8 @@ const IDLE_FLUSH: u64 = 34;
 /// every [`TRY`]; a smaller one collects commits for longer than this test runs.
 const MOVED_FROM: i64 = 8 << 20;
 const TRY: Duration = Duration::from_millis(50);
+/// Bytes of the header of a WAL, which is written and synced alone.
+const WAL_HEADER: u64 = 32;
 /// A page of `main.db` with its header in the WAL.
 const FRAME: i64 = 24 + 4096;
 
@@ -45,8 +47,8 @@ struct Syncs {
     /// `outbox.db` itself: one per fold of its WAL.
     outbox_db: usize,
     control_wal: usize,
-    /// Commits of `main.db` that also synced a new header of its WAL: the first
-    /// one after each checkpoint that moved everything.
+    /// Commits of `main.db` that also synced a new header of its WAL, included in
+    /// `main_wal`: the first one after a checkpoint that moved everything.
     headers: usize,
     /// The tenant's directory: a connection's first sync of a WAL.
     dir: usize,
@@ -84,8 +86,10 @@ impl Trace {
                 s.outbox_wal.push(size);
                 continue;
             }
+            let main_wal = self.tenant.join("main.db-wal");
+            s.headers += usize::from(path == main_wal && end == WAL_HEADER);
             let count = [
-                (self.tenant.join("main.db-wal"), &mut s.main_wal),
+                (main_wal, &mut s.main_wal),
                 (self.tenant.join("main.db"), &mut s.main_db),
                 (self.tenant.join("outbox.db"), &mut s.outbox_db),
                 (self.data.join("control.db-wal"), &mut s.control_wal),
@@ -274,8 +278,11 @@ impl Counted {
     async fn cost(&mut self) -> Syncs {
         let before = std::mem::replace(&mut self.moved, false);
         self.moved = self.rest().await;
-        let mut s = self.trace.next();
-        s.headers = s.main_db + usize::from(before) - usize::from(self.moved);
+        let s = self.trace.next();
+        // A commit during the sync of `main.db` leaves the checkpoint without
+        // everything: no header follows that one.
+        let started = s.headers + usize::from(self.moved);
+        assert!(started <= s.main_db + usize::from(before), "{s:?}");
         s
     }
 }
