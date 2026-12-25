@@ -163,6 +163,47 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Collection" }
         "401": { $ref: "#/components/responses/Error" }
+  /v1/reread:
+    post:
+      summary: Read an account's collections or one collection whole again (admin scope)
+      description: |
+        Forgets the stored delta cursor of each named collection, so its next
+        sync is a full read, and queues that read. For repair: what deltas
+        missed comes in, and what the provider no longer lists goes when the
+        read finishes. Items are matched by their remote key, so entity and
+        item ids stay; mutations not yet delivered are kept and delivered as
+        before (a create the provider has not answered stays).
+
+        Answers once the request is stored: a restart of the node still reads
+        the collections whole. A collection already in a full read keeps that
+        read. `full_read_at` of the collection (`GET /v1/collections`) moves
+        once the read finished. Gone collections are left out.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              description: Exactly one of `account` and `collection`.
+              properties:
+                account: { $ref: "#/components/schemas/Id" }
+                collection: { $ref: "#/components/schemas/Id" }
+      responses:
+        "202":
+          description: The collections that will be read whole.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  collections:
+                    type: array
+                    items: { $ref: "#/components/schemas/Id" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
   /v1/entities:
     get:
       summary: Occurrences in a time window, or entities of one kind, paged

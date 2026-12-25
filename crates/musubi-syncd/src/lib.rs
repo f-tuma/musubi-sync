@@ -48,6 +48,7 @@ mod oauth;
 mod push;
 mod read;
 pub mod report;
+mod reread;
 mod write;
 
 // Linked so that the dependency graph matches docs/plan/phase1.md chapter 2.
@@ -286,6 +287,7 @@ impl App {
             .route("/v1/accounts/{id}", get(read::account))
             .route("/v1/interest", post(interest))
             .route("/v1/collections", get(read::collections))
+            .route("/v1/reread", post(reread::reread))
             .route("/v1/entities", get(read::entities))
             .route("/v1/entities/{id}", get(read::entity))
             .route("/v1/items", get(read::items))

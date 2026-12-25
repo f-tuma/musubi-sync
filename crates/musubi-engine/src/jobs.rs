@@ -1605,7 +1605,7 @@ impl<S: Storage + 'static> Engine<S> {
         base.mul_f64(1.0 + 0.1 * f)
     }
 
-    async fn ensure_full(
+    pub(crate) async fn ensure_full(
         &self,
         tenant: TenantId,
         account: AccountId,
@@ -1903,7 +1903,7 @@ impl<S: Storage + 'static> Engine<S> {
         self.read(tenant, |s| s.collections()).await
     }
 
-    async fn collection(
+    pub(crate) async fn collection(
         &self,
         tenant: TenantId,
         id: CollectionId,
