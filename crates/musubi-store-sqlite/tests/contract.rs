@@ -733,6 +733,7 @@ fn range_filters_kinds_and_done_across_pages() {
             from: common::t(2 + 24 * 6),
             rows: vec![done],
             indexed_until: common::t(2 + 24 * 7),
+            last: None,
         }],
     })
     .unwrap();
@@ -835,6 +836,7 @@ fn series_index_extension() {
         from: common::t(from),
         rows: vec![row(48, Some(48)), row(72, Some(72))],
         indexed_until: common::t(96),
+        last: None,
     };
     // A stale horizon is skipped.
     t.extend_occurrences(&OccurrenceWrite {
@@ -852,6 +854,28 @@ fn series_index_extension() {
         common::t(96)
     );
     assert!(t.series_to_extend(common::t(96), 10).unwrap().is_empty());
+
+    // An extension that learns the series' end (one stored before it was known)
+    // takes it out of later extensions and of `unindexed`.
+    let ended = SeriesExtension {
+        from: common::t(96),
+        rows: vec![row(96, Some(96))],
+        indexed_until: common::t(120),
+        last: Some(common::t(97)),
+        ..ext(96)
+    };
+    t.extend_occurrences(&OccurrenceWrite {
+        extensions: vec![ended],
+    })
+    .unwrap();
+    assert!(
+        t.series_to_extend(common::t(24 * 100), 10)
+            .unwrap()
+            .is_empty()
+    );
+    let all = t.range(&window(0, 24 * 100)).unwrap();
+    assert!(all.unindexed.is_empty());
+    assert_eq!(all.occurrences.len(), 7);
 }
 
 #[test]

@@ -1,12 +1,13 @@
 //! The write side of the runner (plan, chapter 8): [`Step::Write`] through
 //! `POST /v1/mutations` and the write conditions of [`Expect`].
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use musubi_testkit::conformance::{Action, Expect, Kind, Object, Step, Write};
+use musubi_testkit::conformance::{Action, Expect, Kind, ME, Object, Reply, Step, Write};
 use serde_json::{Map, Value, json};
 
-use super::render::day;
+use super::render::{address, day, timed};
 use super::{Run, Stop};
 
 impl Run<'_> {
@@ -31,6 +32,7 @@ impl Run<'_> {
     async fn post(&mut self, w: &Write, patch: Map<String, Value>) -> Result<(), Stop> {
         let fail = |m: String| Stop::Fail(m);
         let r = &w.reference;
+        let patch = fill(patch, &self.target.me()).map_err(fail)?;
         let mut body = match w.action {
             Action::Create => {
                 let object = w
@@ -46,10 +48,7 @@ impl Run<'_> {
                 json!({ "op": "create", "kind": object.kind().api(), "collection": collection, "patch": p })
             }
             Action::Update | Action::Delete => {
-                let id = self
-                    .entities
-                    .get(r)
-                    .ok_or_else(|| fail(format!("no written ref {r}")))?;
+                let id = self.entity_of(r).await.map_err(fail)?;
                 let e = self
                     .get(&format!("/v1/entities/{id}"))
                     .await
@@ -96,6 +95,13 @@ impl Run<'_> {
             .await
             .map_err(|e| fail(format!("POST /v1/mutations: {e}")))?;
         let ok = (200..300).contains(&status);
+        if let Some(want) = &w.error
+            && (w.status.is_none() || v["error"] != want.as_str())
+        {
+            return Err(fail(format!(
+                "POST /v1/mutations: {status} {v}, want error {want} (with a status)"
+            )));
+        }
         match w.status {
             Some(want) if want != status => {
                 return Err(fail(format!(
@@ -149,6 +155,37 @@ impl Run<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The entity id of a ref: the one its `create` gave, or for a ref put
+    /// at the provider the live entity with its label, once ingested (polled
+    /// like an `expect`, 20 s).
+    async fn entity_of(&mut self, reference: &str) -> Result<String, String> {
+        if let Some(id) = self.entities.get(reference) {
+            return Ok(id.clone());
+        }
+        let label = self
+            .labels
+            .get(reference)
+            .ok_or_else(|| format!("no ref {reference}"))?
+            .clone();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let j = self.journal().await?;
+            let ents = self.entities(&j).await?;
+            let mut found = ents.iter().filter(|(_, (_, l))| *l == label);
+            match (found.next(), found.next()) {
+                (Some((id, _)), None) => {
+                    self.entities.insert(reference.to_owned(), id.clone());
+                    return Ok(id.clone());
+                }
+                (Some(_), Some(_)) => return Err(format!("two entities labelled {label:?}")),
+                (None, _) if Instant::now() > deadline => {
+                    return Err(format!("no entity labelled {label:?}"));
+                }
+                (None, _) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
     }
 
     /// Sets the expected label of a ref.
@@ -239,10 +276,7 @@ impl Run<'_> {
             }
         }
         for (r, n) in &e.conflicts {
-            let id = self
-                .entities
-                .get(r)
-                .ok_or_else(|| format!("no written ref {r}"))?;
+            let id = self.entity_of(r).await?;
             let v = self.get(&format!("/v1/conflicts?entity={id}")).await?;
             let got = v["conflicts"].as_array().map_or(0, Vec::len);
             if got != *n {
@@ -294,6 +328,33 @@ impl Run<'_> {
                 }
                 if let Some(t) = rc.lacks.iter().find(|t| body.contains(t.as_str())) {
                     return Err(format!("{h} has {t:?}: {body}"));
+                }
+                if rc.start.is_none() && rc.attendees.is_none() {
+                    continue;
+                }
+                let m = self
+                    .target
+                    .meeting(&body)
+                    .map_err(|e| format!("{h}: {e}"))?;
+                if let Some(at) = rc.start {
+                    let (want, _) = timed(at.day, at.hour, 0);
+                    let want = want.strftime("%Y%m%dT%H%M%S").to_string();
+                    if m.start.as_deref() != Some(want.as_str()) {
+                        return Err(format!("{h} starts at {:?}, want {want}: {body}", m.start));
+                    }
+                }
+                if let Some(want) = &rc.attendees {
+                    let me = self.target.me();
+                    let want: BTreeMap<String, Reply> = want
+                        .iter()
+                        .map(|(a, s)| (address(a, &me).to_ascii_lowercase(), *s))
+                        .collect();
+                    if m.attendees != want {
+                        return Err(format!(
+                            "{h} has attendees {:?}, want {want:?}: {body}",
+                            m.attendees
+                        ));
+                    }
                 }
             }
         }
@@ -349,9 +410,50 @@ fn label_of(patch: &Map<String, Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A patch with `{me}` as `me` and `{day:N}` as the date `N` days from
+/// today, in its keys and string values.
+fn fill(patch: Map<String, Value>, me: &str) -> Result<Map<String, Value>, String> {
+    fn text(s: &str, me: &str) -> Result<String, String> {
+        let mut out = s.replace(ME, me);
+        while let Some(i) = out.find("{day:") {
+            let end = out[i..]
+                .find('}')
+                .ok_or_else(|| format!("unclosed {{day:}} in {s:?}"))?;
+            let n: i64 = out[i + 5..i + end]
+                .parse()
+                .map_err(|e| format!("{{day:}} in {s:?}: {e}"))?;
+            out.replace_range(i..=i + end, &day(n).to_string());
+        }
+        Ok(out)
+    }
+    fn value(v: Value, me: &str) -> Result<Value, String> {
+        Ok(match v {
+            Value::String(s) => Value::String(text(&s, me)?),
+            Value::Array(a) => Value::Array(
+                a.into_iter()
+                    .map(|v| value(v, me))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Value::Object(o) => Value::Object(fill(o, me)?),
+            other => other,
+        })
+    }
+    patch
+        .into_iter()
+        .map(|(k, v)| Ok((text(&k, me)?, value(v, me)?)))
+        .collect()
+}
+
 /// An object as the canonical patch of a create.
 fn canonical(object: &Object, uid: &str) -> Result<Map<String, Value>, String> {
     let v = match object {
+        Object::Event {
+            organizer,
+            attendees,
+            ..
+        } if organizer.is_some() || !attendees.is_empty() => {
+            return Err("a create takes no organizer or attendees; put the meeting".into());
+        }
         Object::Event {
             unknown: Some(_), ..
         }
@@ -415,6 +517,24 @@ fn duration(minutes: u32) -> String {
         (h, 0) => format!("PT{h}H"),
         (h, m) => format!("PT{h}H{m}M"),
     }
+}
+
+#[test]
+fn a_patch_names_the_own_address_and_days() {
+    let patch = json!({
+        "participants/{me}/participationStatus": "accepted",
+        "start": "{day:2}T14:00:00",
+        "participants/b@x.test": { "email": "b@x.test", "note": "{me}" },
+    });
+    let got = fill(patch.as_object().cloned().unwrap_or_default(), "me@x.test").expect("fill");
+    let want = json!({
+        "participants/me@x.test/participationStatus": "accepted",
+        "start": format!("{}T14:00:00", day(2)),
+        "participants/b@x.test": { "email": "b@x.test", "note": "me@x.test" },
+    });
+    assert_eq!(Value::Object(got), want);
+    let open = json!({ "start": "{day:2" });
+    assert!(fill(open.as_object().cloned().unwrap_or_default(), "m").is_err());
 }
 
 #[test]
