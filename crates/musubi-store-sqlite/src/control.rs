@@ -219,7 +219,9 @@ impl SqliteControl {
     /// `endpoint` (`None` keeps the stored one) and `discovery`, the job that
     /// starts or resumes the account's reads. The account's error
     /// goes. `false`, with nothing written, while the stored account is
-    /// `Removing`: its removal would delete what the sign-in stored.
+    /// `Removing` (its removal would delete what the sign-in stored), when
+    /// `a` was read as `Removing`, and when `a` was read as an existing
+    /// account (any state but `Connecting`) whose row is gone.
     #[must_use = "false means the account is being removed and nothing was stored"]
     pub fn sign_in(
         &self,
@@ -241,7 +243,13 @@ impl SqliteControl {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if state.as_deref() == Some(removing.as_str()) {
+            // Read while being removed, or read before a removal that has
+            // deleted it since: storing it would bring the old account back.
+            let gone = state.is_none() && a.state != AccountState::Connecting;
+            if state.as_deref() == Some(removing.as_str())
+                || a.state == AccountState::Removing
+                || gone
+            {
                 return Ok(None);
             }
             upsert_account(c, a)?;
@@ -603,6 +611,21 @@ impl ControlStore for SqliteControl {
         })
     }
 
+    fn accounts_by_subject(
+        &self,
+        provider: &ProviderId,
+        subject: &str,
+    ) -> Result<Vec<AccountRecord>, StoreError> {
+        self.read(|c| {
+            collect(
+                c,
+                &format!("{ACCOUNT} WHERE provider = ?1 AND subject = ?2"),
+                params![provider.0, subject],
+                account,
+            )
+        })
+    }
+
     fn accounts(&self, tenant: TenantId) -> Result<Vec<AccountRecord>, StoreError> {
         self.read(|c| {
             collect(
@@ -617,14 +640,25 @@ impl ControlStore for SqliteControl {
     fn delete_account(&self, id: AccountId) -> Result<(), StoreError> {
         #[cfg(feature = "crash-points")]
         crate::crash::point("account-delete", true);
-        self.write(|c| {
+        let deleted = self.write(|c| {
             let id = id.to_bytes();
-            found(c.execute("DELETE FROM accounts WHERE id = ?1", [id])?)?;
+            let n = c.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
             c.execute("DELETE FROM jobs WHERE account = ?1", [id])?;
             c.execute("DELETE FROM channels WHERE account = ?1", [id])?;
             c.execute("DELETE FROM oauth_states WHERE account = ?1", [id])?;
-            Ok(())
-        })
+            Ok(n)
+        })?;
+        // The WAL still holds the pages with the sealed tokens: they go into
+        // the file, where `secure_delete` has zeroed them, and the WAL is
+        // emptied. A reader in the way is `Busy`; the removal runs again
+        // and, finding the account gone, checkpoints again.
+        let busy: i64 = lock(&self.writer)
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .map_err(crate::Error::from)?;
+        if busy != 0 {
+            return Err(StoreError::Busy);
+        }
+        found(deleted).map_err(StoreError::from)
     }
 
     fn set_account_state(&self, id: AccountId, s: AccountState) -> Result<(), StoreError> {

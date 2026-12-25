@@ -629,9 +629,26 @@ impl<S: Storage + 'static> Engine<S> {
             return self.fail(tenant, p, t, "collection_gone", None).await;
         };
         // Nothing of an account being removed is sent any more.
+        // A write sent before a kill may have reached the provider, and its
+        // outcome says so.
         if rec.state == AccountState::Removing {
+            let (unsure, pending): (Vec<_>, Vec<_>) =
+                t.rows.iter().cloned().partition(|r| {
+                    matches!(r.state, DeliveryState::Sent | DeliveryState::Uncertain)
+                });
+            if !unsure.is_empty() {
+                let message = Some(removed::MAY_HAVE_IT.to_owned());
+                self.fail(
+                    tenant,
+                    p,
+                    &t.with(unsure),
+                    removed::ACCOUNT_REMOVED,
+                    message,
+                )
+                .await?;
+            }
             return self
-                .fail(tenant, p, t, removed::ACCOUNT_REMOVED, None)
+                .fail(tenant, p, &t.with(pending), removed::ACCOUNT_REMOVED, None)
                 .await;
         }
         // Nothing goes out before a new sign-in, so what surely was not sent

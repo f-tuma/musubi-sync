@@ -163,7 +163,10 @@ paths:
         Answers `202` with the account in state `removing` once the removal
         is recorded; it then runs on its own, also after a restart of the
         node, and the account answers `404` once it is gone. Asking again
-        while it runs answers `202` again.
+        while it runs answers `202` again. The change feed shows the removal
+        as `deleted` entries of its collections, entities and placements; the
+        account itself has no entry there, and `404` here is the sign that it
+        is gone.
 
         From the answer on nothing of the account is sent to its provider.
         Every delivery to it that has not ended is `failed` with reason
@@ -173,17 +176,41 @@ paths:
         arrive. A sign-in to the account while it is `removing` answers
         `409 account_removing`; connecting the same provider account after
         it is gone starts a new account with nothing of the old one.
+
+        `revoke=true` also revokes the account's grant at Google. Google
+        grants access per person and OAuth client, not per account: the
+        revocation ends the access of everything that uses this OAuth client
+        for that person, including other nodes and apps with the same client,
+        and the person has to consent again to connect any of them. It is
+        therefore refused with `409 grant_shared`, and nothing is removed,
+        while another account of this node (of any tenant) has the same
+        Google `subject`; remove the account without `revoke` then. The
+        revocation is sent once, beside the removal, and does not hold it up:
+        whether Google answers, fails or times out, the account is removed,
+        and the outcome is only logged. For an account that is not Google's,
+        `revoke=true` answers `400`.
       parameters:
         - $ref: "#/components/parameters/Id"
+        - name: revoke
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: Also revoke the Google grant (see above).
       responses:
         "202":
           description: The account, `removing`.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Account" }
+        "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "409":
+          description: "`grant_shared`: another account of this node has the same Google subject."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /v1/collections:
     get:
       summary: Collections (calendars, task lists, address books) of the tenant's accounts

@@ -13,6 +13,10 @@ use crate::{Engine, EngineError};
 /// Reason of a delivery ended by the removal of its account.
 pub(crate) const ACCOUNT_REMOVED: &str = "account_removed";
 
+/// Message of a delivery ended by the removal after its write was sent.
+pub(crate) const MAY_HAVE_IT: &str =
+    "the account was removed after the write was sent; the provider may have it";
+
 impl<S: Storage + 'static> Engine<S> {
     /// Ends every delivery to `cols` (the collections of an account marked
     /// `Removing`) that is pending, sent or uncertain, or failed in a way a
@@ -108,7 +112,7 @@ impl<S: Storage + 'static> Engine<S> {
             .await?;
         let o = json!({
             "reason": ACCOUNT_REMOVED,
-            "message": "the account was removed after the write was sent; the provider may have it",
+            "message": MAY_HAVE_IT,
         });
         self.settle(tenant, p, &unsure, DeliveryState::Failed, Some(o))
             .await
