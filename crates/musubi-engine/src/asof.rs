@@ -46,7 +46,7 @@ use musubi_model::{
 };
 
 use crate::jobs::{Cx, sync_job};
-use crate::{Engine, EngineError, after, blocking, ingest, project};
+use crate::{Engine, EngineError, MutationError, after, blocking, exceptions, ingest, project};
 
 /// How long a written version waits for an answer that confirms it before the
 /// item is read directly. The next delta lists what we wrote, so this read
@@ -340,6 +340,14 @@ pub(crate) fn judge<T: TenantStore>(
     Ok(Vec::new())
 }
 
+/// What an incoming page waits for before it is written.
+enum Left {
+    /// Direct reads of these items ([`judge`]).
+    Ask(Vec<ItemState>),
+    /// The projection through this position ([`exceptions::behind`]).
+    Behind(Pos),
+}
+
 impl<S: Storage + 'static> Engine<S> {
     /// Writes an incoming page, judged by the rule of this module and merged
     /// with the mutations still on their way ([`project::rebase_page`]).
@@ -349,35 +357,80 @@ impl<S: Storage + 'static> Engine<S> {
         tenant: TenantId,
         cx: &Cx,
         col: &CollectionState,
+        w: PageWrite,
+        asof: AsOf,
+    ) -> Result<(Seq, Vec<Pos>), EngineError> {
+        let done = self.try_commit_page(tenant, cx, col, w, asof).await?;
+        done.ok_or_else(|| {
+            let e = "a series kept changing while its occurrences came in".into();
+            SyncError::Transient(e).into()
+        })
+    }
+
+    /// [`Engine::commit_page`]; `None` while a mutation of a series that
+    /// gives occurrences to the page ([`project::commit_page`]) is not
+    /// projected. An occurrence the page did not take over by then is in the
+    /// series alone.
+    pub(crate) async fn try_commit_page(
+        &self,
+        tenant: TenantId,
+        cx: &Cx,
+        col: &CollectionState,
         mut w: PageWrite,
         mut asof: AsOf,
-    ) -> Result<(Seq, Vec<Pos>), EngineError> {
+    ) -> Result<Option<(Seq, Vec<Pos>)>, EngineError> {
+        let mut behind = false;
         let (codecs, index) = (cx.codecs, self.index());
         for _ in 0..=ASKS {
             let now = self.now();
             let (ov, flight) = (self.inner.overlays.of(tenant), self.in_flight(tenant));
             let refused = self.refused(col.account);
-            let (page, over, ask) = self
+            let (page, over, left) = self
                 .write(tenant, move |s| {
+                    let rows = exceptions::rows(s, w.collection, &codecs)?;
+                    let due = exceptions::due(s, &w, &codecs, &rows)?;
+                    if let Some(pos) = exceptions::behind(&ov, &due) {
+                        return Ok((Err(w), asof, Left::Behind(pos)));
+                    }
+                    // `judge` and the write change the page.
+                    let whole = (!due.is_empty()).then(|| w.clone());
                     let ask = judge(s, &mut w, &asof, now)?;
                     if !ask.is_empty() {
-                        return Ok((Err(w), asof, ask));
+                        return Ok((Err(w), asof, Left::Ask(ask)));
                     }
                     // The end of a delta clears the error in this same write.
                     if refused() {
                         w.synced_at = None;
                     }
-                    let done = project::commit_page(s, &mut w, &codecs, &ov, &flight, now, index)?;
-                    Ok((Ok((done, next_check(&w))), asof, ask))
+                    let check = next_check(&w);
+                    let done =
+                        project::commit_page(s, tenant, &mut w, &codecs, &ov, &flight, now, index)?;
+                    Ok(match done {
+                        Ok(done) => (Ok((done, check)), asof, Left::Ask(Vec::new())),
+                        Err(pos) => (Err(whole.unwrap_or(w)), asof, Left::Behind(pos)),
+                    })
                 })
                 .await?;
             (w, asof) = match page {
-                Ok((done, None)) => return Ok(done),
+                Ok((done, None)) => return Ok(Some(done)),
                 Ok((done, Some(at))) => {
                     self.check_at(tenant, cx, col.id, at).await?;
-                    return Ok(done);
+                    return Ok(Some(done));
                 }
                 Err(w) => (w, over),
+            };
+            let ask = match left {
+                Left::Ask(ask) => ask,
+                Left::Behind(pos) => {
+                    behind = true;
+                    match self.wait_projected(tenant, pos).await {
+                        Ok(()) => continue,
+                        Err(EngineError::Mutation(MutationError::ProjectionLagging { .. })) => {
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             };
             tracing::debug!(collection = %col.id, items = ask.len(), "changed beside a direct answer; read directly");
             asof.ask(&ask);
@@ -395,6 +448,9 @@ impl<S: Storage + 'static> Engine<S> {
             w.upserts.extend(upserts);
             w.unchanged.extend(unchanged);
             w.removals.extend(gone);
+        }
+        if behind {
+            return Ok(None);
         }
         let e = "an item kept changing while it was read".into();
         Err(SyncError::Transient(e).into())

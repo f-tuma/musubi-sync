@@ -337,3 +337,65 @@ async fn an_extra_date_of_a_google_series_is_renamed() {
     let renamed = held.values().filter(|e| e["summary"] == "Demo").count();
     assert_eq!((held.len(), renamed), (2, 1), "{held:#?}");
 }
+
+/// Google does not let the changed occurrence be read after the write: it
+/// shows once, in the series, until a sync lists its event, and once then too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_occurrence_that_cannot_be_read_shows_once_until_a_sync_lists_it() {
+    let (w, col) = google_calendar().await;
+    let create = json!({
+        "op": "create", "kind": "event", "collection": col,
+        "patch": {
+            "uid": "standup@musubi.test", "title": "Standup", "start": "2026-11-02T09:00:00",
+            "timeZone": "Etc/UTC", "duration": "PT30M",
+            "recurrenceRules": ["FREQ=DAILY;INTERVAL=7;COUNT=5"],
+        },
+    });
+    let (s, v) = post(&w.api, &w.admin, "create", &create).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let id = v["entity"].as_str().expect("entity").to_owned();
+    let path = format!("/v1/entities/{id}");
+    let e = get(&w.api, &w.read, &path).await;
+    let body = json!({ "op": "update", "kind": "event", "entity": id, "base_rev": e["rev"],
+        "patch": { "title": "Daily",
+                   "recurrenceOverrides": { "2026-11-23T09:00:00": { "title": "Demo" } } } });
+    let mondays = november(["02T09", "09T09", "16T09", "23T09", "30T09"]);
+
+    // No sync lists the occurrence, and from its write on nothing reads it.
+    let cal = w.fake.primary();
+    let refused = google::Fault::insufficient_permissions();
+    let down = google::Fault::backend_error();
+    w.fake.fail(google::Endpoint::EventsList, down, u32::MAX);
+    w.fake.hold_next(google::Endpoint::EventsPatch, 1);
+    let sent = tokio::join!(post(&w.api, &w.admin, "demo", &body), async {
+        w.fake.holding(1).await;
+        w.fake.hold_next(google::Endpoint::EventsPatch, 1);
+        until("the changed occurrence at Google", async || {
+            let held = w.fake.snapshot(&cal);
+            held.values().any(|e| e["summary"] == "Demo").then_some(())
+        })
+        .await;
+        w.fake.holding(1).await;
+        w.fake.fail(google::Endpoint::EventsGet, refused, u32::MAX);
+        w.fake.release_next();
+    });
+    let (s, v) = sent.0;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    assert_eq!(occurrences(&w.api, &w.read).await, mondays);
+    let e = get(&w.api, &w.read, &path).await;
+    let own = json!({ "2026-11-23T09:00:00": { "title": "Demo" } });
+    assert_eq!(e["canonical"]["recurrenceOverrides"], own, "{e}");
+
+    w.fake.clear_faults();
+    until("the hand-over to the listed event", async || {
+        // Never twice, in between either.
+        assert_eq!(occurrences(&w.api, &w.read).await, mondays);
+        let e = get(&w.api, &w.read, &path).await;
+        let left = e["canonical"].get("recurrenceOverrides").is_none();
+        left.then_some(())
+    })
+    .await;
+    assert_eq!(occurrences(&w.api, &w.read).await, mondays);
+    let v = get(&w.api, &w.read, NOVEMBER).await;
+    assert_eq!(v.to_string().matches("\"Demo\"").count(), 1, "{v}");
+}

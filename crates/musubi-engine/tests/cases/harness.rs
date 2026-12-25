@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use musubi_engine::{CommitSink, Codecs, Config, DecodeFn, Engine, Providers};
+use musubi_engine::{CommitSink, Codecs, Config, DecodeFn, Engine, Exception, Exceptions, Providers};
 use musubi_model::capability::{
     DeltaSupport, KindCapabilities, Limits, ProviderId, PushSupport, RecurrenceSupport, ZoneSupport,
 };
