@@ -251,6 +251,43 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    /// One rule with a small COUNT and a horizon between two of its last starts: no end is
+    /// reported while the last occurrence, counted by COUNT and not by the core, is to come.
+    #[test]
+    fn a_count_series_goes_on_until_its_last_occurrence(
+        start in local(),
+        zone in prop::sample::select(ZONES),
+        freq in prop::sample::select(vec![
+            "YEARLY", "MONTHLY", "WEEKLY", "DAILY;INTERVAL=4", "HOURLY;INTERVAL=100",
+        ]),
+        count in 1u16..8,
+        byday in prop::sample::select(vec!["", ";BYDAY=SA", ";BYDAY=TU"]),
+        hours in 0i64..50,
+        back in 0usize..3,
+        at in prop_oneof![Just(0u64), Just(1), 0u64..=1_000_000],
+    ) {
+        let mut s = plain(start, zone, &[&format!("FREQ={freq};COUNT={count}{byday}")]);
+        s.duration = hours.hours();
+        let Some(all) = full(&s)? else { return Ok(()); };
+        // Independent of the core: COUNT occurrences, DTSTART included.
+        prop_assert_eq!(all.len(), count as usize);
+        let n = all.len() - 1 - back.min(all.len() - 1);
+        let hi = all[n].start;
+        let lo = if n == 0 { hi - 240.hours() } else { all[n - 1].start };
+        let gap = hi.as_nanosecond() - lo.as_nanosecond();
+        // 0: on the previous start, 1: one ns after it, else a point of the gap, its end included.
+        let off = if at == 1 { 1 } else { gap * at as i128 / 1_000_000 };
+        let horizon = Timestamp::from_nanosecond(lo.as_nanosecond() + off).unwrap();
+        let got = expand_with_end(&s, Timestamp::MIN..horizon, LIMIT).unwrap().end;
+        prop_assert_eq!(got, None, "an occurrence starts at {} >= {}", hi, horizon);
+        let past = expand_with_end(&s, Timestamp::MIN..far(), LIMIT).unwrap().end;
+        prop_assert_eq!(past, Some(end_of(&s, &all)));
+    }
+}
+
 fn plain(start: DateTime, zone: Option<&str>, rules: &[&str]) -> Series {
     Series {
         start,
