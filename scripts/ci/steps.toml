@@ -339,7 +339,8 @@ group = "bench"
 modes = ["full"]
 needs = ["bench-build"]
 env = { MUSUBI_BENCH_SMOKE = "1" }
-run = "cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
+# Z7 keeps 512 outboxes open, about 3100 descriptors; the usual soft limit is 1024.
+run = "ulimit -Sn 4096 && cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
 
 # K7 (6.5): full-scale benchmarks against their budgets.
 [[step]]
@@ -368,4 +369,5 @@ group = "bench"
 modes = ["nightly"]
 timing = true
 needs = ["bench-build"]
-run = "cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
+# Z7 keeps 512 outboxes open, about 3100 descriptors; the usual soft limit is 1024.
+run = "ulimit -Sn 4096 && cargo bench --locked -p musubi-store-sqlite --features crash-points --bench acceptlog"
