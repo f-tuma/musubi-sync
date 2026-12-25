@@ -1,6 +1,6 @@
 # S3b: a series and its exceptions at a provider that keeps them apart
 
-Status: in progress. Done: the table of pending exceptions (`MAIN_V8`) with its store operations. Nothing writes it yet. Google Calendar keeps a changed or cancelled occurrence as an event of its own. iCloud and CalDAV keep the whole series in one object and are not concerned.
+Status: in progress. Done: the table of pending exceptions (`MAIN_V8`) with its store operations; the hand-over of an occurrence writes and reads it, from the delivery and from every incoming page (`musubi-engine/src/exceptions.rs`). Google Calendar keeps a changed or cancelled occurrence as an event of its own. iCloud and CalDAV keep the whole series in one object and are not concerned.
 
 ## What holds today
 
@@ -23,8 +23,8 @@ Decided by the owner on 2026-09-08 (the content of exceptions is preserved) and 
 The delivery becomes several writes, and a crash between any two of them must not lose an exception: once the series is written, Google may hold the only copy that is still wrong. The accept log keeps the patch, but not which exceptions were already put back.
 
 - An additive table in `main.db` for the pending exceptions of a series, `pending_exceptions` (`MAIN_V8`): placement, entity, mutation, occurrence, the provider's key of the exception, wanted document, state. A binary that does not know it refuses the file, as for `MAIN_V4` and `MAIN_V5`. The wanted document is whole, not a patch of the series, so it holds after the series moved, and a new state needs no migration: both are for the steps 2 to 4 above.
-- `hand_over` (`musubi-engine/src/deliver.rs`) writes and reads that table. This also closes the two cases its comment lists: an occurrence shown twice until the retry, and a resend that Google refuses because an instance changed since.
-- `ingest` applies a pending exception instead of taking the provider's state for an edit of the user.
+- Done: a write of the series records the occurrences it makes events of their own before it goes out, and marks them once Google confirmed it. Any page that shows such an event takes the occurrence out of the series in the same transaction, the delivery's own read as well as a sync: an occurrence is never in both, also when the read after the write failed.
+- To do: an event that does not hold what we sent, while the write has no answer, is an edit made at Google: a conflict of that occurrence, with the event of the provider kept. The same when the write finds the event changed.
 - `movable` goes, together with `Apart`.
 
 The frozen contract v0.1 does not change.
@@ -37,6 +37,6 @@ The frozen contract v0.1 does not change.
 
 1. **First:** `a_google_series_with_a_changed_occurrence_does_not_move` (`musubi-syncd/tests/series_move.rs`) turns into its opposite. Standup on Mondays at 9:00; 9 November moved to 14:00, 16 November cancelled, 23 November renamed "Demo". The series moves to 10:00. Afterwards, at Google and in the store: 9 November at 14:00, 16 November cancelled, 23 November "Demo" at 10:00, the others at 10:00. The same for a change of the rule alone.
 2. The same with a fake that keeps, drops and overwrites the exceptions, whatever the measurement says.
-3. The node is killed after each write of the sequence: the end state is the same, with no exception written twice or lost.
+3. (`musubi-syncd/tests/crash_exceptions.rs`, for an update of a series that does not move.) The node is killed after each write of the sequence: the end state is the same, with no exception written twice or lost.
 4. Google refuses one exception for good: the delivery ends as failed with that occurrence named, never as `synced`.
 5. Someone edits an exception at Google between two writes of the sequence: a conflict, not an overwrite.

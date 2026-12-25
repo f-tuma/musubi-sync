@@ -851,18 +851,28 @@ async fn the_first_exception_is_sent_as_a_whole_member() {
     assert_eq!(remote(&h, "r")["recurrenceOverrides"]["2026-12-02T09:00:00"]["title"], "Moved");
 }
 
-/// `Codecs::exceptions` of a provider naming each changed occurrence
-/// `<series>_x`, as Google names its instances.
-fn handed(req: &musubi_model::write::WriteRequest) -> Vec<(RemoteKey, String)> {
-    let musubi_model::write::WriteOp::Update { target, body, .. } = &req.op else {
-        return Vec::new();
-    };
-    let doc: serde_json::Value = serde_json::from_slice(&body.body).unwrap();
-    let rids = doc["recurrenceOverrides"].as_object().cloned().unwrap_or_default();
-    rids.into_iter()
-        .map(|(rid, _)| (RemoteKey(format!("{}_x", target.key.0)), rid))
-        .collect()
-}
+/// A provider that names each changed occurrence `<series>_x`, as Google
+/// names its instances, and is to hold the title the override gives it.
+const HANDED: Exceptions = Exceptions {
+    of: |req| {
+        let musubi_model::write::WriteOp::Update { target, body, .. } = &req.op else {
+            return Vec::new();
+        };
+        let doc: serde_json::Value = serde_json::from_slice(&body.body).unwrap();
+        let rids = doc["recurrenceOverrides"].as_object().cloned().unwrap_or_default();
+        rids.into_iter()
+            .map(|(occurrence, o)| Exception {
+                key: RemoteKey(format!("{}_x", target.key.0)),
+                occurrence,
+                wanted: serde_json::value::to_raw_value(&o["title"]).unwrap(),
+            })
+            .collect()
+    },
+    holds: |raw, wanted| {
+        let doc: serde_json::Value = serde_json::from_slice(&raw.body).unwrap();
+        doc["title"] == serde_json::from_str::<serde_json::Value>(wanted.get()).unwrap()
+    },
+};
 
 /// An edit of an occurrence accepted but not yet projected when its series
 /// hands the occurrence over is checked all the same: a conflict, never
@@ -875,7 +885,7 @@ async fn an_unprojected_edit_of_a_handed_over_occurrence_is_a_conflict() {
         Codecs {
             event: Some(DecodeFn::of::<CanonicalCodec>()),
             event_write: Some(musubi_engine::WriteFn::of::<Event, CanonicalCodec>()),
-            exceptions: Some(handed),
+            exceptions: Some(HANDED),
             ..Codecs::default()
         },
     );
@@ -937,7 +947,7 @@ async fn a_hand_over_that_cannot_finish_writes_no_exception() {
         Codecs {
             event: Some(DecodeFn::of::<CanonicalCodec>()),
             event_write: Some(musubi_engine::WriteFn::of::<Event, CanonicalCodec>()),
-            exceptions: Some(handed),
+            exceptions: Some(HANDED),
             ..Codecs::default()
         },
     );

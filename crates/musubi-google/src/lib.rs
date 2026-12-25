@@ -18,4 +18,4 @@ pub use codec::{GoogleCodec, excerpt};
 pub use people::PeopleCodec;
 pub use provider::{GoogleConfig, GoogleProvider};
 pub use tasks::TasksCodec;
-pub use write::{PEOPLE_MARKER, PeopleTurn, created_key, event_id, exceptions, own_address};
+pub use write::{PEOPLE_MARKER, PeopleTurn, created_key, event_id, exceptions, holds, own_address};

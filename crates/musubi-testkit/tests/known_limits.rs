@@ -12,10 +12,7 @@ use std::path::Path;
 const ALLOWED: &[(&str, &[&str])] = &[
     (
         "S3b",
-        &[
-            "shortcut: until that retry, and for an exception the read",
-            "shortcut: our own earlier write of the instance, applied",
-        ],
+        &["shortcut: our own earlier write of the instance, applied"],
     ),
     (
         "S5b",

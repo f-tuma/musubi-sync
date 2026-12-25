@@ -15,7 +15,7 @@
 //! [`reapply::bring_up`] re-decodes its item first, so the delivery and an
 //! incoming page compare states of one mapping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 use musubi_model::event::PatchObject;
@@ -23,8 +23,8 @@ use musubi_model::patch;
 use musubi_model::remote::MediaType;
 use musubi_model::store::{
     CanonicalJson, CollectionState, ConflictRow, DeliveryWrite, EntityProjection, Include,
-    ItemView, Mutation, MutationOp, Occurrences, PageWrite, PlacementView, Pos, ProjectionWrite,
-    ProvisionalItem, created_item, created_placement, reserved_key,
+    ItemView, Mutation, MutationOp, Occurrences, PageWrite, PendingException, PlacementView, Pos,
+    ProjectionWrite, ProvisionalItem, created_item, created_placement, reserved_key,
 };
 use musubi_model::{
     CollectionId, EntityId, EntityKind, MutationError, PlacementId, Raw, RemoteKey, Seq,
@@ -34,7 +34,8 @@ use serde_json::value::RawValue;
 
 use crate::deliver::flight::InFlight;
 use crate::ingest::{self, Index};
-use crate::{Codecs, merge, overlay, reapply};
+use crate::series::OVERRIDES;
+use crate::{Codecs, exceptions, merge, overlay, reapply};
 
 /// Mutations read and projected per transaction.
 const BATCH: u32 = 256;
@@ -134,10 +135,11 @@ enum Replay {
 /// `entity` from the last raw state of its primary item, decoded by
 /// `decode`, with its projected mutations still on their way applied again
 /// as `replay` says, then `finish`ed under the overlay's lock; `finish`
-/// returning `false` writes nothing (and so `false` is returned). With
-/// `page` (a page and its [`rebase_page`]), the entity and its conflicts are
+/// returning `false` writes nothing (and so `None` is returned). The
+/// occurrences the series gave away stay away, whatever its mutations say
+/// ([`exceptions::handed`]). With `page` (a page and its [`rebase_page`]), the entity and its conflicts are
 /// written in the page's transaction. A mutation that no longer applies, or
-/// `Stale`, is a conflict, as in `fold`. Moves no watermark.
+/// `Stale`, is a conflict, as in `fold`. Returns those. Moves no watermark.
 #[allow(clippy::too_many_arguments)]
 fn recompute<T: TenantStore>(
     store: &mut T,
@@ -149,7 +151,7 @@ fn recompute<T: TenantStore>(
     replay: impl Fn(&Mutation, &PatchObject) -> Replay,
     finish: impl FnOnce(&overlay::State, &mut Option<CanonicalJson>) -> Result<bool, StoreError>,
     page: Option<(&mut PageWrite, Rebased)>,
-) -> Result<bool, StoreError> {
+) -> Result<Option<Vec<Pos>>, StoreError> {
     let Some(mut e) = load(store, entity)? else {
         return Err(StoreError::NotFound);
     };
@@ -170,7 +172,9 @@ fn recompute<T: TenantStore>(
         .and_then(decode);
     let projected = store.projection()?.projected;
     let (mut stale, mut conflicts) = (Vec::new(), Vec::new());
-    for m in store.outstanding(entity)? {
+    let outs = store.outstanding(entity)?;
+    let handed = exceptions::handed(store, entity, &e.placements, &outs)?;
+    for m in outs {
         if m.pos > projected {
             break;
         }
@@ -190,9 +194,10 @@ fn recompute<T: TenantStore>(
         stale.push(m.pos);
         conflicts.extend(stale_rows(&m, &patch, &e));
     }
+    exceptions::strip(&mut e.canonical, &handed)?;
     let mut st = overlay.lock();
     if !finish(&st, &mut e.canonical)? {
-        return Ok(false);
+        return Ok(None);
     }
     e.rev = rev + 1;
     let (doc, rev) = (e.canonical.clone(), e.rev);
@@ -226,21 +231,47 @@ fn recompute<T: TenantStore>(
     if !stale.is_empty() {
         store.mark_stale(&stale)?;
     }
-    Ok(true)
+    Ok(Some(stale))
 }
 
 /// Writes the incoming page `w`, rebased onto the mutations still on their
-/// way ([`rebase_page`]). Returns its sequence number and the mutations left
-/// with nothing to deliver.
+/// way ([`rebase_page`]). The occurrences it takes over from their series
+/// ([`exceptions::due`]) come first, each series with its own in one
+/// transaction ([`hand_over`]). Returns its sequence number and the mutations
+/// left with nothing to deliver, or the last mutation of a series that must
+/// be projected first; `w` is then partly written, and written whole again.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_page<T: TenantStore>(
     s: &mut T,
+    tenant: TenantId,
     w: &mut PageWrite,
     codecs: &Codecs,
     overlay: &overlay::Tenant,
     flight: &InFlight,
     now: Timestamp,
     index: Index,
-) -> Result<(Seq, Vec<Pos>), StoreError> {
+) -> Result<Result<(Seq, Vec<Pos>), Pos>, StoreError> {
+    let pending = exceptions::rows(s, w.collection, codecs)?;
+    let due = exceptions::due(s, w, codecs, &pending)?;
+    let mut stale = Vec::new();
+    for (entity, rows) in &due {
+        let mut own = exceptions::split(w, rows);
+        let done = hand_over(
+            s, tenant, *entity, rows, &mut own, codecs, overlay, flight, now, index,
+        )?;
+        match done {
+            Some(lost) => stale.extend(lost),
+            None => {
+                let last = overlay.lock().last(*entity).map(|x| x.pos);
+                return Ok(Err(last.unwrap_or(Pos(0))));
+            }
+        }
+    }
+    let id = |x: &PendingException| (x.placement, x.occurrence.clone());
+    let taken: HashSet<_> = due.values().flatten().map(id).collect();
+    let mut left = pending;
+    left.retain(|x| !taken.contains(&id(x)));
+    w.exceptions.extend(exceptions::ended(s, &left)?);
     let r = rebase_page(s, w, codecs, flight, now, index)?;
     let mut st = overlay.lock();
     let seq = s.apply_page(w)?;
@@ -252,87 +283,62 @@ pub(crate) fn commit_page<T: TenantStore>(
     if !r.stale.is_empty() {
         s.mark_stale(&r.stale)?;
     }
-    Ok((seq, r.stale))
+    stale.extend(r.stale);
+    Ok(Ok((seq, stale)))
 }
 
-/// The series `entity` gave its occurrences `handed` (`recurrenceOverrides`
-/// members, by our delivered mutations `ours`) to exceptions of their own:
-/// recomputed as in [`compensate`], the members leave its canonical form,
-/// so an occurrence has one representation and its edits go through its
-/// own item. Any other outstanding mutation of such a member never reaches
-/// the provider through the series: it is stale, a conflict, no change (as
-/// in `fold`), never reported delivered. The exceptions' page `w` is
-/// written with the series in one transaction, so an occurrence is never
-/// in both. `false`, writing nothing, while the overlay holds a mutation of
-/// the entity: every one must be projected to be checked. Moves no
-/// watermark.
+/// The series `entity` gives the occurrences of `rows` to exceptions of their
+/// own: recomputed as in [`compensate`], they leave its canonical form, so an
+/// occurrence has one representation and its edits go through its own item.
+/// An outstanding mutation of such a member later than those the write
+/// carried never reaches the provider through the series: it is stale, a
+/// conflict, no change (as in `fold`), never reported delivered. The
+/// exceptions' page `w` and the new state of `rows` are written with the
+/// series in one transaction, so an occurrence is never in both. Returns the
+/// mutations left stale; `None`, writing nothing, while the overlay holds a
+/// mutation of the entity: every one must be projected to be checked. Moves
+/// no watermark.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn hand_over<T: TenantStore>(
+fn hand_over<T: TenantStore>(
     store: &mut T,
     tenant: TenantId,
     entity: EntityId,
-    handed: &[String],
-    ours: &[Pos],
+    rows: &[PendingException],
     w: &mut PageWrite,
     codecs: &Codecs,
     overlay: &overlay::Tenant,
     flight: &InFlight,
     now: Timestamp,
     index: Index,
-) -> Result<bool, StoreError> {
+) -> Result<Option<Vec<Pos>>, StoreError> {
     let rebased = rebase_page(store, w, codecs, flight, now, index)?;
+    w.exceptions = exceptions::hand(rows, &store.outstanding(entity)?);
     let decode = |item| ingest::redecode_write(item, codecs, index)?.canonical;
     let replay = |m: &Mutation, patch: &PatchObject| {
-        let touches = patch.keys().any(|k| match merge::segments(k).as_slice() {
-            [first] => first == OVERRIDES,
-            [first, rid, ..] => first == OVERRIDES && handed.contains(rid),
-            [] => false,
-        });
-        match touches && !ours.contains(&m.pos) {
+        let touches = |x: &PendingException| {
+            patch.keys().any(|k| match merge::segments(k).as_slice() {
+                [first] => first == OVERRIDES,
+                [first, rid, ..] => first == OVERRIDES && *rid == x.occurrence,
+                [] => false,
+            })
+        };
+        match rows.iter().any(|x| m.pos > x.mutation && touches(x)) {
             true => Replay::Stale,
             false => Replay::Apply,
         }
     };
-    let corrupt = |e: serde_json::Error| StoreError::Corrupt(format!("entity {entity}: {e}"));
     let finish = |st: &overlay::State, doc: &mut Option<CanonicalJson>| {
         if st.last(entity).is_some() {
             return Ok(false);
         }
-        let Some(raw) = doc.as_ref() else {
-            return Ok(true);
-        };
-        let mut v: serde_json::Value = serde_json::from_str(raw.get()).map_err(corrupt)?;
-        if let Some(d) = v.as_object_mut() {
-            if let Some(o) = d
-                .get_mut(OVERRIDES)
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                o.retain(|rid, _| !handed.contains(rid));
-            }
-            if d.get(OVERRIDES)
-                .is_some_and(|o| o.as_object().is_some_and(|o| o.is_empty()))
-            {
-                d.remove(OVERRIDES);
-            }
-        }
-        *doc = Some(serde_json::value::to_raw_value(&v).map_err(corrupt)?);
+        exceptions::strip(doc, rows)?;
         Ok(true)
     };
+    let page = Some((w, rebased));
     recompute(
-        store,
-        tenant,
-        entity,
-        decode,
-        overlay,
-        index,
-        replay,
-        finish,
-        Some((w, rebased)),
+        store, tenant, entity, decode, overlay, index, replay, finish, page,
     )
 }
-
-/// The member of a series' changed occurrences.
-const OVERRIDES: &str = "recurrenceOverrides";
 
 /// An incoming page meets mutations still on their way (docs/plan/phase3.md
 /// 5.2, plan 12.4 of the proposal): each upserted entity with projected,

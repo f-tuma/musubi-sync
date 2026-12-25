@@ -88,6 +88,13 @@ fn event_patch(title: &str) -> Value {
     })
 }
 
+fn raw_json(v: &Value) -> Raw {
+    Raw {
+        media_type: MediaType::Json,
+        body: serde_json::to_vec(v).unwrap(),
+    }
+}
+
 fn new_event(title: &str) -> Raw {
     GoogleCodec::encode(None, &EventPatch(map(event_patch(title)))).unwrap()
 }
@@ -352,14 +359,28 @@ async fn calendar_changed_occurrence_is_its_instance() {
     assert_eq!(o, s);
     let id = format!("{}_20261208T080000Z", s.key.0);
     // The engine hands the occurrence over to the instance's own item.
-    let handed = (RemoteKey(id.clone()), "2026-12-08T09:00:00".to_owned());
-    assert_eq!(musubi_google::exceptions(&req), vec![handed]);
+    let handed = musubi_google::exceptions(&req);
+    let [(key, occurrence, wanted)] = &handed[..] else {
+        panic!("{handed:?}");
+    };
+    assert_eq!(
+        (key.0.as_str(), occurrence.as_str()),
+        (id.as_str(), "2026-12-08T09:00:00")
+    );
     let patches = writes(&e.g, "PATCH");
     assert_eq!(patches.len(), 1, "{patches:?}");
     assert!(patches[0].contains(&id), "{patches:?}");
     let inst = &e.g.snapshot("primary")[&id];
     assert_eq!(inst["summary"], "Moved occurrence");
     assert_eq!(inst["recurringEventId"], s.key.0.as_str());
+    // What the instance is to hold is told from any other content of it.
+    let holds = |v: &Value| musubi_google::holds(&raw_json(v), wanted);
+    assert!(holds(inst));
+    for (k, v) in [("summary", "Other"), ("status", "cancelled")] {
+        let mut other = inst.clone();
+        other[k] = v.into();
+        assert!(!holds(&other), "{k}");
+    }
     assert_eq!(
         inst["originalStartTime"]["dateTime"],
         "2026-12-08T09:00:00+01:00"
