@@ -21,9 +21,13 @@ info:
     `401` means a missing or unknown credential, a revoked key, or an expired
     or forged token; `403` a valid one outside its scope. Ids of another tenant's objects answer `404`.
     Errors, including malformed requests and unknown routes, are
-    `{"error": <code>, "message": <text>}`. Request bodies are limited to
+    `{"error": <code>, "message": <text>}`, with the codes of `ErrorCode`. Request bodies are limited to
     64 KiB. Requests other than `/v1/stream` and `/v1/admin/backup` share a
     concurrency limit and time out after 30 s with `503`.
+
+    Every operation lists the errors of its own; `default` stands for those
+    any request may get (`400` malformed, `413` too large, `500`, `503` on
+    timeout).
 
     `500` with `tenant_damaged` means that the node refuses the tenant because
     its undelivered changes were lost with their file; `message` names the
@@ -74,6 +78,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/accounts/dav:
     post:
       summary: Connect a DAV account (admin scope)
@@ -93,6 +98,8 @@ paths:
         Profile `icloud` takes only `username` (the Apple ID) and `password`
         (an app-specific password) and connects to iCloud's fixed entries; any
         address field is `400 bad_request`. Its `unauthorized` carries `hint`.
+        A connect that finds the account `removing` answers
+        `409 account_removing` and stores nothing.
       requestBody:
         required: true
         content:
@@ -123,7 +130,9 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/interest:
     post:
       summary: The user is looking at the tenant's data
@@ -135,6 +144,7 @@ paths:
       responses:
         "204": { description: Noted. }
         "401": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/accounts/{id}:
     get:
       summary: One account
@@ -148,6 +158,68 @@ paths:
               schema: { $ref: "#/components/schemas/Account" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      summary: Disconnect the account (admin scope)
+      description: |
+        Removes the account and only it: its collections with their items
+        and entities (journalled as deletions), its stored credentials
+        (tokens, app password, endpoint), its jobs and its push channels,
+        which are stopped at the provider while it still answers. The other
+        accounts of the tenant and their items are not touched.
+
+        Answers `202` with the account in state `removing` once the removal
+        is recorded; it then runs on its own, also after a restart of the
+        node, and the account answers `404` once it is gone. Asking again
+        while it runs answers `202` again. The change feed shows the removal
+        as `deleted` entries of its collections, entities and placements; the
+        account itself has no entry there, and `404` here is the sign that it
+        is gone.
+
+        From the answer on nothing of the account is sent to its provider.
+        Every delivery to it that has not ended is `failed` with reason
+        `account_removed` before its collection goes; for one that was
+        `sent` or `uncertain`, `message` says that the provider may have the
+        write. A write already on its way when the removal began may still
+        arrive. A sign-in to the account while it is `removing` answers
+        `409 account_removing`; connecting the same provider account after
+        it is gone starts a new account with nothing of the old one.
+
+        `revoke=true` also revokes the account's grant at Google. Google
+        grants access per person and OAuth client, not per account: the
+        revocation ends the access of everything that uses this OAuth client
+        for that person, including other nodes and apps with the same client,
+        and the person has to consent again to connect any of them. It is
+        therefore refused with `409 grant_shared`, and nothing is removed,
+        while another account of this node (of any tenant) has the same
+        Google `subject`; remove the account without `revoke` then. The
+        revocation is sent once, beside the removal, and does not hold it up:
+        whether Google answers, fails or times out, the account is removed,
+        and the outcome is only logged. For an account that is not Google's,
+        `revoke=true` answers `400`.
+      parameters:
+        - $ref: "#/components/parameters/Id"
+        - name: revoke
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: Also revoke the Google grant (see above).
+      responses:
+        "202":
+          description: The account, `removing`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Account" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409":
+          description: "`grant_shared`: another account of this node has the same Google subject."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/collections:
     get:
       summary: Collections (calendars, task lists, address books) of the tenant's accounts
@@ -163,6 +235,7 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/Collection" }
         "401": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/reread:
     post:
       summary: Read an account's collections or one collection whole again (admin scope)
@@ -214,6 +287,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/entities:
     get:
       summary: Occurrences in a time window, or entities of one kind, paged
@@ -282,6 +356,7 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Unavailable" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/entities/{id}:
     get:
       summary: One entity
@@ -326,6 +401,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Unavailable" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/items:
     get:
       summary: The items of one collection, paged
@@ -355,6 +431,7 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Unavailable" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/items/{id}:
     get:
       summary: One provider item
@@ -378,6 +455,7 @@ paths:
                           body: { description: "json: the provider's JSON object; calendar and vcard: the text as a string" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/changes:
     get:
       summary: Journal entries after a cursor
@@ -400,6 +478,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "410": { $ref: "#/components/responses/CursorTooOld" }
         "503": { $ref: "#/components/responses/Unavailable" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/mutations:
     post:
       summary: Accept a mutation (admin scope)
@@ -500,6 +579,7 @@ paths:
         "413": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Unavailable" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/mutations/{id}:
     get:
       summary: A mutation and its delivery per placement
@@ -525,6 +605,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "503": { $ref: "#/components/responses/Unavailable" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/mutations/{id}/resolve:
     post:
       summary: Answer an uncertain delivery (admin scope)
@@ -567,6 +648,7 @@ paths:
         "409": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Unavailable" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/conflicts:
     get:
       summary: An entity's open conflicts
@@ -590,6 +672,7 @@ paths:
                     items: { $ref: "#/components/schemas/Conflict" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/conflicts/{id}/resolve:
     post:
       summary: Close a conflict (admin scope)
@@ -649,12 +732,15 @@ paths:
         "409": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Unavailable" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/stream:
     get:
       summary: Server-sent events of committed journal heads
       description: |
-        Each event is `id: <seq>` and `data: {"cursor": <seq>}`, sent after the
-        commit; read `/v1/changes?since=<previous>` to get what changed. Without
+        Each event is `id: <seq>` and `data:` a `StreamEvent`
+        (`{"cursor": <seq>}`), sent after the commit; read
+        `/v1/changes?since=<previous>` to get what changed. Lines starting
+        with `:` are keep-alive comments, sent when nothing else was for 15 s. Without
         `since` (or `Last-Event-ID`) the current head is sent first. A token's
         stream ends at the token's `exp`; an API key's stream ends within a
         minute of the key's revocation. At most 16 open streams per tenant.
@@ -670,6 +756,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "410": { $ref: "#/components/responses/CursorTooOld" }
         "429": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/tokens:
     post:
       summary: Short-lived token for the presenting API key
@@ -698,6 +785,7 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/oauth/google/callback:
     get:
       summary: OAuth redirect target (the provider calls it through the user's browser)
@@ -716,33 +804,11 @@ paths:
                 properties:
                   account: { $ref: "#/components/schemas/Id" }
                   state: { $ref: "#/components/schemas/AccountState" }
-        missing:
-          type: array
-          items: { type: string, enum: [event, task, contact, contact_group] }
-          description: |
-            Kinds the account's grant does not cover (a Google account from
-            phase 1 without the Tasks and People scopes). Its other kinds keep
-            syncing; reconnect with `POST /v1/accounts` and `account` to grant
-            them.
-        reconsent:
-          type: object
-          description: With `missing`; the request that grants the missing kinds.
-          properties:
-            method: { type: string, enum: [POST] }
-            path: { type: string, enum: [/v1/accounts] }
-            body: { type: object, properties: { provider: { type: string }, account: { $ref: "#/components/schemas/Id" } } }
-        profile: { type: string, description: DAV only }
-        caldav_url: { type: [string, "null"], description: DAV only }
-        carddav_url: { type: [string, "null"], description: DAV only }
-        origins:
-          type: array
-          items: { type: string }
-          description: DAV only; the origins the account may reach.
-        username: { type: string, description: DAV only; never the password }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
         "502": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/webhooks/google:
     post:
       summary: Google Calendar push notification
@@ -759,6 +825,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "410": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/admin/tenants:
     post:
       summary: Create a tenant (instance admin)
@@ -776,6 +843,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/admin/tenants/{id}:
     delete:
       summary: Delete a tenant with its data, accounts, keys and jobs (instance admin)
@@ -793,6 +861,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/admin/tenants/{id}/keys:
     post:
       summary: Create an API key for a tenant (instance admin)
@@ -822,6 +891,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/admin/tenants/{id}/stats:
     get:
       summary: Storage statistics of a tenant (instance admin)
@@ -848,6 +918,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/admin/keys/{id}:
     delete:
       summary: Revoke an API key (instance admin)
@@ -858,6 +929,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
   /v1/admin/backup:
     post:
       summary: Online backup into a new directory on the node (instance admin)
@@ -894,6 +966,7 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     bearer:
@@ -932,6 +1005,7 @@ components:
       enum: [connecting, active, reauth_required, paused, removing]
     Account:
       type: object
+      required: [id, provider, subject, state, error, missing]
       properties:
         id: { $ref: "#/components/schemas/Id" }
         provider: { type: string }
@@ -950,8 +1024,32 @@ components:
             message: { type: string }
             at: { type: string, format: date-time }
             permanent: { type: boolean }
+        missing:
+          type: array
+          items: { type: string, enum: [event, task, contact, contact_group] }
+          description: |
+            Kinds the account's grant does not cover (a Google account from
+            phase 1 without the Tasks and People scopes). Its other kinds keep
+            syncing; reconnect with `POST /v1/accounts` and `account` to grant
+            them.
+        reconsent:
+          type: object
+          description: With `missing`; the request that grants the missing kinds.
+          properties:
+            method: { type: string, enum: [POST] }
+            path: { type: string, enum: [/v1/accounts] }
+            body: { type: object, properties: { provider: { type: string }, account: { $ref: "#/components/schemas/Id" } } }
+        profile: { type: string, description: DAV only }
+        caldav_url: { type: [string, "null"], description: DAV only }
+        carddav_url: { type: [string, "null"], description: DAV only }
+        origins:
+          type: array
+          items: { type: string }
+          description: DAV only; the origins the account may reach.
+        username: { type: string, description: DAV only; never the password }
     Collection:
       type: object
+      required: [id, account, remote, channel, gone, coverage, synced_at, full_read_at, error]
       properties:
         id: { $ref: "#/components/schemas/Id" }
         account: { $ref: "#/components/schemas/Id" }
@@ -969,6 +1067,7 @@ components:
         gone: { type: boolean }
         coverage:
           type: object
+          required: [type]
           properties:
             type: { type: string, enum: [none, window, full] }
             start: { type: string, format: date-time }
@@ -1007,7 +1106,7 @@ components:
               placement: { $ref: "#/components/schemas/Id" }
               state: { $ref: "#/components/schemas/DeliveryState" }
               attempts: { type: integer, description: "Sends so far; a Conflict answered by the provider's write makes a second send" }
-              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported (`message` names what the provider cannot store); or why a create is not sent yet: collection_not_listed, until its list was read once after a start" }
+              reason: { type: [string, "null"], description: "Why it failed or is uncertain, e.g. missing_scope, unsupported (`message` names what the provider cannot store), account_removed (`DELETE /v1/accounts/{id}`); or why a create is not sent yet: collection_not_listed, until its list was read once after a start" }
               message: { type: [string, "null"] }
               candidates: { type: array, items: { type: string }, description: "Uncertain only: remote keys that may be the write" }
               deleted_candidates: { type: array, items: { type: string }, description: "Uncertain only: those of `candidates` that were deleted at the provider when they were found, so no entity shows them; adopting one deletes the entity" }
@@ -1023,10 +1122,23 @@ components:
         base: {}
         at: { type: string, format: date-time }
         resolved: { type: boolean }
+    StreamEvent:
+      type: object
+      description: "The `data` of a `/v1/stream` event."
+      required: [cursor]
+      properties:
+        cursor: { type: integer, minimum: 0, description: "The journal head; also the event's `id`" }
+    ErrorCode:
+      description: >-
+        The `error` of an error answer. A later version may add codes: a client
+        handles one it does not know by the HTTP status.
+      type: string
+      enum: [accept_backpressure, account_removing, backup_running, bad_request, blocked_address, busy, conflict, cross_origin_redirect, cursor_ahead, cursor_too_old, expired, forbidden, grant_shared, idempotency_key_reused, internal, invalid_document, lost_in_restore, method_not_allowed, missing_idempotency_key, no_scheduling_channel, no_such_candidate, not_dav, not_found, not_own_attendee, not_restorable, not_uncertain, projection_lagging, provider_error, replaying, resolved, service_unavailable, stale_revision, stopping, subject_mismatch, tenant_damaged, tenant_too_new, timeout, too_large, too_many_requests, unauthorized, unprocessable_entity, unsupported_field, unsupported_media_type]
     Error:
       type: object
+      required: [error, message]
       properties:
-        error: { type: string }
+        error: { $ref: "#/components/schemas/ErrorCode" }
         message: { type: string }
         oldest: { type: integer, description: "cursor_too_old: the oldest cursor the journal still reaches; cursor_ahead: the head" }
         hint: { type: string, description: "unauthorized from POST /v1/accounts/dav with profile icloud: what the user should do" }
@@ -1044,7 +1156,9 @@ components:
         `projection_lagging`: the projection did not reach `position` within
         2 s; `accept_backpressure`: too many accepted mutations wait for the
         projection; `busy`: what the request is about is being settled with the
-        provider; `stopping`. Retry after `Retry-After` seconds.
+        provider, or the store is busy; `stopping`. Retry after `Retry-After`
+        seconds; `stopping`, a busy store and the request timeout send no
+        `Retry-After`.
       headers:
         Retry-After: { schema: { type: integer } }
       content:

@@ -25,6 +25,7 @@ use musubi_store_sqlite::outbox_loss;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::codes::Code;
 use crate::config::Config;
 use crate::crypto::{random, random_token, sha256};
 use crate::read::hex;
@@ -62,7 +63,7 @@ pub(crate) async fn create_tenant(State(app): State<Arc<App>>, caller: Caller) -
             Err(TryLockError::WouldBlock) => {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
-                    "backup_running",
+                    Code::BackupRunning,
                     "a backup is running; no tenant was created, retry after it",
                 ));
             }

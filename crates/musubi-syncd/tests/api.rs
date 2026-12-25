@@ -110,6 +110,16 @@ fn openapi_enum(name: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The `ErrorCode` schema lists exactly the codes the node answers with.
+#[test]
+fn openapi_lists_every_error_code() {
+    let ours: BTreeSet<String> = musubi_syncd::ERROR_CODES
+        .iter()
+        .map(|c| (*c).to_owned())
+        .collect();
+    assert_eq!(ours, openapi_enum("ErrorCode"));
+}
+
 /// Every state the API shows is in its schema (K11 8.4: `sent` was not).
 #[test]
 fn openapi_lists_every_delivery_state() {
@@ -172,6 +182,7 @@ async fn every_route_checks_credential_scope_and_tenant() {
     assert_eq!(s.0, 204);
 
     let acc = account(&n, a, 77);
+    let leaving = account(&n, a, 78);
     let (col, _) = n.write(a, acc, "cal", vec![event("e1", "1", 1)]);
     let window = "from=2026-01-05T00:00:00Z&to=2026-01-06T00:00:00Z";
     let (_, v) = n.get(&format!("/v1/entities?{window}"), &a_read).await;
@@ -290,6 +301,13 @@ async fn every_route_checks_credential_scope_and_tenant() {
             "/v1/reread",
             "/v1/reread".into(),
             Some(json!({ "account": acc })),
+            Need::Admin,
+        ),
+        r(
+            "DELETE",
+            "/v1/accounts/{id}",
+            format!("/v1/accounts/{leaving}"),
+            None,
             Need::Admin,
         ),
         r(
@@ -509,11 +527,48 @@ async fn every_route_checks_credential_scope_and_tenant() {
             if rt.template == "/v1/admin/tenants/{id}/stats" {
                 assert_eq!(v["late_wakes"], json!(0), "{what}: {v}");
             }
-            if rt.need == Need::Instance || rt.template == "/v1/conflicts/{id}/resolve" {
+            let once = ["/v1/conflicts/{id}/resolve", "/v1/accounts/{id}"];
+            if rt.need == Need::Instance || (once.contains(&rt.template) && rt.method != "GET") {
                 break; // deletes, backups and dismissals succeed once
             }
         }
     }
+}
+
+/// A sign-in to an account being removed stores nothing and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn connecting_an_account_being_removed_answers_409() {
+    let n = Node::start_with(|c| c["dav"] = json!({ "allow_private": true })).await;
+    let dav = musubi_testkit::dav::FakeDav::start(Default::default())
+        .await
+        .expect("fake dav");
+    let a = n.tenant().await;
+    let (admin, _) = n.key(a, "admin").await;
+    let connect = json!({
+        "profile": "generic", "server_url": dav.server_url(),
+        "username": "alice", "password": "secret",
+    });
+    let (s, v) = n
+        .call(
+            "POST",
+            "/v1/accounts/dav",
+            Some(&admin),
+            Some(connect.clone()),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let id: AccountId = v["id"].as_str().expect("id").parse().expect("account id");
+    n.app
+        .control()
+        .set_account_state(id, AccountState::Removing)
+        .expect("removing");
+
+    let (s, v) = n
+        .call("POST", "/v1/accounts/dav", Some(&admin), Some(connect))
+        .await;
+    assert_eq!((s, &v["error"]), (409, &json!("account_removing")), "{v}");
+    let (s, v) = n.get(&format!("/v1/accounts/{id}"), &admin).await;
+    assert_eq!((s, &v["state"]), (200, &json!("removing")), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -943,19 +998,34 @@ async fn rejections_and_unknown_routes_answer_the_error_json() {
     let v: Value = bad_json.json().await.expect("json body");
     assert_eq!(s, 400, "{v}");
     assert!(no_data(&v) && v["message"].is_string(), "{v}");
-    for (method, path, want) in [
-        ("GET", "/v1/changes?since=abc", 400),
-        ("GET", "/v1/items/not-an-id", 400),
-        ("GET", "/v1/nothing-here", 404),
-        ("PUT", "/v1/tokens", 405),
+    assert_eq!(v["error"], "bad_request", "{v}");
+    for (method, path, want, code) in [
+        ("GET", "/v1/changes?since=abc", 400, "bad_request"),
+        ("GET", "/v1/items/not-an-id", 400, "bad_request"),
+        ("GET", "/v1/nothing-here", 404, "not_found"),
+        ("PUT", "/v1/tokens", 405, "method_not_allowed"),
     ] {
         let (s, v) = n.call(method, path, Some(&key), None).await;
         assert_eq!(s, want, "{method} {path}: {v}");
         assert!(
-            no_data(&v) && v["error"].is_string() && v["message"].is_string(),
+            no_data(&v) && v["message"].is_string(),
             "{method} {path}: {v}"
         );
+        assert_eq!(v["error"], code, "{method} {path}: {v}");
     }
+    // A body over the limit has the code of `too_large`, not one of its own.
+    let big = n
+        .http
+        .post(n.url("/v1/tokens"))
+        .bearer_auth(&key)
+        .header("content-type", "application/json")
+        .body(vec![b' '; 65 * 1024])
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(big.status().as_u16(), 413);
+    let v: Value = big.json().await.expect("json body");
+    assert_eq!(v["error"], "too_large", "{v}");
     // The scheme is case-insensitive (RFC 9110).
     let r = n
         .http

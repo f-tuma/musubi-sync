@@ -909,3 +909,86 @@ fn a_sign_in_is_stored_whole_with_its_discovery() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].spec, discovery);
 }
+
+#[test]
+fn a_deleted_account_leaves_no_trace_of_its_tokens_in_the_file() {
+    let (d, c) = open();
+    let discovery = job(JobKind::Discover { account: A1 }, 0, 5, Some("discover"));
+    let secret = b"sealed-app-password-of-the-removed-account".repeat(4);
+    assert!(
+        c.sign_in(
+            &account(A1, "s1"),
+            &SealedTokens(secret.clone()),
+            None,
+            &discovery
+        )
+        .unwrap()
+    );
+    c.upsert_account(&account(A2, "s2")).unwrap();
+    let in_files = || {
+        ["control.db", "control.db-wal"]
+            .iter()
+            .filter_map(|f| std::fs::read(d.path().join(f)).ok())
+            .filter(|b| b.windows(secret.len()).any(|w| w == secret))
+            .count()
+    };
+    assert!(in_files() > 0, "the sealed tokens are written before");
+    c.delete_account(A1).unwrap();
+    // As the store leaves them, with no checkpoint of the test's own.
+    assert_eq!(in_files(), 0, "the tokens are still in the file or its WAL");
+}
+
+#[test]
+fn a_sign_in_stores_nothing_while_the_account_is_removed() {
+    let (_d, c) = open();
+    let discovery = job(JobKind::Discover { account: A1 }, 0, 5, Some("discover"));
+    let first = SealedTokens(vec![1]);
+    assert!(
+        c.sign_in(&account(A1, "s1"), &first, None, &discovery)
+            .unwrap()
+    );
+    c.set_account_state(A1, AccountState::Removing).unwrap();
+
+    let mut again = account(A1, "s1");
+    again.state = AccountState::Active;
+    let e = Endpoint::new("https://dav.example/", serde_json::Value::Null);
+    let other = JobSpec {
+        dedup: Some("other".into()),
+        ..discovery.clone()
+    };
+    assert!(
+        !c.sign_in(&again, &SealedTokens(vec![2]), Some(&e), &other)
+            .unwrap()
+    );
+    let mut removing = account(A1, "s1");
+    removing.state = AccountState::Removing;
+    assert_eq!(c.account(A1).unwrap(), Some(removing));
+    assert_eq!(c.read_tokens(A1).unwrap(), Some(first));
+    assert_eq!(c.endpoint(A1).unwrap(), None);
+    let jobs = c.lease_due(Lane::Sync, t(5), 10, LEASE).unwrap();
+    assert_eq!(
+        jobs.iter().map(|j| &j.spec).collect::<Vec<_>>(),
+        [&discovery]
+    );
+
+    // A sign-in that read the account before its removal ended stores
+    // nothing once it is gone: read as `Removing`, or as existing.
+    c.delete_account(A1).unwrap();
+    let mut read = account(A1, "s1");
+    for state in [AccountState::Removing, AccountState::Active] {
+        read.state = state;
+        assert!(
+            !c.sign_in(&read, &SealedTokens(vec![2]), None, &discovery)
+                .unwrap(),
+            "{state:?}"
+        );
+        assert_eq!(c.account(A1).unwrap(), None, "{state:?}");
+    }
+    assert!(c.lease_due(Lane::Sync, t(5), 10, LEASE).unwrap().is_empty());
+    // A new connect with the same id makes it anew.
+    assert!(
+        c.sign_in(&account(A1, "s1"), &SealedTokens(vec![2]), None, &discovery)
+            .unwrap()
+    );
+    assert_eq!(c.account(A1).unwrap(), Some(account(A1, "s1")));
+}

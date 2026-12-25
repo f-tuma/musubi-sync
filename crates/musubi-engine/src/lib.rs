@@ -784,34 +784,64 @@ impl<S: Storage + 'static> Engine<S> {
         self.enqueue(spec).await
     }
 
-    /// Removes an account (plan 3.3): marks it `Removing`, purges its
-    /// collections, stops its push channels at the provider while its tokens
-    /// still exist, then deletes it with its tokens, jobs and channels.
-    ///
-    /// A process that dies midway continues the removal from the account's
-    /// `Discover` job, which a `Removing` account runs as the removal.
+    /// Removes an account (plan 3.3): [`Engine::mark_removing`], then
+    /// [`Engine::removal`].
     pub async fn remove_account(&self, account: AccountId) -> Result<(), EngineError> {
-        let Some(rec) = self.account(account).await? else {
-            return Ok(());
-        };
-        {
-            // A running discovery finishes first; later ones see `Removing`.
-            let _lock = self.account_lock(account).lock_owned().await;
-            self.ctl(move |c| c.set_account_state(account, AccountState::Removing))
-                .await?;
-            // The resume point; due after this call normally finished and deleted it.
-            let due = after(self.now(), self.inner.config.lease_for);
-            self.enqueue(discover_job(rec.tenant, account, due)).await?;
+        match self.mark_removing(account).await? {
+            Some(rec) => self.removal(&rec).await,
+            None => Ok(()),
         }
-        self.removal(&rec).await
     }
 
-    /// The steps of [`Engine::remove_account`] after the state change; each
-    /// one can run again, also concurrently with a resumed removal, so what a
-    /// step finds already gone counts as done.
-    pub(crate) async fn removal(&self, rec: &AccountRecord) -> Result<(), EngineError> {
+    /// Marks an account `Removing` and queues the point a process that dies
+    /// midway resumes the removal from: the account's `Discover` job, which a
+    /// `Removing` account runs as [`Engine::removal`]. From then on nothing of
+    /// the account is sent and no sign-in revives it. Returns the account as
+    /// marked, `None` if it does not exist.
+    pub async fn mark_removing(
+        &self,
+        account: AccountId,
+    ) -> Result<Option<AccountRecord>, EngineError> {
+        let Some(mut rec) = self.account(account).await? else {
+            return Ok(None);
+        };
+        // A running discovery finishes first; later ones see `Removing`.
+        let _lock = self.account_lock(account).lock_owned().await;
+        // The resume point before the state, so a `Removing` account always
+        // has it. Due after a removal that runs on normally has deleted it.
+        let due = after(self.now(), self.inner.config.lease_for);
+        self.enqueue(discover_job(rec.tenant, account, due)).await?;
+        match self
+            .ctl(move |c| c.set_account_state(account, AccountState::Removing))
+            .await
+        {
+            Err(EngineError::Store(StoreError::NotFound)) => return Ok(None),
+            r => r?,
+        }
+        rec.state = AccountState::Removing;
+        Ok(Some(rec))
+    }
+
+    /// Removes an account marked by [`Engine::mark_removing`]: ends its
+    /// deliveries that have not ended (`failed`, reason `account_removed`),
+    /// purges its collections, stops its push channels at the provider while
+    /// its tokens still exist, then deletes it with its tokens, jobs and
+    /// channels. Each step can run again, also concurrently with a resumed
+    /// removal, so what a step finds already gone counts as done.
+    pub async fn removal(&self, rec: &AccountRecord) -> Result<(), EngineError> {
         let (tenant, account) = (rec.tenant, rec.id);
         let mut cx = None;
+        // Every mutation accepted so far has its deliveries, so none of the
+        // account's is made after its collection is gone.
+        self.replay(tenant).await?;
+        let newest = self.inner.overlays.of(tenant).lock().newest();
+        if let Some(pos) = newest {
+            self.wait_projected(tenant, pos).await?;
+        }
+        let mine = self.collections(tenant).await?;
+        let mine = mine.into_iter().filter(|c| c.account == account);
+        self.end_deliveries(tenant, mine.map(|c| c.id).collect())
+            .await?;
         // Under the collection lock: a running job finishes first (including a
         // channel it opens), and later ones find the collection gone. Its
         // channels are stopped before the purge, which takes the stored
@@ -835,6 +865,7 @@ impl<S: Storage + 'static> Engine<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&account);
+        tracing::info!(account = %account, "account removed");
         Ok(())
     }
 
@@ -925,6 +956,22 @@ impl<S: Storage + 'static> Engine<S> {
         let now = self.now();
         for tenant in tenants {
             self.enqueue(maintain_job(tenant, now)).await?;
+        }
+        Ok(())
+    }
+
+    /// Makes the removal of every `Removing` account of `tenants` due now.
+    /// Call once at startup: a removal that a stopped process left resumes
+    /// at once, not when its job's lease would have run out.
+    pub async fn resume_removals(&self, tenants: Vec<TenantId>) -> Result<(), EngineError> {
+        let now = self.now();
+        for tenant in tenants {
+            let accounts = self.ctl(move |c| c.accounts(tenant)).await?;
+            for a in accounts {
+                if a.state == AccountState::Removing {
+                    self.enqueue(discover_job(tenant, a.id, now)).await?;
+                }
+            }
         }
         Ok(())
     }

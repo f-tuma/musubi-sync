@@ -40,6 +40,7 @@
 
 mod admin;
 mod clock;
+mod codes;
 pub mod config;
 pub mod crypto;
 mod dav;
@@ -47,6 +48,7 @@ mod descriptors;
 mod oauth;
 mod push;
 mod read;
+mod remove;
 pub mod report;
 mod reread;
 mod write;
@@ -89,6 +91,8 @@ use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
 pub use admin::{accept_outbox_loss, backup, restore};
+use codes::Code;
+pub use codes::ERROR_CODES;
 use config::{Config, key32};
 use crypto::{Claims, Sealer, Signer, Vault, sha256};
 
@@ -263,6 +267,7 @@ impl App {
                 client_secret: SecretString::from(g.client_secret.clone()),
                 auth_url: url("google.auth_url", &g.auth_url)?,
                 token_url: url("google.token_url", &g.token_url)?,
+                revoke_url: url("google.revoke_url", &g.revoke_url)?,
                 redirect_uri: public
                     .join("v1/oauth/google/callback")
                     .map_err(err)?
@@ -286,7 +291,10 @@ impl App {
         let bounded = Router::new()
             .route("/v1/accounts", post(oauth::start))
             .route("/v1/accounts/dav", post(dav::connect))
-            .route("/v1/accounts/{id}", get(read::account))
+            .route(
+                "/v1/accounts/{id}",
+                get(read::account).delete(remove::remove_account),
+            )
             .route("/v1/interest", post(interest))
             .route("/v1/collections", get(read::collections))
             .route("/v1/reread", post(reread::reread))
@@ -362,7 +370,7 @@ impl App {
     fn usable(&self, tenant: TenantId) -> Result<(), ApiError> {
         self.storage.check_tenant(tenant).map_err(|e| match e {
             StoreError::Corrupt(why) => {
-                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "tenant_damaged", why)
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, Code::TenantDamaged, why)
             }
             e => e.into(),
         })
@@ -543,7 +551,7 @@ async fn json_errors(r: Response) -> Response {
         "" => reason.to_lowercase(),
         m => m.to_owned(),
     };
-    let code = reason.to_lowercase().replace([' ', '-'], "_");
+    let code = Code::of_status(s).as_str();
     let mut out = (s, Json(json!({ "error": code, "message": message }))).into_response();
     for (k, v) in &parts.headers {
         if k != header::CONTENT_TYPE && k != header::CONTENT_LENGTH {
@@ -557,7 +565,7 @@ async fn json_errors(r: Response) -> Response {
 #[derive(Debug)]
 pub(crate) struct ApiError {
     status: StatusCode,
-    code: &'static str,
+    code: Code,
     message: String,
     /// A field of the body beyond `error` and `message` (`oldest`, `current`, `fields`).
     extra: Option<Box<(&'static str, serde_json::Value)>>,
@@ -568,7 +576,7 @@ pub(crate) struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    fn new(status: StatusCode, code: Code, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -582,32 +590,51 @@ impl ApiError {
     fn unauthorized() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
-            "unauthorized",
+            Code::Unauthorized,
             "missing or invalid credential",
         )
     }
 
     fn forbidden(why: &str) -> Self {
-        Self::new(StatusCode::FORBIDDEN, "forbidden", why)
+        Self::new(StatusCode::FORBIDDEN, Code::Forbidden, why)
     }
 
     fn not_found() -> Self {
-        Self::new(StatusCode::NOT_FOUND, "not_found", "not found")
+        Self::new(StatusCode::NOT_FOUND, Code::NotFound, "not found")
+    }
+
+    /// A sign-in that finds its account being removed (`DELETE /v1/accounts/{id}`).
+    fn account_removing() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            Code::AccountRemoving,
+            "the account is being removed; connect it again once it is gone",
+        )
+    }
+
+    /// A revocation asked for a grant that another account of the node
+    /// also holds (`DELETE /v1/accounts/{id}?revoke=true`).
+    fn grant_shared() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            Code::GrantShared,
+            "another account of this node uses the same Google sign-in, and revoking would end its access too; remove the account without revoke",
+        )
     }
 
     fn too_many(why: &str) -> Self {
-        Self::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", why)
+        Self::new(StatusCode::TOO_MANY_REQUESTS, Code::TooManyRequests, why)
     }
 
     fn bad_request(why: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "bad_request", why)
+        Self::new(StatusCode::BAD_REQUEST, Code::BadRequest, why)
     }
 
     fn internal(e: &dyn std::fmt::Display) -> Self {
         tracing::error!(error = %e, "internal error");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
+            Code::Internal,
             "internal error",
         )
     }
@@ -618,23 +645,25 @@ impl From<StoreError> for ApiError {
         match e {
             StoreError::NotFound => Self::not_found(),
             StoreError::AlreadyExists => {
-                Self::new(StatusCode::CONFLICT, "conflict", "already exists")
+                Self::new(StatusCode::CONFLICT, Code::Conflict, "already exists")
             }
             StoreError::CursorTooOld { oldest } => Self {
                 extra: Some(Box::new(("oldest", json!(oldest)))),
                 ..Self::new(
                     StatusCode::GONE,
-                    "cursor_too_old",
+                    Code::CursorTooOld,
                     "new initial sync required: the journal no longer reaches this cursor",
                 )
             },
-            StoreError::Busy => {
-                Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "store busy, retry")
-            }
+            StoreError::Busy => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Code::Busy,
+                "store busy, retry",
+            ),
             // Logged by the storage, once for the tenant.
             e @ StoreError::SchemaTooNew { .. } => Self::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "tenant_too_new",
+                Code::TenantTooNew,
                 e.to_string(),
             ),
             e => Self::internal(&Chain(&e)),
@@ -644,7 +673,7 @@ impl From<StoreError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut body = json!({ "error": self.code, "message": self.message });
+        let mut body = json!({ "error": self.code.as_str(), "message": self.message });
         if let Some((k, v)) = self.extra.map(|b| *b) {
             body[k] = v;
         }

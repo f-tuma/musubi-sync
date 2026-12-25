@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant, Interval};
 
+use crate::codes::Code;
 use crate::crypto::{b64, unb64};
 use crate::{ApiError, App, Caller};
 
@@ -610,7 +611,7 @@ fn ahead(since: Seq, head: Seq) -> Result<(), ApiError> {
             extra: Some(Box::new(("oldest", json!(head)))),
             ..ApiError::new(
                 axum::http::StatusCode::GONE,
-                "cursor_ahead",
+                Code::CursorAhead,
                 "new initial sync required: the cursor is ahead of this journal",
             )
         });

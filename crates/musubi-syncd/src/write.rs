@@ -24,6 +24,7 @@ use musubi_store_sqlite::{SqliteControl, SqliteStorage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::codes::Code;
 use crate::config::Config;
 use crate::crypto::{random, sha256};
 use crate::{ApiError, App, Caller, SyncEngine};
@@ -93,7 +94,7 @@ pub(crate) async fn replayed(app: &App, tenant: TenantId) -> Result<(), ApiError
             retry_after: Some(1),
             ..ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "replaying",
+                Code::Replaying,
                 "the tenant's accepted mutations are being replayed; retry",
             )
         }),
@@ -107,7 +108,7 @@ impl From<EngineError> for ApiError {
             EngineError::Mutation(m) => m.into(),
             EngineError::Stopped => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "stopping",
+                Code::Stopping,
                 "the node is stopping",
             ),
             e => Self::internal(&e),
@@ -125,7 +126,7 @@ impl From<MutationError> for ApiError {
             }
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         };
-        let mut e = Self::new(status, m.code(), m.to_string());
+        let mut e = Self::new(status, Code::of_mutation(&m), m.to_string());
         match m {
             MutationError::StaleRevision { current } => {
                 e.extra = Some(Box::new(("current", json!(current))))
@@ -152,7 +153,7 @@ impl From<AcceptLogError> for ApiError {
             AcceptLogError::UnknownTenant { .. } => Self::not_found(),
             AcceptLogError::TooLarge(_) => Self::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "too_large",
+                Code::TooLarge,
                 "the mutation does not fit the accept log",
             ),
             e => Self::internal(&Chain(&e)),
@@ -265,7 +266,7 @@ fn idem_key(headers: &HeaderMap) -> Result<String, ApiError> {
         .map(str::trim)
         .filter(|k| !k.is_empty())
         .ok_or_else(|| ApiError {
-            code: "missing_idempotency_key",
+            code: Code::MissingIdempotencyKey,
             ..ApiError::bad_request("the Idempotency-Key header is required")
         })?;
     if key.len() > KEY_MAX {
@@ -491,14 +492,14 @@ pub(crate) async fn resolve(
         Resolved::NotUncertain => {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "not_uncertain",
+                Code::NotUncertain,
                 "the mutation has no uncertain delivery",
             ));
         }
         Resolved::NoSuchCandidate => {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "no_such_candidate",
+                Code::NoSuchCandidate,
                 "not a candidate of the delivery, or gone from the provider",
             ));
         }
@@ -507,7 +508,7 @@ pub(crate) async fn resolve(
                 retry_after: Some(1),
                 ..ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "busy",
+                    Code::Busy,
                     "the delivery is being worked on; retry",
                 )
             });
@@ -589,7 +590,13 @@ pub(crate) async fn resolve_conflict(
         .run(move |a| Ok(a.storage.open(tenant)?.conflict(cid)?))
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let closed = || ApiError::new(StatusCode::CONFLICT, "resolved", "the conflict is closed");
+    let closed = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            Code::Resolved,
+            "the conflict is closed",
+        )
+    };
     if resolved {
         return Err(closed());
     }
@@ -600,7 +607,7 @@ pub(crate) async fn resolve_conflict(
         if row.field.is_empty() {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "not_restorable",
+                Code::NotRestorable,
                 "the conflict is about the whole entity; write it anew",
             ));
         }
@@ -612,7 +619,7 @@ pub(crate) async fn resolve_conflict(
                     retry_after: Some(wait.as_secs()),
                     ..ApiError::new(
                         StatusCode::SERVICE_UNAVAILABLE,
-                        "busy",
+                        Code::Busy,
                         "what the provider has after a deletion is not known yet; the conflict stays open, retry",
                     )
                 });
@@ -623,7 +630,7 @@ pub(crate) async fn resolve_conflict(
                 }
                 return Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "not_restorable",
+                    Code::NotRestorable,
                     "what the conflict is about no longer exists; the conflict is closed",
                 ));
             }
