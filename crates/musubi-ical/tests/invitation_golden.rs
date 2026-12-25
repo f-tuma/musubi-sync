@@ -441,7 +441,16 @@ fn both_occurrences_are_cancelled_and_restored_in_either_order() {
         &neither,
     );
     // Restored one after the other, in either order.
-    edit(&neither, json!({"status": "confirmed"}), &no_second);
+    // The base of an item every occurrence of which is cancelled is edited
+    // like any member: its status is written.
+    let confirmed = replaced(
+        &no_second,
+        &[(
+            "ORGANIZER:mailto:alex@example.com\nEND:VEVENT\nEND:VCALENDAR\n",
+            "ORGANIZER:mailto:alex@example.com\nSTATUS:CONFIRMED\nEND:VEVENT\nEND:VCALENDAR\n",
+        )],
+    );
+    edit(&neither, json!({"status": "confirmed"}), &confirmed);
     let later = json!({"title": "Sync (later)", "start": "2026-12-10T16:00:00"});
     edit(&no_second, json!({second: later}), &base);
     let mut later_live = later.clone();

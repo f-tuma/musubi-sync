@@ -3,6 +3,12 @@
 //! master. Each component is one occurrence and changes only where that
 //! occurrence does, whichever of them is the base before and after the
 //! patch. An occurrence the item does not hold is refused.
+//!
+//! The body decodes with the earliest live occurrence as the base, or the
+//! earliest of all when none is live; a cancelled occurrence beside it
+//! decodes as excluded, members dropped. So that occurrence is written whole,
+//! cancelled or not, and a patch that sets members of another cancelled one
+//! is refused by name.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +17,7 @@ use musubi_model::write::Unsupported;
 
 use super::in_place::{comp, edit_checked, exceptions, form};
 use super::value::member;
+use super::{Cx, HashMap, parts};
 use super::{
     DateTime, Form, Named, Value, Writable, alert_keys, cancelled, effective, excluded, key,
     local_in, overrides, own, zone,
@@ -18,9 +25,33 @@ use super::{
 use crate::ical::{NOT_PATCHED, Parts};
 use crate::patch::{self, Doc, Map, PLine, Res, refuse_fields};
 
-/// The occurrences of an item of some occurrences by key: `None` excluded,
-/// else its members as an override patches them.
-type Occurrences = BTreeMap<DateTime, Option<Map>>;
+/// One occurrence of an item of some occurrences.
+#[derive(Debug, Clone, PartialEq)]
+struct Occurrence {
+    /// Its members as an override patches them; `None` when the item holds
+    /// it as excluded, which says nothing of them.
+    members: Option<Map>,
+    /// Not cancelled.
+    live: bool,
+}
+
+/// The occurrences of an item of some occurrences by key.
+type Occurrences = BTreeMap<DateTime, Occurrence>;
+
+/// The key of the occurrence a body of `all` decodes as the base: the
+/// earliest live one, else the earliest.
+fn decoded_base(all: &Occurrences) -> Option<DateTime> {
+    let live = all.iter().find(|(_, o)| o.live);
+    live.or(all.iter().next()).map(|(at, _)| *at)
+}
+
+/// `o` without its status: what a cancelled occurrence beside the base
+/// keeps of its own, nothing, compared.
+fn without_status(o: Option<&Occurrence>) -> Option<Map> {
+    let mut m = o?.members.clone()?;
+    m.remove("status");
+    Some(m)
+}
 
 /// The edited body, and the `SEQUENCE` of each restored component by key.
 pub(super) fn edit<T: Writable>(
@@ -54,6 +85,8 @@ pub(super) fn edit<T: Writable>(
             "the item holds only some occurrences, and this one is not among them",
         );
     }
+    let decoded = decoded_base(&now);
+    let raw = (overrides(named.read)?, overrides(named.patched)?);
     let mut changes = Vec::new();
     let mut kept = Vec::new();
     for (&at, &j) in &comps {
@@ -63,15 +96,43 @@ pub(super) fn edit<T: Writable>(
         let p = &parts[j].1;
         let alerts = |m: &Occurrences| {
             m.get(&at)
-                .and_then(Option::as_ref)
+                .and_then(|o| o.members.as_ref())
                 .map(alert_keys)
                 .unwrap_or_default()
         };
+        // What the body cannot keep: an exclusion with members of its own,
+        // or new members for an occurrence the body keeps as a bare
+        // cancelled component.
+        let (read_o, patched_o) = (raw.0.get(&at), raw.1.get(&at));
+        let extra = |o: Option<&Map>| o.is_some_and(|o| excluded(Some(o)) && o.len() > 1);
+        let beside = now.get(&at).is_some_and(|o| !o.live) && Some(at) != decoded;
+        // Written as a cancelled component only.
+        let bare = beside || now.get(&at).is_some_and(|o| o.members.is_none());
+        if extra(patched_o) && patched_o != read_o
+            || bare && {
+                let set = without_status(patched.get(&at));
+                set.is_some() && set != without_status(read.get(&at))
+            }
+        {
+            return refuse_fields(
+                vec![field],
+                "a cancelled occurrence that is not the first live one keeps no members of its own",
+            );
+        }
         let form = Form {
             alerts: Some((alerts(&read), alerts(&patched))),
             ..form(&p.zone, base_part)
         };
-        let lines = match (was.get(&at), now.get(&at)) {
+        let (was_o, now_o) = (was.get(&at), now.get(&at));
+        if now_o.is_some() && was_o == now_o {
+            continue;
+        }
+        // `Some(None)`: cancelled, members aside.
+        let target = now_o.map(|o| match &o.members {
+            Some(m) if !beside => Some((m, o.live)),
+            _ => None,
+        });
+        let lines = match (was_o, target) {
             (_, None) if !named.names(&field) => {
                 return refuse_fields(
                     vec![field],
@@ -79,24 +140,34 @@ pub(super) fn edit<T: Writable>(
                 );
             }
             (_, None) => Vec::new(),
-            (a, Some(b)) if a == Some(b) => continue,
             (_, Some(None)) => {
+                if was_o.is_some_and(|w| !w.live) {
+                    continue;
+                }
                 let mut b = doc.block(c);
                 b.put("STATUS", Some("CANCELLED"))?;
                 b.lines
             }
-            (Some(Some(was)), Some(Some(now))) => {
+            (
+                Some(Occurrence {
+                    members: Some(was), ..
+                }),
+                Some(Some((now, _))),
+            ) => {
                 let mut b = doc.block(c);
                 edit_checked::<T>(&mut b, &form, was, now, &field)?;
                 b.lines
             }
-            // Cancelled before: its status goes, its other lines and its
+            // Excluded before: its members are those of its component; a
+            // restored one loses its status. Its other lines and its
             // `SEQUENCE` stay unless the patch sets one.
-            (_, Some(Some(now))) => {
+            (_, Some(Some((now, live)))) => {
                 let mut b = doc.block(c);
-                b.put("STATUS", None)?;
                 let mut was = own(p, base_part)?;
-                T::without_status(&mut was)?;
+                if live {
+                    b.put("STATUS", None)?;
+                    T::without_status(&mut was)?;
+                }
                 let mut now = now.clone();
                 let set = musubi_model::patch::at(named.patched, &format!("{field}/sequence"));
                 if set.is_none() && was.get("sequence") != now.get("sequence") {
@@ -130,13 +201,14 @@ pub(super) fn edit<T: Writable>(
     Ok((doc.render(changes)?, kept))
 }
 
-/// `got` and `new` are the same item of some occurrences: the same members
-/// shared by all, the same occurrences live with the same members, and the
-/// same ones cancelled,
-/// whatever members those keep. Which one is the base does not matter. An
-/// item every occurrence of which is cancelled decodes with the earliest as
-/// its base, whose members an item that holds it as excluded does not know.
-pub(super) fn same<T: Writable>(got: &Map, new: &Map) -> Res<bool> {
+/// `body`, decoded as `got`, holds `new`, an item of some occurrences:
+/// the members shared by all as `new` has them, one component per
+/// occurrence of `new`, each with the members `new` gives it, cancelled
+/// ones too. Only which occurrence is the base may differ: the body
+/// decodes with [`decoded_base`]. An occurrence `new` holds as excluded, or
+/// cancelled beside that base, is a cancelled component, whose members the
+/// decoded item does not keep.
+pub(super) fn same<T: Writable>(body: &str, got: &Map, new: &Map) -> Res<bool> {
     let shape = |m: &Map| {
         let rules = m.get("recurrenceRules").and_then(Value::as_array);
         m.get("recurrenceId").is_some()
@@ -151,12 +223,40 @@ pub(super) fn same<T: Writable>(got: &Map, new: &Map) -> Res<bool> {
     if !shape(got) || !shape(new) || !shared {
         return Ok(false);
     }
-    let of = |m: &Map| -> Res<Occurrences> {
-        let first = member::<DateTime>(m, "recurrenceId")?
-            .ok_or_else(|| Unsupported::new("no recurrence id"))?;
-        occurrences::<T>(m, first)
+    let first = member::<DateTime>(new, "recurrenceId")?
+        .ok_or_else(|| Unsupported::new("no recurrence id"))?;
+    let want = occurrences::<T>(new, first)?;
+    let decoded = decoded_base(&want);
+    let doc = Doc::<ICalendar>::parse(body.as_bytes())?;
+    let mut cx = Cx {
+        cal: &doc.ast,
+        zones: HashMap::new(),
     };
-    Ok(of(got)? == of(new)?)
+    let (parts, base) = parts::<T>(&mut cx).map_err(Unsupported::new)?;
+    let base_part = &parts[base].1;
+    if parts.len() != want.len() {
+        return Ok(false);
+    }
+    for (_, p) in &parts {
+        let rid = p
+            .rid
+            .as_ref()
+            .ok_or_else(|| Unsupported::new("no RECURRENCE-ID"))?;
+        let at = local_in(rid, p.zone.as_ref()).map_err(Unsupported::new)?;
+        let Some(w) = want.get(&at) else {
+            return Ok(false);
+        };
+        let has = own(p, base_part)?;
+        let live = !gone::<T>(new, &has)?;
+        let ok = match &w.members {
+            Some(m) if w.live || Some(at) == decoded => has == *m && live == w.live,
+            _ => !live,
+        };
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The key of the base occurrence of `item`: that of `old` while its
@@ -193,18 +293,20 @@ fn occurrences<T: Writable>(item: &Map, first: DateTime) -> Res<Occurrences> {
     let Value::Object(base) = base else {
         return Err(Unsupported::new("override is not an object"));
     };
-    let live = !excluded(own) && !gone::<T>(item, &base)?;
-    out.insert(first, live.then_some(base));
+    let occurrence = |m: Option<Map>| -> Res<Occurrence> {
+        let live = match &m {
+            Some(m) => !gone::<T>(item, m)?,
+            None => false,
+        };
+        Ok(Occurrence { members: m, live })
+    };
+    out.insert(first, occurrence((!excluded(own)).then_some(base))?);
     for (at, o) in all.iter().filter(|(at, _)| **at != first) {
         let m = match excluded(Some(o)) {
             true => None,
             false => Some(effective(item, Some(o), *at)?),
         };
-        let live = match m {
-            Some(m) if !gone::<T>(item, &m)? => Some(m),
-            _ => None,
-        };
-        out.insert(*at, live);
+        out.insert(*at, occurrence(m)?);
     }
     Ok(out)
 }
@@ -220,3 +322,6 @@ fn gone<T: Writable>(item: &Map, m: &Map) -> Res<bool> {
     }
     cancelled::<T>(&full)
 }
+
+#[cfg(test)]
+mod tests;

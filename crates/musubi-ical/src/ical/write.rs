@@ -191,7 +191,15 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     }
     let old_json = obj(&old)?;
     let new_json = obj(&expected)?;
-    if new_json == old_json && !zone_left {
+    // An item of some occurrences keys them by their own recurrence ids.
+    let ruled = |k: &&str| {
+        let rules = old_json.get(*k).and_then(Value::as_array);
+        rules.is_some_and(|r| !r.is_empty())
+    };
+    let some = old_json.contains_key("recurrenceId") && !RULES.iter().any(ruled);
+    // Its projection keeps no members of a cancelled occurrence beside its
+    // base: the edit checks them against what the patch sets.
+    if new_json == old_json && !zone_left && !some {
         return Ok(Raw {
             media_type: MediaType::Calendar,
             body,
@@ -225,7 +233,8 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let timeless = !old_json.contains_key("start") && !old_json.contains_key("due");
     let anew =
         zone_left || differs("timeZone") || differs("showWithoutTime") || two_forms || timeless;
-    let moved = differs("start") || differs("due");
+    // A start that changes with its base moves no occurrence of it.
+    let moved = (differs("start") || differs("due")) && !some;
     let excepted = !overrides(&read)?.is_empty();
     if let Some(e) = refused.clone()
         && (base.is_none() || !(anew || (moved && excepted)))
@@ -268,15 +277,16 @@ fn written<T: Writable>(doc: &Doc<ICalendar>, old: &Map, new: &Map, named: Named
             o.insert("sequence".into(), sequence);
         }
     }
+    let text = out;
     let out = Raw {
         media_type: MediaType::Calendar,
-        body: out.into_bytes(),
+        body: text.as_bytes().to_vec(),
     };
     let got: T =
         super::decode(&out).map_err(|e| naming(Unsupported::new(e), || differing(old, &new)))?;
     let got = obj(&got.project().0)?;
     let wrong = differing(&got, &new);
-    if !wrong.is_empty() && !some::same::<T>(&got, &new)? {
+    if !wrong.is_empty() && !some::same::<T>(&text, &got, &new)? {
         return refuse_fields(
             wrong,
             "the patched body does not decode to the patched item",
