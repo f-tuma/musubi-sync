@@ -72,9 +72,15 @@ async function walk() {
   });
   assert.equal(connected.response.status, 200, JSON.stringify(connected.error));
   const account: Schemas["Account"] = connected.data!;
-  const collection = await until("the calendar", async () => {
+  // A full read is followed by one delta sync at once, and then none for
+  // minutes (the adaptive poll): once that delta ran, the provider's
+  // changes below reach the node only through our own deliveries.
+  const collection = await until("the calendar and the delta after its first read", async () => {
     const { data } = await admin.GET("/v1/collections");
-    return data?.collections?.find((c) => c.account === account.id && c.synced_at != null);
+    const c = data?.collections?.find((c) => c.account === account.id);
+    return c?.full_read_at != null && c.synced_at != null && Date.parse(c.synced_at) > Date.parse(c.full_read_at)
+      ? c
+      : undefined;
   });
 
   // The stream reports the journal head after each commit.
@@ -141,7 +147,11 @@ async function walk() {
     params: { header: { "Idempotency-Key": "edit-2" }, query: { wait: "all" } },
     body: { op: "update", kind: "event", entity: id, base_rev: (await rev()).rev!, patch: { title: "Ours" } },
   });
-  assert.equal(lost.data?.state, "conflict", JSON.stringify(lost.data ?? lost.error));
+  assert.equal(
+    lost.data?.state,
+    "conflict",
+    `${lost.response.status} ${lost.response.headers.get("retry-after")} ${JSON.stringify(lost.data ?? lost.error)}`,
+  );
   const conflicts = await admin.GET("/v1/conflicts", { params: { query: { entity: id } } });
   const [c] = conflicts.data!.conflicts!;
   assert.deepEqual([c?.field, c?.ours, c?.theirs], ["title", "Ours", "Theirs"]);
