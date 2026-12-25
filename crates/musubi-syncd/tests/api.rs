@@ -518,6 +518,42 @@ async fn every_route_checks_credential_scope_and_tenant() {
     }
 }
 
+/// A sign-in to an account being removed stores nothing and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn connecting_an_account_being_removed_answers_409() {
+    let n = Node::start_with(|c| c["dav"] = json!({ "allow_private": true })).await;
+    let dav = musubi_testkit::dav::FakeDav::start(Default::default())
+        .await
+        .expect("fake dav");
+    let a = n.tenant().await;
+    let (admin, _) = n.key(a, "admin").await;
+    let connect = json!({
+        "profile": "generic", "server_url": dav.server_url(),
+        "username": "alice", "password": "secret",
+    });
+    let (s, v) = n
+        .call(
+            "POST",
+            "/v1/accounts/dav",
+            Some(&admin),
+            Some(connect.clone()),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let id: AccountId = v["id"].as_str().expect("id").parse().expect("account id");
+    n.app
+        .control()
+        .set_account_state(id, AccountState::Removing)
+        .expect("removing");
+
+    let (s, v) = n
+        .call("POST", "/v1/accounts/dav", Some(&admin), Some(connect))
+        .await;
+    assert_eq!((s, &v["error"]), (409, &json!("account_removing")), "{v}");
+    let (s, v) = n.get(&format!("/v1/accounts/{id}"), &admin).await;
+    assert_eq!((s, &v["state"]), (200, &json!("removing")), "{v}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tokens_carry_at_most_the_key_scope_and_need_no_database() {
     let n = Node::start().await;
