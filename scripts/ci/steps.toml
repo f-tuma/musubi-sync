@@ -128,6 +128,32 @@ group = "test"
 modes = ["full"]
 run = "cargo test -p musubi-syncd --features crash-points --release --locked --no-fail-fast --test backup_lock --test one_writer --test crash_write --test crash_replay --test crash_conflict -- --nocapture"
 
+# The TypeScript client (clients/typescript): its types are what openapi.yaml generates,
+# and they check.
+[[step]]
+name = "client-typescript"
+modes = ["fast", "full"]
+requires = ["node", "npm"]
+run = """
+cd clients/typescript
+npm ci --no-audit --no-fund
+npm run verify
+npm run build
+"""
+
+# The TypeScript client against the binary with the fake DAV server.
+[[step]]
+name = "client-typescript-test"
+group = "test"
+modes = ["full"]
+requires = ["node", "npm"]
+run = """
+cargo build --locked -p musubi-syncd -p musubi-testkit --bin musubi-syncd --bin client_fixture
+cd clients/typescript
+npm ci --no-audit --no-fund
+npm test
+"""
+
 # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
 # (`accept_crash`), with named crash points; the accept path with a
 # held applier (`acceptlog`); every other `*_crash` target, like a killed restore and its
