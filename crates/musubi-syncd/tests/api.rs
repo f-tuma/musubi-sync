@@ -172,6 +172,7 @@ async fn every_route_checks_credential_scope_and_tenant() {
     assert_eq!(s.0, 204);
 
     let acc = account(&n, a, 77);
+    let leaving = account(&n, a, 78);
     let (col, _) = n.write(a, acc, "cal", vec![event("e1", "1", 1)]);
     let window = "from=2026-01-05T00:00:00Z&to=2026-01-06T00:00:00Z";
     let (_, v) = n.get(&format!("/v1/entities?{window}"), &a_read).await;
@@ -284,6 +285,13 @@ async fn every_route_checks_credential_scope_and_tenant() {
             format!("/v1/accounts/{acc}"),
             None,
             Need::Read,
+        ),
+        r(
+            "DELETE",
+            "/v1/accounts/{id}",
+            format!("/v1/accounts/{leaving}"),
+            None,
+            Need::Admin,
         ),
         r(
             "GET",
@@ -502,11 +510,48 @@ async fn every_route_checks_credential_scope_and_tenant() {
             if rt.template == "/v1/admin/tenants/{id}/stats" {
                 assert_eq!(v["late_wakes"], json!(0), "{what}: {v}");
             }
-            if rt.need == Need::Instance || rt.template == "/v1/conflicts/{id}/resolve" {
+            let once = ["/v1/conflicts/{id}/resolve", "/v1/accounts/{id}"];
+            if rt.need == Need::Instance || (once.contains(&rt.template) && rt.method != "GET") {
                 break; // deletes, backups and dismissals succeed once
             }
         }
     }
+}
+
+/// A sign-in to an account being removed stores nothing and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn connecting_an_account_being_removed_answers_409() {
+    let n = Node::start_with(|c| c["dav"] = json!({ "allow_private": true })).await;
+    let dav = musubi_testkit::dav::FakeDav::start(Default::default())
+        .await
+        .expect("fake dav");
+    let a = n.tenant().await;
+    let (admin, _) = n.key(a, "admin").await;
+    let connect = json!({
+        "profile": "generic", "server_url": dav.server_url(),
+        "username": "alice", "password": "secret",
+    });
+    let (s, v) = n
+        .call(
+            "POST",
+            "/v1/accounts/dav",
+            Some(&admin),
+            Some(connect.clone()),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let id: AccountId = v["id"].as_str().expect("id").parse().expect("account id");
+    n.app
+        .control()
+        .set_account_state(id, AccountState::Removing)
+        .expect("removing");
+
+    let (s, v) = n
+        .call("POST", "/v1/accounts/dav", Some(&admin), Some(connect))
+        .await;
+    assert_eq!((s, &v["error"]), (409, &json!("account_removing")), "{v}");
+    let (s, v) = n.get(&format!("/v1/accounts/{id}"), &admin).await;
+    assert_eq!((s, &v["state"]), (200, &json!("removing")), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
