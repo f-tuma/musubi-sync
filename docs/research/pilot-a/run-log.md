@@ -60,3 +60,22 @@ Writes go only into these four collections and the canary's `musubi-pilot-…` c
   on each side; first run, so no G3 comparison yet.
 
 Day 1 of 14 is 2026-12-14. Still deferred: E3 and E4.
+
+## 2026-12-21: unplanned node restarts (day 8), caused by the host
+
+Between 03:07 and 03:29 UTC the host ran out of memory (15.6 GB, no swap). All 8 OOM kills hit
+another application on the host, orca-server, which has no memory limit. dockerd stalled, the swarm
+agent lost its manager session three times (03:17, 03:22, 03:29), and Swarm replaced every swarm task
+on the node, the pilot included. There was no redeploy (same image and service spec), no OOM kill of
+syncd and no panic.
+
+- **Node:** each stopped syncd exited 0; running since 03:29:50 with no `ERROR`.
+- **Canary:** the 03:20 run timed out before planning anything, so hour 03 is missing. The 04:20 run
+  passed. 0 open, 0 count mismatches.
+- **Monitor:** `entities` = `items` = 241 and `head` 9373 unchanged across the outage,
+  `reset_failures` 0. The 04:05 capture reported the failed canary unit.
+- **Verifier** 05:00 UTC: **PASS**.
+
+Neither P0 nor P1; for G5 an explained restart caused by the host. No write was in flight, so it does
+not replace the restart drill. The day count is unchanged. For the owner: a memory limit on
+orca-server, and swap or an early OOM killer on the host.
