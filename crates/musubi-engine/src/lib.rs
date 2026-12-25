@@ -49,6 +49,7 @@ mod overlay;
 mod project;
 mod reapply;
 mod redecode;
+mod restore;
 mod schedule;
 mod series;
 mod storable;
@@ -61,6 +62,7 @@ pub use deliver::status::MutationStatus;
 pub use deliver::{Durable, RecordLog};
 pub use exceptions::{Exception, Exceptions};
 pub use overlay::OVERLAY_CAP;
+pub use restore::Restoring;
 
 use writer::Writer;
 

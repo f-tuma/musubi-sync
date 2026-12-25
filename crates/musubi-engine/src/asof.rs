@@ -14,7 +14,9 @@
 //!   the stored one, is stale: it changes nothing and leaves the item to be
 //!   read directly later.
 //! - Anything else is a change of someone else. If a listing shows it, the
-//!   item is read directly first; the direct answer decides.
+//!   item is read directly first; the direct answer decides. Not so for an
+//!   occurrence deleted here that a listing shows cancelled: that is what the
+//!   deletion made of it.
 //! - A listing that began [`LAG_WITHIN`] after the direct answer, with the
 //!   stored version confirmed, is taken as it is, unless it shows a version
 //!   known to be replaced: that is still read directly, however late, since
@@ -198,8 +200,15 @@ enum Verdict {
     Ask,
 }
 
-/// The rule of this module for one item, stored as `st`.
-fn verdict(st: &ItemState, shown: &Validator, asof: &AsOf, now: Timestamp) -> Verdict {
+/// The rule of this module for one item, stored as `st`; `cancelled`: what is
+/// shown of it is a cancelled occurrence.
+fn verdict(
+    st: &ItemState,
+    shown: &Validator,
+    cancelled: bool,
+    asof: &AsOf,
+    now: Timestamp,
+) -> Verdict {
     let stored = st.version();
     if let Some((replaced, was)) = &asof.wrote {
         let v = written(Some(st), replaced.clone(), was, shown, now);
@@ -252,7 +261,8 @@ fn verdict(st: &ItemState, shown: &Validator, asof: &AsOf, now: Timestamp) -> Ve
             return Verdict::Keep(v);
         }
     }
-    if !direct {
+    let deleted_here = st.tombstone && !marks.confirmed;
+    if !direct && !(deleted_here && cancelled) {
         return Verdict::Ask;
     }
     let mut v = marks;
@@ -283,10 +293,23 @@ pub(crate) fn judge<T: TenantStore>(
     shown.extend(new.map(|u| (u.key.clone(), u.validator.clone())));
     let keys: Vec<RemoteKey> = shown.keys().cloned().collect();
     let states = s.items_by_remote(w.collection, &keys)?;
+    let gone: HashSet<&RemoteKey> = states
+        .iter()
+        .filter_map(|st| st.tombstone.then_some(&st.key))
+        .collect();
+    let cancelled: HashSet<&RemoteKey> = w
+        .upserts
+        .iter()
+        .filter(|u| gone.contains(&u.key) && ingest::is_cancelled(u))
+        .map(|u| &u.key)
+        .collect();
 
     let mut verdicts: HashMap<&RemoteKey, Verdict> = states
         .iter()
-        .map(|st| (&st.key, verdict(st, &shown[&st.key], asof, now)))
+        .map(|st| {
+            let v = verdict(st, &shown[&st.key], cancelled.contains(&st.key), asof, now);
+            (&st.key, v)
+        })
         .collect();
     let asked: HashSet<&RemoteKey> = verdicts
         .iter()

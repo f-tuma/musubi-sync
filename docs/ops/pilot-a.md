@@ -361,7 +361,7 @@ In each case restore
 the backup of step 2 by section 10.1, steps 5 to 10: `pre-deploy-$C`, or in Pilot A `$B/data`. Its step 8
 deploys `R` on the restored volume, and step 10 says what clients see of the mutations accepted after that
 backup. The column `mutations.edits` of `outbox.db` (`OUTBOX_V4`) and the tables `settled_deliveries`
-(`MAIN_V7`) and `pending_exceptions` (`MAIN_V8`) of `main.db` are such changes: they only add, but the first
+(`MAIN_V7`), `pending_exceptions` (`MAIN_V8`) and `refused_deliveries` (`MAIN_V9`) of `main.db` are such changes: they only add, but the first
 start of the newer node raises the file's version, so from then on going back needs that backup.
 
 ## 8. Tenant and accounts

@@ -7,19 +7,21 @@ use std::sync::Arc;
 use musubi_model::patch;
 use musubi_model::placement::Delivery;
 use musubi_model::store::{
-    CanonicalJson, Cmd, CmdKind, DeliveryState, DueDelivery, Include, OutcomeBody, PlacementWrite,
-    Pos, ProjectionWrite, Settled, StoredObject,
+    Answer, CanonicalJson, Cmd, CmdKind, DeliveryState, DueDelivery, Include, OutcomeBody,
+    PlacementWrite, Pos, ProjectionWrite, Settled, StoredObject,
 };
 use musubi_model::{
-    PlacementId, RemoteObject, Storage, StoreError, TenantId, TenantStore, Validator,
+    PlacementId, RemoteKey, RemoteObject, Storage, StoreError, SyncError, TenantId, TenantStore,
+    Validator,
 };
 
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::{BATCH, Seen, Step, Stored, Target, echo, lock, version};
-use crate::asof::written;
+use crate::asof::{self, AsOf, written};
 use crate::jobs::Cx;
-use crate::{Engine, EngineError, blocking, ingest};
+use crate::{Engine, EngineError, blocking, ingest, restore};
 
 /// When a record the engine appends must be durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +74,7 @@ impl<S: Storage + 'static> Engine<S> {
             .store_state(tenant, p, t, object, gone, target, cx, settled, None)
             .await?;
         match done {
+            Stored::Yes if gone => self.cancelled(tenant, p, t, cx).await?,
             Stored::Yes => {}
             Stored::PlacementGone => {
                 return self.fail(tenant, p, t, "placement_gone", None).await;
@@ -84,7 +87,8 @@ impl<S: Storage + 'static> Engine<S> {
         }
         for r in &t.rows {
             if confirmed.iter().any(|s| s.mutation == r.mutation) {
-                self.confirmed(tenant, r.mutation, p).await?;
+                self.confirmed(tenant, r.mutation, p, DeliveryState::Synced, None)
+                    .await?;
             } else {
                 self.settle(
                     tenant,
@@ -97,6 +101,68 @@ impl<S: Storage + 'static> Engine<S> {
             }
         }
         Ok(Step::Done)
+    }
+
+    /// After our deletion of `t`: a provider that keeps the changed
+    /// occurrences of a series as objects of their own keeps a deleted one,
+    /// cancelled. Where a conflict of the series is about it, that one comes
+    /// in before the deletion is reported, so that our version can be restored
+    /// at once. Without a conflict, or after a failed read, the next sync
+    /// brings it: the deletion stands without it.
+    async fn cancelled(
+        &self,
+        tenant: TenantId,
+        p: PlacementId,
+        t: &Target,
+        cx: &Cx,
+    ) -> Result<(), EngineError> {
+        let (Some(item), Some(col)) = (&t.item, &t.col) else {
+            return Ok(());
+        };
+        let series = item.correlation.as_ref();
+        let series = series.filter(|c| c.recurrence_id.is_some() && c.uid != item.key.0);
+        let (Some(series), Some(_)) = (series, cx.codecs.exceptions) else {
+            return Ok(());
+        };
+        let (id, master, at) = (
+            col.id,
+            [RemoteKey(series.uid.clone())],
+            series.recurrence_id,
+        );
+        let asked = self.read(tenant, move |s| {
+            let master = s.items_by_remote(id, &master)?.pop();
+            let (Some(m), Some(at)) = (master.filter(|m| !m.tombstone), at) else {
+                return Ok(false);
+            };
+            let rows = s.conflicts(m.entity)?;
+            let e = s.entity(m.entity, Include::default())?;
+            Ok(e.is_some_and(|e| restore::about(&e, &rows, at)))
+        });
+        if !asked.await? {
+            return Ok(());
+        }
+        let refs = asof::refs(col, [item.key.clone()]);
+        let read = async {
+            // The version we deleted: the read lags behind the deletion.
+            let left = self.fetch(cx, refs).await?.pop();
+            if let Some(o) = left.filter(|o| o.validator != item.validator) {
+                let asof = AsOf::over(item.key.clone(), Validator(String::new()));
+                self.incoming(tenant, cx, col, o, asof).await?;
+            }
+            Ok(())
+        };
+        match read.await {
+            Err(EngineError::Sync(e)) => {
+                if let SyncError::RateLimited { retry_after } = &e
+                    && let Some(rec) = self.account(cx.account).await?
+                {
+                    self.rate_limited(&rec, *retry_after);
+                }
+                tracing::warn!(tenant = %tenant, placement = %p, error = %e, "a deleted occurrence cannot be read back; the next sync brings it");
+                Ok(())
+            }
+            done => done,
+        }
     }
 
     /// [`Engine::delivered`]'s record of the provider's state. `settled`: the
@@ -240,42 +306,49 @@ impl<S: Storage + 'static> Engine<S> {
         };
         rows.iter()
             .filter_map(|r| {
+                let sent_at = sent_at(r)?;
                 Some(Settled {
                     mutation: r.mutation,
-                    sent_at: sent_at(r)?,
+                    answer: Answer::Applied { sent_at },
                 })
             })
             .collect()
     }
 
-    /// Records `synced` for deliveries to `p` that `main.db` confirms and a
-    /// crash left without their `Outcome`. Nothing is asked of the provider.
+    /// Records the end of deliveries to `p` that `main.db` has and a crash left
+    /// without their `Outcome`. Nothing is asked of the provider.
     /// The caller holds `p` busy.
     pub(super) async fn record_confirmed(
         &self,
         tenant: TenantId,
         p: PlacementId,
     ) -> Result<(), EngineError> {
-        for (m, q) in self.read(tenant, |s| s.unrecorded()).await? {
-            if q == p && !outcome_seen(&lock(&self.inner.delivery.seen), tenant, m, p) {
-                self.confirmed(tenant, m, p).await?;
+        for r in self.read(tenant, |s| s.unrecorded()).await? {
+            let m = r.mutation;
+            if r.placement == p && !outcome_seen(&lock(&self.inner.delivery.seen), tenant, m, p) {
+                let o = (r.outcome.map(RawValue::from_string).transpose()).map_err(|e| {
+                    StoreError::Corrupt(format!("outcome of mutation {}: {e}", m.0))
+                })?;
+                self.confirmed(tenant, m, p, r.state, o).await?;
             }
         }
         Ok(())
     }
 
-    /// Records `synced` for a delivery `main.db` has the [`Settled`] of.
+    /// Records the end of a delivery `main.db` has the [`Settled`] of.
     async fn confirmed(
         &self,
         tenant: TenantId,
         mutation: Pos,
         placement: PlacementId,
+        state: DeliveryState,
+        outcome: Option<CanonicalJson>,
     ) -> Result<(), EngineError> {
         let body = OutcomeBody {
             mutation,
             placement,
-            state: DeliveryState::Synced,
-            outcome: None,
+            state,
+            outcome,
         };
         self.outcome(tenant, body, Durable::Later).await
     }
