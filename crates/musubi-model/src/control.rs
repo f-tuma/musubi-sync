@@ -86,6 +86,13 @@ pub trait ControlStore: Send + Sync {
     /// All accounts of a tenant.
     fn accounts(&self, tenant: TenantId) -> Result<Vec<AccountRecord>, StoreError>;
 
+    /// The accounts of every tenant of the node for this provider identity.
+    fn accounts_by_subject(
+        &self,
+        provider: &ProviderId,
+        subject: &str,
+    ) -> Result<Vec<AccountRecord>, StoreError>;
+
     /// Removes an account with its tokens, jobs and channels; the last step of
     /// [`AccountState::Removing`]. Before it, the engine unsubscribes the
     /// account's channels and purges its collections

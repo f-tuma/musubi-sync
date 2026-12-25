@@ -43,6 +43,7 @@ pub(crate) struct Client {
     pub(crate) client_secret: SecretString,
     pub(crate) auth_url: Url,
     pub(crate) token_url: Url,
+    pub(crate) revoke_url: Url,
     pub(crate) redirect_uri: String,
 }
 

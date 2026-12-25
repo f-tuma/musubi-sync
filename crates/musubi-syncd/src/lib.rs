@@ -262,6 +262,7 @@ impl App {
                 client_secret: SecretString::from(g.client_secret.clone()),
                 auth_url: url("google.auth_url", &g.auth_url)?,
                 token_url: url("google.token_url", &g.token_url)?,
+                revoke_url: url("google.revoke_url", &g.revoke_url)?,
                 redirect_uri: public
                     .join("v1/oauth/google/callback")
                     .map_err(err)?
@@ -586,6 +587,16 @@ impl ApiError {
             StatusCode::CONFLICT,
             "account_removing",
             "the account is being removed; connect it again once it is gone",
+        )
+    }
+
+    /// A revocation asked for a grant that another account of the node
+    /// also holds (`DELETE /v1/accounts/{id}?revoke=true`).
+    fn grant_shared() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "grant_shared",
+            "another account of this node uses the same Google sign-in, and revoking would end its access too; remove the account without revoke",
         )
     }
 

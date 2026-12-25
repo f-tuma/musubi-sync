@@ -6,7 +6,8 @@
 //! node finishes the removal at once; then the write ended `failed` with
 //! reason `account_removed` and never reaches the provider, nothing of the
 //! account is left in `control.db` (push channels are the engine's
-//! `removal_*` cases), the other account and its items are as they were, and connecting the
+//! `removal_*` cases) and its sealed tokens are in neither `control.db`
+//! nor its WAL, the other account and its items are as they were, and connecting the
 //! same account again reads it anew with one entity per object.
 //!
 //! Run: `cargo test -p musubi-syncd --features crash-points --test remove_account`.
@@ -69,8 +70,16 @@ async fn round(ws: &mut Writes, t: Target, i: usize, kill: Option<&str>) {
         .map(|(at, p)| (at, p.entity))
         .collect();
     let account = account_of(ws, t).await;
-    let sealed = control_rows(ws, &account);
-    assert_eq!(sealed["accounts"], 1, "{sealed:?}");
+    let rows = control_rows(ws, &account);
+    assert_eq!(rows["accounts"], 1, "{rows:?}");
+    let sealed: Vec<u8> =
+        ws.w.control_db()
+            .query_row(
+                "SELECT tokens FROM accounts WHERE id = ?1",
+                [account.parse::<AccountId>().expect("id").to_bytes()],
+                |r| r.get(0),
+            )
+            .expect("sealed tokens");
 
     // A write the provider refuses for now: its delivery waits for a retry.
     refuse_writes(ws, t);
@@ -127,6 +136,12 @@ async fn round(ws: &mut Writes, t: Target, i: usize, kill: Option<&str>) {
         .await
         .expect("account");
     assert_eq!(s, 404, "{v}");
+    // As the node leaves them, the WAL included: no checkpoint of the test's.
+    for f in ["control.db", "control.db-wal"] {
+        let bytes = std::fs::read(ws.w.data().join(f)).unwrap_or_default();
+        let copies = bytes.windows(sealed.len()).filter(|w| *w == sealed).count();
+        assert_eq!(copies, 0, "sealed tokens left in {f}");
+    }
     let left = control_rows(ws, &account);
     assert!(
         left.values().all(|n| *n == 0),
