@@ -40,6 +40,8 @@ async fn main() {
     let addr = free_addr();
     let mut c = config(addr, &dir.path().join("data"), &fake);
     c["dav"] = json!({ "allow_private": true });
+    // The test re-reads a collection right after its first full read.
+    c["sync"]["reread_every"] = json!(0.001);
     let path = dir.path().join("config.json");
     std::fs::write(&path, c.to_string()).expect("config");
     let mut node = Daemon::serve(&syncd, &path, &[]);

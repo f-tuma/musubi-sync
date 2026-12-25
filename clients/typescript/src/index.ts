@@ -27,21 +27,28 @@ export interface Options extends Omit<ClientOptions, "baseUrl" | "headers"> {
 
 export interface MusubiClient extends Client<paths> {
   /**
-   * The tenant's committed journal heads, as they happen. Ends when the node
-   * ends the stream (the token's `exp`, a revoked key) or `signal` aborts.
-   * An answer other than `200` throws a {@link StreamError}.
+   * The tenant's committed journal heads, as they happen. Ends without an
+   * error when the node closes the stream: the token's `exp`, a revoked key
+   * or a node that stops; reconnect with `since` set to the last cursor. A cut
+   * connection throws the `fetch` error and `signal` throws `AbortError`, both
+   * after the events that arrived whole. An answer other than `200` throws a
+   * {@link StreamError}. `return()` on the generator waits for the next read
+   * to finish; only `signal` stops a read that waits.
    */
   stream(params?: StreamParams, signal?: AbortSignal): AsyncGenerator<StreamEvent, void, undefined>;
 }
 
-/** A `/v1/stream` request the node refused (`401`, `410`, `429`, ...). */
+/**
+ * A `/v1/stream` request that was refused (`401`, `410`, `429`, ...). `body`
+ * is the text of an answer that is not JSON, such as a proxy's `502` page.
+ */
 export class StreamError extends Error {
   constructor(
     readonly status: number,
-    readonly body: ApiError | undefined,
+    readonly body: ApiError | string | undefined,
     readonly retryAfter: RetryAfter | undefined,
   ) {
-    super(`GET /v1/stream: ${status} ${body?.error ?? ""}`.trimEnd());
+    super(`GET /v1/stream: ${status} ${typeof body === "object" ? body.error : ""}`.trimEnd());
   }
 }
 
@@ -54,13 +61,19 @@ export function createMusubi(options: Options): MusubiClient {
 }
 
 /**
- * `Retry-After` of an answer, in seconds: sent with `503` `replaying`,
- * `projection_lagging`, `accept_backpressure` and a busy delivery.
+ * `Retry-After` of an answer, in whole seconds from now: sent with `503`
+ * `replaying`, `projection_lagging`, `accept_backpressure` and a busy
+ * delivery. The node sends seconds; an HTTP date (from a proxy) is counted
+ * from the local clock. `undefined` without the header or for a value that is
+ * neither.
  */
 export function retryAfter(response: Response): RetryAfter | undefined {
-  const value = response.headers.get("Retry-After");
-  if (value === null || !/^\d+$/.test(value)) return undefined;
-  return Number(value);
+  const value = response.headers.get("Retry-After")?.trim();
+  if (value == null) return undefined;
+  if (/^\d+$/.test(value)) return Number(value);
+  const at = Date.parse(value);
+  if (!/[a-z]/i.test(value) || Number.isNaN(at)) return undefined;
+  return Math.max(0, Math.ceil((at - Date.now()) / 1000));
 }
 
 async function* stream(

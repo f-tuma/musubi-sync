@@ -13,8 +13,9 @@ a thin layer over `fetch` that is the only runtime dependency (about 6 KB).
 `TextDecoderStream`.
 
 ```ts
-import { createMusubi, retryAfter } from "./clients/typescript/src/index.js";
+import { createMusubi, retryAfter, StreamError } from "./clients/typescript/src/index.js";
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const musubi = createMusubi({ baseUrl: "https://sync.example.org", credential: process.env.MUSUBI_KEY! });
 
 const { data, error, response } = await musubi.POST("/v1/mutations", {
@@ -24,10 +25,22 @@ const { data, error, response } = await musubi.POST("/v1/mutations", {
 if (error?.error === "stale_revision") console.log("read again at revision", error.current);
 if (response.status === 503) console.log("retry in", retryAfter(response), "s");
 
-for await (const { cursor } of musubi.stream({ query: { since: last } })) {
-  // GET /v1/changes?since=<previous cursor> says what changed.
+// The stream ends when the node closes it (token expiry, a revoked key, a
+// stop) and throws when the connection is cut: both mean reconnect from `last`.
+for (;;) {
+  try {
+    for await (const { cursor } of musubi.stream({ query: { since: last } })) {
+      // GET /v1/changes?since=<last> says what changed; then last = cursor.
+    }
+  } catch (e) {
+    if (e instanceof StreamError && e.status === 401) throw e; // a new credential is needed
+    await sleep(((e instanceof StreamError && e.retryAfter) || 1) * 1000);
+  }
 }
 ```
+
+An unknown `error` code is possible from a newer node; handle it by the
+HTTP status.
 
 Every path, parameter, body and answer, errors included, is typed by its
 status: `error` is the `Error` body of the statuses the operation lists.

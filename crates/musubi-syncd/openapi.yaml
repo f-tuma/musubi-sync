@@ -21,7 +21,7 @@ info:
     `401` means a missing or unknown credential, a revoked key, or an expired
     or forged token; `403` a valid one outside its scope. Ids of another tenant's objects answer `404`.
     Errors, including malformed requests and unknown routes, are
-    `{"error": <code>, "message": <text>}`. Request bodies are limited to
+    `{"error": <code>, "message": <text>}`, with the codes of `ErrorCode`. Request bodies are limited to
     64 KiB. Requests other than `/v1/stream` and `/v1/admin/backup` share a
     concurrency limit and time out after 30 s with `503`.
 
@@ -991,6 +991,7 @@ components:
       enum: [connecting, active, reauth_required, paused, removing]
     Account:
       type: object
+      required: [id, provider, subject, state, error, missing]
       properties:
         id: { $ref: "#/components/schemas/Id" }
         provider: { type: string }
@@ -1034,6 +1035,7 @@ components:
         username: { type: string, description: DAV only; never the password }
     Collection:
       type: object
+      required: [id, account, remote, channel, gone, coverage, synced_at, full_read_at, error]
       properties:
         id: { $ref: "#/components/schemas/Id" }
         account: { $ref: "#/components/schemas/Id" }
@@ -1051,6 +1053,7 @@ components:
         gone: { type: boolean }
         coverage:
           type: object
+          required: [type]
           properties:
             type: { type: string, enum: [none, window, full] }
             start: { type: string, format: date-time }
@@ -1111,10 +1114,17 @@ components:
       required: [cursor]
       properties:
         cursor: { type: integer, minimum: 0, description: "The journal head; also the event's `id`" }
+    ErrorCode:
+      description: >-
+        The `error` of an error answer. A later version may add codes: a client
+        handles one it does not know by the HTTP status.
+      type: string
+      enum: [accept_backpressure, account_removing, backup_running, bad_request, blocked_address, busy, conflict, cross_origin_redirect, cursor_ahead, cursor_too_old, expired, forbidden, grant_shared, idempotency_key_reused, internal, invalid_document, lost_in_restore, method_not_allowed, missing_idempotency_key, no_scheduling_channel, no_such_candidate, not_dav, not_found, not_own_attendee, not_restorable, not_uncertain, projection_lagging, provider_error, replaying, resolved, service_unavailable, stale_revision, stopping, subject_mismatch, tenant_damaged, tenant_too_new, timeout, too_large, too_many_requests, unauthorized, unprocessable_entity, unsupported_field, unsupported_media_type]
     Error:
       type: object
+      required: [error, message]
       properties:
-        error: { type: string }
+        error: { $ref: "#/components/schemas/ErrorCode" }
         message: { type: string }
         oldest: { type: integer, description: "cursor_too_old: the oldest cursor the journal still reaches; cursor_ahead: the head" }
         hint: { type: string, description: "unauthorized from POST /v1/accounts/dav with profile icloud: what the user should do" }

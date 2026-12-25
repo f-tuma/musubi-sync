@@ -31,6 +31,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::clock::SystemClock;
+use crate::codes::Code;
 use crate::config::DavSettings;
 use crate::crypto::random;
 use crate::{ApiError, App, Caller};
@@ -61,7 +62,7 @@ impl Limiter for NoLimit {
     async fn acquire(&self) {}
 }
 
-fn reason(code: &'static str, message: impl Into<String>) -> ApiError {
+fn reason(code: Code, message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, code, message)
 }
 
@@ -70,20 +71,20 @@ fn connect_error(profile: Profile, e: ConnectError) -> ApiError {
     match e {
         ConnectError::Unauthorized => ApiError {
             hint: profile.reauth_hint(),
-            ..reason("unauthorized", "the server rejected the credentials")
+            ..reason(Code::Unauthorized, "the server rejected the credentials")
         },
-        ConnectError::NotDav(_) => reason("not_dav", message),
-        ConnectError::BlockedAddress(_) => reason("blocked_address", message),
+        ConnectError::NotDav(_) => reason(Code::NotDav, message),
+        ConnectError::BlockedAddress(_) => reason(Code::BlockedAddress, message),
         // iCloud refuses `allow_origins`: nothing for the user to confirm.
         ConnectError::CrossOriginRedirect(to) if profile == Profile::Icloud => reason(
-            "cross_origin_redirect",
+            Code::CrossOriginRedirect,
             format!("iCloud redirected outside its own hosts: {to}; nothing was sent there"),
         ),
         // The message names the target, for the user to confirm through `allow_origins`.
-        ConnectError::CrossOriginRedirect(_) => reason("cross_origin_redirect", message),
-        ConnectError::SubjectMismatch => reason("subject_mismatch", message),
+        ConnectError::CrossOriginRedirect(_) => reason(Code::CrossOriginRedirect, message),
+        ConnectError::SubjectMismatch => reason(Code::SubjectMismatch, message),
         ConnectError::InvalidConfig(_) => ApiError::bad_request(message),
-        _ => ApiError::new(StatusCode::BAD_GATEWAY, "provider_error", message),
+        _ => ApiError::new(StatusCode::BAD_GATEWAY, Code::ProviderError, message),
     }
 }
 
@@ -153,13 +154,13 @@ pub(crate) async fn connect(
     cx.endpoint = Some(start);
     let found = tokio::time::timeout(CONNECT_TIMEOUT, dav.connect(&cx))
         .await
-        .map_err(|_| reason("timeout", "discovery did not finish in 20 s"))?
+        .map_err(|_| reason(Code::Timeout, "discovery did not finish in 20 s"))?
         .map_err(fail)?
         .endpoint
-        .ok_or_else(|| reason("not_dav", "discovery found no principal"))?;
+        .ok_or_else(|| reason(Code::NotDav, "discovery found no principal"))?;
     let subject = Principals::of(&found)
         .subject()
-        .ok_or_else(|| reason("not_dav", "discovery found no principal"))?
+        .ok_or_else(|| reason(Code::NotDav, "discovery found no principal"))?
         .to_owned();
 
     let username = req.username;
@@ -189,7 +190,7 @@ pub(crate) async fn connect(
                         None if acc.subject == subject => {}
                         None => {
                             return Err(reason(
-                                "subject_mismatch",
+                                Code::SubjectMismatch,
                                 "the account has no stored principal",
                             ));
                         }

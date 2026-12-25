@@ -90,7 +90,7 @@ async function walk() {
     body: {
       op: "create",
       kind: "event",
-      collection: collection.id!,
+      collection: collection.id,
       patch: { uid: "c1@musubi.test", title: "Created", start: "2026-12-01T10:00:00", timeZone: "Etc/UTC", duration: "PT1H" },
     },
   });
@@ -125,7 +125,7 @@ async function walk() {
 
   // A conflict: the title changes at the provider before our next edit
   // reaches it; the provider's value stays, ours is kept as a conflict.
-  const items = await admin.GET("/v1/items", { params: { query: { collection: collection.id! } } });
+  const items = await admin.GET("/v1/items", { params: { query: { collection: collection.id } } });
   const item = items.data!.items!.find((i) => i.entity === id && !i.tombstone)!;
   const href = new URL(item.key!, f.dav.calendar).href;
   const object = await fetch(href, { headers: { Authorization: basic() } });
@@ -147,7 +147,7 @@ async function walk() {
   assert.deepEqual([c?.field, c?.ours, c?.theirs], ["title", "Ours", "Theirs"]);
 
   // Re-read the calendar whole: the entity keeps its id.
-  const reread = await admin.POST("/v1/reread", { body: { collection: collection.id! } });
+  const reread = await admin.POST("/v1/reread", { body: { collection: collection.id } });
   assert.equal(reread.response.status, 202);
   assert.deepEqual(reread.data?.collections, [collection.id]);
   await until("the full read", async () => {
@@ -167,11 +167,11 @@ async function walk() {
   assert.ok((retryAfter(lagging.response) ?? 0) >= 1);
 
   // Disconnect: the account goes, and its entity with it.
-  const removed = await admin.DELETE("/v1/accounts/{id}", { params: { path: { id: account.id! } } });
+  const removed = await admin.DELETE("/v1/accounts/{id}", { params: { path: { id: account.id } } });
   assert.equal(removed.response.status, 202, JSON.stringify(removed.error));
   assert.equal(removed.data?.state, "removing");
   await until("the removal", async () => {
-    const { response } = await admin.GET("/v1/accounts/{id}", { params: { path: { id: account.id! } } });
+    const { response } = await admin.GET("/v1/accounts/{id}", { params: { path: { id: account.id } } });
     return response.status === 404 ? true : undefined;
   });
   const gone = await admin.GET("/v1/entities/{id}", { params: { path: { id } } });
@@ -182,7 +182,18 @@ async function walk() {
   await assert.rejects(stranger.stream().next(), (e: unknown) => {
     assert.ok(e instanceof StreamError);
     assert.equal(e.status, 401);
-    assert.equal(e.body?.error, "unauthorized");
+    assert.ok(typeof e.body === "object");
+    assert.equal(e.body.error, "unauthorized");
     return true;
   });
 }
+
+test("retryAfter reads seconds and HTTP dates and refuses the rest", () => {
+  const of = (v: string) => retryAfter(new Response(null, { headers: { "Retry-After": v } }));
+  assert.equal(retryAfter(new Response(null)), undefined);
+  assert.equal(of("7"), 7);
+  const inTen = of(new Date(Date.now() + 10_000).toUTCString()) ?? -1;
+  assert.ok(inTen >= 9 && inTen <= 11, `${inTen}`);
+  assert.equal(of(new Date(Date.now() - 60_000).toUTCString()), 0);
+  for (const bad of ["-1", "1.5", "soon", "12abc", ""]) assert.equal(of(bad), undefined, bad);
+});

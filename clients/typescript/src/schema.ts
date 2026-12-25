@@ -237,7 +237,10 @@ export interface paths {
          *     Answers `202` with the account in state `removing` once the removal
          *     is recorded; it then runs on its own, also after a restart of the
          *     node, and the account answers `404` once it is gone. Asking again
-         *     while it runs answers `202` again.
+         *     while it runs answers `202` again. The change feed shows the removal
+         *     as `deleted` entries of its collections, entities and placements; the
+         *     account itself has no entry there, and `404` here is the sign that it
+         *     is gone.
          *
          *     From the answer on nothing of the account is sent to its provider.
          *     Every delivery to it that has not ended is `failed` with reason
@@ -247,10 +250,26 @@ export interface paths {
          *     arrive. A sign-in to the account while it is `removing` answers
          *     `409 account_removing`; connecting the same provider account after
          *     it is gone starts a new account with nothing of the old one.
+         *
+         *     `revoke=true` also revokes the account's grant at Google. Google
+         *     grants access per person and OAuth client, not per account: the
+         *     revocation ends the access of everything that uses this OAuth client
+         *     for that person, including other nodes and apps with the same client,
+         *     and the person has to consent again to connect any of them. It is
+         *     therefore refused with `409 grant_shared`, and nothing is removed,
+         *     while another account of this node (of any tenant) has the same
+         *     Google `subject`; remove the account without `revoke` then. The
+         *     revocation is sent once, beside the removal, and does not hold it up:
+         *     whether Google answers, fails or times out, the account is removed,
+         *     and the outcome is only logged. For an account that is not Google's,
+         *     `revoke=true` answers `400`.
          */
         delete: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Also revoke the Google grant (see above). */
+                    revoke?: boolean;
+                };
                 header?: never;
                 path: {
                     id: components["parameters"]["Id"];
@@ -268,9 +287,19 @@ export interface paths {
                         "application/json": components["schemas"]["Account"];
                     };
                 };
+                400: components["responses"]["Error"];
                 401: components["responses"]["Error"];
                 403: components["responses"]["Error"];
                 404: components["responses"]["Error"];
+                /** @description `grant_shared`: another account of this node has the same Google subject. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 default: components["responses"]["Error"];
             };
         };
@@ -338,9 +367,16 @@ export interface paths {
          *     before (a create the provider has not answered stays).
          *
          *     Answers once the request is stored: a restart of the node still reads
-         *     the collections whole. A collection already in a full read keeps that
-         *     read. `full_read_at` of the collection (`GET /v1/collections`) moves
-         *     once the read finished. Gone collections are left out.
+         *     the collections whole. `full_read_at` of the collection
+         *     (`GET /v1/collections`) moves once the read finished. Gone
+         *     collections are left out.
+         *
+         *     Asking again costs no further request to the provider: a collection
+         *     whose full read is queued, running, or ended less than 60 s ago
+         *     keeps that read. The read runs as an ordinary sync of the account:
+         *     its request limits and a provider's `Retry-After` hold, and after a
+         *     failed sync of the collection it waits for that sync's retry. A read
+         *     asked for here does not count as a missing delta cursor.
          */
         post: {
             parameters: {
@@ -1629,10 +1665,10 @@ export interface components {
         /** @enum {string} */
         AccountState: "connecting" | "active" | "reauth_required" | "paused" | "removing";
         Account: {
-            id?: components["schemas"]["Id"];
-            provider?: string;
-            subject?: string;
-            state?: components["schemas"]["AccountState"];
+            id: components["schemas"]["Id"];
+            provider: string;
+            subject: string;
+            state: components["schemas"]["AccountState"];
             /** @description `icloud` in `reauth_required` after a rejected password: create a new app-specific password */
             hint?: string;
             /**
@@ -1642,7 +1678,7 @@ export interface components {
              *     regular discovery. In `reauth_required`: why the account needs a
              *     new sign-in (`endpoint_moved`, `rejected`).
              */
-            error?: {
+            error: {
                 message?: string;
                 /** Format: date-time */
                 at?: string;
@@ -1654,7 +1690,7 @@ export interface components {
              *     syncing; reconnect with `POST /v1/accounts` and `account` to grant
              *     them.
              */
-            missing?: ("event" | "task" | "contact" | "contact_group")[];
+            missing: ("event" | "task" | "contact" | "contact_group")[];
             /** @description With `missing`; the request that grants the missing kinds. */
             reconsent?: {
                 /** @enum {string} */
@@ -1678,29 +1714,29 @@ export interface components {
             username?: string;
         };
         Collection: {
-            id?: components["schemas"]["Id"];
-            account?: components["schemas"]["Id"];
+            id: components["schemas"]["Id"];
+            account: components["schemas"]["Id"];
             /** @description The collection as the provider lists it. */
-            remote?: Record<string, unknown>;
+            remote: Record<string, unknown>;
             /**
              * @description Events only: who delivers invitations and replies to the participants of its events. `provider` (Google) or `none` (CalDAV until its scheduling support is discovered). Every participant is external in phase 3.
              * @enum {string|null}
              */
-            channel?: "provider" | "none" | null;
-            gone?: boolean;
-            coverage?: {
+            channel: "provider" | "none" | null;
+            gone: boolean;
+            coverage: {
                 /** @enum {string} */
-                type?: "none" | "window" | "full";
+                type: "none" | "window" | "full";
                 /** Format: date-time */
                 start?: string;
                 /** Format: date-time */
                 end?: string;
             };
             /** Format: date-time */
-            synced_at?: string | null;
+            synced_at: string | null;
             /** Format: date-time */
-            full_read_at?: string | null;
-            error?: {
+            full_read_at: string | null;
+            error: {
                 message?: string;
                 /** Format: date-time */
                 at?: string;
@@ -1756,9 +1792,14 @@ export interface components {
             /** @description The journal head; also the event's `id` */
             cursor: number;
         };
+        /**
+         * @description The `error` of an error answer. A later version may add codes: a client handles one it does not know by the HTTP status.
+         * @enum {string}
+         */
+        ErrorCode: "accept_backpressure" | "account_removing" | "backup_running" | "bad_request" | "blocked_address" | "busy" | "conflict" | "cross_origin_redirect" | "cursor_ahead" | "cursor_too_old" | "expired" | "forbidden" | "grant_shared" | "idempotency_key_reused" | "internal" | "invalid_document" | "lost_in_restore" | "method_not_allowed" | "missing_idempotency_key" | "no_scheduling_channel" | "no_such_candidate" | "not_dav" | "not_found" | "not_own_attendee" | "not_restorable" | "not_uncertain" | "projection_lagging" | "provider_error" | "replaying" | "resolved" | "service_unavailable" | "stale_revision" | "stopping" | "subject_mismatch" | "tenant_damaged" | "tenant_too_new" | "timeout" | "too_large" | "too_many_requests" | "unauthorized" | "unprocessable_entity" | "unsupported_field" | "unsupported_media_type";
         Error: {
-            error?: string;
-            message?: string;
+            error: components["schemas"]["ErrorCode"];
+            message: string;
             /** @description cursor_too_old: the oldest cursor the journal still reaches; cursor_ahead: the head */
             oldest?: number;
             /** @description unauthorized from POST /v1/accounts/dav with profile icloud: what the user should do */

@@ -110,6 +110,16 @@ fn openapi_enum(name: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The `ErrorCode` schema lists exactly the codes the node answers with.
+#[test]
+fn openapi_lists_every_error_code() {
+    let ours: BTreeSet<String> = musubi_syncd::ERROR_CODES
+        .iter()
+        .map(|c| (*c).to_owned())
+        .collect();
+    assert_eq!(ours, openapi_enum("ErrorCode"));
+}
+
 /// Every state the API shows is in its schema (K11 8.4: `sent` was not).
 #[test]
 fn openapi_lists_every_delivery_state() {
@@ -987,19 +997,34 @@ async fn rejections_and_unknown_routes_answer_the_error_json() {
     let v: Value = bad_json.json().await.expect("json body");
     assert_eq!(s, 400, "{v}");
     assert!(no_data(&v) && v["message"].is_string(), "{v}");
-    for (method, path, want) in [
-        ("GET", "/v1/changes?since=abc", 400),
-        ("GET", "/v1/items/not-an-id", 400),
-        ("GET", "/v1/nothing-here", 404),
-        ("PUT", "/v1/tokens", 405),
+    assert_eq!(v["error"], "bad_request", "{v}");
+    for (method, path, want, code) in [
+        ("GET", "/v1/changes?since=abc", 400, "bad_request"),
+        ("GET", "/v1/items/not-an-id", 400, "bad_request"),
+        ("GET", "/v1/nothing-here", 404, "not_found"),
+        ("PUT", "/v1/tokens", 405, "method_not_allowed"),
     ] {
         let (s, v) = n.call(method, path, Some(&key), None).await;
         assert_eq!(s, want, "{method} {path}: {v}");
         assert!(
-            no_data(&v) && v["error"].is_string() && v["message"].is_string(),
+            no_data(&v) && v["message"].is_string(),
             "{method} {path}: {v}"
         );
+        assert_eq!(v["error"], code, "{method} {path}: {v}");
     }
+    // A body over the limit has the code of `too_large`, not one of its own.
+    let big = n
+        .http
+        .post(n.url("/v1/tokens"))
+        .bearer_auth(&key)
+        .header("content-type", "application/json")
+        .body(vec![b' '; 65 * 1024])
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(big.status().as_u16(), 413);
+    let v: Value = big.json().await.expect("json body");
+    assert_eq!(v["error"], "too_large", "{v}");
     // The scheme is case-insensitive (RFC 9110).
     let r = n
         .http
