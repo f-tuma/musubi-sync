@@ -458,6 +458,7 @@ fn pruned_at_once(h: &H, log: &Log) {
                 conflicts: Vec::new(),
                 merged: Default::default(),
                 versions: Vec::new(),
+                exceptions: Vec::new(),
             })?;
             let cut = Timestamp::now() + SignedDuration::from_hours(1);
             let mut next = Some(PruneStep::default());

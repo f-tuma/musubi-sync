@@ -711,12 +711,18 @@ impl Writes {
 
     /// The accepted mutations by `Idempotency-Key`, with the states of their
     /// deliveries: a write nobody asked for would be one more. A `sent` one
-    /// whose mark `main.db` has is `synced`, as for the client. The marks are
-    /// read first: one is removed only after the outbox has the `Outcome`.
+    /// whose mark `main.db` has is `synced`, a refused one `failed`, as for the
+    /// client. The marks are read first: one is removed only after the outbox has the `Outcome`.
     pub fn accepted(&self) -> BTreeMap<String, Vec<String>> {
-        let marks: BTreeSet<(i64, [u8; 16], i64)> = self
-            .w
-            .main_db()
+        let main = self.w.main_db();
+        let refused: BTreeSet<(i64, [u8; 16])> = main
+            .prepare("SELECT mutation, placement FROM refused_deliveries")
+            .expect("prepare")
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("refusals")
+            .collect::<Result<_, _>>()
+            .expect("refusals");
+        let marks: BTreeSet<(i64, [u8; 16], i64)> = main
             .prepare("SELECT mutation, placement, sent_at FROM settled_deliveries")
             .expect("prepare")
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -736,7 +742,11 @@ impl Writes {
                 let state: Option<String> = r.get(1)?;
                 let proven = state.as_deref() == Some("sent")
                     && marks.contains(&(r.get(2)?, r.get(3)?, r.get(4)?));
-                let state = if proven { Some("synced".into()) } else { state };
+                let state = match state {
+                    Some(_) if refused.contains(&(r.get(2)?, r.get(3)?)) => Some("failed".into()),
+                    _ if proven => Some("synced".into()),
+                    state => state,
+                };
                 Ok((r.get::<_, String>(0)?, state))
             })
             .expect("accepted");

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Span, Timestamp};
-use musubi_testkit::conformance::{Kind, Object};
+use musubi_testkit::conformance::{Kind, ME, Object};
 
 /// Today (UTC) plus `days`.
 pub fn day(days: i64) -> Date {
@@ -31,9 +31,15 @@ pub fn uid(n: u64) -> String {
     format!("6d757375-6269-4000-8000-{n:012x}")
 }
 
+/// An address of a scenario with `{me}` as the account's own `me`.
+pub fn address(email: &str, me: &str) -> String {
+    email.replace(ME, me)
+}
+
 /// An object as iCalendar or vCard. `members` are the member UIDs of a
-/// group; `apple` forces Apple's vCard 3 group form (iCloud).
-pub fn render(uid: &str, object: &Object, members: &[String], apple: bool) -> String {
+/// group; `apple` forces Apple's vCard 3 group form (iCloud); `me` is the
+/// account's own address.
+pub fn render(uid: &str, object: &Object, members: &[String], apple: bool, me: &str) -> String {
     let mut l = Vec::new();
     match object {
         Object::Event {
@@ -43,6 +49,8 @@ pub fn render(uid: &str, object: &Object, members: &[String], apple: bool) -> St
             minutes,
             all_day,
             unknown,
+            organizer,
+            attendees,
         } => {
             l.extend([
                 "BEGIN:VCALENDAR".to_owned(),
@@ -65,6 +73,18 @@ pub fn render(uid: &str, object: &Object, members: &[String], apple: bool) -> St
             }
             l.push(format!("SUMMARY:{title}"));
             l.extend(unknown.iter().map(|u| format!("X-MUSUBI-UNKNOWN:{u}")));
+            l.extend(
+                organizer
+                    .iter()
+                    .map(|o| format!("ORGANIZER:mailto:{}", address(o, me))),
+            );
+            l.extend(attendees.iter().map(|a| {
+                format!(
+                    "ATTENDEE;PARTSTAT={};RSVP=TRUE:mailto:{}",
+                    a.status.partstat(),
+                    address(&a.email, me)
+                )
+            }));
             l.extend(["END:VEVENT".into(), "END:VCALENDAR".into()]);
         }
         Object::Task {

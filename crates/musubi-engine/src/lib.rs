@@ -28,7 +28,7 @@ use musubi_model::event::PatchObject;
 use musubi_model::provider::Limiter;
 use musubi_model::remote::{CollectionRef, Cursor, RemoteKey};
 use musubi_model::store::{CollectionState, Include};
-use musubi_model::write::{CodecWrite, KindWrite, Unsupported, WriteRequest};
+use musubi_model::write::{CodecWrite, KindWrite, Unsupported};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, EntityKind,
     Event, ItemId, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task,
@@ -41,6 +41,7 @@ mod asof;
 mod attendee;
 mod deliver;
 mod edits;
+mod exceptions;
 mod ingest;
 mod jobs;
 mod merge;
@@ -48,6 +49,7 @@ mod overlay;
 mod project;
 mod reapply;
 mod redecode;
+mod restore;
 mod schedule;
 mod series;
 mod storable;
@@ -58,7 +60,9 @@ pub use accept::{Acceptance, Body, Proposal, Submitted};
 pub use deliver::resolve::{Resolve, Resolved, candidates, deleted_candidates};
 pub use deliver::status::MutationStatus;
 pub use deliver::{Durable, RecordLog};
+pub use exceptions::{Exception, Exceptions};
 pub use overlay::OVERLAY_CAP;
+pub use restore::Restoring;
 
 use writer::Writer;
 
@@ -170,11 +174,10 @@ pub struct Codecs {
     /// object before the answer finds our item. `None`: the provider names
     /// the object itself.
     pub created_key: Option<CreatedKeyFn>,
-    /// The occurrences an applied update of a series made exceptions of
-    /// their own at the provider (Google's instances), each its key and the
-    /// `recurrenceOverrides` member it takes over. The delivery hands them over before it records the write.
-    /// `None`: the provider keeps exceptions in the series.
-    pub exceptions: Option<ExceptionsFn>,
+    /// How the provider keeps the changed occurrences of a series as objects
+    /// of their own (Google's instances). An incoming page takes each over
+    /// from the series. `None`: it keeps them in the series.
+    pub exceptions: Option<Exceptions>,
     /// The address under which the account answers invitations in a
     /// collection: its own attendee there may change its reply (plan 5.5,
     /// K8). `None`, or a collection it gives none for: no reply is written.
@@ -188,9 +191,6 @@ pub struct Codecs {
 
 /// [`Codecs::excerpt`].
 pub type ExcerptFn = fn(&Raw, &BTreeSet<DateTime>) -> Option<Raw>;
-
-/// [`Codecs::exceptions`].
-pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String)>;
 
 /// [`Codecs::own_address`].
 pub type OwnAddressFn = fn(&CollectionRef) -> Option<String>;

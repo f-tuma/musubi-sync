@@ -3,10 +3,11 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
-
 use common::Node;
-use common::whole::World;
+use common::standup::{
+    NOVEMBER, get, google_calendar, november, occurrences, on_23_november, post, renamed, standup,
+    titles, until,
+};
 use musubi_testkit::dav::{Config as DavConfig, FakeDav, Host, Kind, Profile};
 use musubi_testkit::google;
 use musubi_testkit::harness::Api;
@@ -26,53 +27,6 @@ END:VEVENT\r\n\
 BEGIN:VEVENT\r\nUID:standup\r\nDTSTAMP:20261101T000000Z\r\nRECURRENCE-ID:20261123T090000Z\r\n\
 DTSTART:20261123T090000Z\r\nDTEND:20261123T093000Z\r\nSUMMARY:Demo\r\nX-KEEP:2\r\n\
 END:VEVENT\r\nEND:VCALENDAR\r\n";
-
-const WAIT: &str = "?wait=primary&timeout_ms=20000";
-const NOVEMBER: &str = "/v1/entities?kind=event&from=2026-11-01T00:00:00Z&to=2026-12-05T00:00:00Z";
-
-/// Polls `f` until it gives a value.
-async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(v) = f().await {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn post(api: &Api, admin: &str, key: &str, body: &Value) -> (u16, Value) {
-    let sent = api
-        .http
-        .post(format!("{}/v1/mutations{WAIT}", api.base))
-        .bearer_auth(admin)
-        .header("Idempotency-Key", key)
-        .json(body)
-        .send()
-        .await
-        .expect("send");
-    let s = sent.status().as_u16();
-    (s, sent.json().await.expect("json"))
-}
-
-async fn get(api: &Api, read: &str, path: &str) -> Value {
-    let (s, v) = api.call("GET", path, Some(read), None).await.expect("call");
-    assert_eq!(s, 200, "{v}");
-    v
-}
-
-/// The start of each occurrence in November.
-async fn occurrences(api: &Api, read: &str) -> Vec<String> {
-    let v = get(api, read, NOVEMBER).await;
-    let all = v["occurrences"].as_array().expect("occurrences").iter();
-    all.map(|o| o["start"].as_str().expect("start").to_owned())
-        .collect()
-}
-
-fn november(times: [&str; 5]) -> Vec<String> {
-    times.map(|t| format!("2026-11-{t}:00:00Z")).into()
-}
 
 /// The standup moves from 9:00 to 10:00: it keeps its last occurrence, and
 /// each exception keeps what it is,
@@ -244,25 +198,12 @@ async fn a_series_moves_with_its_exceptions_at_the_fake_icloud() {
     a_series_moves_at(Profile::Icloud).await;
 }
 
-/// A node with a Google account, and the collection of its calendar.
-async fn google_calendar() -> (World, String) {
-    let w = World::start(google::Config::default(), &[]).await;
-    let col = until("the collection", async || {
-        let v = get(&w.api, &w.read, "/v1/collections").await;
-        let all = v["collections"].as_array()?;
-        let c = all.iter().find(|c| c["remote"]["kind"] == "event")?;
-        Some(c["id"].as_str().expect("id").to_owned())
-    })
-    .await;
-    (w, col)
-}
-
 /// What Google does with the exceptions of a series that moves or repeats
 /// by another rule is not measured: the edit is refused before anything is sent, with the members
 /// that say why, and other edits of the series go on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_google_series_with_a_changed_occurrence_does_not_move() {
-    let (w, col) = google_calendar().await;
+    let (w, col) = google_calendar(google::Config::default()).await;
     let create = json!({
         "op": "create", "kind": "event", "collection": col,
         "patch": {
@@ -308,7 +249,7 @@ async fn a_google_series_with_a_changed_occurrence_does_not_move() {
 /// it becomes an event of its own, though the `RDATE` stays in the series.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_extra_date_of_a_google_series_is_renamed() {
-    let (w, col) = google_calendar().await;
+    let (w, col) = google_calendar(google::Config::default()).await;
     let create = json!({
         "op": "create", "kind": "event", "collection": col,
         "patch": {
@@ -336,4 +277,161 @@ async fn an_extra_date_of_a_google_series_is_renamed() {
     let held = w.fake.snapshot(&w.fake.primary());
     let renamed = held.values().filter(|e| e["summary"] == "Demo").count();
     assert_eq!((held.len(), renamed), (2, 1), "{held:#?}");
+}
+
+/// Google does not let the changed occurrence be read after the write: it
+/// shows once, in the series, until a sync lists its event, and once then too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_occurrence_that_cannot_be_read_shows_once_until_a_sync_lists_it() {
+    let (w, col) = google_calendar(google::Config::default()).await;
+    let create = json!({
+        "op": "create", "kind": "event", "collection": col,
+        "patch": {
+            "uid": "standup@musubi.test", "title": "Standup", "start": "2026-11-02T09:00:00",
+            "timeZone": "Etc/UTC", "duration": "PT30M",
+            "recurrenceRules": ["FREQ=DAILY;INTERVAL=7;COUNT=5"],
+        },
+    });
+    let (s, v) = post(&w.api, &w.admin, "create", &create).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let id = v["entity"].as_str().expect("entity").to_owned();
+    let path = format!("/v1/entities/{id}");
+    let e = get(&w.api, &w.read, &path).await;
+    let body = json!({ "op": "update", "kind": "event", "entity": id, "base_rev": e["rev"],
+        "patch": { "title": "Daily",
+                   "recurrenceOverrides": { "2026-11-23T09:00:00": { "title": "Demo" } } } });
+    let mondays = november(["02T09", "09T09", "16T09", "23T09", "30T09"]);
+
+    // No sync lists the occurrence, and from its write on nothing reads it.
+    let cal = w.fake.primary();
+    let refused = google::Fault::insufficient_permissions();
+    let down = google::Fault::backend_error();
+    w.fake.fail(google::Endpoint::EventsList, down, u32::MAX);
+    w.fake.hold_next(google::Endpoint::EventsPatch, 1);
+    let sent = tokio::join!(post(&w.api, &w.admin, "demo", &body), async {
+        w.fake.holding(1).await;
+        w.fake.hold_next(google::Endpoint::EventsPatch, 1);
+        until("the changed occurrence at Google", async || {
+            let held = w.fake.snapshot(&cal);
+            held.values().any(|e| e["summary"] == "Demo").then_some(())
+        })
+        .await;
+        w.fake.holding(1).await;
+        w.fake.fail(google::Endpoint::EventsGet, refused, u32::MAX);
+        w.fake.release_next();
+    });
+    let (s, v) = sent.0;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    assert_eq!(occurrences(&w.api, &w.read).await, mondays);
+    let e = get(&w.api, &w.read, &path).await;
+    let own = json!({ "2026-11-23T09:00:00": { "title": "Demo" } });
+    assert_eq!(e["canonical"]["recurrenceOverrides"], own, "{e}");
+
+    w.fake.clear_faults();
+    until("the hand-over to the listed event", async || {
+        // Never twice, in between either.
+        assert_eq!(occurrences(&w.api, &w.read).await, mondays);
+        let e = get(&w.api, &w.read, &path).await;
+        let left = e["canonical"].get("recurrenceOverrides").is_none();
+        left.then_some(())
+    })
+    .await;
+    assert_eq!(occurrences(&w.api, &w.read).await, mondays);
+    let v = get(&w.api, &w.read, NOVEMBER).await;
+    assert_eq!(v.to_string().matches("\"Demo\"").count(), 1, "{v}");
+}
+
+/// Someone changes an occurrence at Google between two writes of our edit:
+/// their event stands, ours of it is a conflict, and the rest of the edit is
+/// delivered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_occurrence_edited_at_google_between_two_writes_is_a_conflict() {
+    let (w, col) = google_calendar(google::Config::default()).await;
+    let (id, path) = standup(&w, &col).await;
+    let cal = w.fake.primary();
+    let v = renamed(&w, &id, &path, |first| {
+        let mut theirs = on_23_november(first);
+        theirs["summary"] = json!("Theirs");
+        w.fake.put_event(&cal, theirs);
+    })
+    .await;
+    assert_eq!(v["state"], "synced", "{v}");
+
+    let held = w.fake.snapshot(&cal);
+    let mut at_google: Vec<&str> = held
+        .values()
+        .filter_map(|e| e["summary"].as_str())
+        .collect();
+    at_google.sort_unstable();
+    assert_eq!(at_google, ["Daily", "Review", "Theirs"], "{held:#?}");
+    let mondays = november(["02T09", "09T09", "16T09", "23T09", "30T09"]);
+    assert_eq!(occurrences(&w.api, &w.read).await, mondays);
+    let want = ["Daily", "Review", "Daily", "Theirs", "Daily"];
+    assert_eq!(titles(&w).await, want);
+    let v = get(&w.api, &w.read, &format!("/v1/conflicts?entity={id}")).await;
+    let rows = v["conflicts"].as_array().expect("conflicts");
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(
+        rows[0]["field"], "recurrenceOverrides/2026-11-23T09:00:00",
+        "{v}"
+    );
+    assert_eq!(rows[0]["ours"], json!({ "title": "Demo" }), "{v}");
+    assert_eq!(rows[0]["theirs"]["title"], "Theirs", "{v}");
+}
+
+/// The same with the occurrence cancelled at Google: it stays cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_occurrence_cancelled_at_google_between_two_writes_stays_cancelled() {
+    let (w, col) = google_calendar(google::Config::default()).await;
+    let (id, path) = standup(&w, &col).await;
+    let cal = w.fake.primary();
+    let v = renamed(&w, &id, &path, |first| {
+        let mut theirs = on_23_november(first);
+        theirs["status"] = json!("cancelled");
+        w.fake.put_event(&cal, theirs);
+    })
+    .await;
+    assert_eq!(v["state"], "synced", "{v}");
+    let held = w.fake.snapshot(&cal);
+    let cancelled = held.values().filter(|e| e["status"] == "cancelled").count();
+    assert_eq!((held.len(), cancelled), (3, 1), "{held:#?}");
+    let v = get(&w.api, &w.read, NOVEMBER).await;
+    let on_23rd = |o: &&Value| o["start"] == "2026-11-23T09:00:00Z";
+    let all = v["occurrences"].as_array().expect("occurrences").iter();
+    let live = |o: &&Value| o["canonical"]["status"] != "cancelled";
+    assert_eq!(all.filter(on_23rd).filter(live).count(), 0, "{v}");
+    let v = get(&w.api, &w.read, &format!("/v1/conflicts?entity={id}")).await;
+    assert_eq!(
+        v["conflicts"].as_array().expect("conflicts").len(),
+        1,
+        "{v}"
+    );
+}
+
+/// Google refuses one occurrence of an edit for good: the edit failed, with
+/// that occurrence named, and what Google took shows once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_occurrence_is_named_and_never_reported_synced() {
+    let (w, col) = google_calendar(google::Config::default()).await;
+    let (id, path) = standup(&w, &col).await;
+    let v = renamed(&w, &id, &path, |_| {
+        let refused = google::Fault {
+            status: 400,
+            reason: "invalid",
+            message: "Invalid value",
+            ..google::Fault::forbidden()
+        };
+        w.fake
+            .fail(google::Endpoint::EventsPatch, refused, u32::MAX);
+    })
+    .await;
+    assert_eq!(v["state"], "failed", "{v}");
+    assert!(
+        v.to_string().contains("occurrence 2026-11-23T09:00:00: "),
+        "{v}"
+    );
+    let mondays = november(["02T09", "09T09", "16T09", "23T09", "30T09"]);
+    assert_eq!(occurrences(&w.api, &w.read).await, mondays);
+    let want = ["Standup", "Review", "Standup", "Standup", "Standup"];
+    assert_eq!(titles(&w).await, want);
 }
