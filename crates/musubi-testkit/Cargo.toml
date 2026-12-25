@@ -39,6 +39,11 @@ proptest.workspace = true
 # The thread's CPU time (src/cpu.rs).
 rustix.workspace = true
 
+[dev-dependencies]
+# The conformance targets' fidelity tables and codecs (`Step::Fidelity`).
+musubi-google.workspace = true
+musubi-ical.workspace = true
+
 # Needs the musubi-syncd binary and (for Radicale) MUSUBI_RADICALE; run by the
 # CI job `conformance`, not by `cargo test --workspace`.
 [[test]]

@@ -153,7 +153,11 @@ impl Provider for DavProvider {
         let mut limits = Limits::new(MAX_PAGE);
         limits.max_batch = Some(profile.max_batch());
         limits.max_concurrency_per_account = Some(2);
-        ProviderDescriptor::new(ProviderId(profile.provider_id().into()), kinds, limits)
+        let mut d =
+            ProviderDescriptor::new(ProviderId(profile.provider_id().into()), kinds, limits);
+        // The contract holds one table; the events' (per kind: `musubi_ical::fidelity`).
+        d.field_fidelity = musubi_ical::fidelity(EntityKind::Event);
+        d
     }
 
     async fn discover(&self, cx: &AccountCx) -> Result<Discovery, SyncError> {

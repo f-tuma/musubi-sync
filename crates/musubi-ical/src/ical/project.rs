@@ -391,6 +391,11 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
         }
     }
     zones(&mut c.time_zone, &mut c.time_zones, &mut lost);
+    // A VTODO's DURATION needs DTSTART and excludes DUE (RFC 5545 3.6.2).
+    if c.estimated_duration.is_some() && (c.due.is_some() || c.start.is_none()) {
+        c.estimated_duration = None;
+        lost.drop("estimatedDuration");
+    }
     if c.percent_complete.is_some_and(|p| p > 100) {
         c.percent_complete = Some(100);
         lost.change("percentComplete".to_owned());

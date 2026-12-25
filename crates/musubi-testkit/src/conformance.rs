@@ -51,6 +51,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use async_trait::async_trait;
+use musubi_model::capability::Fidelity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -302,6 +303,13 @@ pub enum Step {
     Hold,
     /// Lets held writes go on ([`Target::release`]).
     Release,
+    /// Writes the probes of every kind of the scenario
+    /// ([`musubi_model::fidelity::probes`]) through the node's write API,
+    /// reads each back from the provider ([`Target::remote`]), decodes it
+    /// ([`Target::decode`]) and compares what each field kept with the
+    /// target's table ([`Target::fidelity`]), both ways: a field declared
+    /// exact that changes and a field declared lossy that survives fail.
+    Fidelity,
     /// Wait until every given condition holds (or fail at the timeout).
     Expect(Expect),
 }
@@ -644,6 +652,25 @@ pub trait Target: Send {
     /// Lets held writes go on.
     async fn release(&mut self) -> Result<(), Skip> {
         Err(Skip::because(format!("{} cannot hold writes", self.name())))
+    }
+
+    /// What the provider keeps of each field of `kind`, as its adapter
+    /// declares it (the table [`Step::Fidelity`] checks).
+    fn fidelity(&self, kind: Kind) -> Result<BTreeMap<String, Fidelity>, Skip> {
+        Err(Skip::because(format!(
+            "{} declares no fidelity of {kind:?}",
+            self.name()
+        )))
+    }
+
+    /// The canonical JSON form of a provider body of `kind` (from
+    /// [`Target::remote`]), decoded by the adapter's codec; the inner `Err`
+    /// says why the body has no canonical form.
+    fn decode(&self, kind: Kind, _body: &str) -> Result<Result<Value, String>, Skip> {
+        Err(Skip::because(format!(
+            "{} cannot decode {kind:?}",
+            self.name()
+        )))
     }
 
     /// The default collection of `kind` as the end of the node's remote

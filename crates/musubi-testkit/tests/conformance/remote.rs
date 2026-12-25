@@ -29,7 +29,7 @@ fn property(kind: Kind, field: Field) -> Result<&'static str, Skip> {
 }
 
 /// The label property of `kind` in `body` equals `label` (unfolded lines,
-/// parameters ignored).
+/// parameters ignored, the value unescaped).
 fn labelled(body: &str, kind: Kind, label: &str) -> bool {
     let Ok(name) = property(kind, Field::Label) else {
         return false;
@@ -38,8 +38,26 @@ fn labelled(body: &str, kind: Kind, label: &str) -> bool {
         l.strip_prefix(name)
             .filter(|r| r.starts_with(':') || r.starts_with(';'))
             .and_then(|r| r.split_once(':'))
-            .is_some_and(|(_, v)| v == label)
+            .is_some_and(|(_, v)| unescape(v) == label)
     })
+}
+
+/// A TEXT value without its escapes (RFC 5545 3.3.11, RFC 6350 3.4).
+fn unescape(v: &str) -> String {
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'N') => out.push('\n'),
+            Some(e) => out.push(e),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// `PUT` plus `DELETE` among labelled requests.

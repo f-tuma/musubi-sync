@@ -7,6 +7,7 @@
 
 mod codec;
 mod encode;
+mod fidelity;
 mod people;
 mod project;
 mod provider;
@@ -15,6 +16,7 @@ mod tasks;
 mod write;
 
 pub use codec::{GoogleCodec, excerpt};
+pub use fidelity::fidelity;
 pub use people::PeopleCodec;
 pub use provider::{GoogleConfig, GoogleProvider};
 pub use tasks::TasksCodec;

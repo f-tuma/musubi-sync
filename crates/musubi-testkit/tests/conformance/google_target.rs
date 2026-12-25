@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use jiff::Timestamp;
+use musubi_model::capability::Fidelity;
 use musubi_testkit::conformance::{Fault, Kind, Meeting, Object, Reply, Skip, Target};
 use musubi_testkit::google::{self, Change, Endpoint, FakeGoogle};
 use musubi_testkit::harness::{self, Api};
@@ -358,6 +359,14 @@ impl Target for GoogleTarget {
     async fn release(&mut self) -> Result<(), Skip> {
         self.g.release();
         Ok(())
+    }
+
+    fn fidelity(&self, kind: Kind) -> Result<BTreeMap<String, Fidelity>, Skip> {
+        super::fidelity::table(kind, musubi_google::fidelity)
+    }
+
+    fn decode(&self, kind: Kind, body: &str) -> Result<Result<Value, String>, Skip> {
+        super::fidelity::google_decode(kind, body)
     }
 
     fn home(&self, kind: Kind) -> Result<String, Skip> {

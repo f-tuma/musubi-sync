@@ -42,6 +42,7 @@ pub mod contact;
 pub mod control;
 pub mod error;
 pub mod event;
+pub mod fidelity;
 pub mod id;
 pub mod journal;
 pub mod kind;
