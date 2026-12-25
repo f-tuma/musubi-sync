@@ -175,3 +175,42 @@ async fn a_reread_during_the_first_page_of_a_full_read_reads_once_more() {
     assert_eq!(h.fake.calls().full_reads, 2);
     assert!(h.collection("cal1").unwrap().cursor.is_some());
 }
+
+#[tokio::test]
+async fn a_reread_while_a_cut_off_full_read_waits_reads_once_more_after_it() {
+    let h = H::new();
+    for (i, k) in ["b", "c", "d", "e", "f"].iter().enumerate() {
+        h.put_at(k, 1 + i as i64);
+    }
+    h.connect_and_sync().await;
+    let col = h.col("cal1");
+    h.advance(LATER);
+    h.engine.run_until_idle().await.unwrap();
+    let before = h.fake.calls().full_reads;
+
+    // A full read cut off after two pages waits for its retry.
+    h.fake
+        .fail_after(Op::Page, 2, SyncError::Transient("cut off".into()));
+    h.engine.reread(TENANT, &[col]).await.unwrap();
+    h.engine.run_until_idle().await.unwrap();
+    assert!(h.collection("cal1").unwrap().active_read.is_some());
+    assert_eq!(h.fake.calls().full_reads, before + 1);
+
+    // A change the cut-off read has passed, and a request meanwhile.
+    put_unlisted(&h, "a", 2);
+    h.engine.reread(TENANT, &[col]).await.unwrap();
+    for _ in 0..60 {
+        h.advance(Duration::from_secs(60));
+        h.engine.run_until_idle().await.unwrap();
+        if h.collection("cal1").unwrap().active_read.is_none() {
+            break;
+        }
+    }
+    assert!(!listed_item(&h, "a"), "the cut-off read had passed it");
+    for _ in 0..60 {
+        h.advance(Duration::from_secs(60));
+        h.engine.run_until_idle().await.unwrap();
+    }
+    assert!(listed_item(&h, "a"), "the change the cut-off read had passed was never read");
+    assert_eq!(h.fake.calls().full_reads, before + 2);
+}

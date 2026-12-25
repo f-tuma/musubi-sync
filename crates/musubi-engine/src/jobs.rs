@@ -136,6 +136,7 @@ impl<S: Storage + 'static> Engine<S> {
             JobKind::Sync {
                 account,
                 collection,
+                whole: false,
             } => (*account, Work::Sync(*collection)),
             JobKind::RenewChannel { channel } => {
                 let id = channel.clone();
@@ -146,9 +147,10 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(e) => return self.retry(job, e),
                 }
             }
-            JobKind::Reread {
+            JobKind::Sync {
                 account,
                 collection,
+                whole: true,
             } => {
                 return match self
                     .start_reread(job.spec.tenant, *account, *collection)
@@ -560,6 +562,7 @@ impl<S: Storage + 'static> Engine<S> {
             JobKind::Sync {
                 account,
                 collection,
+                whole: false,
             } => {
                 self.set_status(job.tenant, account, collection, |s| s.error = Some(e))
                     .await
@@ -2000,6 +2003,7 @@ pub(crate) fn sync_job(
         kind: JobKind::Sync {
             account,
             collection,
+            whole: false,
         },
         priority: 0,
         due,

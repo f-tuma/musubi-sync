@@ -765,6 +765,7 @@ impl<S: Storage + 'static> Engine<S> {
             kind: JobKind::Sync {
                 account,
                 collection,
+                whole: false,
             },
             priority: 0,
             due: after(now, COALESCE),
