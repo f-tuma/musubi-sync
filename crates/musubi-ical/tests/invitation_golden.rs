@@ -260,6 +260,135 @@ fn what_needs_a_master_is_refused() {
     }
 }
 
+/// A Europe/Berlin base, and an exception in a Windows zone whose
+/// VTIMEZONE starts summer time in April; `master` makes the base a series.
+fn two_zones(master: bool) -> String {
+    let rule = if master {
+        "RRULE:FREQ=WEEKLY;COUNT=10\n"
+    } else {
+        "RECURRENCE-ID;TZID=Europe/Berlin:20261209T100000\n"
+    };
+    let berlin = body("invite_outlook.ics").replace("W. Europe Standard Time", "Europe/Berlin");
+    let vtimezone = |b: &str| {
+        let (a, z) = (
+            b.find("BEGIN:VTIMEZONE").expect("vtimezone"),
+            b.find("END:VTIMEZONE\n").expect("end"),
+        );
+        b[a..z + "END:VTIMEZONE\n".len()].to_owned()
+    };
+    let windows = vtimezone(&body("invite_outlook.ics")).replace("BYMONTH=3", "BYMONTH=4");
+    format!(
+        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//musubi-sync//fixture two zones//EN\n{}{windows}\
+BEGIN:VEVENT\nUID:two-zones@example.com\nDTSTAMP:20261201T080000Z\n{rule}SUMMARY:Sync\n\
+DTSTART;TZID=Europe/Berlin:20261209T100000\nDTEND;TZID=Europe/Berlin:20261209T103000\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:two-zones@example.com\nDTSTAMP:20261201T080000Z\n\
+RECURRENCE-ID;TZID=W. Europe Standard Time:20261216T100000\nSUMMARY:Sync (later)\n\
+DTSTART;TZID=W. Europe Standard Time:20261216T110000\n\
+DTEND;TZID=W. Europe Standard Time:20261216T113000\nEND:VEVENT\nEND:VCALENDAR\n",
+        vtimezone(&berlin)
+    )
+}
+
+/// Every component's times are checked against its own VTIMEZONE: moving
+/// the exception into the April days its Windows VTIMEZONE gets wrong is
+/// refused, with and without a master, though the base's VTIMEZONE is
+/// right. Within the days it matches the move is written.
+#[test]
+fn an_exception_is_checked_against_its_own_vtimezone() {
+    let key = "recurrenceOverrides/2026-12-16T10:00:00";
+    for master in [false, true] {
+        let base = two_zones(master);
+        let moved = json!({format!("{key}/start"): "2027-04-10T10:00:00"});
+        let e = encode(&base, moved).expect_err("refused");
+        assert!(e.fields.contains(&"timeZone".to_owned()), "{master}: {e:?}");
+        let fine = json!({format!("{key}/start"): "2027-02-10T10:00:00"});
+        let out = encode(&base, fine).unwrap_or_else(|e| panic!("{master}: {e:?}"));
+        assert!(
+            out.contains("DTSTART;TZID=W. Europe Standard Time:20270210T100000\n"),
+            "{out}"
+        );
+    }
+}
+
+/// An exception's own length counts: ten days from 20 March end inside the
+/// days its VTIMEZONE gets wrong, and that is refused; one hour is not.
+#[test]
+fn an_exceptions_own_length_counts_in_the_reach() {
+    let base = two_zones(false);
+    let key = "recurrenceOverrides/2026-12-16T10:00:00";
+    let start = json!({format!("{key}/start"): "2027-03-20T10:00:00"});
+    encode(&base, start).expect("within the matching days");
+    let long = json!({
+        format!("{key}/start"): "2027-03-20T10:00:00",
+        format!("{key}/duration"): "P10D",
+    });
+    let e = encode(&base, long).expect_err("refused");
+    assert!(e.fields.contains(&"timeZone".to_owned()), "{e:?}");
+}
+
+/// Two VTIMEZONEs of one TZID that differ are refused, in either order.
+#[test]
+fn two_differing_vtimezones_of_one_tzid_are_refused() {
+    let base = body("invite_outlook.ics");
+    let (a, z) = (
+        base.find("BEGIN:VTIMEZONE").expect("v"),
+        base.find("END:VTIMEZONE\n").expect("e"),
+    );
+    let good = &base[a..z + "END:VTIMEZONE\n".len()];
+    let wrong = good.replace("BYMONTH=3", "BYMONTH=4");
+    for (one, two) in [(good, wrong.as_str()), (wrong.as_str(), good)] {
+        let both = base.replacen(good, &format!("{one}{two}"), 1);
+        let e = encode(&both, json!({"start": "2027-04-10T10:00:00"})).expect_err("refused");
+        assert!(e.fields.contains(&"timeZone".to_owned()), "{e:?}");
+    }
+}
+
+/// The first of two occurrences is the base, and a member of the base the
+/// other occurrence does not set is shared with it (JSCalendar): setting
+/// it cancels or answers both. The first alone is edited through an
+/// override at its own key, or by setting the old value on the other's
+/// override; then only its component changes.
+#[test]
+fn the_first_of_two_occurrences_is_edited_alone() {
+    let name = "exceptions_only.ics";
+    let first = "recurrenceOverrides/2026-12-03T15:00:00";
+    let other = "recurrenceOverrides/2026-12-10T15:00:00";
+    let tail = "ORGANIZER:mailto:alex@example.com\nEND:VEVENT\nEND:VCALENDAR\n";
+    let cancelled =
+        "ORGANIZER:mailto:alex@example.com\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR\n";
+    assert_edit(
+        name,
+        json!({first: {"excluded": true}}),
+        &[(tail, cancelled)],
+    );
+    assert_edit(
+        name,
+        json!({"status": "cancelled", format!("{other}/status"): "confirmed"}),
+        &[(tail, cancelled)],
+    );
+    let accepted = "ATTENDEE;PARTSTAT=ACCEPTED:mailto:blake@example.com\nORGANIZER:mailto:alex@example.com\nEND:VEVENT\nEND:VCALENDAR\n";
+    let declined = accepted.replace("ACCEPTED", "DECLINED");
+    assert_edit(
+        name,
+        json!({first: {"participants/blake@example.com/participationStatus": "declined"}}),
+        &[(accepted, declined.as_str())],
+    );
+    let both = encode(
+        &body(name),
+        json!({"participants/blake@example.com/participationStatus": "declined"}),
+    )
+    .expect("answered");
+    assert_eq!(both.matches("PARTSTAT=DECLINED").count(), 2, "{both}");
+    let gone = replaced(&body(name), &[(tail, cancelled)]);
+    assert_eq!(
+        decoded(&gone)
+            .recurrence_id
+            .map(|r| r.to_string())
+            .as_deref(),
+        Some("2026-12-10T15:00:00")
+    );
+}
+
 const INVITATIONS: &[&str] = &[
     "exceptions_only.ics",
     "invite_custom_zone.ics",

@@ -234,3 +234,41 @@ fn past_the_horizon_an_open_series_keeps_the_last_rule() {
     assert_eq!(ours(summer), ours(winter), "the last listed offset holds");
     assert_ne!(ours(summer), tz.to_offset(summer), "{cairo}");
 }
+
+/// An override's own length counts in the reach: an occurrence of a June
+/// Cairo series, whose VTIMEZONE lists only the April onset, made 160 days
+/// long ends past the change back on 1 November, and the VTIMEZONE is
+/// written anew to cover that end.
+#[test]
+fn an_overrides_own_length_counts_in_the_reach() {
+    let item = json!({
+        "uid": "cairo@example.com",
+        "start": "2030-06-04T10:00:00",
+        "timeZone": "Africa/Cairo",
+        "duration": "PT1H",
+        "updated": "2026-11-20T08:00:00Z",
+        "recurrenceRules": ["FREQ=WEEKLY;COUNT=5"],
+    });
+    let Value::Object(item) = item else {
+        unreachable!("an object")
+    };
+    let base = <IcalCodec as CodecWrite<Event>>::encode(None, &EventPatch(item)).expect("created");
+    let text = String::from_utf8(base.body.clone()).expect("utf-8");
+    assert!(!text.contains("DTSTART:20301101"), "{text}");
+    let patch = json!({"recurrenceOverrides": {"2030-06-11T10:00:00": {"duration": "P160D"}}});
+    let Value::Object(patch) = patch else {
+        unreachable!("an object")
+    };
+    let out = <IcalCodec as CodecWrite<Event>>::encode(Some(&base), &EventPatch(patch))
+        .expect("lengthened");
+    let text = String::from_utf8(out.body).expect("utf-8");
+    let tz = TimeZone::get("Africa/Cairo").expect("tzdb");
+    let end = tz
+        .to_timestamp("2030-11-18T10:00:00".parse().expect("end"))
+        .expect("end");
+    assert_eq!(
+        zone_offsets(&text, "Africa/Cairo")(end),
+        tz.to_offset(end),
+        "{text}"
+    );
+}

@@ -65,6 +65,7 @@ mod in_place;
 mod members;
 mod occurrences;
 mod reframe;
+mod some;
 mod value;
 mod zone;
 
