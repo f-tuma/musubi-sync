@@ -506,6 +506,7 @@ pub(crate) fn page(
         conflicts: Vec::new(),
         merged: Vec::new(),
         versions: Vec::new(),
+        exceptions: Vec::new(),
     }
 }
 

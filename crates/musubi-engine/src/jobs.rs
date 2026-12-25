@@ -1352,6 +1352,7 @@ impl<S: Storage + 'static> Engine<S> {
             conflicts: Vec::new(),
             merged: Vec::new(),
             versions: Vec::new(),
+            exceptions: Vec::new(),
         };
         let seq = self.commit_page(tenant, cx, col, w, asof).await?.0;
         if synced_at.is_some() {

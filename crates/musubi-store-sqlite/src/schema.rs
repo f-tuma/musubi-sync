@@ -11,7 +11,7 @@ use crate::Result;
 
 /// `MAIN_MIGRATIONS[i]` takes a tenant file from version `i` to `i + 1`.
 pub(crate) const MAIN_MIGRATIONS: &[&str] = &[
-    MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4, MAIN_V5, MAIN_V6, MAIN_V7,
+    MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4, MAIN_V5, MAIN_V6, MAIN_V7, MAIN_V8,
 ];
 
 /// Schema version this binary writes.
@@ -146,6 +146,20 @@ const MAIN_V7: &str = r#"
 CREATE TABLE settled_deliveries(
   mutation INTEGER NOT NULL, placement BLOB NOT NULL, sent_at INTEGER NOT NULL,
   PRIMARY KEY(mutation, placement)) WITHOUT ROWID;
+"#;
+
+/// Version 8: the changed occurrences of a series that a write of ours makes
+/// events of their own at a provider that keeps them apart
+/// (`musubi_model::store::PendingException`). `key` is the provider's key of
+/// that event, `occurrence` the member of `recurrenceOverrides` it takes over,
+/// `mutation` the last position of the accept log the write carries, `wanted`
+/// the document the provider is to hold there. `state` has no `CHECK`: a new
+/// one is refused by the reader that does not know it, not by the file.
+const MAIN_V8: &str = r#"
+CREATE TABLE pending_exceptions(
+  placement BLOB NOT NULL, occurrence TEXT NOT NULL, key TEXT NOT NULL,
+  entity BLOB NOT NULL, mutation INTEGER NOT NULL, wanted TEXT NOT NULL,
+  state TEXT NOT NULL, PRIMARY KEY(placement, occurrence)) WITHOUT ROWID;
 "#;
 
 /// Occurrences longer than this (7 days, µs) are found through `occurrences_long`
@@ -510,10 +524,11 @@ mod tests {
             MAIN_V5,
             MAIN_V6,
             MAIN_V7,
+            MAIN_V8,
             "ALTER TABLE raw ADD COLUMN extra INTEGER NOT NULL DEFAULT 7",
         ];
         migrate(&mut c, &next).unwrap();
-        assert_eq!(main_version(&c).unwrap(), 8);
+        assert_eq!(main_version(&c).unwrap(), 9);
         let extra: i64 = c
             .query_row("SELECT extra FROM raw", [], |r| r.get(0))
             .unwrap();
@@ -523,8 +538,8 @@ mod tests {
         assert!(matches!(
             err.0,
             StoreError::SchemaTooNew {
-                found: 8,
-                supported: 7
+                found: 9,
+                supported: 8
             }
         ));
     }
@@ -647,7 +662,7 @@ mod tests {
             [],
         )
         .unwrap();
-        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..7]).unwrap();
         assert_eq!(main_version(&c).unwrap(), 7);
         let count = |t: &str| -> i64 {
             c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
@@ -661,6 +676,35 @@ mod tests {
             StoreError::SchemaTooNew {
                 found: 7,
                 supported: 6
+            }
+        ));
+    }
+
+    /// `MAIN_V8` keeps the rows of a `MAIN_V7` file and knows no pending
+    /// exception; a binary that knows no `MAIN_V8` refuses the file.
+    #[test]
+    fn v8_adds_pending_exceptions_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..7]).unwrap();
+        c.execute(
+            "INSERT INTO settled_deliveries(mutation, placement, sent_at) VALUES (5, x'01', 9)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 8);
+        let count = |t: &str| -> i64 {
+            c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("settled_deliveries"), 1);
+        assert_eq!(count("pending_exceptions"), 0);
+        let err = migrate(&mut c, &MAIN_MIGRATIONS[..7]).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 8,
+                supported: 7
             }
         ));
     }

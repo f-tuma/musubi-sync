@@ -757,10 +757,11 @@ fn main_v4_file(dir: &TempDir) -> (PathBuf, EntityId) {
         .join(TENANT.to_string())
         .join("main.db");
     // The `MAIN_V4` file: no `conflict_mutations`, no item versions, no
-    // confirmed deliveries, schema 4.
+    // confirmed deliveries, no pending exceptions, schema 4.
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch(
-        "DROP TABLE settled_deliveries;
+        "DROP TABLE pending_exceptions;
+         DROP TABLE settled_deliveries;
          DROP INDEX items_check;
          ALTER TABLE items DROP COLUMN check_at;
          ALTER TABLE items DROP COLUMN versions;
@@ -776,11 +777,11 @@ fn main_v4_file(dir: &TempDir) -> (PathBuf, EntityId) {
 }
 
 /// docs/plan/phase3.md R10: a `MAIN_V4` file with an entity, its placement,
-/// occurrences, journal and an open conflict migrates to `MAIN_V7` on open
+/// occurrences, journal and an open conflict migrates to `MAIN_V8` on open
 /// and keeps every row; the old conflict names no mutation, and a new
 /// conflict stores and reports the mutations it settles.
 #[test]
-fn main_v4_file_with_a_conflict_migrates_to_v7() {
+fn main_v4_file_with_a_conflict_migrates_to_v8() {
     let dir = TempDir::new();
     let (_path, entity) = main_v4_file(&dir);
     let mut v4 = main_rows(&dir);
@@ -790,9 +791,13 @@ fn main_v4_file_with_a_conflict_migrates_to_v7() {
 
     let (_s, mut tenant, _o) = attach(SqliteStorage::new(dir.path(), 8).unwrap(), &dir);
     let old = tenant.conflicts(entity).unwrap();
-    let mut v7 = main_rows(&dir);
-    for new in ["conflict_mutations", "settled_deliveries"] {
-        let (t, rows) = v7.remove(v7.iter().position(|(t, _)| t == new).unwrap());
+    let mut v8 = main_rows(&dir);
+    for new in [
+        "conflict_mutations",
+        "settled_deliveries",
+        "pending_exceptions",
+    ] {
+        let (t, rows) = v8.remove(v8.iter().position(|(t, _)| t == new).unwrap());
         assert!(rows.is_empty(), "{t}: the migration names no mutation");
     }
     for (t, rows) in &mut v4 {
@@ -801,7 +806,7 @@ fn main_v4_file_with_a_conflict_migrates_to_v7() {
                 .iter_mut()
                 .filter(|r| r[0] == "schema".to_owned().into())
             {
-                r[1] = 7.into();
+                r[1] = 8.into();
             }
         }
         if t == "items" {
@@ -811,7 +816,7 @@ fn main_v4_file_with_a_conflict_migrates_to_v7() {
             }
         }
     }
-    assert_eq!(v7, v4, "migration keeps every row");
+    assert_eq!(v8, v4, "migration keeps every row");
 
     assert_eq!(old.len(), 1);
     assert_eq!(old[0].1.field, "title");
