@@ -154,7 +154,7 @@ fn extent(
 /// through the other members; its `progress` decides its done state, other
 /// occurrences take the master's. The flag says an override's end was
 /// clamped to its start ([`extent`]). The last value is the end of the
-/// series ([`ingest::series_end`]).
+/// series when it ended before `until` ([`expand_rows`]).
 fn expand_task(
     t: &CalendarTask,
     anchor: DateTime,
@@ -187,12 +187,12 @@ fn expand_task(
         |rid, p| override_extent(t, zone.as_ref(), rid, p, &clamped),
     );
     let master = done(t.progress);
-    let mut rows = expand_rows(&s, from, until, limit)?;
+    let (mut rows, end) = expand_rows(&s, from, until, limit)?;
     for r in &mut rows {
         let own = r.recurrence_id.and_then(|k| done_at.get(&k));
         r.done = own.copied().unwrap_or(master);
     }
-    Ok((rows, clamped.get(), ingest::series_end(&s, limit)))
+    Ok((rows, clamped.get(), end))
 }
 
 /// A patched `progress`; `null` removes it, leaving the default `needs-action`.

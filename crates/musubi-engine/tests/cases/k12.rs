@@ -281,3 +281,63 @@ async fn ended_series_leave_the_index_extension() {
     assert_eq!(tail.occurrences.last().map(|o| o.start), Some(last));
     assert!(tail.occurrences.iter().all(|o| o.entity == long));
 }
+
+#[tokio::test]
+async fn zero_length_last_occurrence_on_the_horizon_is_indexed() {
+    let forward = Duration::from_secs(30 * 86_400);
+    let h = task_harness(|c| c.index_forward = forward);
+    let rest = h.clock_now().subsec_nanosecond();
+    if rest != 0 {
+        h.advance(Duration::from_nanos(1_000_000_000 - rest as u64));
+    }
+    // The fifth of five zero-length occurrences starts exactly at the horizon
+    // of the first sync, so it has no row yet.
+    let horizon = h.clock_now() + SignedDuration::try_from(forward).unwrap();
+    let first = horizon - SignedDuration::from_hours(24 * 4);
+    let start = first.to_zoned(TimeZone::UTC).datetime().to_string();
+    let event = ev(json!({
+        "uid": "point", "start": start, "timeZone": "Etc/UTC",
+        "duration": "PT0S", "recurrenceRules": ["FREQ=DAILY;COUNT=5"]
+    }));
+    h.put("cal1", "point", "v1", &event, None);
+    h.connect_and_sync().await;
+    let point = h.entity_of("cal1", "point");
+    let due = h.store().series_to_extend(Timestamp::MAX, 10).unwrap();
+    assert_eq!(due.iter().map(|s| s.entity).collect::<Vec<_>>(), [point]);
+
+    h.advance(Duration::from_secs(10 * 86_400));
+    h.engine.run_until_idle().await.unwrap();
+    let all = h.range(first, horizon + SignedDuration::from_hours(1));
+    assert_eq!(all.occurrences.len(), 5);
+    assert_eq!(all.occurrences[4].start, horizon);
+    assert!(all.unindexed.is_empty());
+    assert!(h.store().series_to_extend(Timestamp::MAX, 10).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_series_longer_than_the_row_limit_gets_its_end() {
+    // 150 hourly occurrences; each index window holds at most 100 rows.
+    let h = task_harness(|c| {
+        c.index_forward = Duration::from_secs(3 * 86_400);
+        c.index_row_limit = 100;
+    });
+    let event = ev(json!({
+        "uid": "hourly", "start": day_at(&h, 1, "00:00:00"), "timeZone": "Etc/UTC",
+        "duration": "PT30M", "recurrenceRules": ["FREQ=HOURLY;COUNT=150"]
+    }));
+    h.put("cal1", "hourly", "v1", &event, None);
+    h.connect_and_sync().await;
+    let hourly = h.entity_of("cal1", "hourly");
+    let from = utc(&day_at(&h, 1, "00:00:00"));
+    let due = |h: &H| h.store().series_to_extend(Timestamp::MAX, 10).unwrap();
+    assert_eq!(due(&h).iter().map(|s| s.entity).collect::<Vec<_>>(), [hourly]);
+
+    for _ in 0..3 {
+        h.advance(Duration::from_secs(2 * 86_400));
+        h.engine.run_until_idle().await.unwrap();
+    }
+    assert!(due(&h).is_empty(), "ended, so no longer extended");
+    let all = h.range(from, from + SignedDuration::from_hours(24 * 10));
+    assert_eq!(all.occurrences.len(), 150);
+    assert!(all.unindexed.is_empty());
+}

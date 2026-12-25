@@ -15,7 +15,8 @@ use musubi_model::store::{
 };
 use musubi_model::{CalendarTask, Decoded, EntityKind, Kind, RemoteKey, RemoteObject, StoreError};
 use musubi_recurrence::{
-    Moment, Override, RecurrenceError, Series, expand, last_end, recurrence_id, resolve_tzid,
+    Expansion, Moment, Override, RecurrenceError, Series, expand_with_end, recurrence_id,
+    resolve_tzid,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -389,18 +390,19 @@ fn event_occurrences(
     if !recurring {
         return single(key, ev.start, ev.duration.0, zone.as_ref(), rid);
     }
-    let s = event_series(ev, zone.clone());
     index_series(key, ev.start, zone.as_ref(), index, previous, |until| {
-        Ok((
-            expand_rows(&s, Timestamp::MIN, until, index.limit)?,
-            series_end(&s, index.limit),
-        ))
+        expand_rows(
+            &event_series(ev, zone.clone()),
+            Timestamp::MIN,
+            until,
+            index.limit,
+        )
     })
 }
 
 /// Index of a series whose first occurrence starts at `start` in `zone`;
 /// `expand(until)` gives the rows of the occurrences starting before `until`
-/// and the end of the last occurrence ([`series_end`]).
+/// and the end of the series when it ended before `until` ([`expand_rows`]).
 ///
 /// A series that cannot be expanded up to the horizon (e.g.
 /// [`RecurrenceError::TooExpensive`]) is indexed up to the largest shorter
@@ -588,15 +590,19 @@ fn event_series(ev: &CalendarEvent, zone: Option<TimeZone>) -> Series {
     )
 }
 
-/// Rows of the occurrences of `series` that start in `[from, until)`, not done.
+/// Rows of the occurrences of `series` that start in `[from, until)`, not
+/// done, and the end of the series when it ended before `until`
+/// ([`Expansion::end`]), from the same walk: an index at `until` that has it
+/// is complete and never extended again.
 pub(crate) fn expand_rows(
     series: &Series,
     from: Timestamp,
     until: Timestamp,
     limit: usize,
-) -> Result<Vec<OccurrenceRow>, RecurrenceError> {
+) -> Result<(Vec<OccurrenceRow>, Option<Timestamp>), RecurrenceError> {
     let floating = series.zone.is_none();
-    Ok(expand(series, from..until, limit)?
+    let Expansion { instances, end } = expand_with_end(series, from..until, limit)?;
+    let rows = instances
         .into_iter()
         .filter(|i| i.start >= from)
         .map(|i| OccurrenceRow {
@@ -606,21 +612,12 @@ pub(crate) fn expand_rows(
             floating,
             done: false,
         })
-        .collect())
-}
-
-/// End of the last occurrence of `series` when it ends, so an index that
-/// reached it is never extended again; `None` when unbounded or when the
-/// whole series cannot be expanded within `limit`, which only costs extensions.
-pub(crate) fn series_end(series: &Series, limit: usize) -> Option<Timestamp> {
-    last_end(series, limit)
-        .inspect_err(|e| tracing::debug!(error = %e, "series end unknown"))
-        .ok()
-        .flatten()
+        .collect();
+    Ok((rows, end))
 }
 
 /// Rows extending the index of a stored master of `kind` from `from` to
-/// `until`, and the end of its last occurrence ([`series_end`]).
+/// `until`, and the end of the series when it ended before `until`.
 pub(crate) fn extension(
     kind: EntityKind,
     canonical: &str,
@@ -632,8 +629,8 @@ pub(crate) fn extension(
         EntityKind::Event => {
             let ev: CalendarEvent = serde_json::from_str(canonical)?;
             // An unresolved zone keeps the item in `unindexed`, never floating rows.
-            let s = event_series(&ev, event_zone(&ev)?);
-            Ok((expand_rows(&s, from, until, limit)?, series_end(&s, limit)))
+            let zone = event_zone(&ev)?;
+            Ok(expand_rows(&event_series(&ev, zone), from, until, limit)?)
         }
         EntityKind::Task => task_index::extension(canonical, from, until, limit),
         other => Err(format!("{other} has no occurrences").into()),
@@ -736,6 +733,27 @@ pub(crate) mod tests {
                 indexed_until: first
             })
         );
+    }
+
+    /// One expansion per index: the end of the series comes from the walk
+    /// that gives the rows, never from a second (full) expansion.
+    #[test]
+    fn a_series_is_expanded_once_per_index() {
+        let e = ev(json!({
+            "uid": "u", "start": "2026-03-02T09:00:00", "timeZone": "Europe/Prague",
+            "duration": "PT1H", "recurrenceRules": ["FREQ=DAILY;COUNT=3"]
+        }));
+        let s = event_series(&e, event_zone(&e).unwrap());
+        let calls = std::cell::Cell::new(0);
+        let key = RemoteKey("k".into());
+        let o = index_series(&key, e.start, s.zone.as_ref(), INDEX, None, |until| {
+            calls.set(calls.get() + 1);
+            expand_rows(&s, Timestamp::MIN, until, INDEX.limit)
+        });
+        assert_eq!(calls.get(), 1);
+        assert_eq!(o.rows.len(), 3);
+        let last: Timestamp = "2026-03-04T09:00:00Z".parse().unwrap();
+        assert_eq!(o.series.and_then(|s| s.last), Some(last));
     }
 
     #[test]

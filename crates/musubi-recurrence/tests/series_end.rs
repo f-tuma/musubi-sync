@@ -1,12 +1,16 @@
-//! `last_end` against the full expansion: a stored end that is too early hides occurrences
-//! from every later index extension, one too late only costs an extension. Generated finite
+//! The end `expand_with_end` reports against the full expansion: an index that stores an end
+//! too early, or an end while an occurrence still starts at or after its horizon, never shows
+//! the occurrences after it; an end found too late only costs an extension. Generated finite
 //! series mix COUNT and UNTIL rules with RDATEs, EXDATEs, overrides moved past the last
-//! generated occurrence, all-day and floating series, and zones with DST and odd offsets.
+//! generated occurrence, zero-length, all-day and floating series, and zones with DST and odd
+//! offsets; horizons fall anywhere, also exactly on an occurrence's start.
 
 use jiff::civil::{DateTime, date};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
-use musubi_recurrence::{Moment, Override, RecurrenceError, Series, expand, last_end};
+use musubi_recurrence::{
+    Instance, Moment, Override, RecurrenceError, Series, expand, expand_with_end,
+};
 use proptest::prelude::*;
 
 const ZONES: &[Option<&str>] = &[
@@ -150,40 +154,90 @@ fn utc(y: i16) -> Timestamp {
         .timestamp()
 }
 
-/// The end `last_end` must give: the latest end of the full expansion, or DTSTART's key
+/// Past every generated occurrence (60 yearly occurrences 3 years apart from 2030 included).
+fn far() -> Timestamp {
+    utc(2600)
+}
+
+/// The end an index needs: the latest start or end of all occurrences, or DTSTART's key
 /// when every occurrence is excluded.
-fn check(s: &Series) -> Result<(), TestCaseError> {
-    let full = match expand(s, utc(1900)..utc(2200), LIMIT) {
-        Ok(full) => full,
-        // Generated rules may be invalid (e.g. a DATE UNTIL before a timed DTSTART is fine,
-        // BYDAY with an ordinal on WEEKLY is not); then `last_end` fails the same way.
+fn end_of(s: &Series, full: &[Instance]) -> Timestamp {
+    let dtstart = musubi_recurrence::recurrence_id(s.start, s.zone.as_ref()).unwrap();
+    full.iter()
+        .map(|i| i.start.max(i.end))
+        .fold(dtstart, Timestamp::max)
+}
+
+/// The full expansion, or `None` for a generated rule the core rejects (e.g. an ordinal
+/// BYDAY on WEEKLY); `expand_with_end` must then fail the same way.
+fn full(s: &Series) -> Result<Option<Vec<Instance>>, TestCaseError> {
+    match expand(s, utc(1900)..far(), LIMIT) {
+        Ok(full) => Ok(Some(full)),
         Err(e @ RecurrenceError::InvalidRule { .. }) => {
-            prop_assert_eq!(last_end(s, LIMIT), Err(e));
-            return Ok(());
+            prop_assert_eq!(
+                expand_with_end(s, utc(1900)..far(), LIMIT).map(|x| x.end),
+                Err(e)
+            );
+            Ok(None)
         }
-        Err(e) => return Err(TestCaseError::fail(format!("unexpected error {e}"))),
+        Err(e) => Err(TestCaseError::fail(format!("unexpected error {e}"))),
+    }
+}
+
+/// The store's rule at `horizon`: rows exist for occurrences starting before it, and a series
+/// with an end is never extended again. So an end is only allowed when no occurrence starts at
+/// or after the horizon, and it must be the series' true end. It does not depend on where the
+/// window starts (a fresh index or an extension from `from`).
+fn check(s: &Series, horizon: Timestamp, from: Timestamp) -> Result<(), TestCaseError> {
+    let Some(full) = full(s)? else {
+        return Ok(());
     };
-    let expected = match full.iter().map(|i| i.end).max() {
-        Some(end) => end,
-        None => musubi_recurrence::recurrence_id(s.start, s.zone.as_ref()).unwrap(),
-    };
-    prop_assert_eq!(last_end(s, LIMIT), Ok(Some(expected)));
-    // Nothing outside the reference window was missed: no occurrence ends after it.
-    let later = expand(s, expected..Timestamp::MAX, LIMIT).unwrap();
-    prop_assert!(
-        later.iter().all(|i| i.start == i.end && i.end == expected),
-        "occurrences after the end: {:?}",
-        later
-    );
+    let fresh = expand_with_end(s, Timestamp::MIN..horizon, LIMIT).unwrap();
+    if from < horizon {
+        let ext = expand_with_end(s, from..horizon, LIMIT).unwrap();
+        prop_assert_eq!(ext.end, fresh.end, "the end depends on the window start");
+    }
+    if let Some(end) = fresh.end {
+        let late: Vec<_> = full.iter().filter(|i| i.start >= horizon).collect();
+        prop_assert!(late.is_empty(), "ended at {} before {:?}", horizon, late);
+        prop_assert_eq!(end, end_of(s, &full));
+    }
     Ok(())
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(1024))]
 
+    /// Horizons from a month before DTSTART to 15 years after it, off whole seconds, or on an
+    /// occurrence's start or up to three days after it; extension windows start anywhere
+    /// before them.
     #[test]
-    fn last_end_is_the_end_of_the_full_expansion(s in series()) {
-        check(&s)?;
+    fn the_end_never_hides_an_occurrence(
+        s in series(),
+        offset in -720i64..24 * 365 * 15,
+        nanos in 0i64..1_000_000_000,
+        on_start in prop::option::of(any::<prop::sample::Index>()),
+        after in prop_oneof![Just(0i64), Just(1), 0i64..3 * 86_400 * 1_000_000_000],
+        back in 0i64..24 * 400,
+    ) {
+        let dtstart = s.start.to_zoned(TimeZone::UTC).unwrap().timestamp();
+        let mut horizon = dtstart + offset.hours() + nanos.nanoseconds();
+        if let (Some(at), Ok(full)) = (on_start, expand(&s, utc(1900)..far(), LIMIT))
+            && !full.is_empty()
+        {
+            horizon = full[at.index(full.len())].start + after.nanoseconds();
+        }
+        check(&s, horizon, horizon - back.hours())?;
+    }
+
+    /// Past every occurrence, a finite series has its end.
+    #[test]
+    fn a_finite_series_ends(s in series()) {
+        let Some(full) = full(&s)? else {
+            return Ok(());
+        };
+        let end = expand_with_end(&s, Timestamp::MIN..far(), LIMIT).unwrap().end;
+        prop_assert_eq!(end, Some(end_of(&s, &full)));
     }
 
     /// One rule without COUNT or UNTIL makes the series unbounded, whatever the others say.
@@ -191,7 +245,9 @@ proptest! {
     fn an_unbounded_rule_has_no_end(mut s in series(), at in 0usize..3) {
         let at = at.min(s.rules.len());
         s.rules.insert(at, "FREQ=WEEKLY;BYDAY=TU".into());
-        prop_assert_eq!(last_end(&s, LIMIT), Ok(None));
+        if let Ok(x) = expand_with_end(&s, Timestamp::MIN..utc(2040), LIMIT) {
+            prop_assert_eq!(x.end, None);
+        }
     }
 }
 
@@ -208,7 +264,54 @@ fn plain(start: DateTime, zone: Option<&str>, rules: &[&str]) -> Series {
     }
 }
 
-/// An override moved months past the last COUNT occurrence ends the series.
+fn end_at(s: &Series, horizon: Timestamp) -> Option<Timestamp> {
+    expand_with_end(s, Timestamp::MIN..horizon, 100)
+        .unwrap()
+        .end
+}
+
+/// A zero-length last occurrence starting exactly at the horizon has no row yet, so the
+/// series has not ended there; one nanosecond later it has.
+#[test]
+fn zero_length_last_occurrence_on_the_horizon() {
+    let mut s = plain(
+        date(2026, 3, 2).at(9, 0, 0, 0),
+        Some("Europe/Prague"),
+        &["FREQ=DAILY;COUNT=5"],
+    );
+    s.duration = 0.hours();
+    let fifth = date(2026, 3, 6)
+        .at(9, 0, 0, 0)
+        .in_tz("Europe/Prague")
+        .unwrap()
+        .timestamp();
+    assert_eq!(end_at(&s, fifth), None);
+    assert_eq!(end_at(&s, fifth + 1.nanosecond()), Some(fifth));
+    check(&s, fifth, fifth - 24.hours()).unwrap();
+}
+
+/// A COUNT occurrence after the horizon (and after the two days past it that expansion
+/// walks) keeps the series going.
+#[test]
+fn a_count_occurrence_after_the_horizon_keeps_the_series_going() {
+    let s = plain(
+        date(2026, 3, 2).at(9, 0, 0, 0),
+        None,
+        &["FREQ=YEARLY;COUNT=3"],
+    );
+    let t = |y: i16| {
+        date(y, 3, 2)
+            .at(10, 0, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+    };
+    assert_eq!(end_at(&s, t(2027)), None);
+    assert_eq!(end_at(&s, t(2028)), Some(t(2028)));
+}
+
+/// An override moved months past the last COUNT occurrence ends the series, once the horizon
+/// is past it.
 #[test]
 fn a_moved_occurrence_after_the_last_one_ends_the_series() {
     let mut s = plain(
@@ -222,13 +325,14 @@ fn a_moved_occurrence_after_the_last_one_ends_the_series() {
         duration: None,
         this_and_future: false,
     });
-    let end = date(2026, 7, 1)
-        .at(10, 0, 0, 0)
+    let moved = date(2026, 7, 1)
+        .at(9, 0, 0, 0)
         .in_tz("Europe/Prague")
         .unwrap()
         .timestamp();
-    assert_eq!(last_end(&s, 10), Ok(Some(end)));
-    check(&s).unwrap();
+    assert_eq!(end_at(&s, moved), None);
+    assert_eq!(end_at(&s, moved + 1.nanosecond()), Some(moved + 1.hour()));
+    check(&s, moved, utc(2026)).unwrap();
 }
 
 /// The last occurrence before an UNTIL in the fall-back hour is the first 01:30.
@@ -245,20 +349,35 @@ fn until_inside_the_fold() {
         .unwrap()
         .timestamp()
         + 1.hour();
-    assert_eq!(last_end(&s, 10), Ok(Some(end)));
-    check(&s).unwrap();
+    assert_eq!(end_at(&s, utc(2027)), Some(end));
 }
 
-/// More occurrences than the limit is the expansion's error, never a cut end.
+/// The limit applies to the window only: a series of more occurrences than it ends once a
+/// window that holds the rest passes its last one.
 #[test]
-fn more_than_the_limit_is_an_error() {
+fn more_occurrences_than_the_limit_still_end() {
     let s = plain(
         date(2026, 1, 1).at(9, 0, 0, 0),
         None,
-        &["FREQ=DAILY;COUNT=20"],
+        &["FREQ=HOURLY;COUNT=150"],
     );
+    let t = |d: i8| {
+        date(2026, 1, d)
+            .at(0, 0, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+    };
+    let first = expand_with_end(&s, Timestamp::MIN..t(5), 100).unwrap();
+    assert_eq!((first.instances.len(), first.end), (87, None));
+    let rest = expand_with_end(&s, t(5)..t(9), 100).unwrap();
+    let last = date(2026, 1, 7)
+        .at(14, 0, 0, 0)
+        .to_zoned(TimeZone::UTC)
+        .unwrap()
+        .timestamp();
     assert_eq!(
-        last_end(&s, 19),
-        Err(RecurrenceError::TooManyOccurrences { limit: 19 })
+        (rest.instances.len(), rest.end),
+        (63, Some(last + 1.hour()))
     );
 }
