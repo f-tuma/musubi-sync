@@ -370,7 +370,8 @@ pub(super) async fn events_patch(
 /// the organizer's to `needsAction`, the organizer's earlier writes of
 /// replies included (docs/research/phase3/live-t9.md).
 fn reset_replies(event: &mut Value) {
-    for a in event["attendees"].as_array_mut().into_iter().flatten() {
+    let attendees = event.get_mut("attendees").and_then(Value::as_array_mut);
+    for a in attendees.into_iter().flatten() {
         if a["organizer"] != true {
             a["responseStatus"] = json!("needsAction");
         }

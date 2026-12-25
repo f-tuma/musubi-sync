@@ -647,6 +647,52 @@ fn exceptions_of_lists_live_exceptions_of_the_masters() {
     let found = t.exceptions_of(col, &keys(&["s", "absent"])).unwrap();
     assert_eq!(found, [(RemoteKey("s_1".into()), RemoteKey("s".into()))]);
     assert!(t.exceptions_of(col, &[]).unwrap().is_empty());
+
+    // By occurrence, the deleted one too.
+    let at = |master: &str, hour: i64| {
+        let master = RemoteKey(master.into());
+        let key = t.exception_at(col, &master, common::t(hour)).unwrap();
+        key.map(|k| k.0)
+    };
+    assert_eq!(at("s", 25).as_deref(), Some("s_1"));
+    assert_eq!(at("s", 49).as_deref(), Some("s_2"));
+    assert_eq!(at("u", 25).as_deref(), Some("u_1"));
+    assert_eq!((at("s", 1), at("u", 49)), (None, None));
+}
+
+/// The day of a series with an exception deleted here stays out of a range
+/// until the provider shows that it keeps none; then it is the series' again.
+#[test]
+fn the_day_of_a_deleted_exception_is_left_out_until_that_is_confirmed() {
+    let (_d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let mut ex = event("s_1", "1", 25);
+    ex.correlation = Some(musubi_model::store::Correlation {
+        uid: "s".into(),
+        recurrence_id: Some(common::t(25)),
+    });
+    t.apply_page(&page(col, vec![series("s", 1, 3, Some(3)), ex]))
+        .unwrap();
+    let days = |t: &musubi_store_sqlite::SqliteTenant| {
+        let found = t.range(&window(0, 100)).unwrap().occurrences;
+        found.iter().map(|o| o.start).collect::<Vec<_>>()
+    };
+    let all = [1, 25, 49].map(common::t);
+    assert_eq!(days(&t), all);
+
+    let mut marks = |confirmed: bool| {
+        let mut p = page(col, Vec::new());
+        p.removals = keys(&["s_1"]);
+        let v = Versions {
+            confirmed,
+            ..Versions::default()
+        };
+        p.versions = vec![(RemoteKey("s_1".into()), v)];
+        t.apply_page(&p).unwrap();
+        days(&t)
+    };
+    assert_eq!(marks(false), [1, 49].map(common::t));
+    assert_eq!(marks(true), all);
 }
 
 /// `stray_exceptions` lists the live exceptions whose master is tombstoned or

@@ -224,7 +224,7 @@ pub(crate) fn overlaps(a: &str, b: &str) -> bool {
 }
 
 /// Whether two documents differ at most in the [`STAMP`].
-fn same(a: &Option<Value>, b: &Option<Value>) -> bool {
+pub(crate) fn same(a: &Option<Value>, b: &Option<Value>) -> bool {
     match (a, b) {
         (Some(Value::Object(a)), Some(Value::Object(b))) => {
             let rest = |m: &patch::Map| {

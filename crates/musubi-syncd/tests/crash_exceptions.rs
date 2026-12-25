@@ -134,6 +134,72 @@ async fn killed(at: Kill) {
     assert_eq!(waiting, 0, "an occurrence waits for a page");
 }
 
+/// Google refuses the write for good. Between the refusal and its outcome in
+/// the accept log the node is killed: from its start on the mutation is
+/// `failed` and the series without its edit, and the outcome is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_between_a_refusal_and_its_outcome() {
+    let mut ws = Writes::start(&[]).await;
+    let mut c = ws.create(Target::Google, "create", "Standup");
+    c.body["patch"]["recurrenceRules"] = json!(["FREQ=DAILY;COUNT=5"]);
+    let v = ws.settle(&c).await;
+    assert_eq!(v["state"], "synced", "{v}");
+    let series = v["entity"].as_str().expect("entity").to_owned();
+    let rev = ws.rev(&series).await.expect("rev").expect("entity");
+    let mut u = ws.update(Target::Google, "update", &series, rev, "Daily");
+    u.body["patch"]["recurrenceOverrides"] = json!({ "2026-12-02T10:00:00": { "title": "Demo" } });
+
+    let refused = Fault {
+        status: 400,
+        reason: "invalid",
+        message: "Invalid value",
+        ..Fault::forbidden()
+    };
+    ws.w.fake.fail(Endpoint::EventsPatch, refused, u32::MAX);
+    ws.w.serve(&[("MUSUBI_CRASH_AT", "refused".into())]);
+    let (s, v) = ws.post(&u, "").await.expect("update");
+    assert_eq!(s, 202, "{v}");
+    let mutation = format!("/v1/mutations/{}", v["mutation"].as_str().expect("id"));
+    let mark = format!("{CRASH_MARK}refused");
+    let seen = tokio::task::block_in_place(|| ws.w.node().wait_line(&mark, POINT));
+    assert!(seen.is_some(), "no refusal:\n{}", ws.w.node().tail(40));
+
+    let refused = async |ws: &Writes| {
+        let v = ws.get(&mutation).await;
+        assert_eq!(v["state"], "failed", "{v}");
+        assert!(v.to_string().contains("occurrence 2026-12-02"), "{v}");
+        let e = ws.get(&format!("/v1/entities/{series}")).await;
+        assert_eq!(e["canonical"]["title"], "Standup", "{e}");
+        assert!(e["canonical"].get("recurrenceOverrides").is_none(), "{e}");
+    };
+    let failed = |ws: &Writes| -> i64 {
+        let sql = "SELECT count(*) FROM deliveries WHERE state = 'failed'";
+        let db = ws.outbox_db();
+        db.query_row(sql, [], |r| r.get(0)).expect("count")
+    };
+    // `main.db` has the refusal, the outbox not its outcome yet.
+    assert_eq!(failed(&ws), 0);
+    let sql = "SELECT count(*) FROM refused_deliveries";
+    let marks = ws.w.main_db().query_row(sql, [], |r| r.get::<_, i64>(0));
+    assert_eq!(marks.expect("count"), 1);
+    ws.w.kill();
+    ws.w.fake.clear_faults();
+
+    ws.w.serve(&[]);
+    refused(&ws).await;
+    ws.fence(&[Target::Google]).await;
+    refused(&ws).await;
+    within(POINT, "the outcome in the outbox", async {
+        while failed(&ws) != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let held = titled(&ws);
+    assert_eq!(held.len(), 1, "{held:#?}");
+    assert_eq!(held[0].1["summary"], "Standup", "{held:#?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn killed_before_the_first_write() {
     killed(Kill::Point("exceptions-written", 1)).await;

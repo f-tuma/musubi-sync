@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use common::{TENANT, TempDir, all, collection, event, page, prune, storage, t};
 use musubi_model::placement::Delivery;
 use musubi_model::store::{
-    AcceptBody, Cmd, CmdKind, ConflictRow, DeliveryState, DeliveryWrite, EntityProjection, Include,
-    MutationOp, Occurrences, OutcomeBody, PlacementWrite, Pos, ProjectionWrite, ProvisionalItem,
-    SentBody, Settled, StoredObject,
+    AcceptBody, Answer, Cmd, CmdKind, ConflictRow, DeliveryState, DeliveryWrite, EntityProjection,
+    Include, MutationOp, Occurrences, OutcomeBody, PlacementWrite, Pos, ProjectionWrite,
+    ProvisionalItem, SentBody, Settled, StoredObject,
 };
 use musubi_model::{EntityId, EntityKind, ItemId, PlacementId, ReadId, RemoteKey, TenantStore};
 use musubi_store_sqlite::outbox::{Outbox, OutboxStep};
@@ -757,10 +757,11 @@ fn main_v4_file(dir: &TempDir) -> (PathBuf, EntityId) {
         .join(TENANT.to_string())
         .join("main.db");
     // The `MAIN_V4` file: no `conflict_mutations`, no item versions, no
-    // confirmed deliveries, no pending exceptions, schema 4.
+    // deliveries `main.db` ends, no pending exceptions, schema 4.
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch(
-        "DROP TABLE pending_exceptions;
+        "DROP TABLE refused_deliveries;
+         DROP TABLE pending_exceptions;
          DROP TABLE settled_deliveries;
          DROP INDEX items_check;
          ALTER TABLE items DROP COLUMN check_at;
@@ -777,11 +778,11 @@ fn main_v4_file(dir: &TempDir) -> (PathBuf, EntityId) {
 }
 
 /// docs/plan/phase3.md R10: a `MAIN_V4` file with an entity, its placement,
-/// occurrences, journal and an open conflict migrates to `MAIN_V8` on open
+/// occurrences, journal and an open conflict migrates to `MAIN_V9` on open
 /// and keeps every row; the old conflict names no mutation, and a new
 /// conflict stores and reports the mutations it settles.
 #[test]
-fn main_v4_file_with_a_conflict_migrates_to_v8() {
+fn main_v4_file_with_a_conflict_migrates_to_v9() {
     let dir = TempDir::new();
     let (_path, entity) = main_v4_file(&dir);
     let mut v4 = main_rows(&dir);
@@ -791,13 +792,14 @@ fn main_v4_file_with_a_conflict_migrates_to_v8() {
 
     let (_s, mut tenant, _o) = attach(SqliteStorage::new(dir.path(), 8).unwrap(), &dir);
     let old = tenant.conflicts(entity).unwrap();
-    let mut v8 = main_rows(&dir);
+    let mut v9 = main_rows(&dir);
     for new in [
         "conflict_mutations",
         "settled_deliveries",
         "pending_exceptions",
+        "refused_deliveries",
     ] {
-        let (t, rows) = v8.remove(v8.iter().position(|(t, _)| t == new).unwrap());
+        let (t, rows) = v9.remove(v9.iter().position(|(t, _)| t == new).unwrap());
         assert!(rows.is_empty(), "{t}: the migration names no mutation");
     }
     for (t, rows) in &mut v4 {
@@ -806,7 +808,7 @@ fn main_v4_file_with_a_conflict_migrates_to_v8() {
                 .iter_mut()
                 .filter(|r| r[0] == "schema".to_owned().into())
             {
-                r[1] = 8.into();
+                r[1] = 9.into();
             }
         }
         if t == "items" {
@@ -816,7 +818,7 @@ fn main_v4_file_with_a_conflict_migrates_to_v8() {
             }
         }
     }
-    assert_eq!(v8, v4, "migration keeps every row");
+    assert_eq!(v9, v4, "migration keeps every row");
 
     assert_eq!(old.len(), 1);
     assert_eq!(old[0].1.field, "title");
@@ -1256,7 +1258,7 @@ fn confirm(tenant: &mut SqliteTenant, m: Pos, p: PlacementId, at: i64) {
         delivery: None,
         settled: vec![Settled {
             mutation: m,
-            sent_at: t(at),
+            answer: Answer::Applied { sent_at: t(at) },
         }],
     };
     tenant
@@ -1267,6 +1269,12 @@ fn confirm(tenant: &mut SqliteTenant, m: Pos, p: PlacementId, at: i64) {
             placements: vec![w],
         })
         .unwrap();
+}
+
+/// The deliveries only `main.db` has the end of.
+fn unrecorded(s: &SqliteTenant) -> Vec<(Pos, PlacementId)> {
+    let rows = s.unrecorded().unwrap();
+    rows.iter().map(|d| (d.mutation, d.placement)).collect()
 }
 
 /// The mutations of `settled_deliveries`.
@@ -1311,7 +1319,7 @@ fn main_db_ends_only_the_send_it_names() {
     };
     use DeliveryState::{Pending, Sent, Synced};
     assert_eq!(due(&tenant), [(2, Sent), (3, Pending), (4, Pending)]);
-    assert_eq!(tenant.unrecorded().unwrap(), [(Pos(1), p)]);
+    assert_eq!(unrecorded(&tenant), [(Pos(1), p)]);
     assert_eq!(tenant.deliveries_of(Pos(1)).unwrap()[0].state, Synced);
     assert_eq!(applier.state(Pos(1), p), Sent);
     let of_kind = tenant.sent_deliveries(EntityKind::Event).unwrap();
@@ -1327,7 +1335,7 @@ fn main_db_ends_only_the_send_it_names() {
         .apply(&[(Pos(7), &sent(Pos(3), p)), (Pos(8), &done)])
         .unwrap();
     assert_eq!(due(&tenant), [(2, Sent), (4, Pending)]);
-    assert_eq!(tenant.unrecorded().unwrap(), [(Pos(3), p)]);
+    assert_eq!(unrecorded(&tenant), [(Pos(3), p)]);
     assert_eq!(markers(&dir), [1, 2, 3]);
     // The next one written removes what the outbox has.
     applier.apply(&[(Pos(9), &sent(Pos(4), p))]).unwrap();
@@ -1373,5 +1381,104 @@ fn main_db_ends_no_delivery_the_outbox_moved_on_from() {
     let due = tenant.due_deliveries(100).unwrap();
     let due: Vec<_> = due.iter().map(|d| (d.mutation, d.state)).collect();
     assert_eq!(due, [(Pos(1), Uncertain)]);
-    assert_eq!(tenant.unrecorded().unwrap(), []);
+    assert_eq!(unrecorded(&tenant), []);
+}
+
+/// A refusal in `main.db` ends its delivery for every read whatever the outbox
+/// has of it: never sent, sent, or failed for a reason a login revives. It
+/// stays until the outbox has that end.
+#[test]
+fn main_db_ends_a_refused_delivery() {
+    use serde_json::json;
+    let dir = TempDir::new();
+    let (_s, mut tenant, applier) = open(&dir);
+    project_create(&mut tenant);
+    let p = PlacementId::from_u128(0xc1);
+    for m in 1..=3 {
+        let a = accept(&format!("k{m}"), vec![p]);
+        applier.apply(&[(Pos(m), &a)]).unwrap();
+    }
+    watermark(&mut tenant, Pos(3));
+    let failed = |m: u64, reason: &str| {
+        let body = OutcomeBody {
+            mutation: Pos(m),
+            placement: p,
+            state: DeliveryState::Failed,
+            outcome: Some(serde_json::value::to_raw_value(&json!({ "reason": reason })).unwrap()),
+        };
+        Cmd {
+            tenant: TENANT,
+            kind: CmdKind::Outcome,
+            body: body.encode().unwrap(),
+        }
+    };
+    applier
+        .apply(&[
+            (Pos(4), &sent(Pos(2), p)),
+            (Pos(5), &failed(3, "reauth_required")),
+        ])
+        .unwrap();
+    assert_eq!(tenant.revivable().unwrap().len(), 1);
+
+    let refusal = r#"{"reason":"rejected"}"#;
+    let refuse = |tenant: &mut SqliteTenant, ms: &[u64]| {
+        let settled = ms.iter().map(|m| Settled {
+            mutation: Pos(*m),
+            answer: Answer::Refused {
+                outcome: refusal.into(),
+            },
+        });
+        let w = PlacementWrite {
+            placement: p,
+            stored: None,
+            gone: false,
+            versions: None,
+            delivered_hash: None,
+            delivery: None,
+            settled: settled.collect(),
+        };
+        let w = ProjectionWrite {
+            through: None,
+            entities: Vec::new(),
+            conflicts: Vec::new(),
+            placements: vec![w],
+        };
+        tenant.project(&w).unwrap();
+    };
+    refuse(&mut tenant, &[1, 2, 3]);
+    let ended = |s: &SqliteTenant| {
+        assert_eq!(s.due_deliveries(100).unwrap(), []);
+        assert_eq!(s.revivable().unwrap(), []);
+        assert_eq!(s.sent_deliveries(EntityKind::Event).unwrap(), []);
+        assert!(s.outstanding(EntityId::from_u128(1)).unwrap().is_empty());
+        for m in 1..=3 {
+            let d = s.deliveries_of(Pos(m)).unwrap().remove(0);
+            assert_eq!(d.state, DeliveryState::Failed);
+            assert_eq!(d.outcome.as_deref(), Some(refusal));
+        }
+    };
+    ended(&tenant);
+    assert_eq!(unrecorded(&tenant), [(Pos(1), p), (Pos(2), p), (Pos(3), p)]);
+
+    let marks = || -> i64 {
+        let tenant = dir.path().join("tenants").join(TENANT.to_string());
+        let c = rusqlite::Connection::open(tenant.join("main.db")).unwrap();
+        c.query_row("SELECT count(*) FROM refused_deliveries", [], |r| r.get(0))
+            .unwrap()
+    };
+    // The outcome of the first alone: the others still wait.
+    applier.apply(&[(Pos(6), &failed(1, "rejected"))]).unwrap();
+    refuse(&mut tenant, &[2]);
+    assert_eq!(marks(), 2);
+    ended(&tenant);
+    applier
+        .apply(&[
+            (Pos(7), &failed(2, "rejected")),
+            (Pos(8), &failed(3, "rejected")),
+        ])
+        .unwrap();
+    assert_eq!(unrecorded(&tenant), []);
+    confirm(&mut tenant, Pos(1), p, 1);
+    assert_eq!(marks(), 0);
+    ended(&tenant);
 }

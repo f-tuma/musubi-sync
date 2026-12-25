@@ -136,6 +136,16 @@ pub trait TenantStore: Send {
         masters: &[RemoteKey],
     ) -> Result<Vec<(RemoteKey, RemoteKey)>, StoreError>;
 
+    /// The key of the exception of the series `master` of `col` (as in
+    /// [`TenantStore::exceptions_of`]) for its occurrence `at`: a live one
+    /// first, else the last one deleted and not pruned yet.
+    fn exception_at(
+        &self,
+        col: CollectionId,
+        master: &RemoteKey,
+        at: Timestamp,
+    ) -> Result<Option<RemoteKey>, StoreError>;
+
     /// The [`PendingException`]s of the placements in `col`, by placement and
     /// occurrence. `Corrupt` for a row in a state this version does not know.
     fn pending_exceptions(&self, col: CollectionId) -> Result<Vec<PendingException>, StoreError>;
@@ -414,15 +424,16 @@ pub trait TenantStore: Send {
     /// at or below the projection watermark, at most `limit` (reads
     /// `outbox.db`). Called by the delivery worker.
     ///
-    /// A `sent` delivery whose [`Settled`] is in `main.db` has ended `synced`,
-    /// here and in every read of deliveries below, also while its `Outcome`
-    /// is not in the outbox.
+    /// A delivery whose [`Settled`] is in `main.db` has ended as [`Answer`]
+    /// says, here and in every read of deliveries below, also while its
+    /// `Outcome` is not in the outbox.
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError>;
 
     /// The deliveries whose [`Settled`] is in `main.db` and whose `Outcome` is
-    /// not in the outbox, in position order: the delivery worker records it,
-    /// so that the outbox can prune them.
-    fn unrecorded(&self) -> Result<Vec<(Pos, PlacementId)>, StoreError>;
+    /// not in the outbox, in position order, with the state and the outcome
+    /// `main.db` ends them with: the delivery worker records it, so that the
+    /// outbox can prune them.
+    fn unrecorded(&self) -> Result<Vec<DueDelivery>, StoreError>;
 
     /// Every delivery in state `sent` of an entity of `kind`, in position
     /// order (reads `outbox.db`): what may have reached the provider without
@@ -617,20 +628,37 @@ pub struct PlacementWrite {
     pub delivered_hash: Option<RawHash>,
     /// New delivery state of the placement.
     pub delivery: Option<Delivery>,
-    /// The deliveries to this placement the provider's answer confirms.
+    /// The deliveries to this placement this write ends.
     pub settled: Vec<Settled>,
 }
 
-/// A delivery the provider confirmed, stored in the transaction of the state
-/// it answered with ([`PlacementWrite::settled`]). Durable with that state, it
-/// proves the delivery `synced` before the `Outcome` in the accept log is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The end of a delivery, stored in the transaction of the state it leaves
+/// ([`PlacementWrite::settled`]): the provider's state after a write, the
+/// entity without the edit after a refusal. Durable with that state, it proves
+/// the end before the `Outcome` in the accept log is, so nobody sees one
+/// without the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settled {
     /// The mutation; its position is never used again.
     pub mutation: Pos,
-    /// [`SentBody::sent_at`] of the send the provider answered, so that it
-    /// proves nothing about another one.
-    pub sent_at: Timestamp,
+    /// How it ended.
+    pub answer: Answer,
+}
+
+/// See [`Settled`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The provider has it: `synced`.
+    Applied {
+        /// [`SentBody::sent_at`] of the send the provider answered, so that it
+        /// proves nothing about another one.
+        sent_at: Timestamp,
+    },
+    /// Refused for good, so never sent again: `failed`.
+    Refused {
+        /// [`OutcomeBody::outcome`], as JSON text.
+        outcome: String,
+    },
 }
 
 /// A provider's state of an item ([`PlacementWrite::stored`]).
@@ -914,6 +942,9 @@ pub enum ExceptionState {
     /// The object is an item here and the occurrence left the series, while
     /// `mutation` may still be replayed over the provider's state.
     Handed,
+    /// As `Handed`, but the object has someone else's content: ours of the
+    /// occurrence is a conflict.
+    Lost,
 }
 
 /// A change of the pending exceptions.

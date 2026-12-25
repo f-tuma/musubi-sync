@@ -15,6 +15,7 @@
 //! [`reapply::bring_up`] re-decodes its item first, so the delivery and an
 //! incoming page compare states of one mapping.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
@@ -22,9 +23,10 @@ use musubi_model::event::PatchObject;
 use musubi_model::patch;
 use musubi_model::remote::MediaType;
 use musubi_model::store::{
-    CanonicalJson, CollectionState, ConflictRow, DeliveryWrite, EntityProjection, Include,
-    ItemView, Mutation, MutationOp, Occurrences, PageWrite, PendingException, PlacementView, Pos,
-    ProjectionWrite, ProvisionalItem, created_item, created_placement, reserved_key,
+    CanonicalJson, CollectionState, ConflictRow, DeliveryWrite, EntityProjection, ExceptionState,
+    Include, ItemView, Mutation, MutationOp, Occurrences, PageWrite, PendingException,
+    PlacementView, PlacementWrite, Pos, ProjectionWrite, ProvisionalItem, created_item,
+    created_placement, reserved_key,
 };
 use musubi_model::{
     CollectionId, EntityId, EntityKind, MutationError, PlacementId, Raw, RemoteKey, Seq,
@@ -34,7 +36,6 @@ use serde_json::value::RawValue;
 
 use crate::deliver::flight::InFlight;
 use crate::ingest::{self, Index};
-use crate::series::OVERRIDES;
 use crate::{Codecs, exceptions, merge, overlay, reapply};
 
 /// Mutations read and projected per transaction.
@@ -101,26 +102,39 @@ pub(crate) fn project<T: TenantStore>(
 /// applies, and the overlay applies its own again over the new state. An
 /// entity whose item is still provisional (a create the provider never
 /// confirmed) starts from nothing, so without such a mutation it is
-/// tombstoned. Mutations in `settled` (answered, their outcome not yet in
-/// the outbox) are not applied. Moves no watermark.
+/// tombstoned. The mutations `refused` ends are not applied and end in the
+/// same transaction. Moves no watermark.
 pub(crate) fn compensate<T: TenantStore>(
     store: &mut T,
     tenant: TenantId,
     entity: EntityId,
-    settled: &[Pos],
+    refused: Option<PlacementWrite>,
     decode: impl FnOnce(ItemView) -> Option<CanonicalJson>,
     overlay: &overlay::Tenant,
     index: Index,
 ) -> Result<(), StoreError> {
-    let replay = |m: &Mutation, _: &PatchObject| match settled.contains(&m.pos) {
-        true => Replay::Skip,
-        false => Replay::Apply,
+    let settled = refused.iter().flat_map(|p| &p.settled);
+    let settled: Vec<Pos> = settled.map(|s| s.mutation).collect();
+    let replay = |m: &Mutation, _: &PatchObject, _: &Fold| {
+        Ok(match settled.contains(&m.pos) {
+            true => Replay::Skip,
+            false => Replay::Apply,
+        })
     };
-    let finish = |_: &overlay::State, _: &mut Option<CanonicalJson>| Ok(true);
+    let finish = |_: &overlay::State, _: &mut Option<CanonicalJson>| Ok(Some(Vec::new()));
+    let into = Into::Projection(refused.into_iter().collect());
     recompute(
-        store, tenant, entity, decode, overlay, index, replay, finish, None,
+        store, tenant, entity, decode, overlay, index, replay, finish, into,
     )
     .map(drop)
+}
+
+/// The transaction [`recompute`] writes the entity and its conflicts in.
+enum Into<'a> {
+    /// Its own, with what a delivery learnt of the entity's placements.
+    Projection(Vec<PlacementWrite>),
+    /// That of the page, with its [`rebase_page`].
+    Page(&'a mut PageWrite, Rebased),
 }
 
 /// What [`recompute`] does with one outstanding mutation.
@@ -130,15 +144,17 @@ enum Replay {
     Skip,
     /// Not applied: it no longer reaches the provider, a conflict.
     Stale,
+    /// As `Stale`, its conflict rows made by `finish`.
+    Lost,
 }
 
 /// `entity` from the last raw state of its primary item, decoded by
 /// `decode`, with its projected mutations still on their way applied again
-/// as `replay` says, then `finish`ed under the overlay's lock; `finish`
-/// returning `false` writes nothing (and so `None` is returned). The
+/// as `replay` says (given the state so far), then `finish`ed under the
+/// overlay's lock; `finish` returns conflicts to write too, or `None` to
+/// write nothing (and so `None` is returned). The
 /// occurrences the series gave away stay away, whatever its mutations say
-/// ([`exceptions::handed`]). With `page` (a page and its [`rebase_page`]), the entity and its conflicts are
-/// written in the page's transaction. A mutation that no longer applies, or
+/// ([`exceptions::handed`]). A mutation that no longer applies, or
 /// `Stale`, is a conflict, as in `fold`. Returns those. Moves no watermark.
 #[allow(clippy::too_many_arguments)]
 fn recompute<T: TenantStore>(
@@ -148,9 +164,12 @@ fn recompute<T: TenantStore>(
     decode: impl FnOnce(ItemView) -> Option<CanonicalJson>,
     overlay: &overlay::Tenant,
     index: Index,
-    replay: impl Fn(&Mutation, &PatchObject) -> Replay,
-    finish: impl FnOnce(&overlay::State, &mut Option<CanonicalJson>) -> Result<bool, StoreError>,
-    page: Option<(&mut PageWrite, Rebased)>,
+    replay: impl Fn(&Mutation, &PatchObject, &Fold) -> Result<Replay, StoreError>,
+    finish: impl FnOnce(
+        &overlay::State,
+        &mut Option<CanonicalJson>,
+    ) -> Result<Option<Vec<ConflictRow>>, StoreError>,
+    into: Into<'_>,
 ) -> Result<Option<Vec<Pos>>, StoreError> {
     let Some(mut e) = load(store, entity)? else {
         return Err(StoreError::NotFound);
@@ -179,8 +198,12 @@ fn recompute<T: TenantStore>(
             break;
         }
         let patch = patch_of(&m)?;
-        let err = match replay(&m, &patch) {
+        let err = match replay(&m, &patch, &e)? {
             Replay::Skip => continue,
+            Replay::Lost => {
+                stale.push(m.pos);
+                continue;
+            }
             Replay::Stale => None,
             Replay::Apply => match e.apply(m.op, &patch) {
                 Ok(()) => continue,
@@ -196,14 +219,15 @@ fn recompute<T: TenantStore>(
     }
     exceptions::strip(&mut e.canonical, &handed)?;
     let mut st = overlay.lock();
-    if !finish(&st, &mut e.canonical)? {
+    let Some(more) = finish(&st, &mut e.canonical)? else {
         return Ok(None);
-    }
+    };
+    conflicts.extend(more);
     e.rev = rev + 1;
     let (doc, rev) = (e.canonical.clone(), e.rev);
     let projection = e.into_projection(entity, index)?;
-    match page {
-        Some((w, rebased)) => {
+    match into {
+        Into::Page(w, rebased) => {
             w.merged.push(projection);
             w.conflicts.extend(conflicts);
             store.apply_page(w)?;
@@ -212,12 +236,12 @@ fn recompute<T: TenantStore>(
             }
             stale.extend(rebased.stale);
         }
-        None => {
+        Into::Projection(placements) => {
             store.project(&ProjectionWrite {
                 through: None,
                 entities: vec![projection],
                 conflicts,
-                placements: Vec::new(),
+                placements,
             })?;
         }
     }
@@ -292,7 +316,10 @@ pub(crate) fn commit_page<T: TenantStore>(
 /// occurrence has one representation and its edits go through its own item.
 /// An outstanding mutation of such a member later than those the write
 /// carried never reaches the provider through the series: it is stale, a
-/// conflict, no change (as in `fold`), never reported delivered. The
+/// conflict, no change (as in `fold`), never reported delivered. An
+/// occurrence someone else changed at the provider ([`exceptions::foreign`])
+/// is a conflict too, theirs kept: one the write carried is lost with it if
+/// it changes nothing else, else it delivers the rest. The
 /// exceptions' page `w` and the new state of `rows` are written with the
 /// series in one transaction, so an occurrence is never in both. Returns the
 /// mutations left stale; `None`, writing nothing, while the overlay holds a
@@ -312,32 +339,82 @@ fn hand_over<T: TenantStore>(
     index: Index,
 ) -> Result<Option<Vec<Pos>>, StoreError> {
     let rebased = rebase_page(store, w, codecs, flight, now, index)?;
-    w.exceptions = exceptions::hand(rows, &store.outstanding(entity)?);
+    let outs = store.outstanding(entity)?;
+    let foreign = exceptions::foreign(rows, w, codecs);
+    w.exceptions = exceptions::hand(rows, &foreign, &outs);
+    // Lost by now, an earlier page's too.
+    let mut lost = store.pending_exceptions(w.collection)?;
+    lost.retain(|x| x.entity == entity && x.state == ExceptionState::Lost);
+    lost.extend(foreign.iter().cloned());
+    // The mutations that end with them, each with its patch.
+    let ended: RefCell<Vec<(Pos, PatchObject)>> = RefCell::default();
+    let ours = store.entity(entity, Include::default())?;
+    let ours = ours.and_then(|e| e.canonical);
+    let conflict = |x| exceptions::conflict(x, ours.as_ref(), w, now, &[]);
+    let conflicts = foreign.iter().map(conflict);
+    let mut conflicts = conflicts.collect::<Result<Vec<_>, _>>()?;
     let decode = |item| ingest::redecode_write(item, codecs, index)?.canonical;
-    let replay = |m: &Mutation, patch: &PatchObject| {
-        let touches = |x: &PendingException| {
-            patch.keys().any(|k| match merge::segments(k).as_slice() {
-                [first] => first == OVERRIDES,
-                [first, rid, ..] => first == OVERRIDES && *rid == x.occurrence,
-                [] => false,
-            })
-        };
-        match rows.iter().any(|x| m.pos > x.mutation && touches(x)) {
-            true => Replay::Stale,
-            false => Replay::Apply,
+    let replay = |m: &Mutation, patch: &PatchObject, f: &Fold| {
+        let set = |x: &&PendingException| exceptions::touches(patch, x);
+        if rows.iter().filter(set).any(|x| m.pos > x.mutation) {
+            return Ok(Replay::Stale);
         }
+        if !foreign.iter().any(|x| set(&x)) || !f.only(m, patch, &lost)? {
+            return Ok(Replay::Apply);
+        }
+        ended.borrow_mut().push((m.pos, patch.clone()));
+        Ok(Replay::Lost)
     };
     let finish = |st: &overlay::State, doc: &mut Option<CanonicalJson>| {
         if st.last(entity).is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         exceptions::strip(doc, rows)?;
-        Ok(true)
+        let ended = ended.borrow();
+        for (row, x) in conflicts.iter_mut().zip(&foreign) {
+            let of = ended.iter().filter(|(_, p)| exceptions::touches(p, x));
+            row.mutations = of.map(|(pos, _)| *pos).collect();
+        }
+        Ok(Some(conflicts))
     };
-    let page = Some((w, rebased));
+    let into = Into::Page(w, rebased);
     recompute(
-        store, tenant, entity, decode, overlay, index, replay, finish, page,
+        store, tenant, entity, decode, overlay, index, replay, finish, into,
     )
+}
+
+/// The outstanding mutations of `entity` the provider holds in full, though
+/// the write that carried them did not go through whole: all they still
+/// change of its state (`item`, its primary item) are occurrences it holds as
+/// objects of their own and we took over from the series.
+pub(crate) fn delivered<T: TenantStore>(
+    store: &T,
+    entity: EntityId,
+    item: &ItemView,
+    codecs: &Codecs,
+    index: Index,
+) -> Result<Vec<Pos>, StoreError> {
+    let Some(mut f) = load(store, entity)? else {
+        return Ok(Vec::new());
+    };
+    let outs = store.outstanding(entity)?;
+    let away = exceptions::handed(store, entity, &f.placements, &outs)?;
+    let decoded = ingest::redecode_write(item.clone(), codecs, index);
+    f.canonical = decoded.and_then(|d| d.canonical);
+    let projected = store.projection()?.projected;
+    let mut out = Vec::new();
+    for m in outs.iter().filter(|m| m.pos <= projected) {
+        let patch = patch_of(m)?;
+        let ours = |x: &PendingException| {
+            x.state == ExceptionState::Handed && exceptions::touches(&patch, x)
+        };
+        if away.iter().any(ours) && f.only(m, &patch, &away)? {
+            out.push(m.pos);
+        } else if f.apply(m.op, &patch).is_err() {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// An incoming page meets mutations still on their way (docs/plan/phase3.md
@@ -735,6 +812,25 @@ struct Fold {
 }
 
 impl Fold {
+    /// Whether the update `m` with `patch` changes nothing but the
+    /// occurrences of `rows`.
+    fn only(
+        &self,
+        m: &Mutation,
+        patch: &PatchObject,
+        rows: &[PendingException],
+    ) -> Result<bool, StoreError> {
+        if m.op != MutationOp::Update {
+            return Ok(false);
+        }
+        let before = self.canonical.as_ref();
+        match merge::apply_op(self.kind, m.op, before, patch) {
+            Ok(after) => exceptions::only(before, after, rows),
+            // `recompute` makes a conflict of it.
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Applies `op` with `patch`; the state is unchanged on an error.
     fn apply(&mut self, op: MutationOp, patch: &PatchObject) -> Result<(), MutationError> {
         self.canonical = crate::merge::apply_op(self.kind, op, self.canonical.as_ref(), patch)?;

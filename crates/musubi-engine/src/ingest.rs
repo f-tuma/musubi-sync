@@ -136,6 +136,21 @@ pub(crate) fn exceptions(objects: &[RemoteObject], codecs: &Codecs) -> Vec<Excep
         .collect()
 }
 
+/// Whether `u` is a cancelled occurrence of a series.
+pub(crate) fn is_cancelled(u: &ItemWrite) -> bool {
+    let of_series = u
+        .correlation
+        .as_ref()
+        .is_some_and(|c| c.recurrence_id.is_some());
+    let event = || {
+        let doc = u.canonical.as_ref()?;
+        serde_json::from_str::<CalendarEvent>(doc.get()).ok()
+    };
+    of_series
+        && u.kind == EntityKind::Event
+        && event().is_some_and(|ev| ev.status == EventStatus::Cancelled)
+}
+
 /// The exceptions `views` as the provider last showed them.
 pub(crate) fn stored_exceptions(views: &[ItemView]) -> Result<Vec<Exception>, StoreError> {
     let mut out = Vec::new();
@@ -574,7 +589,7 @@ pub(crate) fn text<'a>(patch: &'a PatchObject, name: &str) -> Option<&'a str> {
 
 /// The event's series: an override moves through `start` and changes its
 /// length through `duration`.
-fn event_series(ev: &CalendarEvent, zone: Option<TimeZone>) -> Series {
+pub(crate) fn event_series(ev: &CalendarEvent, zone: Option<TimeZone>) -> Series {
     series(
         ev.start,
         zone,
