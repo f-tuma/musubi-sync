@@ -406,7 +406,7 @@ pub struct Config {
     pub poll_every_push: Duration,
     /// Rediscovery of an account's collections.
     pub rediscover_every: Duration,
-    /// How long a finished full read answers a request for another
+    /// How long after a full read a requested one waits
     /// ([`Engine::reread`]).
     pub reread_every: Duration,
     /// Moving the occurrence index horizon.

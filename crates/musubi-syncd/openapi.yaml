@@ -179,9 +179,12 @@ paths:
         (`GET /v1/collections`) moves once the read finished. Gone
         collections are left out.
 
-        Asking again costs no further request to the provider: a collection
-        whose full read is queued, running, or ended less than 60 s ago
-        keeps that read. The read runs as an ordinary sync of the account:
+        Every request is answered by a full read that begins after it, and
+        requests in a row cost at most one full read a minute: a request
+        joins a full read that is queued and has not begun; one made while a
+        full read runs, or less than 60 s after the last one ended, queues one
+        more, which begins once that read has ended and the 60 s have passed.
+        At most one such read waits per collection. The read runs as an ordinary sync of the account:
         its request limits and a provider's `Retry-After` hold, and after a
         failed sync of the collection it waits for that sync's retry. A read
         asked for here does not count as a missing delta cursor.

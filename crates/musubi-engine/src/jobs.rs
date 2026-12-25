@@ -99,7 +99,7 @@ const REDISCOVER_QUIET: Duration = Duration::from_secs(15 * 60);
 /// kinds changed (an inconsistent provider would loop otherwise).
 const MISSING_SCOPE_RETRY: Duration = Duration::from_secs(15 * 60);
 /// Wait for a job whose collection another job is working on.
-const BUSY_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(1);
 /// Longest backoff of a failing job or of repeated full reads.
 const BACKOFF_CAP: Duration = Duration::from_secs(3600);
 /// A collection whose push channel the provider refused is polled only and
@@ -145,6 +145,19 @@ impl<S: Storage + 'static> Engine<S> {
                     Ok(_) => return Outcome::Done,
                     Err(e) => return self.retry(job, e),
                 }
+            }
+            JobKind::Reread {
+                account,
+                collection,
+            } => {
+                return match self
+                    .start_reread(job.spec.tenant, *account, *collection)
+                    .await
+                {
+                    Ok(None) => Outcome::Done,
+                    Ok(Some(due)) => Outcome::Retry { due, count: false },
+                    Err(e) => self.retry(job, e),
+                };
             }
             JobKind::ExtendIndex => {
                 return match self.extend_index(job.spec.tenant).await {

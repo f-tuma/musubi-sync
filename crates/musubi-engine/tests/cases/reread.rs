@@ -1,36 +1,105 @@
-// Full reads on request (`Engine::reread`): each costs at most one full
-// read, waits for the retry of a failed sync and is no missing cursor.
+// Full reads on request (`Engine::reread`): none is lost, requests in a row
+// cost at most one full read per window, each waits for the retry of a
+// failed sync and is no missing cursor.
 
 /// Past `Config::reread_every` (60 s) since the last full read.
 const LATER: Duration = Duration::from_secs(61);
 
 #[tokio::test]
-async fn a_reread_asked_many_times_reads_whole_once() {
+async fn a_reread_asked_many_times_reads_whole_once_per_window() {
     let h = H::new();
     h.put_at("a", 1);
     h.connect_and_sync().await;
     let col = h.col("cal1");
     let before = h.fake.calls().full_reads;
 
-    // Within the interval the last full read answers it.
-    h.engine.reread(TENANT, &[col]).await.unwrap();
+    // Within the window after the last full read: one read, when it ends.
+    for _ in 0..3 {
+        h.engine.reread(TENANT, &[col]).await.unwrap();
+    }
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(h.fake.calls().full_reads, before);
+    h.advance(LATER);
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.fake.calls().full_reads, before + 1);
 
-    // The delta after the full read runs: no job of the collection is due.
+    // Past the window: due at once, not at the next poll, and one read for
+    // the requests that came before it began.
     h.advance(LATER);
     h.engine.run_until_idle().await.unwrap();
     for _ in 0..3 {
         h.engine.reread(TENANT, &[col]).await.unwrap();
     }
-    assert!(h.collection("cal1").unwrap().cursor.is_none());
-    // Due at once, not at the next poll.
     h.engine.run_until_idle().await.unwrap();
-    assert_eq!(h.fake.calls().full_reads, before + 1);
-    h.engine.reread(TENANT, &[col]).await.unwrap();
-    h.engine.run_until_idle().await.unwrap();
-    assert_eq!(h.fake.calls().full_reads, before + 1);
+    assert_eq!(h.fake.calls().full_reads, before + 2);
     assert!(h.collection("cal1").unwrap().cursor.is_some());
+}
+
+/// A change no delta lists, `days` from now, at `key` of `cal1`.
+fn put_unlisted(h: &H, key: &str, days: i64) {
+    let start = h.clock_now() + SignedDuration::from_hours(24 * days);
+    let object = event_object(key, "v1", &single(key, start), None);
+    let obj = FakeObject {
+        span: canonical_span(&object.raw),
+        object,
+    };
+    h.fake.put_unlogged(&cal("cal1"), obj);
+}
+
+fn listed_item(h: &H, key: &str) -> bool {
+    let found = h.store().items_by_remote(h.col("cal1"), &[RemoteKey(key.into())]);
+    !found.unwrap().is_empty()
+}
+
+#[tokio::test]
+async fn a_reread_within_the_window_finds_what_deltas_miss() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    let col = h.col("cal1");
+    h.advance(Duration::from_secs(30));
+    put_unlisted(&h, "late", 2);
+    h.engine.reread(TENANT, &[col]).await.unwrap();
+    for _ in 0..60 {
+        h.advance(Duration::from_secs(60));
+        h.engine.run_until_idle().await.unwrap();
+    }
+    assert!(listed_item(&h, "late"), "the change deltas miss was never read");
+}
+
+#[tokio::test]
+async fn a_reread_during_a_full_read_reads_once_more_after_it() {
+    let h = H::new();
+    h.put_at("a", 1);
+    h.connect_and_sync().await;
+    let col = h.col("cal1");
+    h.advance(LATER);
+    h.engine.run_until_idle().await.unwrap();
+    let before = h.fake.calls().full_reads;
+
+    // A full read whose page is answered and held: what changes now is not in it.
+    h.fake.hold(Op::Page);
+    h.engine.reread(TENANT, &[col]).await.unwrap();
+    let engine = h.engine.clone();
+    let run = tokio::spawn(async move { engine.run_until_idle().await });
+    h.fake.reached(Op::Page, 1).await;
+    assert_eq!(h.fake.calls().full_reads, before + 1);
+    put_unlisted(&h, "late", 2);
+    let engine = h.engine.clone();
+    let asked = tokio::spawn(async move { engine.reread(TENANT, &[col]).await });
+    idle_for(Duration::from_millis(50)).await;
+    h.fake.release(Op::Page);
+    run.await.unwrap().unwrap();
+    asked.await.unwrap().unwrap();
+    h.engine.run_until_idle().await.unwrap();
+    assert!(!listed_item(&h, "late"));
+
+    for _ in 0..60 {
+        h.advance(Duration::from_secs(60));
+        h.engine.run_until_idle().await.unwrap();
+    }
+    assert!(listed_item(&h, "late"), "the change the running read had passed was never read");
+    assert_eq!(h.fake.calls().full_reads, before + 2);
 }
 
 #[tokio::test]
@@ -83,7 +152,7 @@ async fn a_reread_waits_for_the_retry_of_a_failed_read() {
 }
 
 #[tokio::test]
-async fn a_reread_during_the_first_page_of_a_full_read_joins_it() {
+async fn a_reread_during_the_first_page_of_a_full_read_reads_once_more() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold_full_reads();
@@ -101,5 +170,8 @@ async fn a_reread_during_the_first_page_of_a_full_read_joins_it() {
     asked.await.unwrap().unwrap();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(h.fake.calls().full_reads, 1);
+    h.advance(LATER);
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.fake.calls().full_reads, 2);
     assert!(h.collection("cal1").unwrap().cursor.is_some());
 }

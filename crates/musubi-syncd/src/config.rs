@@ -124,7 +124,7 @@ pub struct SyncSettings {
     pub sleeping: Option<Bounds>,
     /// Rediscovery of an account's collections.
     pub rediscover_every: Option<f64>,
-    /// Seconds a finished full read answers `POST /v1/reread` for another;
+    /// Seconds after a full read before `POST /v1/reread` begins another;
     /// default 60.
     pub reread_every: Option<f64>,
     /// Items per page of a read (below the provider's own cap).

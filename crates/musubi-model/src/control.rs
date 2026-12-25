@@ -432,6 +432,15 @@ pub enum JobKind {
         /// Collection.
         collection: CollectionId,
     },
+    /// Start a full read of a collection asked for by a client: once no full
+    /// read of it runs, the window after the last has passed and a failed
+    /// sync's retry is due, forget its delta cursor and queue the read.
+    Reread {
+        /// Account.
+        account: AccountId,
+        /// Collection.
+        collection: CollectionId,
+    },
     /// Renew a watch channel.
     RenewChannel {
         /// Channel.
