@@ -25,6 +25,7 @@ mod control;
 #[cfg(feature = "crash-points")]
 pub mod crash;
 pub mod datadir;
+mod exceptions;
 mod lockfile;
 mod lost;
 pub mod outbox;

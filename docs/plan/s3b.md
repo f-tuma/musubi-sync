@@ -1,6 +1,6 @@
 # S3b: a series and its exceptions at a provider that keeps them apart
 
-Status: planned; next package after PR #134. Google Calendar keeps a changed or cancelled occurrence as an event of its own. iCloud and CalDAV keep the whole series in one object and are not concerned.
+Status: in progress. Done: the table of pending exceptions (`MAIN_V8`) with its store operations. Nothing writes it yet. Google Calendar keeps a changed or cancelled occurrence as an event of its own. iCloud and CalDAV keep the whole series in one object and are not concerned.
 
 ## What holds today
 
@@ -22,7 +22,7 @@ Decided by the owner on 2026-09-08 (the content of exceptions is preserved) and 
 
 The delivery becomes several writes, and a crash between any two of them must not lose an exception: once the series is written, Google may hold the only copy that is still wrong. The accept log keeps the patch, but not which exceptions were already put back.
 
-- An additive table in `main.db` for the pending exceptions of a series: placement, entity, mutation, occurrence, wanted document, state. A binary that does not know it refuses the file, as for `MAIN_V4` and `MAIN_V5`.
+- An additive table in `main.db` for the pending exceptions of a series, `pending_exceptions` (`MAIN_V8`): placement, entity, mutation, occurrence, the provider's key of the exception, wanted document, state. A binary that does not know it refuses the file, as for `MAIN_V4` and `MAIN_V5`. The wanted document is whole, not a patch of the series, so it holds after the series moved, and a new state needs no migration: both are for the steps 2 to 4 above.
 - `hand_over` (`musubi-engine/src/deliver.rs`) writes and reads that table. This also closes the two cases its comment lists: an occurrence shown twice until the retry, and a resend that Google refuses because an instance changed since.
 - `ingest` applies a pending exception instead of taking the provider's state for an edit of the user.
 - `movable` goes, together with `Apart`.

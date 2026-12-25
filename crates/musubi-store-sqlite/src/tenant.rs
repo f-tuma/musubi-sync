@@ -15,21 +15,22 @@ use musubi_model::placement::{Delivery, Direction, Origin, Projection, Role};
 use musubi_model::remote::{Cursor, MediaType, Raw, RawHash, RemoteKey, Validator};
 use musubi_model::store::{
     CanonicalJson, CollectionError, CollectionState, CollectionStatus, ConflictRow, Correlation,
-    Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery, EntityProjection, EntityView, Include,
-    ItemState, ItemView, ItemWrite, Mutation, OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView,
-    OccurrenceWrite, PageWrite, PlacementView, PlacementWrite, Pos, ProjectionState,
-    ProjectionWrite, PruneClock, PruneInfo, PruneStage, PruneStep, RangeCursor, RangePage,
-    RangeQuery, SeriesRef, SeriesSpan, StoreStats, TenantStore, Versions,
+    Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery, EntityProjection, EntityView,
+    ExceptionWrite, Include, ItemState, ItemView, ItemWrite, Mutation, OCCURRENCE_KINDS,
+    OccurrenceRow, OccurrenceView, OccurrenceWrite, PageWrite, PendingException, PlacementView,
+    PlacementWrite, Pos, ProjectionState, ProjectionWrite, PruneClock, PruneInfo, PruneStage,
+    PruneStep, RangeCursor, RangePage, RangeQuery, SeriesRef, SeriesSpan, StoreStats, TenantStore,
+    Versions,
 };
 use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde_json::value::RawValue;
 
 use crate::outbox::{Confirmed, OutboxStep, pos_sql};
-use crate::prune;
 use crate::schema::LONG_SPAN;
 use crate::storage::SqliteTenant;
 use crate::{Result, corrupt, enum_text, opt_ts, parse_enum, ts, us};
+use crate::{exceptions, prune};
 
 /// `occurrences.rid` of an occurrence without a recurrence id; sorts first, as `None` does.
 const NO_RID: i64 = i64::MIN;
@@ -600,6 +601,7 @@ fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
         project_entity(c, &mut j, e, false, now)?;
     }
     conflict_rows(c, &mut j, &p.conflicts)?;
+    exceptions::write(c, &p.exceptions)?;
     let seq = j.flush(c, now)?;
     let wrote = c.total_changes() != before;
     c.prepare_cached(
@@ -1268,6 +1270,14 @@ impl TenantStore for SqliteTenant {
             }
             Ok(out)
         })?)
+    }
+
+    fn pending_exceptions(&self, col: CollectionId) -> Result<Vec<PendingException>, StoreError> {
+        Ok(self.shared.read(|c| exceptions::of(c, col))?)
+    }
+
+    fn write_exceptions(&mut self, w: &[ExceptionWrite]) -> Result<(), StoreError> {
+        Ok(self.shared.write(|c| exceptions::write(c, w))?)
     }
 
     fn stray_exceptions(&self, col: CollectionId) -> Result<Vec<ItemView>, StoreError> {
