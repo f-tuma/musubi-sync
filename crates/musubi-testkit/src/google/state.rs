@@ -13,7 +13,8 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 
 use super::answer::{error, oauth_error, rpc_error};
-use super::faults::Endpoint;
+use super::faults::{Endpoint, Quirk};
+use super::instance::still_occurs;
 use super::push::notice;
 use super::{Calendar, Change, Ev, InFlight, Inner, State, Waiting, jittered, write};
 
@@ -214,6 +215,65 @@ pub(super) async fn hold_answer(
     resp
 }
 
+/// How a series and its occurrences follow each other, as measured on live
+/// Google (`docs/research/google-series-move.md`).
+impl Calendar {
+    /// A write of an occurrence gives its live series the same new etag, and
+    /// a delta lists both (E2).
+    fn occurrence_written(&mut self, series: &str, v: u64) {
+        let live = |e: &&mut Ev| !is_cancelled(&e.body) && e.body.get("recurrence").is_some();
+        let Some(m) = self.events.get_mut(series).filter(live) else {
+            return;
+        };
+        m.version = v;
+        m.body["etag"] = json!(etag(v));
+        self.share_etag(series, v);
+    }
+
+    /// A write of a live series: a changed or cancelled occurrence stays one
+    /// while its original start is an occurrence of the series (M4, M6, M7,
+    /// M8); any other is dropped (M1, M3, M5, M9, M10): its id answers as
+    /// `cancelled` with its last content and no longer names the series.
+    fn series_written(&mut self, id: &str, old: Option<&Ev>, v: u64) {
+        let new = self.events[id].body.clone();
+        if is_cancelled(&new) || new.get("recurrence").is_none() {
+            return;
+        }
+        let moved = old.is_some_and(|old| {
+            ["start", "end", "recurrence"]
+                .iter()
+                .any(|k| old.body[k] != new[k])
+        });
+        let unlisted = self.quirks.contains(&Quirk::DroppedExceptionsUnlisted);
+        if moved {
+            let of_series = |e: &&mut Ev| e.body["recurringEventId"] == id;
+            for e in self.events.values_mut().filter(of_series) {
+                if still_occurs(&new, &e.body) {
+                    continue;
+                }
+                if !unlisted {
+                    e.version = v;
+                }
+                let o = e.body.as_object_mut().expect("an event");
+                o.remove("recurringEventId");
+                o.remove("originalStartTime");
+                o.insert("status".into(), json!("cancelled"));
+                o.insert("etag".into(), json!(etag(v)));
+            }
+        }
+        self.share_etag(id, v);
+    }
+
+    /// Every occurrence has the etag of its series (E1).
+    fn share_etag(&mut self, series: &str, v: u64) {
+        for e in self.events.values_mut() {
+            if e.body["recurringEventId"] == series {
+                e.body["etag"] = json!(etag(v));
+            }
+        }
+    }
+}
+
 impl State {
     /// Resolves the `primary` alias.
     pub(super) fn resolve(&self, cal: &str) -> String {
@@ -346,7 +406,8 @@ impl State {
                     .collect(),
                 false => Vec::new(),
             };
-        cal.events.insert(
+        let series = event["recurringEventId"].as_str().map(str::to_owned);
+        let old = cal.events.insert(
             id.clone(),
             Ev {
                 body: event,
@@ -355,6 +416,10 @@ impl State {
             },
         );
         cal.changed = v;
+        match series {
+            Some(series) => cal.occurrence_written(&series, v),
+            None => cal.series_written(&id, old.as_ref(), v),
+        }
         for body in exceptions {
             self.put(epoch, &cal_id, body);
         }
@@ -383,6 +448,25 @@ fn live_times(event: &mut Value, cal_zone: &TimeZone) {
         let name = zone.unwrap_or_else(|| cal_zone.iana_name().unwrap_or("UTC").to_owned());
         t["timeZone"] = json!(name);
     }
+}
+
+/// What a list or a delta says of an event: only the identity of a deleted
+/// one. `events.get` still has the last content of a dropped occurrence (M1).
+pub(super) fn listed(body: &Value) -> Value {
+    let mut body = body.clone();
+    if is_cancelled(&body) {
+        let keep = [
+            "kind",
+            "etag",
+            "id",
+            "status",
+            "recurringEventId",
+            "originalStartTime",
+        ];
+        let o = body.as_object_mut().expect("an event");
+        o.retain(|k, _| keep.contains(&k.as_str()));
+    }
+    body
 }
 
 pub(super) fn is_cancelled(body: &Value) -> bool {

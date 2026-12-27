@@ -229,4 +229,7 @@ pub enum Quirk {
     /// Every `pageToken` of `events.list` answers `400 invalid`, as Google
     /// answers a bogus one (K8).
     RejectPageTokens,
+    /// A delta does not list the exceptions a moved series dropped; the fake
+    /// lists them as deleted. Which one Google does is not measured.
+    DroppedExceptionsUnlisted,
 }

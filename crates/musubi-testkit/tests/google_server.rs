@@ -7,6 +7,8 @@ mod common;
 mod push;
 #[path = "google_server/recorded.rs"]
 mod recorded;
+#[path = "google_server/series.rs"]
+mod series;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -103,7 +105,7 @@ async fn calendar_list_has_documented_shape_and_pages() {
 /// An instance of a rule the fake does not model fails the test at its next
 /// use of the fake, not only the client's connection.
 #[tokio::test]
-#[should_panic(expected = "the fake models instances of a plain FREQ=DAILY series only")]
+#[should_panic(expected = "the fake models a plain FREQ=DAILY or FREQ=WEEKLY series only")]
 async fn an_instance_of_an_unmodelled_rule_breaks_the_fake() {
     let g = start(Seed {
         seed: 1,
@@ -113,7 +115,7 @@ async fn an_instance_of_an_unmodelled_rule_breaks_the_fake() {
     .await;
     let series = g.put_event(
         "primary",
-        json!({ "summary": "weekly", "start": { "dateTime": "2026-11-12T10:00:00Z" }, "end": { "dateTime": "2026-11-12T11:00:00Z" }, "recurrence": ["RRULE:FREQ=WEEKLY"] }),
+        json!({ "summary": "by day", "start": { "dateTime": "2026-11-12T10:00:00Z" }, "end": { "dateTime": "2026-11-12T11:00:00Z" }, "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=TH"] }),
     );
     let url = format!(
         "{}/calendars/primary/events/{series}_20261119T100000Z",
