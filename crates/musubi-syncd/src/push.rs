@@ -14,6 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use musubi_model::provider::PushHint;
 use musubi_model::{ControlStore, PushRejected, PushSource};
 
+use crate::codes::Code;
 use crate::{ApiError, App};
 
 pub(crate) async fn google(
@@ -40,7 +41,7 @@ pub(crate) async fn google(
                 Err(PushRejected::BadToken) => Err(ApiError::unauthorized()),
                 Err(PushRejected::Expired) => Err(ApiError::new(
                     StatusCode::GONE,
-                    "expired",
+                    Code::Expired,
                     "channel expired",
                 )),
                 Err(PushRejected::Malformed(m)) => Err(ApiError::bad_request(m)),

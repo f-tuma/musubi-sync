@@ -24,6 +24,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::codes::Code;
 use crate::crypto::{b64, random, random_token, sha256, unb64};
 use crate::{ApiError, App, Caller};
 
@@ -129,7 +130,7 @@ struct IdClaims {
 }
 
 fn bad_gateway(why: impl Into<String>) -> ApiError {
-    ApiError::new(StatusCode::BAD_GATEWAY, "provider_error", why)
+    ApiError::new(StatusCode::BAD_GATEWAY, Code::ProviderError, why)
 }
 
 /// `GET /v1/oauth/google/callback`: finishes connecting (no caller credential;
@@ -221,7 +222,7 @@ pub(crate) async fn callback(
                     if acc.subject != subject {
                         return Err(ApiError::new(
                             StatusCode::CONFLICT,
-                            "conflict",
+                            Code::Conflict,
                             "signed in as a different Google account than the one to reconnect",
                         ));
                     }
