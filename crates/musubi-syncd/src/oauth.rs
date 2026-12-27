@@ -43,6 +43,7 @@ pub(crate) struct Client {
     pub(crate) client_secret: SecretString,
     pub(crate) auth_url: Url,
     pub(crate) token_url: Url,
+    pub(crate) revoke_url: Url,
     pub(crate) redirect_uri: String,
 }
 
@@ -251,7 +252,9 @@ pub(crate) async fn callback(
             writes.reconnected(rec.id);
             let tokens = a.sealer.seal(rec.tenant, rec.id, &tokens);
             let discovery = a.engine.discovery(&rec);
-            a.control.sign_in(&rec, &tokens, None, &discovery)?;
+            if !a.control.sign_in(&rec, &tokens, None, &discovery)? {
+                return Err(ApiError::account_removing());
+            }
             Ok(rec)
         })
         .await?;

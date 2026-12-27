@@ -86,10 +86,20 @@ pub trait ControlStore: Send + Sync {
     /// All accounts of a tenant.
     fn accounts(&self, tenant: TenantId) -> Result<Vec<AccountRecord>, StoreError>;
 
+    /// The accounts of every tenant of the node for this provider identity.
+    fn accounts_by_subject(
+        &self,
+        provider: &ProviderId,
+        subject: &str,
+    ) -> Result<Vec<AccountRecord>, StoreError>;
+
     /// Removes an account with its tokens, jobs and channels; the last step of
     /// [`AccountState::Removing`]. Before it, the engine unsubscribes the
     /// account's channels and purges its collections
-    /// ([`crate::store::TenantStore::purge_collection`]). `NotFound` if absent.
+    /// ([`crate::store::TenantStore::purge_collection`]). The account is gone
+    /// only once its tokens are gone from every file of the store: until
+    /// then it stays `Removing` without tokens, and `Busy` (a reader in the
+    /// way) leaves it so for the removal to run again. `NotFound` if absent.
     fn delete_account(&self, id: AccountId) -> Result<(), StoreError>;
 
     /// Sets an account's state (proposal 3.1 account state machine). `NotFound` if absent.

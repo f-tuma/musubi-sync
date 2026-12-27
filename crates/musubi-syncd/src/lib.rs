@@ -47,6 +47,7 @@ mod descriptors;
 mod oauth;
 mod push;
 mod read;
+mod remove;
 pub mod report;
 mod write;
 
@@ -262,6 +263,7 @@ impl App {
                 client_secret: SecretString::from(g.client_secret.clone()),
                 auth_url: url("google.auth_url", &g.auth_url)?,
                 token_url: url("google.token_url", &g.token_url)?,
+                revoke_url: url("google.revoke_url", &g.revoke_url)?,
                 redirect_uri: public
                     .join("v1/oauth/google/callback")
                     .map_err(err)?
@@ -285,7 +287,10 @@ impl App {
         let bounded = Router::new()
             .route("/v1/accounts", post(oauth::start))
             .route("/v1/accounts/dav", post(dav::connect))
-            .route("/v1/accounts/{id}", get(read::account))
+            .route(
+                "/v1/accounts/{id}",
+                get(read::account).delete(remove::remove_account),
+            )
             .route("/v1/interest", post(interest))
             .route("/v1/collections", get(read::collections))
             .route("/v1/entities", get(read::entities))
@@ -591,6 +596,25 @@ impl ApiError {
 
     fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "not found")
+    }
+
+    /// A sign-in that finds its account being removed (`DELETE /v1/accounts/{id}`).
+    fn account_removing() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "account_removing",
+            "the account is being removed; connect it again once it is gone",
+        )
+    }
+
+    /// A revocation asked for a grant that another account of the node
+    /// also holds (`DELETE /v1/accounts/{id}?revoke=true`).
+    fn grant_shared() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "grant_shared",
+            "another account of this node uses the same Google sign-in, and revoking would end its access too; remove the account without revoke",
+        )
     }
 
     fn too_many(why: &str) -> Self {

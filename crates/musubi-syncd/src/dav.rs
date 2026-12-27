@@ -215,7 +215,9 @@ pub(crate) async fn connect(
                 .sealer
                 .seal_basic(rec.tenant, rec.id, &username, &password);
             let discovery = a.engine.discovery(&rec);
-            a.control.sign_in(&rec, &tokens, Some(&found), &discovery)?;
+            if !a.control.sign_in(&rec, &tokens, Some(&found), &discovery)? {
+                return Err(ApiError::account_removing());
+            }
             Ok(rec)
         })
         .await?;
