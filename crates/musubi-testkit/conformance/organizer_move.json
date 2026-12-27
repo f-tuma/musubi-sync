@@ -1,0 +1,13 @@
+{
+  "name": "organizer_move",
+  "description": "The organizer moves a meeting: the new time reaches the provider with the attendees kept, without suppressing invitations (no Google sendUpdates=none, no SCHEDULE-AGENT), and the echo leaves the node unchanged.",
+  "kinds": ["event"],
+  "steps": [
+    {"op": "put", "ref": "m", "object": {"kind": "event", "title": "Meeting", "day": 3, "organizer": "{me}", "attendees": [{"email": "ann@example.test"}]}},
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "write", "action": "update", "ref": "m", "patch": {"start": "{day:4}T14:00:00"}},
+    {"op": "expect", "mutations": {"m": {"state": "synced"}}, "remote": [{"ref": "m", "start": {"day": 4, "hour": 14}, "attendees": {"ann@example.test": "needs-action"}, "lacks": ["SCHEDULE-AGENT"]}], "conflicts": {"m": 0}, "converged": true},
+    {"op": "expect", "unchanged": true, "max_requests": {"WRITE": 0}}
+  ]
+}

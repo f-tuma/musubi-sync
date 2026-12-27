@@ -338,17 +338,17 @@ fn floating_master_lists_an_exceptions_custom_zone() {
     );
 }
 
-/// `project` changes nothing a decoded card carries: `N` decodes in the
-/// order `project` sorts into.
+/// `project` changes nothing a decoded card carries (`N` decodes in the
+/// order `project` sorts into) but an embedded photo, whose bytes are not
+/// in the document.
 #[test]
 fn project_of_a_decoded_card_is_the_card() {
     use musubi_model::write::CodecWrite;
     for name in ["org", "vcard3_apple", "vcard4"] {
-        let c = contact(name);
-        assert_eq!(
-            <VCardCodec as CodecWrite<Contact>>::project(&c),
-            c,
-            "{name}"
-        );
+        let mut c = contact(name);
+        let projected = <VCardCodec as CodecWrite<Contact>>::project(&c);
+        c.photos
+            .retain(|p| matches!(p, musubi_model::contact::Photo::Uri { .. }));
+        assert_eq!(projected, c, "{name}");
     }
 }

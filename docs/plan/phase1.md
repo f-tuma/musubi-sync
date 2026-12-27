@@ -85,10 +85,10 @@ Podmínky z kapitoly 4.3 návrhu jsou požadavky. Fáze 1 plní všechny, které
 
 | Podmínka | Fáze 1 | Fáze 3 |
 | --- | --- | --- |
-| build s `SQLITE_DEFAULT_MEMSTATUS=0` (`LIBSQLITE3_FLAGS` v `.cargo/config.toml`) | ano | — |
+| build s `SQLITE_DEFAULT_MEMSTATUS=0` a `HAVE_FDATASYNC` (`LIBSQLITE3_FLAGS` v `.cargo/config.toml`) | ano | — |
 | `busy_timeout` jako první pragma, zápisy `BEGIN IMMEDIATE`, čtecí a zapisovací spojení zvlášť | ano | — |
 | jeden zapisovatel na soubor | ano (zapisovatel tenanta pro `main.db`) | jediný zapisovatel outboxu pro `outbox.db`: přijetí, doručení z promítnutí, výsledky doručení |
-| vlastní checkpointer: `PASSIVE` na pozadí, `TRUNCATE` v zapisovači po stránce nad prahem 64 MB, čekání na čtenáře nejvýš 10 ms, back-off 1 s nebo +32 MB; `journal_size_limit`, vysoký `wal_autocheckpoint` (jen soubory tenantů; `control.db` nemá checkpointer a drží výchozí hodnotu). Doplněno v K1: čtení i `PASSIVE` na pozadí procházejí branou v procesu, kterou `TRUNCATE` na ty 10 ms uzavře a vyprázdní (po vyprázdnění pustí čtení dál, jen `PASSIVE` čeká do konce resetu), a zapisovatel před `TRUNCATE` sám pustí `PASSIVE`. Bez toho se překrývající čtenáři střídají na starých značkách čtení, WAL se nikdy nevyprázdní a import rostl přes 256 MB; `TRUNCATE` navíc nemá na zámku checkpointu busy handler, takže souběžný `PASSIVE` ho shodí hned | ano | přijetí reset nikdy nevolá |
+| vlastní checkpointer: `PASSIVE` na pozadí jen pro WAL s commitem, který ještě není v `main.db` (od 8 MB po 50 ms, od 64 MB po 1 s, menší 10 minut od prvního takového commitu, u WAL z minulého běhu od prvního otevření tenanta; doba, kdy je tenant zavřený, se počítá, WAL po lhůtě přesune nejbližší otevření; bez takového WAL vlákno spí, dokud ho nevzbudí commit nebo otevření tenanta), `TRUNCATE` v zapisovači po stránce nad prahem 64 MB, čekání na čtenáře nejvýš 10 ms, back-off 1 s nebo +32 MB; `journal_size_limit`, vysoký `wal_autocheckpoint` (jen soubory tenantů; `control.db` nemá checkpointer a drží výchozí hodnotu). Doplněno v K1: čtení i `PASSIVE` na pozadí procházejí branou v procesu, kterou `TRUNCATE` na ty 10 ms uzavře a vyprázdní (po vyprázdnění pustí čtení dál, jen `PASSIVE` čeká do konce resetu), a zapisovatel před `TRUNCATE` sám pustí `PASSIVE`. Bez toho se překrývající čtenáři střídají na starých značkách čtení, WAL se nikdy nevyprázdní a import rostl přes 256 MB; `TRUNCATE` navíc nemá na zámku checkpointu busy handler, takže souběžný `PASSIVE` ho shodí hned | ano | přijetí reset nikdy nevolá |
 | omezená délka čtecích transakcí; dlouhá čtení přes backup API nebo `VACUUM INTO` | ano: rozsah je stránkovaný, export a záloha jdou přes backup API | — |
 | id se nikdy znovu nepoužijí | `changes.seq` je `AUTOINCREMENT` | id mutací `AUTOINCREMENT` |
 | stránka příjmu jedna transakce `synchronous=NORMAL` | ano | — |
@@ -140,8 +140,10 @@ pub trait TenantStore: Send {
     fn set_collection_state(&mut self, col: CollectionId, s: &CollectionStatus)
         -> Result<(), StoreError>;                                                   // 20 stav, chyba, pokrytí
     fn extend_occurrences(&mut self, w: &OccurrenceWrite) -> Result<(), StoreError>; // 21
-    fn prune(&mut self, older_than: Timestamp) -> Result<PruneInfo, StoreError>;     // 22 náhrobky; osiřelá raw bez ohledu na stáří
-    fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError>; // 23
+    fn prune_clock(&mut self, now: Timestamp, older_than: Timestamp)
+        -> Result<PruneClock, StoreError>;                                           // 22 pojistka hodin: podezřelý skok vynechá jeden běh
+    fn prune(&mut self, older_than: Timestamp, step: PruneStep)
+        -> Result<PruneInfo, StoreError>;                                            // 22 jeden omezený krok; osiřelá raw bez ohledu na stáří
 
     // Fáze 3 (soubor outboxu), zde jen pro tvar:
     // fn accept(&self, m: &MutationWrite) -> Result<Accepted, AcceptError>;        // outbox.db, FULL
@@ -164,7 +166,7 @@ Závazné signatury, typy a jejich kontrakty jsou od K0 v `crates/musubi-model/s
 - Pojistka hromadného mazání: `unseen_count` řekne, kolik položek by `finish_full_read` smazal, `unseen` vrátí jejich klíče po stránkách (keyset podle klíče). Engine je ověří přes `Provider::fetch`; objekty, které stále existují, znovu označí jako viděné přes `apply_page` s `read: Some(r)`, `cursor: None` a klíči v `unchanged` (nebo v `upserts`, pokud se změnily). Zbytek smaže `finish_full_read`.
 - `finish_full_read` označí nepřítomnou položku za smazanou i s entitou. To platí jen ve fázi 1, kde má entita jedno umístění. Ve fázích 3 a 4 s více umístěními nepřítomnost položky jen odpojí dané umístění a entita zůstane (návrh 12.7); operace se tehdy změní.
 - `purge_collection` odstraní kolekci, kterou engine přestal synchronizovat (zmizela z úplného objevení a je to potvrzené, nebo se odpojuje její účet): náhrobky všech položek s entitami a výskyty, záznamy v žurnálu, smazání kolekce. Její `CollectionId` se znovu nepoužije. Tím má `CollectionState::gone` operaci, která ho ukončí.
-- `CollectionStatus` nese i `synced_at` (konec posledního úspěšného čtení jakéhokoli průchodu, návrh 3.1) a `full_read_at` (konec posledního dokončeného úplného čtení) pro stav v API.
+- `CollectionStatus` nese i `synced_at` (konec posledního úspěšného čtení jakéhokoli průchodu, návrh 3.1; delta ho zapíše v commitu své poslední stránky přes `PageWrite::synced_at`, a když nic nepřinesla, drží ho jen engine v paměti, takže po restartu může být starší, nikdy novější než čtení) a `full_read_at` (konec posledního dokončeného úplného čtení) pro stav v API.
 - Hash surového obsahu je SHA-256 (`Raw::hash`, typ `RawHash`).
 - Každá položka nese `schema_version` kanonického tvaru (`Kind::SCHEMA_VERSION`) a `mapping_version` kodeku; `ItemState` vrací obojí, takže zapisovatel pozná položku dekódovanou starším tvarem. Operace, která takové položky vyjmenuje pro nové dekódování ze surové vrstvy, ve fázi 1 není: `Event::SCHEMA_VERSION` je 1 a nic se nepřevádí. Přidá ji první změna kanonického tvaru (nejpozději fáze 2).
 - Výjimky série u Googlu jsou ve fázi 1 samostatné položky a entity. Spojuje je `Correlation { uid, recurrence_id }`: výskyt hlavní série nahrazený výjimkou se z `range` vynechá. `recurrence_id` je `Timestamp` (stejně v `OccurrenceRow`, `RangeCursor` a `OccurrenceView`): u výskytu v zóně skutečný okamžik; u plovoucího a celodenního výskytu místní datum a čas zapsaný, jako by byl v UTC. Obě strany korelace tak porovnávají stejná čísla bez zóny.
@@ -188,7 +190,8 @@ Obnova (`restore`) je offline příkaz `musubi-syncd restore`, ne operace traitu
 Invarianty, které hlídají kontraktní testy traitu (běží proti každé implementaci):
 
 - stránka je celá i s kurzorem, nebo není vůbec;
-- opakovaná stránka se stejnými validátory nezmění položky, entity ani žurnál a neposune `seq`; jen zaznamená, že ji úplné čtení vidělo;
+- opakovaná stránka se stejnými validátory nezmění položky, entity ani žurnál a neposune `seq`; jen zaznamená, že ji úplné čtení vidělo; mimo úplné čtení a se stejným kurzorem nezapíše nic (žádná stránka ve WAL);
+- commit přepíše jen stránky tabulek a indexů, jejichž hodnoty se mění: přejmenování nesahá na výskyty ani na indexy položek a entit; přesný seznam pro každý druh commitu hlídá test `musubi-syncd/tests/pages.rs`;
 - `seq` roste a nikdy se znovu nepoužije, ani po prořezu a pádu;
 - dokud je úplné čtení `r` aktivní, každá stránka kolekce (i delta stránka po jeho poslední stránce) označí své klíče jako viděné čtením `r`; `finish_full_read(col, r)` projde jen po stránce `r` s `last` a označí jako smazané jen živé položky, které `r` nevidělo;
 - jedna položka na (kolekce, vzdálený klíč), jedna entita na položku (ve fázi 1);
@@ -293,7 +296,7 @@ K0 ─┬─ K1 úložiště ──┬─ K5 engine ─────────�
   - syntetický import 50 000 událostí se souběžnými čtenáři: největší WAL nepřekročí 256 MB a `stats()` hlásí délky `TRUNCATE` a neúspěšné resety; v release buildu (CI ho tak pouští) proběhne aspoň jeden `TRUNCATE`, neúspěšných resetů není víc než úspěšných a nejdelší čekání čtení na bránu je do 50 ms bez ohledu na rychlost fsync (`SqliteTenant::gate_wait_max`, protože `StoreStats` je typ modelu);
   - záloha za běhu zápisu přes backup API, obnova do nového adresáře: `range` a `changes` vrací totéž co zdroj k okamžiku zálohy;
   - líná migrace při otevření: tenant se starší verzí schématu se otevře a migruje, novější verzi odmítne;
-  - LRU zavře nejdéle nepoužitý soubor a znovuotevření je pod 1 ms (měří se, nehlídá).
+  - LRU zavře nejdéle nepoužitý soubor a znovuotevření je pod 1 ms (měří se, nehlídá). Tenanta, kterého 20 minut nikdo neotevřel, zavře checkpointer, ať je otevřených kolik chce: jeho spojení drží asi 1 MB haldy. Doba je delší než nejdelší běžný interval dotazu (15 minut ± 10 %) a kratší než interval spícího účtu a účtu s push kanálem (hodina): dotaz, který tenanta musí znovu otevřít, stojí čtyři synchronizace místo tří a přepsání obou souborů `-shm`.
 - **Závisí na:** K0.
 - **Souběžně:** K2, K3, K4.
 
@@ -368,7 +371,7 @@ K0 ─┬─ K1 úložiště ──┬─ K5 engine ─────────�
   - `musubi-syncd backup` a `restore` fungují nad běžícím, respektive zastaveným uzlem.
 - **Zpevnění po bezpečnostní revizi (krok 1):** krátkodobý token platí nejvýš 15 minut a nese id podpisového klíče (`mt1.<kid>.<payload>.<podpis>`), zapečetěný token účtu nese id klíče v hlavičce i v AAD; správcovský klíč musí mít aspoň 32 znaků, nesmí vypadat jako klíč API ani token a porovnává se v konstantním čase. Cesty mimo `/v1/stream` a zálohu mají společný limit souběhu a časový limit 30 s (`503`), těla požadavků nejvýš 64 KiB. Oznámení o commitu jdou přes `watch` kanál pro každého tenanta (ne společný `broadcast`); tenant má nejvýš 16 otevřených streamů (další dostane `429`), stream tokenu končí s jeho `exp` a stream klíče do minuty po jeho odvolání. Kurzor za hlavou žurnálu dostane `410 cursor_ahead` (uzel obnovený ze starší zálohy). Zálohy, obnovená data a datový adresář mají práva `0700`/`0600`; `restore` kopíruje přes dočasný soubor, `fsync` a přejmenování; po chybě nebo pádu stačí `restore` spustit znovu (fáze 3, kapitola 3.5: rozepsanou obnovu smaže sám, log přijetí nechá).
 - **Podmínka kroku 2:** smazání tenanta nebo účtu zastaví jeho watch kanály dřív, než se smažou tokeny účtu. Splněno v kroku 2: `DELETE /v1/admin/tenants/{id}` volá pro každý účet `Engine::remove_account` (kanály se odhlásí s tokeny účtu), teprve potom smaže řádky, úložiště a kanál oznámení tenanta. Samostatné mazání účtu API fáze 1 nemá.
-- **Krok 2 (spojení s K4 a K5):** uzel staví `Engine` nad `musubi-google` a sdíleným `CommitBus` (commit tenanta → `notify` → SSE) a `serve` ho spouští. Callback OAuth po uložení zapečetěného tokenu zavolá `Engine::connect` (zjištění kolekcí, `connecting` → `active`). Webhook po `PushSource::verify` zařadí `Engine::push_job` a odpoví do 50 ms. Adresa kanálů je `public_url` + `v1/webhooks/google`. `GET /v1/entities` vrací `unindexed`. Existující datový adresář dostane při startu i při `restore` práva `0700`; soubory zálohy (`VACUUM INTO`) vznikají rovnou s `0600` a rodičovské adresáře zálohy s `0700`. Celou cestu ověřuje test `google_account_syncs_end_to_end_and_removal_stops_its_channel` proti falešnému serveru Google z K3.
+- **Krok 2 (spojení s K4 a K5):** uzel staví `Engine` nad `musubi-google` a sdíleným `CommitBus` (commit tenanta → `notify` → SSE) a `serve` ho spouští. Callback OAuth uloží v jedné transakci zapečetěný token a úlohu `Engine::discovery` (zjištění kolekcí, `connecting` → `active`). Webhook po `PushSource::verify` zařadí `Engine::push_job` a odpoví do 50 ms. Adresa kanálů je `public_url` + `v1/webhooks/google`. `GET /v1/entities` vrací `unindexed`. Existující datový adresář dostane při startu i při `restore` práva `0700`; soubory zálohy (`VACUUM INTO`) vznikají rovnou s `0600` a rodičovské adresáře zálohy s `0700`. Celou cestu ověřuje test `google_account_syncs_end_to_end_and_removal_stops_its_channel` proti falešnému serveru Google z K3.
 - **Závisí na:** K1 (čtecí API může začít hned); K4 a K5 pro spojení.
 - **Souběžně:** K5.
 
@@ -448,7 +451,7 @@ Viz K3. Je to jediný „poskytovatel" v CI. Scénáře jsou jazykově neutráln
 
 ### 6.5 Benchmarky
 
-Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešnému serveru s nastavitelnou odezvou. Na sdílených runnerech GitHubu jsou čísla hlučná, proto PR hlídá jen řádové regrese v malém měřítku a plné rozpočty běží v noci a na vyhrazeném stroji.
+Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešnému serveru s nastavitelnou odezvou. Běží na vývojovém stroji přes `scripts/ci.sh`: plný běh hlídá malé měřítko, `--nightly` plné rozpočty.
 
 | # | Cíl (kapitola 5.1) | Jak | Rozpočet |
 | --- | --- | --- | --- |
@@ -462,10 +465,13 @@ Měří je `musubi-testkit` (binárka `bench`) proti `musubi-syncd` a falešném
 | B7n | vlákna v normálních mezích | 10 000 účtů, dotaz každých 120 s (spodní normální mez, každý dotaz zapisuje stav kolekce) | pod 512 KiB na účet a nejvýš 128 vláken v každém okamžiku |
 | B8 | cena kodeku | `decode` na událost, mikrobenchmark | nahlásit a hlídat regresi |
 | B9 | rekurence | 10 000 sérií v okně 2026–2031 (fáze 0: 2,2–3,1 s) | hlídat regresi |
+| W1 | uzel v klidu | 0 a 2 spící účty, 10 s: v kolika sekundách se některé vlákno probudilo (`voluntary_ctxt_switches`), zapsané bajty a CPU | nejvýš 5 sekund z 10, 0,1 KiB/s a 5 ms CPU/s |
+| W2 | cena dotazu | dotaz na nezměněnou kolekci 20 událostí, nejlevnější (`sync-token`) a nejdražší (bez ETagu) odpověď serveru | 64 a 95 KiB zapsaných na dotaz, 1 a 2,5 požadavku |
+| W3 | cena změny | 2 účty nad falešným Googlem: dávka 50 vytvoření, úprav a smazání, 20 úprav po jedné | nejvýš jedno čtení na účet a okno `COALESCE`, v dávce 4,5 KiB zapsaných na změnu a 1 KiB za každé čtení, 125 KiB na jednotlivou změnu; nuly psané před WAL se nepočítají |
 
 Provedení (K7):
 
-- `bench` spouští sestavenou binárku `musubi-syncd` (vedle sebe, nebo `--syncd`) jako podproces a falešný server v sobě; `--only B1,B3` vybere část. `--smoke` běží v malém měřítku a hlídá řádově: selže až nad desetinásobkem rozpočtu. Plné rozpočty hlídá noc.
+- `bench` spouští sestavenou binárku `musubi-syncd` (vedle sebe, nebo `--syncd`) jako podproces a falešný server v sobě; `--only B1,B3` vybere část. `--smoke` běží v malém měřítku a hlídá volné meze z tabulky níže. Plné rozpočty hlídá `--nightly`.
 - B3 nepoužívá seed falešného serveru (ten soustředí události do ±30 dní), ale vlastního tenanta: 4 950 jednotlivých událostí rozložených do ±2,5 roku a 50 otevřených týdenních sérií.
 - B8 a B9 jsou benchmarky crates (`cargo bench -p musubi-google -p musubi-recurrence --benches`, `MUSUBI_BENCH_SMOKE=1` pro malé měřítko), protože `musubi-testkit` nesmí záviset na `musubi-google` ani `musubi-recurrence`. B9 používá syntetickou sadu (denní, týdenní, měsíční a roční pravidla ve třech zónách a plovoucí čas), ne korpus fáze 0, a hlídá horní mez fáze 0.
 
@@ -484,10 +490,64 @@ Výsledky (K7, plný běh na nečinném stroji, 20 jader, release):
 | B8 | 1,42 µs na událost | nahlásit |
 | B9 | 0,70 s (2 349 408 výskytů) | pod 3,1 s |
 
-- **B5 před opravou chybělo:** p99 50–57 ms. Webhook v `musubi-syncd` zařazoval push úlohu přímo do řídicího úložiště, takže čekala po `COALESCE` ještě na další tik pruhu (50 ms). Webhook teď volá `Engine::on_push` a `enqueue` pruh probudí, když je úloha splatná do 1 s; delší úlohy najde tik. První noční běh na sdíleném runneru (4 jádra) pak měl p99 z 20 vzorků 42,6 ms při p50 3,4 ms; lokálně ani na 4 zatížených jádrech se to nezopakovalo. p99 z 20 je prostě nejhorší vzorek, proto B5 teď měří 200 vzorků (lokálně p99 4,7 ms).
+- **B5 před opravou chybělo:** p99 50–57 ms. Webhook v `musubi-syncd` zařazoval push úlohu přímo do řídicího úložiště, takže čekala po `COALESCE` ještě na další tik pruhu (50 ms). Webhook teď volá `Engine::on_push` a pruh spí do splatnosti nejbližší úlohy (`ControlStore::next_due`); dřívější úloha ho probudí hned po commitu (`on_earlier_job`). Spánek končí nejpozději po 30 s; úloha, kterou najde až tahle mez, je chyba, takže se zaloguje a počítá (`late_wakes` ve `stats`). První noční běh na sdíleném runneru (4 jádra) pak měl p99 z 20 vzorků 42,6 ms při p50 3,4 ms; lokálně ani na 4 zatížených jádrech se to nezopakovalo. p99 z 20 je prostě nejhorší vzorek, proto B5 teď měří 200 vzorků (lokálně p99 4,7 ms).
 - **B7 a vlákna:** dřív měl každý tenant vlastní vlákno zapisovače navždy, pak do `Config::writer_idle` (30 s) bez práce. Teď zapisovač vlastní vlákno nemá (kap. 9, bod 6): zápisy běží ve sdíleném blokovacím poolu tokio a nečinný zapisovač po `writer_idle` jen zavře svůj handle (test: zapisovač zavřený a znovu otevřený nic neztratí). Vlákna nerostou s počtem účtů ve spánku ani v normálních mezích: pracovní vlákna runtime (počet jader) a blokovací pool tokio (strop 512, nečinné vlákno končí po 10 s), který naplní jen souběžná práce, tedy úlohy pruhů (`sync_concurrency` + `background_concurrency`) a API. `bench` selže nad 128 vlákny v kterémkoli okamžiku běhu B7 i B7n nebo nad 512 KiB RSS na účet. Navazující práce: připojení 10 000 účtů trvalo 377 s (úplné čtení po jednom), měřit znovu s K8.
 - **Noční B5 a B7 (listopad 2026):** B5 na CI občas naměřilo p99 125–158 ms při p50 3,5 ms. Jediný fsync s `FULL` na cestě od push notifikace k SSE mimo 150 ms koalescenčního okna, které B5 odečítá, byl pronájem úlohy (`lease_due`) v `control.db` (zařazení úlohy webhookem je také `FULL`, ale leží uvnitř okna) a jeho ocas na disku runneru je přesně tahle odlehlá hodnota (lokálně na btrfs zastávky 11–77 ms jen mezi probuzením pruhu a pronájmem, na tmpfs žádné). Pronájem se teď zapisuje s `NORMAL` (kap. 3.1), rozpočet zůstává 20 ms. B7 jednou našlo 1 116 vláken zapisovače: účty v běhu nespaly, jen byly v normálním režimu, takže People (bez push) se poprvé dotázalo asi 480 s po připojení, zatímco připojení 10 000 účtů trvá na CI 400–750 s, a zápis každého dotazu probudí zapisovač tenanta na `writer_idle`. B7 proto dává spící meze místo normálních, stejně jako D2.
+- **Malý WAL sbírá commity (prosinec 2026):** první commit po checkpointu, který přesunul všechno, začne WAL znovu a SQLite přitom synchronizuje novou hlavičku, ať soubor zůstal, nebo byl zkrácen. Když se malý WAL přesouval 1 s po commitu, stál osamocený commit 4 synchronizace (hlavička, commit, WAL a `main.db` při checkpointu), teď 1. WAL pod 256 KiB s nepřesunutými commity zůstává i po zavření tenanta a další otevření na něj naváže: tenanti střídaní v omezeném počtu otevřených stojí v ustáleném stavu 2,3 až 3,0 synchronizace na dotaz se zápisem místo 6,0 (128 tenantů, 16 otevřených, 10 kol). Prvních pár zápisů stojí 2; commit jedné změněné události ale přidá asi 80 KiB WAL, takže třetí až čtvrtý překročí 256 KiB a zavření pak WAL přesune. Cena je místo na disku, nejvýš asi 0,3 MiB na zavřeného tenanta (`-wal` a `-shm`; změřeno 135 MiB pro 512 tenantů, dřív 5 MiB), u malých tenantů víc než samotný `main.db` (107 MiB vedle 96 MiB), a čtení WAL při prvním otevření: 2,1krát až 2,4krát pomalejší (dva střídané páry běhů s 512 tenanty, `heavy --measure`: p50 1,79 ms místo 0,85 ms a 1,08 ms místo 0,45 ms).
+- **Commit přepisuje WAL, který už je dost dlouhý (prosinec 2026):** commit, který soubor WAL prodlouží, čeká na ext4 a XFS na dvě vyprázdnění mezipaměti disku: jedno pro rámce, druhé pro žurnál souborového systému s novou délkou. Přibalené SQLite navíc volalo `fsync` místo `fdatasync`, takže na žurnál (kvůli času změny) čekal i commit, který soubor jen přepsal. SQLite se teď překládá s `HAVE_FDATASYNC` a zapisovač drží za posledním rámcem aspoň 128 KiB nul: soubor prodlužuje na mocninu dvou, nejvýš na 4 MiB, a nuly synchronizuje až příští commit. Změřeno ve VM na virtio disku, 60 commitů po 250 ms na ext4: 2,02 → 1,15 vyprázdnění na commit, p50 35 → 14 ms. Nad 4 MiB (dlouhá dávka nebo import) se soubor prodlužuje jako dřív. Zavření tenanta nuly odřízne (soubor zkrátí na poslední rámec), takže zavřený tenant zabírá stejně jako dřív; delší soubor zůstane jen otevřenému tenantovi a po pádu procesu, do dalšího zavření. Cena je zápis nul při každém prodloužení, takže tenant s pár commity na WAL nic nezíská. Změřeno ve VM na ext4, 512 tenantů po třech dotazech se zápisem, pět běhů starého a nového sestavení ve střídavém pořadí (mediány): dva commity p50 11,5 → 11,2 ms a p99 30 → 26 ms, 47 → 51 KiB na commit, zastavení 4,7 → 8,9 ms, soubory WAL po zavření 99 MiB v obou. Na btrfs jsou vyprázdnění vždy dvě, proto se tam WAL dopředu nepíše; stejně tak na každém jiném souborovém systému, na kterém přínos není změřený.
 - **Úklid WAL napříč tenanty:** sdílené vlákno checkpointů zdrží PASSIVE ostatních tenantů o 0,3–0,5 s za pomalý `TRUNCATE`. V B2 a B3 (jeden tenant) se to neprojeví; dopad na čtenáře během importu ukazuje B6.
+
+**Malé měřítko dá verdikt i na vytíženém stroji.** Časy v něm mají volné meze (rozpočet krát `smoke_factor` v `bench`) a u časů, které čekají na disk, se soudí jen mediány. Krok `bench-smoke` proto nečeká na volný stroj a končí vždy splněno, nebo nesplněno. Krok `bench-smoke-crates` (B8, B9, D3) má meze blízko naměřených hodnot, a proto soudí čas procesoru vlastního vlákna (`CLOCK_THREAD_CPUTIME_ID`), do kterého se čekání na procesor nepočítá; čas na hodinách jen vypíše. Meze zůstaly stejné. Na jádře sdíleném se čtyřmi dalšími vytíženými procesy trvaly B8 a B9 na hodinách pětkrát déle (6,4 µs a 0,51 s, obojí nad mezí), jejich čas procesoru se nezměnil (1,27 µs a 0,10 s). Přísné rozpočty soudí jen `--nightly`.
+
+Co která kontrola zachytí:
+
+- **Volná mez** zachytí pod zátěží zhruba trojnásobné zpomalení, v klidu až mnohem větší (poslední sloupec tabulky proti naměřeným hodnotám).
+- **Vzorek minus vlastní měření disku** (Z7 a B5, medián, mez dvojnásobek rozpočtu: 30 a 40 ms) z velké části nezávisí na tom, jak rychlý je disk zrovna teď. Při zátěži 11 až 30 dal v Z7 beze změny 6,7 až 15,0 ms, s úklidem WAL outboxu v každém zápisu 37,4 a 43,7 ms, takže takové zpomalení zachytí. S jednou synchronizací navíc dal 16,5 a 23,8 ms, a tu od šumu nerozliší.
+- **Jednu synchronizaci navíc** zachytí jen přesný počet: test `crates/musubi-syncd/tests/syncs.rs` pustí skutečný uzel a spočítá na úrovni systémových volání každý `fsync` a `fdatasync` zápisu a změny z Googlu, zvlášť pro log přijetí, `main.db`, outbox a `control.db`, i po checkpointu. Na rychlosti stroje nezávisí. Obě úpravy z předchozího bodu v něm padají.
+
+„V klidu" je z 23. 12. 2026, Intel Core Ultra 7 265K, jádra 0–7, btrfs na disku bez PLP; ostatní procesy braly 0,13 CPU. „Pod zátěží" je horší ze dvou běhů téhož dne při zátěži 15 až 21, kdy běžely tři části `bench --smoke` najednou a jeden sync trval kolem 16 ms.
+
+| # | V klidu | Pod zátěží | Mez v malém |
+| --- | --- | --- | --- |
+| B1, jediný vzorek | 884 ms | 1 079 ms | 4 s (×4) |
+| B2 | 307 ms | 342 ms | 1 s (×2) |
+| B3, B3t (`kind=event`), B4 | nejvýš 1,1 ms | 1,3 ms | 50 ms (×5) |
+| B5, medián | 10,5 ms | 21,4 ms | 200 ms (×10) |
+| B7, B7n | 1 498 KiB na účet | 1 591 KiB | 2 560 KiB (×5: pevný růst uzlu se dělí 20 účty místo 10 000) |
+| Z2, medián | 10,7 ms | 169,4 ms | 500 ms (×10) |
+| Z7, medián | 10,8 ms | 90,4 ms | 300 ms (×20) |
+| B8 | 1,26 a 1,42 µs | 1,49 µs | 5 µs, platí i pro plné měřítko |
+| B9 | 0,10 s | 0,14 s | 0,31 s |
+
+B6 (velikost WAL) a počty požadavků a vláken na rychlosti stroje nezávisí. B3, B3t a B4 berou i v malém 200 vzorků, protože p99 z méně než 100 je nejhorší vzorek.
+
+**W1 až W3 jsou počty, ne časy** (`counts.rs`): v malém i plném běhu mají stejnou velikost i meze. Naměřeno 24. 12. 2026, ostré sestavení, jádro 7.3.9; vedle něj týž uzel bez #166. Všechno v klidu. btrfs: dva běhy. ext4 a XFS: vývojové sestavení, čtyři běhy a bez #166 tři, ve virtuálním stroji se čtyřmi CPU, na obrazu 2 GiB přes smyčkové zařízení. Sloupec bez #166 je rozsah přes všechny tři.
+
+| | btrfs | ext4 | XFS | Bez #166 | Mez |
+| --- | --- | --- | --- | --- | --- |
+| W1, sekundy z 10, v nichž uzel běžel | 2 | 2 | 2 | 2 | 5 |
+| W2 se sync tokenem, KiB na dotaz | 52,9–53,4 | 52,9 | 52,9 | 56,7–57,0 | 64 |
+| W2 bez ETagu, KiB na dotaz | 77,1–78,3 | 78,0–78,3 | 78,0–78,3 | 78,3–80,0 | 95 |
+| W3 dávka vytvoření, KiB na změnu | 4,4–4,6 | 4,5–4,9 | 4,2–4,6 | 4,2–4,7 | 6,5 při dvou čteních |
+| W3 dávka úprav, KiB na změnu | 3,2–3,6 | 3,2–3,4 | 2,8–3,5 | 3,4–4,6 | 6,5 při dvou čteních |
+| W3 dávka smazání, KiB na změnu | 3,3–3,4 | 2,6–4,5 | 2,8–4,5 | 2,7–4,6 | 6,5 při dvou čteních |
+| W3 jednotlivá úprava, KiB | 115,1–115,5 | 110,6–115,5 | 114,7–115,5 | 138,4–144,1 | 125 |
+
+Meze platí na všech třech souborových systémech. Na ext4 a XFS píše uzel před WAL `main.db` a log přijatých zápisů nuly (`phase3.md` 3.1), podle téže funkce (`gains_from_ahead`), jejíž výsledek při startu vypíše pro adresář dat i pro adresář toho logu, protože ten může ležet jinde. Bench odečte nuly před WAL. Kolik jich bylo, zjistí z commitů v souboru a z pravidla uzlu (`wal.rs` v `musubi-testkit`): po commitu, za kterým zbývá méně než 128 KiB, se soubor doplní na mocninu dvou, nejvýš na 4 MiB. Zbytek prodloužení jsou rámce a ty se neodečítají nikdy. Délky WAL se na začátku i na konci fáze čtou před `wchar` i po něm a platí, jen když se shodují a každá je 0, konec rámce nebo krok růstu; jiná délka je zápis nul zastavený uprostřed. Shodu s uzlem hlídá `tests/checkpoint.rs` v `musubi-store-sqlite`. Log přijatých zápisů ve W1 až W3 neroste, neodečítá se z něj nic. Když uzel řádek nevypíše (starší sestavení) nebo se nuly od rámců rozlišit nedají nebo se délky neustálí, jsou řádky se zapsanými bajty NOT VALID a ostatní se posoudí. Nuly přicházejí po skocích, které soubor zdvojnásobí, takže fáze má celý skok, nebo žádný, a mez nad součtem by hlídala jen to, kam skok padl. S nulami vychází na ext4 a XFS dotaz bez ETagu na 104–105 KiB, změna v dávce vytvoření na 9,3–10,0 a jednotlivá úprava na 187–195 KiB, s #166 i bez něj.
+
+Mez jednotlivé úpravy leží mezi uzlem s #166 a bez něj a pustí navíc dva zápisy 4 KiB. Dvacet úprav se měří jako jedna fáze: commity `control.db`, které doběhnou až po oznámení změny, by jinak nepatřily k žádné. Ve W2 a v dávkách se obě sestavení liší jen o málo, jejich meze proto #166 nehlídají. Když zápisů právem přibude, mez se posune podle nového měření.
+
+Časovač, který uzel budí každou sekundu, dá ve W1 10 sekund z 10 a mezí neprojde (vyzkoušeno na checkpointeru). Sekundy se počítají místo probuzení proto, že jednorázová událost na zatíženém stroji probudí všechna vlákna naráz a počet probuzení pak přeroste i mez, která by časovač chytila. Dávka se na pomalejším stroji rozdělí do více čtení a každé stojí asi 1 KiB na změnu, proto mez dávky počítá s čteními, která opravdu proběhla, a ta mají vlastní strop.
+
+Zapsané bajty (`wchar`) zahrnují i odpovědi na sockety. Synchronizace disku v nich vidět nejsou; počet commitů hlídá `cost.rs` v `musubi-engine`.
+
+**Plný běh soudí v Z7 a B5 uzel, ne disk.** Zápis v Z7 čeká na čtyři synchronizace za sebou (přijetí, promítnutí, `Sent`, stav poskytovatele s výsledkem; po checkpointu `main.db` ještě na pátou, viz `phase3.md` 4.1), inkrement v B5 na jednu (commit poslední stránky, který nese změnu i stav kolekce), takže oba časy určuje hlavně disk. Těsně před každým vzorkem se proto změří samotný disk se stejným sledem synchronizací ve stejném souborovém systému: za zápis do logu přepis 4 KiB a `fdatasync` (log na ext4 a XFS píše do rezervy z nul, `phase3.md` 3.1), za commit v `main.db` přepis tří rámců WAL a `fdatasync`.
+
+- Rozpočty jsou v Z7 p50 pod 15 ms a p99 pod 20 ms z 2 000 zápisů, v B5 p99 pod 20 ms z 200.
+- Každý se posuzuje, jen když je tentýž percentil samotného disku pod polovinou meze (u p50 v Z7 pod 7,5 ms). Jinak je výsledek NOT VALID: ani splněno, ani nesplněno. Souhrn `scripts/ci.sh` takový krok jmenuje hned pod výsledkem a běh kvůli němu není zelený.
+- Hlásí se i, o kolik byl každý vzorek delší než měření disku těsně před ním. Dvě chvíle disku se liší, takže jednotlivý rozdíl může být i záporný a jeho p99 určují hlavně zásahy disku; o uzlu vypovídá p50.
+
+První plný běh Z7 (23. 12. 2026, `heavy --measure`) padl na pomalý disk: samotný disk p50 43,5 ms a p99 98,0 ms, Z7 p50 58,0 ms a p99 127,1 ms, takže je celý NOT VALID.
 
 Přijetí zápisu (p99 pod 10 ms, během importu téhož tenanta pod 20 ms) se měří až ve fázi 3, se souborem outboxu. Odezvu Googlu změří K8.
 
@@ -515,7 +575,7 @@ Výsledek je v [`docs/research/phase1/live-google.md`](../research/phase1/live-g
 
 ## 7. CI
 
-GitHub Actions, workflow `.github/workflows/ci.yml`, akce připnuté na SHA, cache `Swatinem/rust-cache`. Každý job s `--locked`.
+Platný seznam kontrol je v `scripts/ci/steps.toml`. Spouští je `scripts/ci.sh` na vývojovém stroji (viz `CONTRIBUTING.md`); workflow `.github/workflows/ci.yml` volá tentýž skript a na GitHubu je zatím vypnutý. Tabulka níže je původní plán fáze 1.
 
 | Job | Příkaz | Kdy |
 | --- | --- | --- |
@@ -537,7 +597,7 @@ Ověřeno v K0 (cargo-deny 0.20) proti dnešnímu stromu a proti zkušebnímu cr
 - **bans:** `multiple-versions` jako chyba; každá výjimka (`skip`) s důvodem a crate, který ji tahá, přidá ten kontrolní bod, který závislost přináší. K0 žádnou nepotřebuje. Předpoklad fáze 0 o `p256`/`p384` a `ed25519-dalek` neplatí: dvě verze těchto crates tahá `openidconnect`, který fáze 1 nepoužívá. Plný strom místo toho potřebuje výjimky pro `base64` 0.22/0.23, `getrandom` 0.2/0.3/0.4, `hashbrown` 0.14/0.16/0.17, `rand` 0.8/0.9 (s `rand_chacha`, `rand_core`), `syn` 2/3, `thiserror` 1/2 (s `thiserror-impl`, přes `oauth2`) a `r-efi` 5/6. Dalším duplicitám se vyhneme volbou verzí: `sha2` 0.10 a `aes-gcm` 0.10 (stejná generace RustCrypto jako `jsonwebtoken`), `tower-http` 0.6 (stejně jako `reqwest`). `oauth2` s `default-features = false` (jinak tahá `reqwest` 0.12) a vlastním HTTP klientem. `reqwest` 0.13 s funkcí `rustls` tahá `aws-lc-rs` (C a CMake), který návrh odmítl; K4 použije `rustls-no-provider` s `ring`. Interní závislosti ve workspace mají `version` vedle `path`, jinak je `wildcards = "deny"` hlásí. Směr závislostí `cargo-deny` nehlídá (kapitola 2). K6 `oauth2`, `jsonwebtoken`, `aes-gcm` ani `sha2` nepřidal (vše přes `ring`), takže výjimky předpokládané kvůli nim nejsou potřeba;
 - **sources:** jen crates.io; git závislosti zakázané (převzaté jádro `rrule` je vendored kód, ne git závislost).
 
-`LIBSQLITE3_FLAGS="-DSQLITE_DEFAULT_MEMSTATUS=0"` je v `.cargo/config.toml`, takže platí lokálně i v CI. Test v K1 ověří, že build volbu opravdu má (`PRAGMA compile_options`).
+`LIBSQLITE3_FLAGS="-DSQLITE_DEFAULT_MEMSTATUS=0 -DHAVE_FDATASYNC"` je v `.cargo/config.toml`, takže platí lokálně i v CI. Test v K1 ověří, že build první volbu opravdu má (`PRAGMA compile_options`). Druhou SQLite nehlásí, test proto kontroluje proměnnou, se kterou se překládalo.
 
 Přehled licencí pro distribuci (`cargo-about`) přijde s prvním vydáním binárky, ne ve fázi 1.
 

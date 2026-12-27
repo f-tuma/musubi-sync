@@ -9,14 +9,15 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use musubi_engine::{
-    Body, EngineError, MutationStatus, Proposal, Resolve, Resolved, Submitted, candidates,
+    Body, Durable, EngineError, MutationStatus, Proposal, Resolve, Resolved, Restoring, Submitted,
+    candidates, deleted_candidates,
 };
 use musubi_model::control::Scope;
 use musubi_model::event::PatchObject;
 use musubi_model::store::{DeliveryState, DueDelivery, MutationOp, Pos};
 use musubi_model::{
-    CollectionId, EntityId, EntityKind, MutationError, RemoteKey, Storage, StoreError, TenantId,
-    TenantStore,
+    Chain, CollectionId, EntityId, EntityKind, MutationError, RemoteKey, Storage, StoreError,
+    TenantId, TenantStore,
 };
 use musubi_store_sqlite::acceptlog::{AcceptLogError, Accepted, Acceptor, AcceptorOptions, Ticket};
 use musubi_store_sqlite::{SqliteControl, SqliteStorage};
@@ -49,6 +50,8 @@ pub(crate) fn open_acceptor(
     let rt = tokio::runtime::Handle::try_current()
         .map_err(|e| format!("the accept log needs the async runtime: {e}"))?;
     let mut o = AcceptorOptions::new(c.accept_log_dir(), c.data_dir.join("tenants"));
+    o.lost = storage.lost_outboxes();
+    o.open_outboxes = crate::descriptors::open_outboxes(c);
     let cue = engine.clone();
     o.on_applied = Some(Arc::new(move |tenant, _| {
         let e = cue.clone();
@@ -62,18 +65,19 @@ pub(crate) fn open_acceptor(
     let acceptor = Arc::new(Acceptor::open(control.clone(), o).map_err(|e| e.to_string())?);
     storage.set_outbox_writer(acceptor.outbox_writer());
     let log = Arc::downgrade(&acceptor);
-    engine.record_log(Arc::new(move |cmd| {
+    engine.record_log(Arc::new(move |cmd, durable| {
         let a = log.upgrade().ok_or(EngineError::Stopped)?;
-        a.log()
-            .and_then(|l| l.submit(cmd))
-            .and_then(Ticket::wait)
-            .map_err(|e| StoreError::Backend(e.into()).into())
+        match durable {
+            Durable::Now => a.record(cmd).and_then(Ticket::wait),
+            Durable::Later => a.record_later(cmd),
+        }
+        .map_err(|e| StoreError::Backend(e.into()).into())
     }));
     Ok(acceptor)
 }
 
-/// The accept log's position of the last acknowledged record: a backup's
-/// `meta.backup_log_head` (plan 3.5).
+/// The accept log's position of the last acknowledged record. An outbox can be
+/// past it: a batch is applied before it is acknowledged.
 pub(crate) fn acked_head(app: &App) -> Result<u64, ApiError> {
     Ok(app.acceptor.log().map_err(ApiError::from)?.acked().0)
 }
@@ -151,7 +155,7 @@ impl From<AcceptLogError> for ApiError {
                 "too_large",
                 "the mutation does not fit the accept log",
             ),
-            e => Self::internal(&e),
+            e => Self::internal(&Chain(&e)),
         }
     }
 }
@@ -434,6 +438,7 @@ fn delivery_json(d: &DueDelivery) -> Value {
     });
     if d.state == DeliveryState::Uncertain {
         v["candidates"] = json!(candidates(d.outcome.as_deref()));
+        v["deleted_candidates"] = json!(deleted_candidates(d.outcome.as_deref()));
     }
     v
 }
@@ -564,8 +569,9 @@ pub(crate) struct ConflictResolveRequest {
 
 /// `POST /v1/conflicts/{id}/resolve`: closes an open conflict; `restore`
 /// first accepts a new mutation that sets the field to the value that lost
-/// (`Idempotency-Key` required, `202` with the mutation). `409` once closed,
-/// a retry of a restore that went through included.
+/// ([`musubi_engine::Engine::restoring`]; `Idempotency-Key` required, `202`
+/// with the mutation). `409` once closed, a retry of a restore that went
+/// through included.
 pub(crate) async fn resolve_conflict(
     State(app): State<Arc<App>>,
     caller: Caller,
@@ -598,26 +604,31 @@ pub(crate) async fn resolve_conflict(
                 "the conflict is about the whole entity; write it anew",
             ));
         }
-        let current = app
-            .engine
-            .entity(tenant, row.entity)
-            .await?
-            .filter(|e| !e.tombstone)
-            .ok_or_else(ApiError::not_found)?;
-        let value = match &row.ours {
-            Some(v) => serde_json::from_str(v.get()).map_err(|e| ApiError::internal(&e))?,
-            None => Value::Null,
+        let p = match app.engine.restoring(tenant, &row).await? {
+            Restoring::Edit(p) => p,
+            // The conflict keeps our version for the same request later.
+            Restoring::Later(wait) => {
+                return Err(ApiError {
+                    retry_after: Some(wait.as_secs()),
+                    ..ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "busy",
+                        "what the provider has after a deletion is not known yet; the conflict stays open, retry",
+                    )
+                });
+            }
+            Restoring::Never => {
+                if !app.engine.resolve_conflict(tenant, cid).await? {
+                    return Err(closed());
+                }
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "not_restorable",
+                    "what the conflict is about no longer exists; the conflict is closed",
+                ));
+            }
         };
-        let mut patch = PatchObject::new();
-        patch.insert(row.field.clone(), value);
         let hash = sha256(format!("conflict {cid} restore").as_bytes());
-        let p = Proposal {
-            entity: row.entity,
-            kind: current.kind,
-            op: MutationOp::Update,
-            base_rev: Some(current.rev),
-            patch,
-        };
         let (pos, _) = accept(&app, tenant, key, hash, p).await?;
         out["mutation"] = json!(id(pos));
         out["position"] = json!(id(pos));

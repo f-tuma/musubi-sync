@@ -1,0 +1,119 @@
+{
+  "kind": "calendar#event",
+  "etag": "\"3588992401973630\"",
+  "id": "docevent1",
+  "status": "confirmed",
+  "htmlLink": "https://www.google.com/calendar/event?eid=x",
+  "created": "2026-11-01T08:00:00.000Z",
+  "updated": "2026-11-02T08:00:00.000Z",
+  "summary": "Planning",
+  "description": "<b>Agenda</b>",
+  "location": "Room 1",
+  "colorId": "5",
+  "creator": {
+    "email": "jan@example.com",
+    "displayName": "Jan",
+    "self": true
+  },
+  "organizer": {
+    "email": "jan@example.com",
+    "displayName": "Jan",
+    "self": true
+  },
+  "start": {
+    "dateTime": "2026-11-02T09:00:00+01:00",
+    "timeZone": "Europe/Prague"
+  },
+  "end": {
+    "dateTime": "2026-11-02T10:00:00+01:00",
+    "timeZone": "Europe/Prague"
+  },
+  "recurrence": [
+    "RRULE:FREQ=WEEKLY;COUNT=10",
+    "EXDATE;TZID=Europe/Prague:20261116T090000"
+  ],
+  "transparency": "opaque",
+  "visibility": "default",
+  "iCalUID": "docevent1@google.com",
+  "sequence": 2,
+  "attendees": [
+    {
+      "email": "jan@example.com",
+      "displayName": "Jan",
+      "organizer": true,
+      "self": true,
+      "responseStatus": "accepted"
+    },
+    {
+      "email": "eva@example.org",
+      "displayName": "Eva",
+      "responseStatus": "needsAction",
+      "comment": "Maybe",
+      "additionalGuests": 2,
+      "optional": true
+    },
+    {
+      "email": "room1@resource.calendar.google.com",
+      "displayName": "Room 1",
+      "resource": true,
+      "responseStatus": "accepted"
+    }
+  ],
+  "attendeesOmitted": false,
+  "extendedProperties": {
+    "private": {
+      "app": "1"
+    },
+    "shared": {
+      "team": "a"
+    }
+  },
+  "hangoutLink": "https://meet.google.com/abc-defg-hij",
+  "conferenceData": {
+    "conferenceId": "abc-defg-hij",
+    "conferenceSolution": {
+      "key": {
+        "type": "hangoutsMeet"
+      },
+      "name": "Google Meet"
+    },
+    "entryPoints": [
+      {
+        "entryPointType": "video",
+        "uri": "https://meet.google.com/abc-defg-hij"
+      }
+    ]
+  },
+  "anyoneCanAddSelf": false,
+  "guestsCanInviteOthers": true,
+  "guestsCanModify": false,
+  "guestsCanSeeOtherGuests": true,
+  "privateCopy": false,
+  "locked": false,
+  "reminders": {
+    "useDefault": false,
+    "overrides": [
+      {
+        "method": "popup",
+        "minutes": 15
+      },
+      {
+        "method": "email",
+        "minutes": 60
+      }
+    ]
+  },
+  "source": {
+    "url": "https://example.com/plan",
+    "title": "Plan"
+  },
+  "attachments": [
+    {
+      "fileUrl": "https://drive.google.com/file/d/1",
+      "title": "Agenda",
+      "mimeType": "application/pdf",
+      "fileId": "1"
+    }
+  ],
+  "eventType": "default"
+}

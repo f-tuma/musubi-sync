@@ -24,6 +24,7 @@
 //!   ([`AccountCx`], [`Credential`], [`Endpoint`]).
 //! - [`write`]: the adapter contract, write side: [`ProviderWrite`],
 //!   [`CodecWrite`], [`KindWrite`] and their requests and outcomes.
+//! - [`series`]: where the occurrences of a moved series end up.
 //! - [`mutation`]: errors of the mutation API ([`MutationError`]).
 //! - [`capability`]: [`ProviderDescriptor`] with the capabilities of proposal 6.2.
 //! - [`placement`]: how an entity is bound to an item (roles, delivery state).
@@ -33,8 +34,10 @@
 //!   [`Credentials`]).
 //! - [`error`]: [`SyncError`], [`StoreError`], [`PushRejected`].
 //! - [`time`]: the half-open [`TimeWindow`].
+//! - [`chain`]: an error with its causes ([`Chain`]), for logs.
 
 pub mod capability;
+pub mod chain;
 pub mod contact;
 pub mod control;
 pub mod error;
@@ -47,12 +50,14 @@ pub mod patch;
 pub mod placement;
 pub mod provider;
 pub mod remote;
+pub mod series;
 pub mod store;
 pub mod task;
 pub mod time;
 pub mod write;
 
 pub use capability::ProviderDescriptor;
+pub use chain::Chain;
 pub use contact::{ContactCard, ContactGroupCard};
 pub use control::{ControlStore, Credentials, TokenVault};
 pub use error::{PushRejected, ReauthReason, StoreError, SyncError};

@@ -6,7 +6,7 @@ async fn connect_commits_the_window_before_the_full_read() {
     h.put_at("c-soon", 20);
     h.fake.hold_full_reads();
 
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -221,8 +221,8 @@ async fn idle_writer_stops_and_the_next_write_restarts_it_losing_nothing() {
 }
 
 #[tokio::test]
-async fn coalesced_push_runs_when_due_not_at_the_next_tick() {
-    let h = H::with(|c| c.tick = Duration::from_secs(10));
+async fn sleeping_lane_runs_a_coalesced_push_when_due() {
+    let h = H::new();
     h.put_at("a", 1);
     h.connect_and_sync().await;
     h.advance(musubi_engine::COALESCE + Duration::from_millis(1));
@@ -230,14 +230,14 @@ async fn coalesced_push_runs_when_due_not_at_the_next_tick() {
     let channel = h.control.channels(TENANT, Some(ACCOUNT)).unwrap().remove(0);
     let deltas = h.fake.calls().deltas;
 
-    // The lanes take their first look now and then wait a tick (10 s).
     let _running = h.engine.start();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The lanes sleep now.
+    idle_for(Duration::from_millis(1)).await;
     h.put_at("b", 2);
     h.engine.on_push(&channel).await.unwrap();
     h.advance(musubi_engine::COALESCE + Duration::from_millis(1));
-    // `until` gives up after 5 s, long before the tick. Wait for the commit,
-    // not the request: the page lands after the fake has counted the delta.
+    // Wait for the commit, not the request: the page lands after the fake has
+    // counted the delta.
     until(|| h.live("cal1", &["a", "b"]) == ["a", "b"]).await;
     assert_eq!(h.fake.calls().deltas, deltas + 1);
 }
@@ -247,7 +247,7 @@ async fn change_before_the_channel_opened_arrives_without_a_notification() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().subscribe == 1).await;
@@ -289,7 +289,7 @@ async fn full_read_cut_off_after_its_end_still_schedules_the_collection() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     // The full read has ended and committed; the process dies in its
@@ -316,7 +316,7 @@ async fn leased_job_runs_again_after_restart_and_never_twice_at_once() {
         h.put_at(k, 1);
     }
     h.fake.hold_full_reads();
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().full_reads == 1).await;
@@ -383,7 +383,7 @@ async fn reauth_raised_by_a_discovery_is_recorded_with_its_reason() {
             reason: ReauthReason::EndpointMoved,
         },
     );
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(
         h.control.account(ACCOUNT).unwrap().unwrap().state,
@@ -413,12 +413,14 @@ async fn missing_calendar_is_deleted_only_by_a_complete_discovery() {
     h.engine.run_until_idle().await.unwrap();
     assert!(!h.collection("cal2").unwrap().gone);
     assert_eq!(h.live("cal2", &["x"]), ["x"]);
+    assert_eq!(account_error(&h), Some(("second page failed".into(), false)));
 
     let cal2 = h.col("cal2");
     let x = h.entity_of("cal2", "x");
     h.advance(h.config.rediscover_every + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
     assert!(h.collection("cal2").is_none(), "purged");
+    assert_eq!(account_error(&h), None);
     assert_eq!(h.entity_changes(ChangeOp::Deleted), [x]);
     assert!(
         h.journal()
@@ -712,6 +714,98 @@ async fn live_exception_of_a_deleted_series_stays_as_a_full_read_keeps_it() {
     assert_eq!(h.journal().len(), journal, "the full read found nothing to fix");
 }
 
+/// How the provider answers about the exception `a_x` of the series `a`
+/// deleted on the first page of an interrupted delta.
+#[derive(Clone, Copy, PartialEq)]
+enum Child {
+    /// Listed as cancelled, on the first page.
+    Cancelled,
+    /// Not listed; a direct read does not find it.
+    Gone,
+    /// Listed live, on the first page.
+    Live,
+}
+
+/// Series `a` with the exception `a_x` is deleted. The delta (page size 2)
+/// breaks off after its first page and goes on from there, in a new process
+/// with `restart`. Returns which of the two are live then, and after a
+/// full read.
+async fn interrupted_delta(child: Child, stored: bool, restart: bool) -> [Vec<String>; 2] {
+    let h = H::new();
+    let put = |validator: &str, status: &str| {
+        let ev = exception("a", status, "2027-01-05T11:00:00");
+        h.put("cal1", "a_x", validator, &ev, Some("a"));
+    };
+    let series = || {
+        h.put("cal1", "a", "v1", &series("a"), None);
+        put("v1", "confirmed");
+    };
+    h.put_at("anchor", 1);
+    if stored {
+        series();
+    }
+    h.connect_and_sync().await;
+    if !stored {
+        series();
+    }
+
+    h.fake.delete(&cal("cal1"), &RemoteKey("a".into()));
+    match child {
+        Child::Cancelled => put("v2", "cancelled"),
+        Child::Live => put("v2", "confirmed"),
+        Child::Gone => {
+            h.put_at("a_y", 2);
+            h.fake.hide_from_fetch(&cal("cal1"), &RemoteKey("a_x".into()));
+        }
+    }
+    h.put_at("b", 2);
+    h.fake.fail_after(Op::Page, 1, SyncError::Transient("cut off".into()));
+    h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    h.engine.run_until_idle().await.unwrap();
+    assert_eq!(h.live("cal1", &["a", "b"]), Vec::<String>::new(), "only page one");
+
+    let engine = if restart { h.restart() } else { h.engine.clone() };
+    let poll = || h.advance(h.config.poll_every_push + Duration::from_secs(1));
+    poll();
+    engine.run_until_idle().await.unwrap();
+    assert_eq!(h.live("cal1", &["b"]), ["b"], "the delta went on");
+    let resumed = h.live("cal1", &["a", "a_x"]);
+
+    if child != Child::Live {
+        h.fake.delete(&cal("cal1"), &RemoteKey("a_x".into()));
+    }
+    h.fake.expire_cursors();
+    poll();
+    engine.run_until_idle().await.unwrap();
+    [resumed, h.live("cal1", &["a", "a_x"])]
+}
+
+#[tokio::test]
+async fn interrupted_delta_still_removes_the_exceptions_of_a_deleted_series() {
+    for child in [Child::Cancelled, Child::Gone] {
+        for restart in [false, true] {
+            let live = interrupted_delta(child, true, restart).await;
+            assert_eq!(live, [Vec::<String>::new(), Vec::new()]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_delta_still_removes_a_cancelled_exception_of_a_series_never_read() {
+    let live = interrupted_delta(Child::Cancelled, false, true).await;
+    assert_eq!(live, [Vec::<String>::new(), Vec::new()]);
+}
+
+/// The store shows it like the exception of a deleted series; only the
+/// provider can tell that it stays.
+#[tokio::test]
+async fn interrupted_delta_keeps_a_live_exception_as_a_full_read_does() {
+    for restart in [false, true] {
+        let live = interrupted_delta(Child::Live, true, restart).await;
+        assert_eq!(live, [["a_x"], ["a_x"]]);
+    }
+}
+
 #[tokio::test]
 async fn normal_series_with_shared_uid_is_unchanged() {
     let h = H::new();
@@ -913,10 +1007,7 @@ impl H {
 
 #[tokio::test]
 async fn busy_collection_neither_blocks_the_lane_nor_runs_twice() {
-    let h = H::with(|c| {
-        c.sync_concurrency = 2;
-        c.tick = Duration::from_millis(10);
-    });
+    let h = H::with(|c| c.sync_concurrency = 2);
     h.put_at("a", 1);
     h.connect_and_sync().await;
     let ch = h.control.channels(TENANT, Some(ACCOUNT)).unwrap().remove(0);
@@ -934,8 +1025,8 @@ async fn busy_collection_neither_blocks_the_lane_nor_runs_twice() {
     // gives it back: discovery still runs.
     h.engine.on_push(&ch).await.unwrap();
     h.advance(Duration::from_secs(1));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    h.engine.connect(ACCOUNT).await.unwrap();
+    idle_for(Duration::from_millis(40)).await;
+    h.connect();
     until(|| h.fake.calls().discover == before.discover + 1).await;
 
     h.fake.release_full_reads();
@@ -1101,7 +1192,7 @@ async fn unauthorized_twice_in_a_row_requires_sign_in() {
 async fn removal_during_a_discovery_leaves_nothing_behind() {
     let h = H::new();
     h.fake.hold(Op::Discover);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().discover == 1).await;
@@ -1109,7 +1200,7 @@ async fn removal_during_a_discovery_leaves_nothing_behind() {
     // The discovery waits on the provider while the account is removed.
     let engine = h.engine.clone();
     let remove = tokio::spawn(async move { engine.remove_account(ACCOUNT).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    idle_for(Duration::from_secs(60)).await;
     assert_ne!(h.state(), Some(AccountState::Removing), "removal waits");
     assert!(!remove.is_finished(), "removal waits for the discovery");
     h.fake.release(Op::Discover);
@@ -1132,7 +1223,7 @@ async fn channel_opened_while_the_account_is_removed_is_stopped() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().subscribe == 1).await;
@@ -1160,7 +1251,7 @@ async fn channel_opened_while_the_account_is_paused_is_stopped() {
     let h = H::new();
     h.put_at("a", 1);
     h.fake.hold(Op::Subscribe);
-    h.engine.connect(ACCOUNT).await.unwrap();
+    h.connect();
     let engine = h.engine.clone();
     let run = tokio::spawn(async move { engine.run_until_idle().await });
     until(|| h.fake.calls().subscribe == 1).await;
@@ -1413,4 +1504,54 @@ async fn removal_resumed_after_a_crash_still_stops_a_pending_channel() {
     engine.remove_account(ACCOUNT).await.unwrap();
     assert!(h.fake.channels().is_empty(), "{:?}", h.fake.channels());
     assert_eq!(channel_rows(&h), (vec![], vec![]));
+}
+
+/// A delta that breaks off keeps the pages it wrote and says that it failed;
+/// the one that goes on stores its state with its last page. A poll that finds
+/// nothing writes nothing, yet the time of the sync moves.
+#[tokio::test]
+async fn a_delta_ends_with_its_last_page_and_a_quiet_one_writes_nothing() {
+    let h = H::with(|c| c.page_size = std::num::NonZeroU32::new(1));
+    h.put_at("anchor", 1);
+    h.connect_and_sync().await;
+    let state = || h.collection("cal1").unwrap();
+    let poll = async || {
+        h.advance(h.config.poll_every_push + Duration::from_secs(1));
+        h.engine.run_until_idle().await.unwrap();
+    };
+    let first = state();
+
+    for (i, k) in ["a", "b", "c"].iter().enumerate() {
+        h.put_at(k, 2 + i as i64);
+    }
+    h.fake.fail_after(Op::Page, 2, SyncError::Transient("cut off".into()));
+    poll().await;
+    assert_eq!(h.live("cal1", &["a", "b", "c"]).len(), 2, "two pages written");
+    let cut = state();
+    assert_ne!(cut.cursor, first.cursor);
+    assert_eq!(cut.status.synced_at, first.status.synced_at);
+    assert!(cut.status.error.is_some());
+
+    poll().await;
+    assert_eq!(h.live("cal1", &["a", "b", "c"]).len(), 3);
+    let done = state();
+    assert!(done.status.synced_at > first.status.synced_at);
+    assert_eq!(done.status.error, None);
+    assert_eq!(done.status.coverage, Coverage::Full);
+    assert_eq!(done.status.full_read_at, first.status.full_read_at);
+
+    let deltas = h.fake.calls().deltas;
+    poll().await;
+    assert_eq!(h.fake.calls().deltas, deltas + 1);
+    let quiet = state();
+    assert_eq!((&quiet.status, &quiet.cursor), (&done.status, &done.cursor));
+    let seen = h.engine.synced_at(&quiet);
+    assert!(seen > quiet.status.synced_at, "{seen:?}");
+
+    // An error is stored with the time of the last sync that worked.
+    h.fake.fail(Op::Page, SyncError::Transient("down".into()));
+    poll().await;
+    let failed = state();
+    assert_eq!(failed.status.synced_at, seen);
+    assert!(failed.status.error.is_some());
 }

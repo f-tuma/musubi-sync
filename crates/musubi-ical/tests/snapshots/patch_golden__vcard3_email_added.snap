@@ -2,5 +2,5 @@
 source: crates/musubi-ical/tests/patch_golden.rs
 expression: "patched(\"contacts/vcard3_apple.vcf\", json!\n({\"emails/2\": {\"address\": \"j@example.io\", \"contexts\": [\"work\"]}}))"
 ---
-@11
+@12
 +EMAIL;TYPE=INTERNET;TYPE=WORK:j@example.io

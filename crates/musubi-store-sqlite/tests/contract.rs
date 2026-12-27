@@ -8,12 +8,15 @@ use jiff::tz::TimeZone;
 use musubi_model::journal::{ChangeOp, ChangeTarget};
 use musubi_model::store::{
     CollectionError, CollectionStatus, Coverage, DiscoveryWrite, Include, OccurrenceWrite,
-    RangeQuery, SeriesExtension,
+    PruneClock, PruneInfo, PruneStep, RangeQuery, SeriesExtension, Versions,
 };
 use musubi_model::store::{OccurrenceRow, Occurrences};
 use musubi_model::{
-    Cursor, EntityKind, ReadId, RemoteKey, Seq, Storage, StoreError, TenantStore, TimeWindow,
+    Cursor, EntityKind, PlacementId, ReadId, RemoteKey, Seq, Storage, StoreError, TenantStore,
+    TimeWindow, Validator,
 };
+use musubi_store_sqlite::SqliteStorage;
+use rusqlite::Connection;
 
 fn setup() -> (
     TempDir,
@@ -81,6 +84,171 @@ fn page_is_written_whole_or_not_at_all() {
     assert_eq!(c.cursor, Some(Cursor(b"c1".to_vec())));
 }
 
+/// The end of a delta is stored with its last page or not at all, and it
+/// clears the error of the sync before.
+#[test]
+fn the_state_of_a_sync_is_written_with_its_last_page() {
+    let (dir, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let failed = CollectionStatus {
+        coverage: Coverage::Full,
+        error: Some(CollectionError {
+            message: "cut off".into(),
+            at: common::t(1),
+            permanent: false,
+        }),
+        synced_at: Some(common::t(0)),
+        full_read_at: Some(common::t(0)),
+    };
+    t.set_collection_state(col, &failed).unwrap();
+
+    // A page inside the sync leaves the state of the one before.
+    let mut p = page(col, vec![event("a", "1", 0)]);
+    p.cursor = Some(Cursor(b"c1".to_vec()));
+    t.apply_page(&p).unwrap();
+    assert_eq!(t.collections().unwrap()[0].status, failed);
+
+    // The last page fails after its rows, before its state.
+    let raw =
+        rusqlite::Connection::open(dir.path().join(format!("tenants/{TENANT}/main.db"))).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER boom BEFORE UPDATE OF synced_at ON collections
+         BEGIN SELECT RAISE(ABORT, 'boom'); END",
+    )
+    .unwrap();
+    let mut p = page(col, vec![event("b", "1", 1)]);
+    p.last = true;
+    p.synced_at = Some(common::t(2));
+    assert!(t.apply_page(&p).is_err());
+    assert_eq!(live_keys(&t, col, &["a", "b"]), ["a"]);
+    assert_eq!(t.collections().unwrap()[0].status, failed);
+    raw.execute_batch("DROP TRIGGER boom").unwrap();
+
+    t.apply_page(&p).unwrap();
+    assert_eq!(live_keys(&t, col, &["a", "b"]), ["a", "b"]);
+    let done = CollectionStatus {
+        error: None,
+        synced_at: Some(common::t(2)),
+        ..failed
+    };
+    let c = t.collections().unwrap().pop().unwrap();
+    assert_eq!(c.status, done);
+    assert_eq!(c.cursor, Some(Cursor(b"c1".to_vec())));
+}
+
+/// A page without anything new leaves the WAL as it is; a new cursor, an
+/// active read or an error to clear is something new.
+#[test]
+fn a_page_without_a_change_writes_nothing() {
+    let (dir, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let open = || {
+        rusqlite::Connection::open(dir.path().join(format!("tenants/{TENANT}/main.db"))).unwrap()
+    };
+    // A reader keeps the frames from being overwritten after a checkpoint.
+    let raw = open();
+    raw.execute_batch("BEGIN; SELECT count(*) FROM meta;")
+        .unwrap();
+    let mut p = page(col, vec![event("a", "1", 0)]);
+    p.cursor = Some(Cursor(b"c1".to_vec()));
+    p.last = true;
+    p.synced_at = Some(common::t(1));
+    t.apply_page(&p).unwrap();
+    let synced = |t: &musubi_store_sqlite::SqliteTenant| {
+        let c = t.collections().unwrap().pop().unwrap();
+        (c.cursor.unwrap().0, c.status.synced_at)
+    };
+
+    // Its frames: the file may be longer, with room for the next ones.
+    let size = || -> i64 {
+        open()
+            .query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| r.get(1))
+            .unwrap()
+    };
+    let mut before = size();
+    assert!(before > 0);
+    p.upserts.clear();
+    p.unchanged = keys(&["a"]);
+    p.removals = keys(&["unknown"]);
+    for cursor in [Some(Cursor(b"c1".to_vec())), None] {
+        p.cursor = cursor;
+        p.synced_at = Some(common::t(2));
+        t.apply_page(&p).unwrap();
+        assert_eq!(size(), before);
+        assert_eq!(synced(&t), (b"c1".to_vec(), Some(common::t(1))));
+    }
+
+    let mut wrote = |t: &musubi_store_sqlite::SqliteTenant, at: i64| {
+        assert!(size() > before);
+        before = size();
+        assert_eq!(synced(t), (b"c2".to_vec(), Some(common::t(at))));
+    };
+    p.cursor = Some(Cursor(b"c2".to_vec()));
+    t.apply_page(&p).unwrap();
+    wrote(&t, 2);
+    let mut status = t.collections().unwrap()[0].status.clone();
+    status.error = Some(CollectionError {
+        message: "cut off".into(),
+        at: common::t(3),
+        permanent: true,
+    });
+    t.set_collection_state(col, &status).unwrap();
+    wrote(&t, 2);
+    p.synced_at = Some(common::t(4));
+    t.apply_page(&p).unwrap();
+    wrote(&t, 4);
+    assert_eq!(t.collections().unwrap()[0].status.error, None);
+    p.synced_at = None;
+    p.read = Some(ReadId(1));
+    t.apply_page(&p).unwrap();
+    wrote(&t, 4);
+    assert!(t.collections().unwrap()[0].read_complete);
+}
+
+/// The occurrences of a changed item are the new ones, those it had already
+/// under their old rows.
+#[test]
+fn only_changed_occurrences_are_rewritten() {
+    let (dir, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let raw =
+        rusqlite::Connection::open(dir.path().join(format!("tenants/{TENANT}/main.db"))).unwrap();
+    let rows = || -> Vec<(i64, i64)> {
+        raw.prepare("SELECT start, rowid FROM occurrences ORDER BY start, rowid")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let with = |version: &str, hours: &[i64]| {
+        let mut w = series("s", 0, 0, None);
+        w.validator = Validator(version.into());
+        w.raw.body = version.into();
+        w.raw_hash = w.raw.hash();
+        w.occurrences.rows = hours.iter().map(|h| row(*h, Some(*h))).collect();
+        w
+    };
+    let starts = |r: &[(i64, i64)]| r.iter().map(|r| r.0).collect::<Vec<_>>();
+    t.apply_page(&page(col, vec![with("1", &[0, 24, 48])]))
+        .unwrap();
+    let first = rows();
+    assert_eq!(starts(&first), [t_us(0), t_us(24), t_us(48)]);
+
+    t.apply_page(&page(col, vec![with("2", &[0, 24, 48])]))
+        .unwrap();
+    assert_eq!(rows(), first);
+
+    // One goes, one comes, and two equal ones are two rows.
+    t.apply_page(&page(col, vec![with("3", &[0, 48, 72, 72])]))
+        .unwrap();
+    let third = rows();
+    assert_eq!(starts(&third), [t_us(0), t_us(48), t_us(72), t_us(72)]);
+    assert_eq!(third[..2], [first[0], first[2]]);
+    t.apply_page(&page(col, vec![with("4", &[72])])).unwrap();
+    assert_eq!(starts(&rows()), [t_us(72)]);
+}
+
 fn t_us(h: i64) -> i64 {
     t(h).as_microsecond()
 }
@@ -119,13 +287,11 @@ fn seq_increases_and_survives_prune() {
     let h1 = t.apply_page(&page(col, vec![event("a", "1", 0)])).unwrap();
     let h2 = t.apply_page(&page(col, vec![event("a", "2", 0)])).unwrap();
     assert!(h2 > h1);
-    let all = t.changes(Seq(0), 100).unwrap();
-    assert!(all.changes.windows(2).all(|w| w[0].seq < w[1].seq));
-    assert_eq!(all.next, h2);
+    let read = t.changes(Seq(0), 100).unwrap();
+    assert!(read.changes.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert_eq!(read.next, h2);
 
-    let info = t
-        .prune(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1))
-        .unwrap();
+    let info = prune(&mut t, all());
     assert_eq!(info.oldest, h2);
     assert_eq!(t.head().unwrap(), h2);
     assert!(matches!(
@@ -481,6 +647,97 @@ fn exceptions_of_lists_live_exceptions_of_the_masters() {
     let found = t.exceptions_of(col, &keys(&["s", "absent"])).unwrap();
     assert_eq!(found, [(RemoteKey("s_1".into()), RemoteKey("s".into()))]);
     assert!(t.exceptions_of(col, &[]).unwrap().is_empty());
+
+    // By occurrence, the deleted one too.
+    let at = |master: &str, hour: i64| {
+        let master = RemoteKey(master.into());
+        let key = t.exception_at(col, &master, common::t(hour)).unwrap();
+        key.map(|k| k.0)
+    };
+    assert_eq!(at("s", 25).as_deref(), Some("s_1"));
+    assert_eq!(at("s", 49).as_deref(), Some("s_2"));
+    assert_eq!(at("u", 25).as_deref(), Some("u_1"));
+    assert_eq!((at("s", 1), at("u", 49)), (None, None));
+}
+
+/// The day of a series with an exception deleted here stays out of a range
+/// until the provider shows that it keeps none; then it is the series' again.
+#[test]
+fn the_day_of_a_deleted_exception_is_left_out_until_that_is_confirmed() {
+    let (_d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let mut ex = event("s_1", "1", 25);
+    ex.correlation = Some(musubi_model::store::Correlation {
+        uid: "s".into(),
+        recurrence_id: Some(common::t(25)),
+    });
+    t.apply_page(&page(col, vec![series("s", 1, 3, Some(3)), ex]))
+        .unwrap();
+    let days = |t: &musubi_store_sqlite::SqliteTenant| {
+        let found = t.range(&window(0, 100)).unwrap().occurrences;
+        found.iter().map(|o| o.start).collect::<Vec<_>>()
+    };
+    let all = [1, 25, 49].map(common::t);
+    assert_eq!(days(&t), all);
+
+    let mut marks = |confirmed: bool| {
+        let mut p = page(col, Vec::new());
+        p.removals = keys(&["s_1"]);
+        let v = Versions {
+            confirmed,
+            ..Versions::default()
+        };
+        p.versions = vec![(RemoteKey("s_1".into()), v)];
+        t.apply_page(&p).unwrap();
+        days(&t)
+    };
+    assert_eq!(marks(false), [1, 49].map(common::t));
+    assert_eq!(marks(true), all);
+}
+
+/// `stray_exceptions` lists the live exceptions whose master is tombstoned or
+/// absent in their own collection, never those of a live series.
+#[test]
+fn stray_exceptions_lists_live_exceptions_without_a_live_series() {
+    let (_d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let other = collection(&mut t, "other");
+    let ex = |key: &str, master: &str| {
+        let mut w = event(key, "1", 25);
+        w.correlation = Some(musubi_model::store::Correlation {
+            uid: master.into(),
+            recurrence_id: Some(common::t(25)),
+        });
+        w
+    };
+    let mut own = event("single", "1", 1);
+    own.correlation = Some(musubi_model::store::Correlation {
+        uid: "single".into(),
+        recurrence_id: None,
+    });
+    t.apply_page(&page(
+        col,
+        vec![
+            series("live", 1, 3, Some(3)),
+            series("dead", 1, 3, Some(3)),
+            ex("live_1", "live"),
+            ex("dead_2", "dead"),
+            ex("dead_1", "dead"),
+            ex("never_1", "never"),
+            own,
+        ],
+    ))
+    .unwrap();
+    t.apply_page(&page(other, vec![series("never", 1, 3, Some(3))]))
+        .unwrap();
+    let mut gone = page(col, Vec::new());
+    gone.removals = keys(&["dead", "dead_2"]);
+    t.apply_page(&gone).unwrap();
+
+    let found = t.stray_exceptions(col).unwrap();
+    let found: Vec<&str> = found.iter().map(|v| v.key.0.as_str()).collect();
+    assert_eq!(found, ["dead_1", "never_1"]);
+    assert!(t.stray_exceptions(other).unwrap().is_empty());
 }
 
 /// `item` as a task whose rows are done where `done(row index)`.
@@ -522,6 +779,7 @@ fn range_filters_kinds_and_done_across_pages() {
             from: common::t(2 + 24 * 6),
             rows: vec![done],
             indexed_until: common::t(2 + 24 * 7),
+            last: None,
         }],
     })
     .unwrap();
@@ -624,6 +882,7 @@ fn series_index_extension() {
         from: common::t(from),
         rows: vec![row(48, Some(48)), row(72, Some(72))],
         indexed_until: common::t(96),
+        last: None,
     };
     // A stale horizon is skipped.
     t.extend_occurrences(&OccurrenceWrite {
@@ -641,6 +900,28 @@ fn series_index_extension() {
         common::t(96)
     );
     assert!(t.series_to_extend(common::t(96), 10).unwrap().is_empty());
+
+    // An extension that learns the series' end (one stored before it was known)
+    // takes it out of later extensions and of `unindexed`.
+    let ended = SeriesExtension {
+        from: common::t(96),
+        rows: vec![row(96, Some(96))],
+        indexed_until: common::t(120),
+        last: Some(common::t(97)),
+        ..ext(96)
+    };
+    t.extend_occurrences(&OccurrenceWrite {
+        extensions: vec![ended],
+    })
+    .unwrap();
+    assert!(
+        t.series_to_extend(common::t(24 * 100), 10)
+            .unwrap()
+            .is_empty()
+    );
+    let all = t.range(&window(0, 24 * 100)).unwrap();
+    assert!(all.unindexed.is_empty());
+    assert_eq!(all.occurrences.len(), 7);
 }
 
 #[test]
@@ -702,7 +983,25 @@ fn purge_collection_tombstones_everything() {
     t.apply_page(&page(col, vec![event("a", "1", 0), event("b", "1", 1)]))
         .unwrap();
     let before = t.head().unwrap();
+    let placements: Vec<PlacementId> = t
+        .changes(Seq(0), 10)
+        .unwrap()
+        .changes
+        .iter()
+        .filter_map(|c| match c.target {
+            ChangeTarget::Placement(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(placements.len(), 2);
+    let gone = |t: &musubi_store_sqlite::SqliteTenant| {
+        let all = placements.iter().map(|p| t.collection_gone(*p).unwrap());
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!(gone(&t), [false, false]);
     t.purge_collection(col).unwrap();
+    assert_eq!(gone(&t), [true, true], "what a delivery to it ends with");
+    assert!(!t.collection_gone(PlacementId::from_u128(1)).unwrap());
     assert!(t.collections().unwrap().is_empty());
     assert!(t.range(&window(0, 10)).unwrap().occurrences.is_empty());
     let ch = t.changes(before, 10).unwrap().changes;
@@ -747,6 +1046,40 @@ fn collection_status_round_trips() {
 }
 
 #[test]
+fn collection_errors_are_set_together_or_not_at_all() {
+    let (_d, _s, mut t) = setup();
+    let cols = [collection(&mut t, "a"), collection(&mut t, "b")];
+    let mut want = CollectionStatus {
+        coverage: Coverage::Full,
+        error: None,
+        synced_at: Some(common::t(2)),
+        full_read_at: Some(common::t(1)),
+    };
+    for col in cols {
+        t.set_collection_state(col, &want).unwrap();
+    }
+    let stored = |t: &dyn TenantStore| -> Vec<_> {
+        let all = t.collections().unwrap();
+        all.into_iter().map(|c| c.status).collect()
+    };
+    let e = CollectionError {
+        message: "endpoint_moved".into(),
+        at: common::t(3),
+        permanent: true,
+    };
+    let absent = musubi_model::CollectionId::from_u128(1);
+    assert!(matches!(
+        t.set_collection_errors(&[cols[0], absent], &e),
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(stored(&t), [want.clone(), want.clone()]);
+
+    t.set_collection_errors(&cols, &e).unwrap();
+    want.error = Some(e);
+    assert_eq!(stored(&t), [want.clone(), want]);
+}
+
+#[test]
 fn changes_are_paged() {
     let (_d, _s, mut t) = setup();
     let col = collection(&mut t, "cal");
@@ -785,12 +1118,10 @@ fn prune_removes_old_tombstones_and_orphaned_bodies() {
     t.apply_page(&rm).unwrap();
     let b = t.items_by_remote(col, &keys(&["b"])).unwrap()[0].clone();
 
-    let past = t.prune(common::t(-1000)).unwrap();
+    let past = prune(&mut t, common::t(-1000));
     assert_eq!((past.changes, past.tombstones), (0, 0));
     assert_eq!(past.raw, 1);
-    let info = t
-        .prune(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(1))
-        .unwrap();
+    let info = prune(&mut t, all());
     assert_eq!(info.tombstones, 3); // b's placement, item and entity
     assert_eq!(info.raw, 1); // b's body
     assert!(t.items_by_remote(col, &keys(&["b"])).unwrap().is_empty());
@@ -810,6 +1141,151 @@ fn prune_removes_old_tombstones_and_orphaned_bodies() {
         .raw
         .is_some()
     );
+}
+
+/// A prune is many bounded steps, and writes land between them: an object
+/// that is back at its key keeps its entity, one that is not goes whole.
+#[test]
+fn a_prune_gives_the_writer_back_between_bounded_steps() {
+    const N: usize = 4500;
+    const BATCH: u64 = 2000;
+    let (_d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let names: Vec<String> = (0..N).map(|i| format!("k{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    t.apply_page(&page(col, names.iter().map(|k| event(k, "1", 0)).collect()))
+        .unwrap();
+    let mut rm = page(col, vec![]);
+    rm.removals = keys(&names);
+    t.apply_page(&rm).unwrap();
+    let journal = t.head().unwrap().0;
+
+    let cut = all();
+    let mut total = PruneInfo::default();
+    let mut next = Some(PruneStep::default());
+    let mut steps = 0;
+    let mut back = 0;
+    while let Some(step) = next {
+        let info = t.prune(cut, step).unwrap();
+        // An item goes with its placement.
+        assert!(info.changes <= BATCH && info.raw <= BATCH && info.tombstones <= 2 * BATCH);
+        total = total.and(info);
+        next = info.next;
+        // The last key comes back after every step that did not remove it yet.
+        if !t
+            .items_by_remote(col, &keys(&["k4499"]))
+            .unwrap()
+            .is_empty()
+            && back < 3
+        {
+            back += 1;
+            let v = format!("back{back}");
+            t.apply_page(&page(col, vec![event("k4499", &v, 0)]))
+                .unwrap();
+        }
+        steps += 1;
+    }
+    assert!(steps > 10, "{steps} steps");
+    assert_eq!(back, 3);
+    assert!(total.changes >= journal, "{total:?}");
+    assert_eq!(total.tombstones, 3 * (N as u64 - 1));
+    assert_eq!(live_keys(&t, col, &names), ["k4499"]);
+    assert_eq!(t.items_by_remote(col, &keys(&names)).unwrap().len(), 1);
+}
+
+/// The clock guard skips one run per finding and never stops pruning, not
+/// even for a newest entry stamped far in the future.
+#[test]
+fn the_prune_clock_skips_one_run() {
+    let (d, _s, mut t) = setup();
+    let hours = jiff::SignedDuration::from_hours;
+    let start = all();
+    // The run at `start` + `h` hours with a retention of 100 hours.
+    let steady = |t: &mut musubi_store_sqlite::SqliteTenant, h: i64| {
+        let now = start + hours(h);
+        t.prune_clock(now, now - hours(100)).unwrap() == PruneClock::Steady
+    };
+    assert!(
+        steady(&mut t, 0),
+        "an empty store has nothing to compare with"
+    );
+    let col = collection(&mut t, "cal");
+    assert!(steady(&mut t, 24));
+    assert!(!steady(&mut t, 23), "behind the last run");
+    assert!(!steady(&mut t, 22), "behind it again");
+    assert!(steady(&mut t, 46));
+    assert!(steady(&mut t, 146), "exactly the retention");
+    assert!(!steady(&mut t, 247), "ahead by more");
+    assert!(steady(&mut t, 500), "the run after a skip prunes");
+
+    let head = t.apply_page(&page(col, vec![event("a", "1", 0)])).unwrap();
+    let main = d.path().join(format!("tenants/{}/main.db", common::TENANT));
+    rusqlite::Connection::open(&main)
+        .unwrap()
+        .execute(
+            "UPDATE changes SET at = ?1 WHERE seq = ?2",
+            [(start + hours(9999)).as_microsecond(), head.0 as i64],
+        )
+        .unwrap();
+    assert!(!steady(&mut t, 524), "behind the newest entry");
+    assert!(
+        steady(&mut t, 548),
+        "not for as long as that entry is ahead"
+    );
+}
+
+/// An entry stamped by a clock that was ahead does not keep the older and
+/// newer old entries, and goes with them.
+#[test]
+fn a_journal_entry_from_the_future_does_not_stop_the_prune() {
+    let (d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let ahead = t.apply_page(&page(col, vec![event("a", "1", 0)])).unwrap();
+    let last = t.apply_page(&page(col, vec![event("b", "1", 0)])).unwrap();
+    let main = d.path().join(format!("tenants/{}/main.db", common::TENANT));
+    let far = (all() + jiff::SignedDuration::from_hours(9999)).as_microsecond();
+    let n = rusqlite::Connection::open(&main)
+        .unwrap()
+        .execute(
+            "UPDATE changes SET at = ?1 WHERE seq = ?2",
+            [far, ahead.0 as i64],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    let cut = jiff::Timestamp::now();
+    let kept = t.apply_page(&page(col, vec![event("c", "1", 0)])).unwrap();
+    assert_eq!(prune(&mut t, cut).oldest, last);
+    let left = t.changes(last, 10).unwrap();
+    assert_eq!((left.changes.len(), left.next), (2, kept));
+}
+
+/// `main.db` stops growing once a retention period is full: each period
+/// reuses the pages the prune before it freed.
+#[test]
+fn prune_bounds_the_file() {
+    let (d, _s, mut t) = setup();
+    let col = collection(&mut t, "cal");
+    let main = d.path().join(format!("tenants/{}/main.db", common::TENANT));
+    let pages = || -> i64 {
+        rusqlite::Connection::open(&main)
+            .unwrap()
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap()
+    };
+    let mut period = |n: usize| {
+        let start = jiff::Timestamp::now();
+        for v in 0..20 {
+            let version = format!("{n}-{v}");
+            let items = (0..50).map(|i| event(&format!("k{i}"), &version, i));
+            t.apply_page(&page(col, items.collect())).unwrap();
+        }
+        // Keeps this period, drops the one before.
+        let info = prune(&mut t, start);
+        assert!(info.changes > 0);
+        pages()
+    };
+    let sizes: Vec<i64> = (0..8).map(&mut period).collect();
+    assert_eq!(sizes[2..], [sizes[2]; 6], "{sizes:?}");
 }
 
 #[test]
@@ -1123,4 +1599,80 @@ fn channel_swap(d: &TempDir, col: musubi_model::CollectionId) {
     .unwrap();
     c.put_channel(&open("new")).unwrap();
     c.delete_channel(&ChannelId("old".into())).unwrap();
+}
+
+/// What a page or a delivery says of an item's versions is stored with it,
+/// survives a reopen and later pages that say nothing, and is found by the
+/// time of its check, for a tombstoned item too, until a page clears it; a
+/// damaged value is an error.
+#[test]
+fn item_versions_are_stored_and_found_by_check() {
+    let d = TempDir::new();
+    let at = |s: i64| jiff::Timestamp::from_second(s).unwrap();
+    let marks = |past: &[&str], check: Option<i64>| Versions {
+        past: past.iter().map(|v| Validator((*v).into())).collect(),
+        dropped: past.len() > 1,
+        at: past.first().map(|_| at(5)),
+        confirmed: false,
+        checks: 2,
+        check_at: check.map(at),
+    };
+    let ks = keys(&["a", "b", "c"]);
+    let col;
+    {
+        let s = storage(d.path());
+        let mut tn = s.open(TENANT).unwrap();
+        col = collection(&mut tn, "col");
+        assert_eq!(tn.next_check(col).unwrap(), None);
+        let mut p = page(
+            col,
+            vec![event("a", "1", 1), event("b", "1", 1), event("c", "1", 1)],
+        );
+        p.versions = vec![
+            (ks[0].clone(), marks(&["0"], Some(20))),
+            (ks[1].clone(), marks(&["0", ""], Some(10))),
+            (RemoteKey("unknown".into()), marks(&[], Some(1))),
+        ];
+        tn.apply_page(&p).unwrap();
+        let mut p = page(col, vec![event("a", "2", 1)]);
+        p.removals = keys(&["b"]);
+        tn.apply_page(&p).unwrap();
+    }
+    let s = SqliteStorage::new(d.path(), 4).unwrap();
+    let mut tn = s.open(TENANT).unwrap();
+    let states = tn.items_by_remote(col, &ks).unwrap();
+    let versions: Vec<_> = states.iter().map(|s| s.versions.clone()).collect();
+    assert_eq!(
+        versions,
+        [
+            Some(marks(&["0"], Some(20))),
+            Some(marks(&["0", ""], Some(10))),
+            None
+        ]
+    );
+    let shown: Vec<_> = states.iter().map(|s| s.version().0).collect();
+    assert_eq!(shown, ["a@2", "", "c@1"]);
+    assert_eq!(tn.next_check(col).unwrap(), Some(at(10)));
+    assert!(tn.checks_due(col, at(9), 10).unwrap().is_empty());
+    assert_eq!(tn.checks_due(col, at(20), 10).unwrap(), keys(&["b", "a"]));
+    assert_eq!(tn.checks_due(col, at(20), 1).unwrap(), keys(&["b"]));
+
+    let mut p = page(col, Vec::new());
+    p.versions = vec![(ks[1].clone(), marks(&[], None))];
+    tn.apply_page(&p).unwrap();
+    assert_eq!(tn.next_check(col).unwrap(), Some(at(20)));
+
+    let main_db = d
+        .path()
+        .join("tenants")
+        .join(TENANT.to_string())
+        .join("main.db");
+    for damaged in ["versions = '{'", "versions = NULL"] {
+        Connection::open(&main_db)
+            .unwrap()
+            .execute_batch(&format!("UPDATE items SET {damaged} WHERE key = 'a'"))
+            .unwrap();
+        let err = tn.items_by_remote(col, &ks).unwrap_err();
+        assert!(matches!(err, StoreError::Corrupt(_)), "{damaged}: {err:?}");
+    }
 }

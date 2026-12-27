@@ -24,7 +24,8 @@ pub struct MutationStatus {
     /// deliveries yet.
     pub applied: bool,
     /// Its deliveries, one per placement, as the outbox has them; `sent`
-    /// once this process recorded it, before the applier applied it.
+    /// once this process recorded it, before the applier applied it. The
+    /// outcome of one that waits for its collection's first listing says so.
     pub deliveries: Vec<DueDelivery>,
 }
 
@@ -59,7 +60,7 @@ impl<S: Storage + 'static> Engine<S> {
             let pending = ov.lock().find(pos).map(|(entity, x)| MutationStatus {
                 entity,
                 kind: x.kind,
-                op: x.op,
+                op: x.change.op,
                 applied: false,
                 deliveries: Vec::new(),
             });
@@ -82,15 +83,27 @@ impl<S: Storage + 'static> Engine<S> {
             Ok(None)
         })
         .await?;
-        // An outcome shows once applied, with its reason (the applier cues a
-        // projection then, which wakes `wait_delivered`); a `Sent` at once.
+        // An outcome with a reason shows once applied (the applier cues a
+        // projection then, which wakes `wait_delivered`); `synced`, which has
+        // none, and a `Sent` at once.
         Ok(found.map(|mut m| {
             let seen = lock(&self.inner.delivery.seen);
             for d in &mut m.deliveries {
-                if let Some(Seen::Sent { .. }) = seen.get(&(tenant, pos, d.placement))
-                    && d.state == DeliveryState::Pending
+                match seen.get(&(tenant, pos, d.placement)) {
+                    Some(Seen::Sent { .. }) if d.state == DeliveryState::Pending => {
+                        d.state = DeliveryState::Sent;
+                    }
+                    Some(Seen::Done(DeliveryState::Synced))
+                        if matches!(d.state, DeliveryState::Pending | DeliveryState::Sent) =>
+                    {
+                        d.state = DeliveryState::Synced;
+                    }
+                    _ => {}
+                }
+                if matches!(d.state, DeliveryState::Pending | DeliveryState::Sent)
+                    && let Some(why) = self.unlisted(tenant, d)
                 {
-                    d.state = DeliveryState::Sent;
+                    d.outcome = Some(why);
                 }
             }
             m

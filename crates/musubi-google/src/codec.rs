@@ -18,7 +18,7 @@
 //!   `originalStartTime`: its start is the original start and `uid` falls back
 //!   to the master id (see [`uid`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
@@ -29,8 +29,9 @@ use musubi_model::event::{
 };
 use musubi_model::provider::{Codec, Decoded};
 use musubi_model::remote::MediaType;
-use musubi_model::{CalendarEvent, Event, Raw};
+use musubi_model::{CalendarEvent, Event, Raw, series};
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 /// `Codec<Event>` for Google Calendar `events` resources.
 #[derive(Debug, Clone, Copy, Default)]
@@ -324,6 +325,33 @@ fn err(e: jiff::Error) -> String {
     e.to_string()
 }
 
+/// The content of a series with only those of its added and excluded
+/// occurrences that may be one of `at` ([`series::near`]; the changed ones are
+/// events of their own). `None` if `raw` is no JSON object.
+pub fn excerpt(raw: &Raw, at: &BTreeSet<DateTime>) -> Option<Raw> {
+    let mut event: Map<String, Value> = serde_json::from_slice(&raw.body).ok()?;
+    if let Some(Value::Array(lines)) = event.get_mut("recurrence") {
+        let near = |l: Value| {
+            let Some((head, dates)) = l.as_str().and_then(|l| l.split_once(':')) else {
+                return Some(l);
+            };
+            let name = head.split(';').next().unwrap_or(head);
+            let dated = ["EXDATE", "RDATE"]
+                .iter()
+                .any(|x| name.eq_ignore_ascii_case(x));
+            match dated {
+                true => Some(format!("{head}:{}", series::dates_near(dates, at)?).into()),
+                false => Some(l),
+            }
+        };
+        *lines = std::mem::take(lines).into_iter().filter_map(near).collect();
+    }
+    Some(Raw {
+        media_type: raw.media_type,
+        body: serde_json::to_vec(&event).ok()?,
+    })
+}
+
 /// One `recurrence` line: `RRULE`, `EXRULE`, `EXDATE` or `RDATE`.
 fn recurrence_line(
     line: &str,
@@ -470,6 +498,37 @@ mod tests {
     }
 
     #[test]
+    fn an_excerpt_has_the_exceptions_near_its_times() {
+        let raw = |v: serde_json::Value| Raw {
+            media_type: MediaType::Json,
+            body: serde_json::to_vec(&v).unwrap(),
+        };
+        let series = |lines: &[&str]| raw(serde_json::json!({ "id": "s", "recurrence": lines }));
+        let whole = series(&[
+            "RRULE:FREQ=DAILY",
+            "EXDATE;TZID=Europe/Prague:20261109T100000,20261120T100000",
+            "exdate:20261110T090000Z",
+            "RDATE:20261111T120000Z",
+        ]);
+        let near = |at: &[&str]| {
+            let at = at.iter().map(|k| k.parse().unwrap()).collect();
+            excerpt(&whole, &at)
+        };
+        assert_eq!(near(&[]), Some(series(&["RRULE:FREQ=DAILY"])));
+        // In the zone of the series it may be another day.
+        let one = near(&["2026-11-08T23:00:00"]);
+        let dates = [
+            "RRULE:FREQ=DAILY",
+            "EXDATE;TZID=Europe/Prague:20261109T100000",
+            "exdate:20261110T090000Z",
+        ];
+        assert_eq!(one, Some(series(&dates)));
+        let single = raw(serde_json::json!({ "id": "e", "summary": "EXDATE:" }));
+        assert_eq!(excerpt(&single, &BTreeSet::new()), Some(single));
+        assert_eq!(excerpt(&raw(serde_json::json!([])), &BTreeSet::new()), None);
+    }
+
+    #[test]
     fn offset_only_event_is_utc_at_the_same_instant() {
         let e = canonical(serde_json::json!({
             "id": "a", "iCalUID": "a@google.com",
@@ -529,7 +588,7 @@ mod tests {
         }
     }
 
-    /// Documents the `uid` shortcut: a cancelled shell without `iCalUID` gets
+    /// Documents how `uid` falls short: a cancelled shell without `iCalUID` gets
     /// `<recurringEventId>@google.com`, which only matches masters created
     /// through Google. An imported master keeps its foreign UID, so the two no
     /// longer share a `uid` (K5: join on the master's remote key instead).

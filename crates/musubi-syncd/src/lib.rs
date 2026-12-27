@@ -24,8 +24,10 @@
 //! - a short-lived token (`mt1.…`, [`crypto`]): like the key it was issued
 //!   from, verified without a database lookup.
 //!
-//! Missing, unknown, revoked, expired or forged credentials get `401`; a
-//! valid credential outside its scope gets `403`. A tenant credential only
+//! Missing or unknown credentials, a revoked key and an expired or forged
+//! token get `401`; a valid credential outside its scope gets `403`. Revoking
+//! a key does not end the tokens issued from it: each stays valid until it
+//! expires, at most 15 minutes after its issue. A tenant credential only
 //! ever opens its own tenant's store, and ids of another tenant's objects
 //! answer `404`.
 //!
@@ -37,9 +39,11 @@
 //! extractors and unknown routes, are `{"error", "message"}` JSON.
 
 mod admin;
+mod clock;
 pub mod config;
 pub mod crypto;
 mod dav;
+mod descriptors;
 mod oauth;
 mod push;
 mod read;
@@ -52,7 +56,7 @@ use musubi_recurrence as _;
 use std::collections::{HashMap, HashSet};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -64,12 +68,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use jiff::Timestamp;
 use musubi_dav::{DavConfig, DavProvider, DavSetup, Profile};
-use musubi_engine::{Codecs, DecodeFn, Engine, Providers, WriteFn};
+use musubi_engine::{
+    Codecs, DecodeFn, Engine, Exception, Exceptions, Providers, Turn, TurnFn, WriteFn,
+};
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
 use musubi_ical::{IcalCodec, VCardCodec};
 use musubi_model::control::{ApiKeyHash, Scope};
-use musubi_model::provider::Clock;
-use musubi_model::{Contact, Event, Task};
+use musubi_model::provider::Provider as _;
+use musubi_model::{Chain, Contact, Event, Task};
 use musubi_model::{ControlStore, Seq, Storage, StoreError, TenantId};
 use musubi_store_sqlite::acceptlog::Acceptor;
 use musubi_store_sqlite::{LockFile, SqliteControl, SqliteStorage};
@@ -81,7 +87,7 @@ use tokio::sync::watch;
 use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
-pub use admin::{backup, restore};
+pub use admin::{accept_outbox_loss, backup, restore};
 use config::{Config, key32};
 use crypto::{Claims, Sealer, Signer, Vault, sha256};
 
@@ -119,8 +125,15 @@ pub struct App {
     bus: Arc<CommitBus>,
     /// Tenants being deleted: an OAuth callback does not add accounts to them.
     deleting: Mutex<HashSet<TenantId>>,
+    /// Held by the one tenant deletion that runs: a second one of the same
+    /// tenant finds it done, not half its files.
+    removing: tokio::sync::Mutex<()>,
+    /// Read while a tenant is created or its rows and data are deleted,
+    /// written for a whole backup: `control.db` and `tenants/` name the same
+    /// tenants, and one backup runs at a time.
+    tenant_set: RwLock<()>,
     data_dir: PathBuf,
-    _lock: LockFile,
+    lock: Arc<LockFile>,
 }
 
 impl App {
@@ -133,7 +146,7 @@ impl App {
         musubi_store_sqlite::datadir::private_dir_all(&c.data_dir).map_err(data)?;
         // An existing directory keeps its mode otherwise; it holds every secret.
         musubi_store_sqlite::datadir::set_mode(&c.data_dir, 0o700).map_err(data)?;
-        let lock = lock_data_dir(&c.data_dir)?;
+        let lock = Arc::new(lock_data_dir(&c.data_dir)?);
         musubi_store_sqlite::datadir::check_start(&c.data_dir, &c.accept_log_dir()).map_err(err)?;
         let control = Arc::new(SqliteControl::open(&c.data_dir.join("control.db")).map_err(err)?);
         // The lock makes this the only node on the directory: leases left by a
@@ -145,7 +158,7 @@ impl App {
         let storage = Arc::new(SqliteStorage::new(&c.data_dir, OPEN_TENANTS).map_err(err)?);
         let url = |name: &str, v: &str| Url::parse(v).map_err(|e| format!("{name}: {e}"));
         let g = &c.google;
-        let clock = Arc::new(SystemClock);
+        let clock = Arc::new(clock::SystemClock);
         let google = Arc::new(
             GoogleProvider::new(
                 GoogleConfig {
@@ -159,6 +172,13 @@ impl App {
                     requests_per_minute: Some(g.requests_per_minute),
                 },
                 clock.clone(),
+                {
+                    let control = control.clone();
+                    move |a| {
+                        let account = control.account(a)?.ok_or(StoreError::NotFound)?;
+                        Ok(account.subject)
+                    }
+                },
             )
             .map_err(err)?,
         );
@@ -178,9 +198,20 @@ impl App {
         let bus = Arc::new(CommitBus::default());
         let sink = bus.clone();
         let callback = public.join("v1/webhooks/google").map_err(err)?;
+        let turns: TurnFn = {
+            let google = google.clone();
+            Arc::new(move |account, kind| {
+                let google = google.clone();
+                Box::pin(async move {
+                    let turn = google.turn(account, kind).await?;
+                    Ok(turn.map(|t| Box::new(t) as Turn))
+                })
+            })
+        };
         let engine = Engine::new(
             storage.clone(),
             Providers::new()
+                .with_turns(google.descriptor().id.clone(), turns)
                 .with(
                     google.clone(),
                     Codecs {
@@ -192,8 +223,9 @@ impl App {
                         task_write: Some(WriteFn::of::<Task, TasksCodec>()),
                         contact_write: Some(WriteFn::of::<Contact, PeopleCodec>()),
                         created_key: Some(musubi_google::created_key),
-                        exceptions: Some(musubi_google::exceptions),
+                        exceptions: Some(google_exceptions()),
                         own_address: Some(musubi_google::own_address),
+                        excerpt: Some(musubi_google::excerpt),
                     },
                 )
                 .with(dav.clone(), dav_codecs())
@@ -241,8 +273,10 @@ impl App {
             admin_hash: sha256(c.admin_key.as_bytes()),
             bus,
             deleting: Mutex::default(),
+            removing: tokio::sync::Mutex::default(),
+            tenant_set: RwLock::default(),
             data_dir: c.data_dir.clone(),
-            _lock: lock,
+            lock,
         }))
     }
 
@@ -297,6 +331,14 @@ impl App {
             .with_state(self)
     }
 
+    /// Keeps the data directory locked until this process is gone, not only
+    /// until the node is dropped: a delivery or a store call the engine still
+    /// runs then must not meet the next node's.
+    pub fn lock_until_exit(&self) {
+        // Never dropped, so never unlocked: the kernel does it at the exit.
+        std::mem::forget(self.lock.clone());
+    }
+
     /// The control store (shared with the engine).
     pub fn control(&self) -> &Arc<SqliteControl> {
         &self.control
@@ -312,11 +354,33 @@ impl App {
         &self.google
     }
 
-    /// The tenants with a store on disk.
+    /// `500`, naming the state, for a tenant the storage refuses:
+    /// `tenant_damaged` for its lost outbox, `tenant_too_new` for the `main.db`
+    /// of a newer binary. Not logged here: the storage did once, when it found it.
+    fn usable(&self, tenant: TenantId) -> Result<(), ApiError> {
+        self.storage.check_tenant(tenant).map_err(|e| match e {
+            StoreError::Corrupt(why) => {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "tenant_damaged", why)
+            }
+            e => e.into(),
+        })
+    }
+
+    /// The tenants with a store on disk that are not refused ([`App::usable`]),
+    /// each looked at, so a refused one is logged by the first call.
     pub fn tenants(&self) -> Result<Vec<TenantId>, String> {
         let dir = self.data_dir.join("tenants");
-        musubi_store_sqlite::datadir::tenant_dirs(&dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))
+        let mut all = musubi_store_sqlite::datadir::tenant_dirs(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Another error is left to the use of the tenant.
+        all.retain(|&t| {
+            let too_new = matches!(
+                self.storage.probe_tenant(t),
+                Err(StoreError::SchemaTooNew { .. })
+            );
+            !too_new && !matches!(self.storage.check_tenant(t), Err(StoreError::Corrupt(_)))
+        });
+        Ok(all)
     }
 
     /// The sync engine over this node's stores.
@@ -359,6 +423,23 @@ impl App {
     }
 }
 
+/// How Google keeps the changed occurrences of a series: each an event of its
+/// own.
+pub fn google_exceptions() -> Exceptions {
+    Exceptions {
+        of: |req| {
+            let list = musubi_google::exceptions(req).into_iter();
+            list.map(|(key, occurrence, wanted)| Exception {
+                key,
+                occurrence,
+                wanted,
+            })
+            .collect()
+        },
+        holds: musubi_google::holds,
+    }
+}
+
 /// Codecs of a DAV instance: iCalendar for events and tasks, vCard for
 /// contacts and groups.
 fn dav_codecs() -> Codecs {
@@ -376,6 +457,7 @@ fn dav_codecs() -> Codecs {
         // discovered, so no CalDAV reply is written yet; store it per account
         // when CalDAV RSVP is verified live (T14).
         own_address: None,
+        excerpt: Some(musubi_ical::excerpt),
     }
 }
 
@@ -403,14 +485,6 @@ pub(crate) fn lock_data_dir(dir: &Path) -> Result<LockFile, String> {
         ),
         TryLockError::Error(e) => format!("{}: {e}", path.display()),
     })
-}
-
-struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::now()
-    }
 }
 
 /// In-memory notification of committed journal positions: the seam between
@@ -555,7 +629,13 @@ impl From<StoreError> for ApiError {
             StoreError::Busy => {
                 Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "store busy, retry")
             }
-            e => Self::internal(&e),
+            // Logged by the storage, once for the tenant.
+            e @ StoreError::SchemaTooNew { .. } => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tenant_too_new",
+                e.to_string(),
+            ),
+            e => Self::internal(&Chain(&e)),
         }
     }
 }
@@ -624,6 +704,8 @@ impl Caller {
     }
 }
 
+/// A tenant's key or token is good only while the tenant is usable
+/// ([`App::usable`]), whatever the route.
 impl FromRequestParts<Arc<App>> for Caller {
     type Rejection = ApiError;
 
@@ -641,6 +723,8 @@ impl FromRequestParts<Arc<App>> for Caller {
                 .signer
                 .verify(cred, Timestamp::now())
                 .ok_or_else(ApiError::unauthorized)?;
+            let tenant = c.tenant;
+            app.run(move |a| a.usable(tenant)).await?;
             return Ok(Caller::Token {
                 tenant: c.tenant,
                 scope: c.scope,
@@ -651,10 +735,16 @@ impl FromRequestParts<Arc<App>> for Caller {
         if crypto::same(&hash, &app.admin_hash) {
             return Ok(Caller::Admin);
         }
-        match app
-            .run(move |a| Ok(a.control.find_api_key(&ApiKeyHash(hash))?))
-            .await?
-        {
+        let key = app
+            .run(move |a| {
+                let k = a.control.find_api_key(&ApiKeyHash(hash))?;
+                if let Some(k) = k.as_ref().filter(|k| k.revoked.is_none()) {
+                    a.usable(k.tenant)?;
+                }
+                Ok(k)
+            })
+            .await?;
+        match key {
             Some(k) if k.revoked.is_none() => Ok(Caller::Key {
                 tenant: k.tenant,
                 scope: k.scope,

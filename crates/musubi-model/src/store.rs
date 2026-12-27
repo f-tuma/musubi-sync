@@ -110,6 +110,23 @@ pub trait TenantStore: Send {
         keys: &[RemoteKey],
     ) -> Result<Vec<ItemState>, StoreError>;
 
+    /// The items of `col`, tombstones included, whose [`Versions::check_at`]
+    /// is not after `now`, earliest first, at most `limit`.
+    fn checks_due(
+        &self,
+        col: CollectionId,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<RemoteKey>, StoreError>;
+
+    /// The earliest [`Versions::check_at`] of the items of `col`.
+    fn next_check(&self, col: CollectionId) -> Result<Option<Timestamp>, StoreError>;
+
+    /// Whether the collection of a placement is gone at the provider or purged
+    /// ([`TenantStore::purge_collection`]), which tombstones the placement.
+    /// `false` for an unknown one: pruned, or never projected.
+    fn collection_gone(&self, p: PlacementId) -> Result<bool, StoreError>;
+
     /// The live items of `col` that are exceptions of one of the series
     /// `masters` (their correlation `uid` is the master's key, their own key
     /// another), as (exception key, master key). Order unspecified.
@@ -118,6 +135,29 @@ pub trait TenantStore: Send {
         col: CollectionId,
         masters: &[RemoteKey],
     ) -> Result<Vec<(RemoteKey, RemoteKey)>, StoreError>;
+
+    /// The key of the exception of the series `master` of `col` (as in
+    /// [`TenantStore::exceptions_of`]) for its occurrence `at`: a live one
+    /// first, else the last one deleted and not pruned yet.
+    fn exception_at(
+        &self,
+        col: CollectionId,
+        master: &RemoteKey,
+        at: Timestamp,
+    ) -> Result<Option<RemoteKey>, StoreError>;
+
+    /// The [`PendingException`]s of the placements in `col`, by placement and
+    /// occurrence. `Corrupt` for a row in a state this version does not know.
+    fn pending_exceptions(&self, col: CollectionId) -> Result<Vec<PendingException>, StoreError>;
+
+    /// Writes `w` in one transaction, for exceptions that change without a
+    /// page of the provider ([`PageWrite::exceptions`]).
+    fn write_exceptions(&mut self, w: &[ExceptionWrite]) -> Result<(), StoreError>;
+
+    /// The live items of `col` that are exceptions of a series that is not live
+    /// there: its master is tombstoned or was never stored. In key order,
+    /// without raw content; provisional items are left out.
+    fn stray_exceptions(&self, col: CollectionId) -> Result<Vec<ItemView>, StoreError>;
 
     /// Occurrences overlapping `q.window`, one page.
     fn range(&self, q: &RangeQuery) -> Result<RangePage, StoreError>;
@@ -243,6 +283,9 @@ pub trait TenantStore: Send {
     /// - `p.last` on a page of the active read sets
     ///   [`CollectionState::read_complete`].
     ///
+    /// A page that changes nothing (no object, the stored cursor, no active
+    /// read, no error to clear) writes nothing to the disk.
+    ///
     /// `NotFound` if the collection does not exist.
     fn apply_page(&mut self, p: &PageWrite) -> Result<Seq, StoreError>;
 
@@ -280,6 +323,15 @@ pub trait TenantStore: Send {
         s: &CollectionStatus,
     ) -> Result<(), StoreError>;
 
+    /// Sets the error of all of `cols` in one transaction and nothing else of
+    /// their status. `NotFound`, with none of them changed, if one does not
+    /// exist.
+    fn set_collection_errors(
+        &mut self,
+        cols: &[CollectionId],
+        e: &CollectionError,
+    ) -> Result<(), StoreError>;
+
     /// Replaces [`CollectionState::push_resource`] of `col` (the Google
     /// calendar `resourceId`, written after the first successful watch).
     /// Never cleared except by [`TenantStore::purge_collection`].
@@ -291,13 +343,33 @@ pub trait TenantStore: Send {
     /// re-indexed meanwhile) is skipped.
     fn extend_occurrences(&mut self, w: &OccurrenceWrite) -> Result<(), StoreError>;
 
-    /// Removes tombstones and journal entries older than `older_than`, and raw
-    /// bodies no item refers to any more, whatever their age. Never makes `Seq`
-    /// values reusable.
-    fn prune(&mut self, older_than: Timestamp) -> Result<PruneInfo, StoreError>;
+    /// Whether a prune at `now` of what is older than `older_than` can trust
+    /// the clock; records `now` as the last run. A finding skips one run: the
+    /// next one, unless its clock went back again, gets
+    /// [`PruneClock::Steady`], so a node that was off for longer than the
+    /// retention goes on pruning.
+    fn prune_clock(
+        &mut self,
+        now: Timestamp,
+        older_than: Timestamp,
+    ) -> Result<PruneClock, StoreError>;
 
-    /// Runs a WAL checkpoint (the store's own checkpointer, phase 0 condition 4).
-    fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError>;
+    /// One bounded transaction of a prune, starting with
+    /// `PruneStep::default()` and going on with [`PruneInfo::next`] until it is
+    /// `None`; other writes may run between two steps, and a prune cut short
+    /// starts over. Removes what is older than `older_than`:
+    /// - journal entries, never making `Seq` values reusable;
+    /// - tombstones, unless a delivery of their entity may still reach the
+    ///   provider ([`TenantStore::outstanding`]) or a row that stays refers to
+    ///   them;
+    /// - conflicts resolved before it, once no mutation they settle may still
+    ///   reach the provider; an open conflict always stays;
+    /// - mutations whose deliveries all ended before it, at least one in a
+    ///   conflict or a failure no new sign-in revives (the accept log prunes
+    ///   the others itself);
+    ///
+    /// and raw bodies no item refers to any more, whatever their age.
+    fn prune(&mut self, older_than: Timestamp, step: PruneStep) -> Result<PruneInfo, StoreError>;
 
     /// Where the projection of `outbox.db` into `main.db` stands.
     fn projection(&self) -> Result<ProjectionState, StoreError>;
@@ -351,7 +423,22 @@ pub trait TenantStore: Send {
     /// Deliveries in state `pending`, `sent` or `uncertain` whose mutation is
     /// at or below the projection watermark, at most `limit` (reads
     /// `outbox.db`). Called by the delivery worker.
+    ///
+    /// A delivery whose [`Settled`] is in `main.db` has ended as [`Answer`]
+    /// says, here and in every read of deliveries below, also while its
+    /// `Outcome` is not in the outbox.
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError>;
+
+    /// The deliveries whose [`Settled`] is in `main.db` and whose `Outcome` is
+    /// not in the outbox, in position order, with the state and the outcome
+    /// `main.db` ends them with: the delivery worker records it, so that the
+    /// outbox can prune them.
+    fn unrecorded(&self) -> Result<Vec<DueDelivery>, StoreError>;
+
+    /// Every delivery in state `sent` of an entity of `kind`, in position
+    /// order (reads `outbox.db`): what may have reached the provider without
+    /// a recorded answer.
+    fn sent_deliveries(&self, kind: EntityKind) -> Result<Vec<DueDelivery>, StoreError>;
 
     /// The accepted mutation at `pos`, `None` if the outbox does not have it
     /// (not applied yet, pruned, or another tenant's position; reads `outbox.db`).
@@ -432,6 +519,13 @@ pub struct Mutation {
     /// The [`crate::write::KindWrite::Patch`] of `kind` as canonical JSON:
     /// its `serde_json` text, keys sorted. `{}` for a delete.
     pub patch: CanonicalJson,
+    /// The parts of the patch that changed the entity as the accept path saw
+    /// it, as JSON pointers into the entity after it (without the leading
+    /// `/`; one that ends in `/-` names a list that lost an item): what else
+    /// the patch holds only repeats a value. `None` when nobody can say it:
+    /// accepted by an older version, or repeating a value of such a mutation
+    /// that was still on its way. A create changes all it has.
+    pub edits: Option<Vec<String>>,
     /// When the accept path took it ([`AcceptBody::at`]).
     pub accepted_at: Timestamp,
 }
@@ -528,10 +622,43 @@ pub struct PlacementWrite {
     /// The provider no longer has the item: item, placement and entity are
     /// tombstoned.
     pub gone: bool,
+    /// New [`Versions`] of its item; `None` keeps the stored ones.
+    pub versions: Option<Versions>,
     /// New `placements.delivered_hash`.
     pub delivered_hash: Option<RawHash>,
     /// New delivery state of the placement.
     pub delivery: Option<Delivery>,
+    /// The deliveries to this placement this write ends.
+    pub settled: Vec<Settled>,
+}
+
+/// The end of a delivery, stored in the transaction of the state it leaves
+/// ([`PlacementWrite::settled`]): the provider's state after a write, the
+/// entity without the edit after a refusal. Durable with that state, it proves
+/// the end before the `Outcome` in the accept log is, so nobody sees one
+/// without the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    /// The mutation; its position is never used again.
+    pub mutation: Pos,
+    /// How it ended.
+    pub answer: Answer,
+}
+
+/// See [`Settled`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The provider has it: `synced`.
+    Applied {
+        /// [`SentBody::sent_at`] of the send the provider answered, so that it
+        /// proves nothing about another one.
+        sent_at: Timestamp,
+    },
+    /// Refused for good, so never sent again: `failed`.
+    Refused {
+        /// [`OutcomeBody::outcome`], as JSON text.
+        outcome: String,
+    },
 }
 
 /// A provider's state of an item ([`PlacementWrite::stored`]).
@@ -694,7 +821,8 @@ pub struct CollectionStatus {
     pub coverage: Coverage,
     /// Last error, cleared on success.
     pub error: Option<CollectionError>,
-    /// End of the last successful read of any pass (proposal 3.1).
+    /// End of the last successful read of any pass (proposal 3.1). Older than
+    /// that if the reads since found nothing: see [`PageWrite::synced_at`].
     pub synced_at: Option<Timestamp>,
     /// End of the last finished full read.
     pub full_read_at: Option<Timestamp>,
@@ -752,6 +880,12 @@ pub struct PageWrite {
     pub last: bool,
     /// New cursor, stored in the same transaction. `None` keeps the stored one.
     pub cursor: Option<Cursor>,
+    /// Set on the page that ends a delta: the sync worked at this time. Stored
+    /// as [`CollectionStatus::synced_at`] with the page, which also clears
+    /// [`CollectionStatus::error`], so the state never tells of rows that are
+    /// not there. A page that has nothing else to write does not store the
+    /// time.
+    pub synced_at: Option<Timestamp>,
     /// New or changed objects.
     pub upserts: Vec<ItemWrite>,
     /// Keys received with an unchanged validator or raw hash: nothing is written
@@ -767,6 +901,109 @@ pub struct PageWrite {
     /// their way, written over what the upserts gave them (an upsert stores
     /// the provider's state in `items.observed` and the entity alike).
     pub merged: Vec<EntityProjection>,
+    /// New [`Versions`] of items, matched by key once the upserts and
+    /// removals are written. An unknown key is ignored.
+    pub versions: Vec<(RemoteKey, Versions)>,
+    /// Changes of the pending exceptions the page settles, written with it.
+    pub exceptions: Vec<ExceptionWrite>,
+}
+
+/// A changed occurrence of a series that a write of ours makes an object of its
+/// own at a provider that keeps exceptions apart. Recorded before that write,
+/// it tells which object at the provider the occurrence becomes, until the
+/// object is an item here and the occurrence has left the series.
+#[derive(Debug, Clone)]
+pub struct PendingException {
+    /// The placement of the series.
+    pub placement: PlacementId,
+    /// The entity of the series.
+    pub entity: EntityId,
+    /// The last mutation the write carries: later ones are not in `wanted`.
+    pub mutation: Pos,
+    /// The member of `recurrenceOverrides` the object takes over.
+    pub occurrence: String,
+    /// The provider's key of the object, in the collection of the placement.
+    pub key: RemoteKey,
+    /// The content the provider is to hold there, in the form the codec of the
+    /// provider compares. Whole, so that it holds whatever becomes of the series.
+    pub wanted: CanonicalJson,
+    /// How far it got.
+    pub state: ExceptionState,
+}
+
+/// How far a [`PendingException`] got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExceptionState {
+    /// The write may have reached the provider.
+    Sent,
+    /// The provider confirmed the write; the object is no item here yet.
+    Written,
+    /// The object is an item here and the occurrence left the series, while
+    /// `mutation` may still be replayed over the provider's state.
+    Handed,
+    /// As `Handed`, but the object has someone else's content: ours of the
+    /// occurrence is a conflict.
+    Lost,
+}
+
+/// A change of the pending exceptions.
+#[derive(Debug, Clone)]
+pub enum ExceptionWrite {
+    /// Stores the row, over one of the same placement and occurrence.
+    Put(PendingException),
+    /// Removes the row of `occurrence`; none is fine.
+    Remove {
+        /// The placement of the series.
+        placement: PlacementId,
+        /// The member of `recurrenceOverrides`.
+        occurrence: String,
+    },
+}
+
+/// What is known of the versions an item went through at the provider, kept
+/// for an item whose state came from a direct answer: the answer to a write
+/// or to a read of that item alone. A listing may lag behind such an answer,
+/// so it does not overrule one. A version is a validator, or `""` for "the
+/// provider does not have the item".
+///
+/// Stored as JSON that refuses unknown fields: an older binary would drop one
+/// it does not know, so a new field takes a new schema version of `main.db`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Versions {
+    /// Versions the stored one replaced, oldest first, at most
+    /// [`Versions::PAST`]. Those that listings gave and replaced are left out.
+    pub past: Vec<Validator>,
+    /// A version was dropped from `past` at that bound: one not in `past` may
+    /// have been replaced too.
+    pub dropped: bool,
+    /// When the direct answer that gave the stored version was recorded;
+    /// `None` if a listing gave it since.
+    pub at: Option<Timestamp>,
+    /// The provider showed the stored version after the answer that gave it.
+    pub confirmed: bool,
+    /// Direct reads in a row that showed one of `past` instead.
+    pub checks: u32,
+    /// When the item is to be read directly again.
+    #[serde(skip)]
+    pub check_at: Option<Timestamp>,
+}
+
+impl Versions {
+    /// How many replaced versions are remembered: enough that few items ever
+    /// drop one, at some 80 bytes each at most.
+    pub const PAST: usize = 32;
+
+    /// Records that `was` was replaced by `now`, the version stored next.
+    pub fn replace(&mut self, was: Validator, now: &Validator) {
+        self.past.retain(|v| *v != was);
+        self.past.push(was);
+        self.past.retain(|v| v != now);
+        let over = self.past.len().saturating_sub(Self::PAST);
+        self.past.drain(..over);
+        self.dropped |= over > 0;
+    }
 }
 
 /// One new or changed item of a page.
@@ -841,7 +1078,8 @@ pub struct OccurrenceRow {
 pub struct SeriesSpan {
     /// Start of the first occurrence.
     pub first: Timestamp,
-    /// End of the last occurrence; `None` if unbounded.
+    /// End of the last occurrence; `None` if unbounded or, for an indexed
+    /// series, not reached by `indexed_until` yet.
     pub last: Option<Timestamp>,
     /// Rows exist for all occurrences starting before this instant.
     pub indexed_until: Timestamp,
@@ -874,6 +1112,10 @@ pub struct SeriesExtension {
     pub rows: Vec<OccurrenceRow>,
     /// New horizon.
     pub indexed_until: Timestamp,
+    /// End of the last occurrence ([`SeriesSpan::last`]) when the series ended
+    /// before `indexed_until`, from the same expansion as `rows`, so a series
+    /// stored before the end was known gets it here.
+    pub last: Option<Timestamp>,
 }
 
 /// The kinds whose items have occurrences, and so the kinds a range returns.
@@ -1043,6 +1285,20 @@ pub struct ItemState {
     /// Index horizon of its entity if that is a series ([`SeriesSpan::indexed_until`]):
     /// a re-expansion that fails falls back to it instead of dropping indexed rows.
     pub indexed_until: Option<Timestamp>,
+    /// `None` for an item whose state came only from listings.
+    pub versions: Option<Versions>,
+}
+
+impl ItemState {
+    /// The version of the item at the provider, as [`Versions`] names it
+    /// (the validator of a create not delivered yet is empty).
+    pub fn version(&self) -> Validator {
+        if self.tombstone {
+            Validator(String::new())
+        } else {
+            self.validator.clone()
+        }
+    }
 }
 
 /// Storage metrics.
@@ -1068,29 +1324,52 @@ pub struct StoreStats {
     pub entities: u64,
 }
 
-/// Checkpoint mode.
+/// What [`TenantStore::prune_clock`] thinks of the clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckpointMode {
-    /// Copy what is possible without blocking (background).
-    Passive,
-    /// Copy everything and reset the WAL; waits for readers at most briefly.
-    Truncate,
+pub enum PruneClock {
+    /// Prune.
+    Steady,
+    /// Skip: it is behind `newest`, the last run or the newest journal entry.
+    Behind {
+        /// The time it is behind.
+        newest: Timestamp,
+    },
+    /// Skip: everything up to `last`, the last run (before the first one the
+    /// newest journal entry), would be too old to keep.
+    Ahead {
+        /// The last time known before now.
+        last: Timestamp,
+    },
 }
 
-/// Result of [`TenantStore::checkpoint`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckpointInfo {
-    /// Mode that ran.
-    pub mode: CheckpointMode,
-    /// For `Truncate`: whether the WAL was reset.
-    pub reset: bool,
-    /// WAL size before, in bytes.
-    pub wal_bytes_before: u64,
-    /// Duration.
-    pub took: Duration,
+/// Where the next [`TenantStore::prune`] starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneStep {
+    /// What it removes.
+    pub stage: PruneStage,
+    /// The last row of the stage already looked at.
+    pub after: i64,
 }
 
-/// Result of [`TenantStore::prune`].
+/// The stages of a prune, in order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PruneStage {
+    /// Journal entries.
+    #[default]
+    Journal,
+    /// Tombstoned items with their placements.
+    Items,
+    /// Tombstoned entities.
+    Entities,
+    /// Raw bodies.
+    Raw,
+    /// Resolved conflicts.
+    Conflicts,
+    /// Ended mutations.
+    Mutations,
+}
+
+/// Result of one [`TenantStore::prune`] step.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PruneInfo {
     /// Journal entries removed.
@@ -1099,8 +1378,29 @@ pub struct PruneInfo {
     pub tombstones: u64,
     /// Raw bodies removed.
     pub raw: u64,
+    /// Resolved conflicts removed.
+    pub conflicts: u64,
+    /// Ended mutations removed.
+    pub mutations: u64,
     /// Oldest `since` [`TenantStore::changes`] still accepts.
     pub oldest: Seq,
+    /// The next step; `None` once the prune is complete.
+    pub next: Option<PruneStep>,
+}
+
+impl PruneInfo {
+    /// This prune so far, with its next step `n`.
+    pub fn and(self, n: PruneInfo) -> PruneInfo {
+        PruneInfo {
+            changes: self.changes + n.changes,
+            tombstones: self.tombstones + n.tombstones,
+            raw: self.raw + n.raw,
+            conflicts: self.conflicts + n.conflicts,
+            mutations: self.mutations + n.mutations,
+            oldest: n.oldest,
+            next: n.next,
+        }
+    }
 }
 
 /// Result of [`Storage::backup`].
@@ -1202,6 +1502,9 @@ pub struct AcceptBody {
     pub base_rev: Option<u64>,
     /// [`Mutation::patch`].
     pub patch: CanonicalJson,
+    /// [`Mutation::edits`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<Vec<String>>,
     /// The entity's placements to deliver to. A create lists none: its one
     /// placement is [`created_placement`].
     pub placements: Vec<PlacementId>,

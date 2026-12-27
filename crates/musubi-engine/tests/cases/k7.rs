@@ -1,25 +1,8 @@
 // Delivery, conflicts and uncertainty (docs/plan/phase3.md ch. 5, K7). Uses
-// the accept log of `k3.rs`; the worker's `Sent` and outcome records reach
+// the accept log of `log.rs`; the worker's `Sent` and outcome records reach
 // `outbox.db` as soon as they are written (the applier never lags here).
 
-use musubi_engine::RecordLog;
 use musubi_model::write::{ApplyOutcome, Rejection};
-
-/// A record log appending to `log` and applying each record at once.
-fn records(log: &Log, h: &H) -> RecordLog {
-    let (log, outbox) = (log.0.clone(), h.outbox.clone());
-    Arc::new(move |cmd: Cmd| {
-        let mut l = log.lock().unwrap();
-        let pos = Pos(l.len() as u64 + 1);
-        outbox
-            .lock()
-            .unwrap()
-            .apply(TENANT, &[(pos, &cmd)])
-            .map_err(EngineError::Store)?;
-        l.push((pos, cmd));
-        Ok(pos)
-    })
-}
 
 /// A synced event `a` whose engine delivers through `log`.
 async fn delivering() -> (H, EntityId, u64, Log) {
@@ -47,14 +30,6 @@ fn change_remote(h: &H, key: &str, v: &str, f: impl FnOnce(&mut serde_json::Valu
     let mut doc = remote(h, key);
     f(&mut doc);
     h.put("cal1", key, v, &ev(doc), None);
-}
-
-fn states(h: &H, m: Pos) -> Vec<DeliveryState> {
-    h.store().deliveries_of(m).unwrap().into_iter().map(|d| d.state).collect()
-}
-
-fn delivery(h: &H, e: EntityId) -> Delivery {
-    stored(h, e).placements[0].delivery
 }
 
 #[tokio::test]
@@ -166,11 +141,42 @@ async fn an_update_against_a_delete_is_a_conflict() {
 async fn conflicts_stop_after_three_rounds() {
     let (h, e, rev, log) = delivering().await;
     let m = projected(&h, &log, retitle(e, rev, "ours")).await;
-    for _ in 0..4 {
-        h.fake.script_apply(ApplyOutcome::conflict(None));
+    for round in 1..=4 {
+        let d = json!(format!("theirs {round}"));
+        change_remote(&h, "a", &format!("v1{round}"), |doc| doc["description"] = d);
+        let now = h.fake.object(&cal("cal1"), &RemoteKey("a".into()));
+        h.fake.script_apply(ApplyOutcome::conflict(now));
     }
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(h.fake.calls().apply, 3);
+    assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
+    assert_eq!(delivery(&h, e), Delivery::Conflict);
+}
+
+/// Refused over the very version the provider still shows, as beside a
+/// lagging answer: the write waits, and it ends once it never goes through.
+#[tokio::test]
+async fn a_write_refused_over_the_version_shown_is_tried_later() {
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    h.fake.script_apply(ApplyOutcome::conflict(None));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!((h.fake.calls().apply, delivery(&h, e)), (1, Delivery::Pending));
+    h.advance(Duration::from_secs(1000));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
+    assert_eq!(remote(&h, "a")["title"], "ours");
+
+    let (h, e, rev, log) = delivering().await;
+    let m = projected(&h, &log, retitle(e, rev, "ours")).await;
+    for _ in 0..20 {
+        h.fake.script_apply(ApplyOutcome::conflict(None));
+    }
+    for _ in 0..20 {
+        h.engine.deliver(TENANT).await.unwrap();
+        h.advance(Duration::from_secs(1000));
+    }
+    assert_eq!(h.fake.calls().apply, 9, "bounded");
     assert_eq!(states(&h, m), vec![DeliveryState::Conflict]);
     assert_eq!(delivery(&h, e), Delivery::Conflict);
 }
@@ -246,9 +252,9 @@ async fn a_crash_between_a_synthetic_sent_and_its_outcome() {
     h.advance(h.config.poll_every_push + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
     let inner = records(&log, &h);
-    h.engine.record_log(Arc::new(move |cmd: Cmd| match cmd.kind {
+    h.engine.record_log(Arc::new(move |cmd: Cmd, durable| match cmd.kind {
         CmdKind::Outcome => Err(EngineError::Stopped),
-        _ => inner(cmd),
+        _ => inner(cmd, durable),
     }));
     h.engine.deliver(TENANT).await.unwrap();
     let row = h.store().deliveries_of(m).unwrap().remove(0);
@@ -260,19 +266,6 @@ async fn a_crash_between_a_synthetic_sent_and_its_outcome() {
     let calls = h.fake.calls();
     assert_eq!((calls.apply, calls.locate), (0, 0));
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
-}
-
-/// The `reason` of the last outcome recorded for `m`.
-fn reason(log: &Log, m: Pos) -> Option<String> {
-    let l = log.0.lock().unwrap();
-    let o = l
-        .iter()
-        .rev()
-        .filter(|(_, c)| c.kind == CmdKind::Outcome)
-        .map(|(_, c)| OutcomeBody::decode(&c.body).unwrap())
-        .find(|o| o.mutation == m)?;
-    let v: serde_json::Value = serde_json::from_str(o.outcome?.get()).unwrap();
-    v["reason"].as_str().map(str::to_owned)
 }
 
 fn sents(log: &Log) -> usize {
@@ -326,6 +319,58 @@ async fn a_write_too_large_to_record_fails_unsupported() {
     assert_eq!(reason(&log, m).as_deref(), Some("unsupported"));
     assert_eq!(sents(&log), 0, "nothing recorded");
     assert_eq!(h.fake.calls().apply, 0, "nothing sent");
+}
+
+/// A field the codec's projection drops is refused before anything is
+/// logged. If a mutation accepted earlier (by a codec that kept the field)
+/// meets it only at delivery, the mutation fails visibly and the entity goes
+/// back to the provider's state: it never ends synced without the field.
+#[tokio::test]
+async fn a_field_the_projection_drops_is_refused_and_never_synced() {
+    let (mut h, e, rev, log) = delivering().await;
+    let described = |rev| Proposal {
+        entity: e,
+        kind: EntityKind::Event,
+        op: MutationOp::Update,
+        base_rev: Some(rev),
+        patch: patch(json!({ "description": "lost", "title": "kept" })),
+    };
+    let m = projected(&h, &log, described(rev)).await;
+    let canonical = musubi_engine::WriteFn::of::<Event, CanonicalCodec>();
+    let codecs = Codecs {
+        event: Some(DecodeFn::of::<CanonicalCodec>()),
+        event_write: Some(musubi_engine::WriteFn {
+            encode: canonical.encode,
+            project: |v| {
+                let mut v = v.clone();
+                v.as_object_mut()?.remove("description");
+                Some(v)
+            },
+        }),
+        ..Codecs::default()
+    };
+    h.engine = h.engine_codecs(h.vault.clone(), codecs);
+    h.engine.record_log(records(&log, &h));
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, m), vec![DeliveryState::Failed]);
+    assert_eq!(reason(&log, m).as_deref(), Some("unsupported"));
+    assert_eq!(h.fake.calls().apply, 0, "nothing sent");
+    let v = stored(&h, e);
+    assert_eq!(title(&v), "", "back to the provider's state");
+
+    let r = h
+        .engine
+        .accept(TENANT, described(v.rev), |body| -> Result<musubi_engine::Submitted<EngineError>, EngineError> {
+            body()?;
+            panic!("a body to log")
+        })
+        .await;
+    match r {
+        Err(EngineError::Mutation(MutationError::UnsupportedField { fields })) => {
+            assert_eq!(fields, ["description"]);
+        }
+        r => panic!("{r:?}"),
+    }
 }
 
 #[tokio::test]
@@ -444,6 +489,41 @@ async fn reauth_after_sent_waits_and_resumes_with_locate() {
     assert_eq!((calls.apply, calls.locate), (2, 1));
     assert_eq!(states(&h, m), vec![DeliveryState::Synced]);
     assert_eq!(remote(&h, "a")["title"], "renamed");
+}
+
+/// Edits accepted while the account needs a sign-in: told so at once, never
+/// left `pending`, and sent once by the sign-in. A write that may have
+/// reached the provider keeps waiting for its `locate`.
+#[tokio::test]
+async fn an_edit_accepted_without_a_sign_in_fails_until_the_sign_in() {
+    let (h, e, rev, log) = delivering().await;
+    let sent = projected(&h, &log, retitle(e, rev, "renamed")).await;
+    let refused = SyncError::ReauthRequired {
+        reason: ReauthReason::Rejected,
+    };
+    h.fake.fail(Op::Apply, refused);
+    h.engine.deliver(TENANT).await.unwrap();
+    let edit = projected(&h, &log, retitle(e, stored(&h, e).rev, "again")).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    let records = log.0.lock().unwrap().len();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(log.0.lock().unwrap().len(), records, "failed once, not on each pass");
+    assert_eq!(states(&h, sent), vec![DeliveryState::Sent]);
+    let d = h.store().deliveries_of(edit).unwrap().remove(0);
+    assert_eq!(d.state, DeliveryState::Failed);
+    let outcome: serde_json::Value =
+        serde_json::from_str(&d.outcome.expect("a reason")).unwrap();
+    assert_eq!(outcome["reason"], "reauth_required");
+    assert_eq!(delivery(&h, e), Delivery::Failed);
+    assert_eq!(h.fake.calls().apply, 1, "nothing more was tried");
+
+    sign_in_again(&h).await;
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(states(&h, sent), vec![DeliveryState::Synced]);
+    assert_eq!(states(&h, edit), vec![DeliveryState::Synced]);
+    assert_eq!(delivery(&h, e), Delivery::Synced);
+    assert_eq!(remote(&h, "a")["title"], "again");
+    assert_eq!(h.fake.calls().apply, 2, "the sign-in sends one write");
 }
 
 async fn sign_in_again(h: &H) {
@@ -590,6 +670,7 @@ async fn an_unauthorized_read_back_refreshes_the_token_and_delivers() {
     let (h, e, rev, log) = delivering().await;
     let m = projected(&h, &log, retitle(e, rev, "renamed")).await;
     h.fake.script_apply(ApplyOutcome::applied_without_body(None));
+    change_remote(&h, "a", "v2", |d| d["title"] = json!("renamed"));
     h.fake.fail(Op::Fetch, SyncError::Unauthorized);
     let before = h.fake.calls().refresh;
     h.engine.deliver(TENANT).await.unwrap();
@@ -686,12 +767,12 @@ async fn a_revived_edit_is_sent_after_an_incoming_change() {
         state: DeliveryState::Failed,
         outcome: Some(serde_json::value::to_raw_value(&json!({ "reason": "missing_scope" })).unwrap()),
     };
-    records(&log, &h)(Cmd {
+    let cmd = Cmd {
         tenant: TENANT,
         kind: CmdKind::Outcome,
         body: failed.encode().unwrap(),
-    })
-    .unwrap();
+    };
+    records(&log, &h)(cmd, musubi_engine::Durable::Now).unwrap();
     change_remote(&h, "a", "v2", |d| d["description"] = json!("theirs"));
     h.advance(h.config.poll_every_push + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
@@ -707,9 +788,9 @@ async fn the_worker_wakes_on_projection() {
     let log = Log::default();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let inner = records(&log, &h);
-    h.engine.record_log(Arc::new(move |cmd: Cmd| {
+    h.engine.record_log(Arc::new(move |cmd: Cmd, durable| {
         let outcome = matches!(cmd.kind, CmdKind::Outcome);
-        let pos = inner(cmd)?;
+        let pos = inner(cmd, durable)?;
         if outcome {
             let _ = tx.send(tokio::time::Instant::now());
         }
@@ -770,18 +851,28 @@ async fn the_first_exception_is_sent_as_a_whole_member() {
     assert_eq!(remote(&h, "r")["recurrenceOverrides"]["2026-12-02T09:00:00"]["title"], "Moved");
 }
 
-/// `Codecs::exceptions` of a provider naming each changed occurrence
-/// `<series>_x`, as Google names its instances.
-fn handed(req: &musubi_model::write::WriteRequest) -> Vec<(RemoteKey, String)> {
-    let musubi_model::write::WriteOp::Update { target, body, .. } = &req.op else {
-        return Vec::new();
-    };
-    let doc: serde_json::Value = serde_json::from_slice(&body.body).unwrap();
-    let rids = doc["recurrenceOverrides"].as_object().cloned().unwrap_or_default();
-    rids.into_iter()
-        .map(|(rid, _)| (RemoteKey(format!("{}_x", target.key.0)), rid))
-        .collect()
-}
+/// A provider that names each changed occurrence `<series>_x`, as Google
+/// names its instances, and is to hold the title the override gives it.
+const HANDED: Exceptions = Exceptions {
+    of: |req| {
+        let musubi_model::write::WriteOp::Update { target, body, .. } = &req.op else {
+            return Vec::new();
+        };
+        let doc: serde_json::Value = serde_json::from_slice(&body.body).unwrap();
+        let rids = doc["recurrenceOverrides"].as_object().cloned().unwrap_or_default();
+        rids.into_iter()
+            .map(|(occurrence, o)| Exception {
+                key: RemoteKey(format!("{}_x", target.key.0)),
+                occurrence,
+                wanted: serde_json::value::to_raw_value(&o["title"]).unwrap(),
+            })
+            .collect()
+    },
+    holds: |raw, wanted| {
+        let doc: serde_json::Value = serde_json::from_slice(&raw.body).unwrap();
+        doc["title"] == serde_json::from_str::<serde_json::Value>(wanted.get()).unwrap()
+    },
+};
 
 /// An edit of an occurrence accepted but not yet projected when its series
 /// hands the occurrence over is checked all the same: a conflict, never
@@ -794,7 +885,7 @@ async fn an_unprojected_edit_of_a_handed_over_occurrence_is_a_conflict() {
         Codecs {
             event: Some(DecodeFn::of::<CanonicalCodec>()),
             event_write: Some(musubi_engine::WriteFn::of::<Event, CanonicalCodec>()),
-            exceptions: Some(handed),
+            exceptions: Some(HANDED),
             ..Codecs::default()
         },
     );
@@ -856,7 +947,7 @@ async fn a_hand_over_that_cannot_finish_writes_no_exception() {
         Codecs {
             event: Some(DecodeFn::of::<CanonicalCodec>()),
             event_write: Some(musubi_engine::WriteFn::of::<Event, CanonicalCodec>()),
-            exceptions: Some(handed),
+            exceptions: Some(HANDED),
             ..Codecs::default()
         },
     );

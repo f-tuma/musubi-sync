@@ -27,8 +27,11 @@ pub use ical::IcalCodec;
 pub use patch::diff;
 pub use vcard::VCardCodec;
 
-use musubi_model::EntityKind;
+use std::collections::BTreeSet;
+
+use jiff::civil::DateTime;
 use musubi_model::remote::{MediaType, Raw};
+use musubi_model::{EntityKind, series};
 
 /// The kind of one CalDAV or CardDAV resource, found by scanning its content
 /// lines without parsing the object.
@@ -86,17 +89,107 @@ fn card_kind(body: &[u8]) -> Option<EntityKind> {
 /// Unfolded content lines (RFC 5545, section 3.1; RFC 6350, section 3.2).
 fn lines(body: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
-    let mut raw = body
-        .split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-        .peekable();
+    folded(body).map(unfold)
+}
+
+/// The content lines as they stand in `body`, folds and line ends included.
+fn folded(mut body: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
-        let mut line = raw.next()?.to_vec();
-        while let Some(next) = raw.next_if(|l| l.starts_with(b" ") || l.starts_with(b"\t")) {
-            line.extend_from_slice(&next[1..]);
-        }
-        Some(line)
+        let next = |i: &usize| body[*i] == b'\n' && !matches!(body.get(i + 1), Some(b' ' | b'\t'));
+        let end = (0..body.len()).find(next).map_or(body.len(), |i| i + 1);
+        let (line, rest) = body.split_at(end);
+        body = rest;
+        (!line.is_empty()).then_some(line)
     })
+}
+
+fn unfold(line: &[u8]) -> Vec<u8> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let mut parts = line
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let mut out = parts.next().unwrap_or_default().to_vec();
+    parts.for_each(|l| out.extend_from_slice(&l[1..]));
+    out
+}
+
+/// The content of a calendar resource with its series and, of the changed,
+/// added and excluded occurrences, only those that may be one of `at`
+/// ([`series::near`]). `None` if it has no series, or a component changes
+/// more than its own occurrence.
+pub fn excerpt(raw: &Raw, at: &BTreeSet<DateTime>) -> Option<Raw> {
+    if raw.media_type != MediaType::Calendar {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(raw.body.len());
+    // Where the item that is open starts in `out`, the depth inside it, and
+    // what it is.
+    let mut item: Option<(usize, u32, Component)> = None;
+    let mut found = false;
+    for l in folded(&raw.body) {
+        let line = unfold(l);
+        let line = line.trim_ascii_end();
+        let (name, value) = split(line);
+        let is = |n: &str| name.eq_ignore_ascii_case(n.as_bytes());
+        let of = |v: &[u8]| {
+            [&b"VEVENT"[..], b"VTODO"]
+                .iter()
+                .any(|k| v.eq_ignore_ascii_case(k))
+        };
+        match &mut item {
+            None if is("BEGIN") && of(value) => {
+                item = Some((out.len(), 0, Component::Series));
+            }
+            Some((_, depth, _)) if is("BEGIN") => *depth += 1,
+            Some((_, depth, _)) if is("END") && *depth > 0 => *depth -= 1,
+            Some((start, _, component)) if is("END") => {
+                let (start, component) = (*start, *component);
+                item = None;
+                match component {
+                    Component::Series => found = true,
+                    Component::Kept => {}
+                    Component::Dropped => {
+                        out.truncate(start);
+                        continue;
+                    }
+                }
+            }
+            Some((_, 0, component)) if is("RECURRENCE-ID") => {
+                let head = line[..line.len() - value.len()].to_ascii_uppercase();
+                if head.windows(6).any(|w| w == b"RANGE=") {
+                    return None;
+                }
+                *component = match series::near(&String::from_utf8_lossy(value), at) {
+                    true => Component::Kept,
+                    false => Component::Dropped,
+                };
+            }
+            Some((_, 0, _)) if is("EXDATE") || is("RDATE") => {
+                let dates = series::dates_near(&String::from_utf8_lossy(value), at);
+                if let Some(dates) = dates {
+                    out.extend_from_slice(&line[..line.len() - value.len()]);
+                    out.extend_from_slice(dates.as_bytes());
+                    out.extend_from_slice(b"\r\n");
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.extend_from_slice(l);
+    }
+    found.then_some(Raw {
+        media_type: raw.media_type,
+        body: out,
+    })
+}
+
+/// What a component of a calendar resource is to its [`excerpt`].
+#[derive(Clone, Copy)]
+enum Component {
+    Series,
+    /// An exception that is in it, and one that is not.
+    Kept,
+    Dropped,
 }
 
 /// Property name (without parameters) and value, trimmed. The value starts
@@ -118,6 +211,44 @@ fn split(line: &[u8]) -> (&[u8], &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_excerpt_has_the_exceptions_near_its_times() {
+        let raw = |body: String| Raw {
+            media_type: MediaType::Calendar,
+            body: body.into_bytes(),
+        };
+        let cal = |inner: &str| {
+            let v = format!("BEGIN:VCALENDAR\nVERSION:2.0\n{inner}END:VCALENDAR\n");
+            raw(v.replace('\n', "\r\n"))
+        };
+        let alarm = "BEGIN:VALARM\nACTION:DISPLAY\nEND:VALARM\n";
+        let series = |dates: &str| {
+            format!(
+                "BEGIN:VEVENT\nUID:a\nSUMMARY:lo\n ng\n{dates}RRULE:FREQ=DAILY\n{alarm}END:VEVENT\n"
+            )
+        };
+        let changed = |id: &str| format!("BEGIN:VEVENT\nUID:a\n{alarm}{id}\nEND:VEVENT\n");
+        let one = changed("RECURRENCE-ID;TZID=Europe/Prague:20260102T100000");
+        let dates = "EXDATE;TZID=Europe/Prague:20260103T100000,\n 20260104T100000\nRDATE:20260105T100000Z\n";
+        let whole = cal(&format!("{one}{}{one}", series(dates)));
+        let near = |raw: &Raw, at: &[&str]| {
+            let at = at.iter().map(|k| k.parse().unwrap()).collect();
+            excerpt(raw, &at)
+        };
+        assert_eq!(near(&whole, &[]), Some(cal(&series(""))));
+        // One day less than another zone could make it.
+        let dates = "EXDATE;TZID=Europe/Prague:20260103T100000\n";
+        let some = cal(&format!("{one}{}{one}", series(dates)));
+        assert_eq!(near(&whole, &["2026-01-01T09:00:00"]), Some(some));
+        let dates = "EXDATE;TZID=Europe/Prague:20260104T100000\nRDATE:20260105T100000Z\n";
+        let some = cal(&series(dates));
+        assert_eq!(near(&whole, &["2026-01-06T09:00:00"]), Some(some));
+        assert_eq!(near(&cal(&one), &[]), None);
+        assert_eq!(near(&cal(&one), &["2026-01-02T10:00:00"]), None);
+        let following = changed("RECURRENCE-ID;RANGE=THISANDFUTURE:20260102T100000Z");
+        assert_eq!(near(&cal(&format!("{}{following}", series(""))), &[]), None);
+    }
 
     fn kind(media_type: MediaType, body: &str) -> Option<EntityKind> {
         kind_of(&Raw {

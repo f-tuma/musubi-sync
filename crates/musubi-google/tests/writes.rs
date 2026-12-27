@@ -6,15 +6,16 @@ use std::time::Duration;
 use jiff::Timestamp;
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider, PeopleCodec, TasksCodec};
 use musubi_model::capability::ConditionalWrite;
-use musubi_model::provider::{Clock, Credential};
-use musubi_model::remote::RemoteRef;
+use musubi_model::provider::{Clock, Codec, Credential, Decoded};
+use musubi_model::remote::{MediaType, RemoteRef, Validator};
 use musubi_model::store::reserved_key;
 use musubi_model::write::{
     CodecWrite, ContactPatch, EventPatch, SendUpdates, TaskPatch, WriteBase,
 };
 use musubi_model::{
     AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId, Provider,
-    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SyncError, WriteOp, WriteRequest,
+    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, StoreError, SyncError, WriteOp,
+    WriteRequest,
 };
 use musubi_testkit::account_cx;
 use musubi_testkit::google::{Config, Endpoint, FakeGoogle, Fault};
@@ -37,6 +38,16 @@ struct Env {
     cx: AccountCx,
 }
 
+/// Accounts 1 and 2 are two tenants' accounts of one Google user, 3 is
+/// another user's; the store cannot read 4.
+fn user_of(a: AccountId) -> Result<String, StoreError> {
+    match a.as_u128() {
+        1 | 2 => Ok("ada".into()),
+        3 => Ok("bea".into()),
+        _ => Err(StoreError::NotFound),
+    }
+}
+
 async fn env() -> Env {
     let g = FakeGoogle::start(Config::default()).await.unwrap();
     let mut google = GoogleConfig::new("client", SecretString::from("secret"));
@@ -45,7 +56,7 @@ async fn env() -> Env {
     google.people_base = g.people_api().parse().unwrap();
     google.token_url = g.token_url().parse().unwrap();
     google.discover_tasks_people = true;
-    let p = GoogleProvider::new(google, Arc::new(WallClock)).unwrap();
+    let p = GoogleProvider::new(google, Arc::new(WallClock), user_of).unwrap();
     let mut cx = account_cx(AccountId::from_u128(1), Timestamp::now());
     cx.credential = Credential::Bearer(g.access_token().into());
     cx.clock = Arc::new(WallClock);
@@ -75,6 +86,13 @@ fn event_patch(title: &str) -> Value {
         "timeZone": "Europe/Prague",
         "duration": "PT30M",
     })
+}
+
+fn raw_json(v: &Value) -> Raw {
+    Raw {
+        media_type: MediaType::Json,
+        body: serde_json::to_vec(v).unwrap(),
+    }
 }
 
 fn new_event(title: &str) -> Raw {
@@ -170,6 +188,17 @@ fn writes(g: &FakeGoogle, method: &str) -> Vec<String> {
 }
 
 impl Env {
+    /// `call` in the turn of `cx`'s account, as the engine delivers.
+    async fn in_turn<T>(
+        &self,
+        cx: &AccountCx,
+        kind: EntityKind,
+        call: impl Future<Output = T>,
+    ) -> T {
+        let _turn = self.p.turn(cx.account, kind).await.unwrap();
+        call.await
+    }
+
     async fn apply(&self, req: &WriteRequest) -> ApplyOutcome {
         self.p.apply(&self.cx, req).await.unwrap()
     }
@@ -330,14 +359,28 @@ async fn calendar_changed_occurrence_is_its_instance() {
     assert_eq!(o, s);
     let id = format!("{}_20261208T080000Z", s.key.0);
     // The engine hands the occurrence over to the instance's own item.
-    let handed = (RemoteKey(id.clone()), "2026-12-08T09:00:00".to_owned());
-    assert_eq!(musubi_google::exceptions(&req), vec![handed]);
+    let handed = musubi_google::exceptions(&req);
+    let [(key, occurrence, wanted)] = &handed[..] else {
+        panic!("{handed:?}");
+    };
+    assert_eq!(
+        (key.0.as_str(), occurrence.as_str()),
+        (id.as_str(), "2026-12-08T09:00:00")
+    );
     let patches = writes(&e.g, "PATCH");
     assert_eq!(patches.len(), 1, "{patches:?}");
     assert!(patches[0].contains(&id), "{patches:?}");
     let inst = &e.g.snapshot("primary")[&id];
     assert_eq!(inst["summary"], "Moved occurrence");
     assert_eq!(inst["recurringEventId"], s.key.0.as_str());
+    // What the instance is to hold is told from any other content of it.
+    let holds = |v: &Value| musubi_google::holds(&raw_json(v), wanted);
+    assert!(holds(inst));
+    for (k, v) in [("summary", "Other"), ("status", "cancelled")] {
+        let mut other = inst.clone();
+        other[k] = v.into();
+        assert!(!holds(&other), "{k}");
+    }
     assert_eq!(
         inst["originalStartTime"]["dateTime"],
         "2026-12-08T09:00:00+01:00"
@@ -445,6 +488,18 @@ async fn calendar_instance_goes_first_then_the_series() {
     );
 }
 
+/// The event of the changed occurrence `id` that a conflict brought.
+fn instance(out: ApplyOutcome, id: &str) -> Value {
+    let ApplyOutcome::Conflict {
+        current: Some(o), ..
+    } = out
+    else {
+        panic!("{out:?}");
+    };
+    assert_eq!(o.key.0, id);
+    body(&o)
+}
+
 #[tokio::test]
 async fn calendar_existing_exception_is_never_written_over() {
     let e = env().await;
@@ -452,7 +507,8 @@ async fn calendar_existing_exception_is_never_written_over() {
     applied(e.apply(&req).await);
     let id = format!("{}_20261208T080000Z", s.key.0);
     // Someone retitles the exception on Google; the old override comes again
-    // with a change of the series (H2): refused, nothing written.
+    // with a change of the series (H2): a conflict with the exception itself,
+    // nothing written.
     let mut theirs = e.g.snapshot("primary")[&id].clone();
     theirs["summary"] = json!("Z");
     e.g.put_event("primary", theirs);
@@ -463,7 +519,8 @@ async fn calendar_existing_exception_is_never_written_over() {
     let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both))).unwrap();
     let before = writes(&e.g, "PATCH").len();
     let out = e.apply(&update(EntityKind::Event, &s, cal(), raw)).await;
-    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    let now = instance(out, &id);
+    assert_eq!(now["summary"], "Z");
     assert_eq!(writes(&e.g, "PATCH").len(), before);
     let snap = e.g.snapshot("primary");
     assert_eq!(snap[&id]["summary"], "Z");
@@ -478,7 +535,7 @@ async fn calendar_existing_exception_is_never_written_over() {
     e.g.put_event("primary", inst);
     let req = occurrence(&s, "2026-12-09T09:00:00", json!({ "title": "Mine" }));
     let out = e.apply(&req).await;
-    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    instance(out, &other);
     e.g.delete_event("primary", &id);
     let out = e
         .apply(&occurrence(
@@ -487,8 +544,67 @@ async fn calendar_existing_exception_is_never_written_over() {
             json!({ "title": "Mine" }),
         ))
         .await;
-    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    assert_eq!(instance(out, &id)["status"], "cancelled");
     assert_eq!(writes(&e.g, "PATCH").len(), before);
+}
+
+/// An exception made between the read of the occurrence and its write is not
+/// written over either: the refused `If-Match` ends as the same conflict.
+#[tokio::test]
+async fn calendar_an_exception_made_before_the_instance_write_is_a_conflict() {
+    let e = env().await;
+    let (s, req) = series_and_moved(&e, "k1").await;
+    let id = format!("{}_20261208T080000Z", s.key.0);
+    e.g.hold_next(Endpoint::EventsPatch, 1);
+    let (out, ()) = tokio::join!(e.apply(&req), async {
+        e.g.holding(1).await;
+        let mut theirs = e.g.snapshot("primary")[&s.key.0].clone();
+        let theirs = theirs.as_object_mut().unwrap();
+        theirs.remove("recurrence");
+        theirs.insert("id".into(), json!(id));
+        theirs.insert("recurringEventId".into(), json!(s.key.0));
+        theirs.insert(
+            "originalStartTime".into(),
+            json!({ "dateTime": "2026-12-08T09:00:00+01:00", "timeZone": "Europe/Prague" }),
+        );
+        theirs.insert(
+            "start".into(),
+            json!({ "dateTime": "2026-12-08T09:00:00+01:00", "timeZone": "Europe/Prague" }),
+        );
+        theirs.insert(
+            "end".into(),
+            json!({ "dateTime": "2026-12-08T09:30:00+01:00", "timeZone": "Europe/Prague" }),
+        );
+        theirs.insert("summary".into(), json!("Z"));
+        e.g.put_event("primary", Value::Object(theirs.clone()));
+        e.g.release_next();
+    });
+    assert_eq!(instance(out, &id)["summary"], "Z");
+    assert_eq!(e.g.snapshot("primary")[&id]["summary"], "Z");
+}
+
+/// A refusal of an occurrence names it.
+#[tokio::test]
+async fn calendar_a_refused_instance_is_named() {
+    let e = env().await;
+    let (s, _) = series_and_moved(&e, "k1").await;
+    let refused = Fault {
+        status: 400,
+        reason: "invalid",
+        message: "Invalid value",
+        ..Fault::forbidden()
+    };
+    e.g.fail(Endpoint::EventsPatch, refused, 1);
+    let req = occurrence(&s, "2026-12-08T09:00:00", json!({ "title": "Mine" }));
+    let out = e.apply(&req).await;
+    let ApplyOutcome::Rejected {
+        rejection: Rejection::Other(why),
+        ..
+    } = &out
+    else {
+        panic!("{out:?}");
+    };
+    assert!(why.starts_with("occurrence 2026-12-08T09:00:00: "), "{why}");
 }
 
 #[tokio::test]
@@ -679,6 +795,107 @@ async fn people_create_update_delete() {
     );
 }
 
+/// `updateContact` answers 400 to a second name, note or birthday, and one
+/// of the Google profile is not the contact's: only the contact's own is
+/// sent, and the profile's stays.
+#[tokio::test]
+async fn a_single_value_is_sent_without_the_profiles() {
+    let e = env().await;
+    let person = include_str!("fixtures/people/two_sources.json");
+    let person: Value = serde_json::from_str(person).unwrap();
+    let key = e.g.put_contact(person.clone());
+    let stored = e.g.contacts().pop().unwrap();
+    let base = RemoteObject::new(
+        RemoteKey(key),
+        EntityKind::Contact,
+        Validator(stored["etag"].as_str().unwrap().into()),
+        Raw {
+            media_type: MediaType::Json,
+            body: serde_json::to_vec(&stored).unwrap(),
+        },
+    );
+    let patch = json!({
+        "anniversaries": [{"kind": "birth", "date": {"year": 1990, "month": 5, "day": 8}}],
+        "notes": ["Met in Praha"],
+        "name": {"full": "Jana Malá", "components": [
+            {"kind": "given", "value": "Jana"}, {"kind": "surname", "value": "Malá"}]},
+    });
+    let patch = ContactPatch(patch.as_object().unwrap().clone());
+    let next = PeopleCodec::encode(Some(&base.raw), &patch).unwrap();
+    let o = applied(
+        e.apply(&update(EntityKind::Contact, &base, contacts(), next))
+            .await,
+    );
+    let now = body(&o);
+    for field in ["names", "biographies", "birthdays"] {
+        let all = now[field].as_array().unwrap();
+        assert_eq!(all.len(), 2, "{field}: {all:?}");
+        assert!(all.contains(&person[field][0]), "{field}: {all:?}");
+    }
+    let Decoded::Canonical(c) = PeopleCodec::decode(&o.raw) else {
+        panic!("not a contact");
+    };
+    assert_eq!(c.notes, ["Met in Praha"]);
+    assert_eq!(c.anniversaries[0].date.day, Some(8));
+}
+
+/// Google counts by user (O8): two tenants may have connected the same one.
+#[tokio::test]
+async fn people_writes_of_two_accounts_of_one_user_run_one_at_a_time() {
+    let e = env().await;
+    let cx = |id| {
+        let mut cx = account_cx(AccountId::from_u128(id), Timestamp::now());
+        cx.credential = Credential::Bearer(e.g.access_token().into());
+        cx
+    };
+    let (ada, ada2, bea) = (cx(1), cx(2), cx(3));
+    let contact = EntityKind::Contact;
+    let a = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
+    let b = create(EntityKind::Contact, contacts(), "b", new_contact("Bea"));
+    // The latency gives a second request room to overlap the first.
+    e.g.set_latency(Duration::from_millis(100));
+    let (x, y) = tokio::join!(
+        e.in_turn(&ada, contact, e.p.apply(&ada, &a)),
+        e.in_turn(&ada2, contact, e.p.apply(&ada2, &b)),
+    );
+    applied(x.unwrap());
+    applied(y.unwrap());
+    assert_eq!(e.g.max_in_flight(), 1);
+    // Another user does not wait.
+    e.g.set_latency(Duration::ZERO);
+    e.g.hold();
+    let c = create(EntityKind::Contact, contacts(), "c", new_contact("Cyd"));
+    let d = create(EntityKind::Contact, contacts(), "d", new_contact("Dee"));
+    let both = async {
+        tokio::time::timeout(Duration::from_secs(30), e.g.reached(2))
+            .await
+            .expect("two users were serialised");
+        e.g.release();
+    };
+    let (x, y, ()) = tokio::join!(
+        e.in_turn(&ada, contact, e.p.apply(&ada, &c)),
+        e.in_turn(&bea, contact, e.p.apply(&bea, &d)),
+        both,
+    );
+    applied(x.unwrap());
+    applied(y.unwrap());
+}
+
+#[tokio::test]
+async fn an_unknown_user_gets_no_turn_for_a_contact() {
+    let e = env().await;
+    let unknown = AccountId::from_u128(4);
+    let err = e.p.turn(unknown, EntityKind::Contact).await.unwrap_err();
+    assert!(matches!(err, SyncError::Transient(_)), "{err:?}");
+    // The other kinds have no order.
+    assert!(
+        e.p.turn(unknown, EntityKind::Event)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn people_lost_create_and_visibility_delay() {
     let e = env().await;
@@ -697,16 +914,38 @@ async fn people_lost_create_and_visibility_delay() {
     assert!(matches!(e.locate(&req).await, Located::Found { .. }));
 }
 
+/// Every request of a write or a `locate`, whatever the operation.
 #[tokio::test]
 async fn people_writes_run_one_at_a_time_per_account() {
     let e = env().await;
+    let contact = |k| create(EntityKind::Contact, contacts(), k, new_contact(k));
+    let changed = applied(e.apply(&contact("c")).await);
+    let deleted = applied(e.apply(&contact("d")).await);
+    let mut patch = Map::new();
+    patch.insert("nicknames".into(), json!(["Ada"]));
+    let next = PeopleCodec::encode(Some(&changed.raw), &ContactPatch(patch)).unwrap();
+    let (a, b) = (contact("a"), contact("b"));
+    let update = update(EntityKind::Contact, &changed, contacts(), next);
+    let delete = delete(EntityKind::Contact, &deleted, contacts());
+    let kind = EntityKind::Contact;
     // The latency gives a second request room to overlap the first.
     e.g.set_latency(Duration::from_millis(100));
-    let a = create(EntityKind::Contact, contacts(), "a", new_contact("Ada"));
-    let b = create(EntityKind::Contact, contacts(), "b", new_contact("Bea"));
-    let (x, y) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b));
-    applied(x.unwrap());
-    applied(y.unwrap());
+    let (w, x, y, z, lc, lu, ld) = tokio::join!(
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &a)),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &b)),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &update)),
+        e.in_turn(&e.cx, kind, e.p.apply(&e.cx, &delete)),
+        e.in_turn(&e.cx, kind, e.p.locate(&e.cx, &a)),
+        e.in_turn(&e.cx, kind, e.p.locate(&e.cx, &update)),
+        e.in_turn(&e.cx, kind, e.p.locate(&e.cx, &delete)),
+    );
+    for out in [w, x, y] {
+        applied(out.unwrap());
+    }
+    assert!(is_deleted(&z.unwrap()));
+    for located in [lc, lu, ld] {
+        located.unwrap();
+    }
     assert_eq!(e.g.max_in_flight(), 1);
     // Calendar writes are not serialised: both wait in the fake at once.
     e.g.set_latency(Duration::ZERO);
@@ -720,7 +959,11 @@ async fn people_writes_run_one_at_a_time_per_account() {
             .expect("calendar writes were serialised");
         e.g.release();
     };
-    let (x, y, ()) = tokio::join!(e.p.apply(&e.cx, &a), e.p.apply(&e.cx, &b), both);
+    let (x, y, ()) = tokio::join!(
+        e.in_turn(&e.cx, EntityKind::Event, e.p.apply(&e.cx, &a)),
+        e.in_turn(&e.cx, EntityKind::Event, e.p.apply(&e.cx, &b)),
+        both,
+    );
     applied(x.unwrap());
     applied(y.unwrap());
     assert_eq!(e.g.max_in_flight(), 2);
@@ -921,6 +1164,7 @@ fn capabilities_after_t13() {
     let p = GoogleProvider::new(
         GoogleConfig::new("client", SecretString::from("secret")),
         Arc::new(WallClock),
+        user_of,
     )
     .unwrap();
     assert!(p.writer().is_some());

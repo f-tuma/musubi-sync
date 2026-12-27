@@ -4,25 +4,13 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use common::{ADMIN_KEY, Node, next_event};
+use common::{ADMIN_KEY, Node, PATIENCE, next_event, until, within};
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::control::AccountState;
 use musubi_model::{AccountId, ControlStore, TokenVault};
 use serde_json::{Value, json};
-
-/// Polls `f` until it gives a value.
-async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(v) = f().await {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
 
 /// Occurrence starts of a `GET /v1/entities` body.
 fn starts(v: &Value) -> Vec<Timestamp> {
@@ -221,24 +209,13 @@ async fn tenant_deletion_outlives_its_request_and_refuses_new_sign_ins() {
     .await;
     let late = consent(&n, &admin).await;
 
-    // Each Google call now takes a second: the deletion stops two channels
-    // one after the other, the late callback redeems its code meanwhile.
-    n.google.set_latency(Duration::from_secs(1));
-    let started = Instant::now();
-    let gave_up = n
-        .http
-        .delete(n.url(&format!("/v1/admin/tenants/{t}")))
-        .bearer_auth(ADMIN_KEY)
-        .timeout(Duration::from_millis(300))
-        .send()
-        .await;
-    assert!(gave_up.is_err(), "the client gives up first: {gave_up:?}");
-    let (s, v) = n.call("GET", &late, None, None).await;
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "the callback finished during the deletion"
-    );
+    // The deletion is held as it stops the first channel; the late callback
+    // redeems its code meanwhile.
+    n.give_up_deleting(t).await;
+    let late = n.call("GET", &late, None, None);
+    let (s, v) = within(PATIENCE, "the callback during the deletion", late).await;
     assert_eq!(s, 404, "a tenant being deleted gets no account: {v}");
+    n.google.release_next();
 
     until("the deletion", async || {
         let (s, _) = n
@@ -254,4 +231,36 @@ async fn tenant_deletion_outlives_its_request_and_refuses_new_sign_ins() {
     .await;
     assert!(n.google.channels().is_empty(), "channels still live");
     assert!(n.app.control().accounts(t).expect("accounts").is_empty());
+}
+
+/// Plan 3.4: a deletion that stopped after the tombstone is
+/// finished by asking again; a finished one is not found.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_tenant_deletion_is_finished_by_a_retry() {
+    let n = Node::start().await;
+    let t = n.tenant().await;
+    let files = n.dir.path().join("data/tenants").join(t.to_string());
+    assert!(files.exists(), "{}", files.display());
+    n.app.control().delete_tenant(t).expect("tombstone");
+    let path = format!("/v1/admin/tenants/{t}");
+    let (s, v) = n.call("DELETE", &path, Some(ADMIN_KEY), None).await;
+    assert_eq!(s, 204, "{v}");
+    assert!(!files.exists());
+    let (s, v) = n.call("DELETE", &path, Some(ADMIN_KEY), None).await;
+    assert_eq!(s, 404, "{v}");
+}
+
+/// Deletions of one tenant at once: one does it, the others find it gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_deletions_of_a_tenant_succeed_once() {
+    let n = Node::start().await;
+    for _ in 0..8 {
+        let t = n.tenant().await;
+        let path = format!("/v1/admin/tenants/{t}");
+        let del = || n.call("DELETE", &path, Some(ADMIN_KEY), None);
+        let (a, b, c) = tokio::join!(del(), del(), del());
+        let mut got = [a.0, b.0, c.0];
+        got.sort();
+        assert_eq!(got, [204, 404, 404]);
+    }
 }

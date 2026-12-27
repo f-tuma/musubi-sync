@@ -12,14 +12,14 @@
 //! the provider with the account's own tokens. `PushSource::verify` needs the
 //! plain value on every notification, without a vault round trip.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use jiff::Timestamp;
 use musubi_model::capability::ProviderId;
 use musubi_model::control::{
     AccountRecord, AccountState, ApiKeyHash, ApiKeyRecord, ControlStore, Job, JobId, JobKind,
-    JobSpec, Lane, LeaseId, OAuthPending, OAuthStateHash, SealedTokens,
+    JobSpec, JobWaker, Lane, LeaseId, OAuthPending, OAuthStateHash, SealedTokens,
 };
 use musubi_model::control::{ChannelRecord, ChannelState};
 use musubi_model::error::StoreError;
@@ -27,17 +27,20 @@ use musubi_model::id::{AccountId, CollectionId, TenantId};
 use musubi_model::kind::EntityKind;
 use musubi_model::provider::{ChannelId, Endpoint, Subscription};
 use musubi_model::remote::CollectionRef;
+use musubi_model::store::CollectionError;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::{Result, connect, enum_text, opt_ts, parse_enum, ts, us};
+use crate::wakers::Wakers;
+use crate::{Result, connect, connect_new, enum_text, opt_ts, parse_enum, ts, us};
 
 /// The instance's control plane (`control.db`).
 pub struct SqliteControl {
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
+    wakers: Arc<Wakers>,
 }
 
 fn lock(m: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
@@ -65,22 +68,32 @@ fn after(now: Timestamp, d: Duration) -> Result<Timestamp> {
     now.checked_add(d).map_err(crate::corrupt)
 }
 
+/// Tenants without a tombstone in the `control.db` open as `c`.
+pub(crate) fn live_tenants(c: &Connection) -> Result<Vec<TenantId>> {
+    let mut st = c.prepare_cached("SELECT id FROM tenants WHERE deleted_at IS NULL")?;
+    let ids = st.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
+    Ok(ids
+        .map(|id| id.map(TenantId::from_bytes))
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 impl SqliteControl {
     /// Opens (creating if missing) and, if older, migrates the control database
     /// at `path`. A newer file is `SchemaTooNew` before any pragma or write
-    /// touches it.
+    /// touches it; a missing one whose `-wal` or `-shm` is there is `Corrupt`.
     pub fn open(path: &std::path::Path) -> Result<Self, StoreError> {
         let found = crate::schema::probe_version(path)?;
         let supported = crate::schema::CONTROL_MIGRATIONS.len() as u32;
         if found > supported {
             return Err(StoreError::SchemaTooNew { found, supported });
         }
-        let mut writer = connect(path, "FULL", 1000)?;
+        let mut writer = connect_new(path, "FULL", 1000)?;
         crate::schema::migrate_control(&mut writer)?;
         let reader = connect(path, "FULL", 1000)?;
         Ok(Self {
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
+            wakers: Wakers::of(path).map_err(crate::Error::from)?,
         })
     }
 
@@ -89,7 +102,7 @@ impl SqliteControl {
     /// otherwise hold their jobs for the rest of `lease_for`. Jobs that share a
     /// dedup key merge into the oldest, keeping the earliest `due`.
     pub fn release_leases(&self) -> Result<usize, StoreError> {
-        self.write(|c| {
+        let released = self.write(|c| {
             c.execute(
                 "UPDATE jobs SET due = (SELECT min(due) FROM jobs k
                    WHERE k.tenant = jobs.tenant AND k.dedup = jobs.dedup)
@@ -105,7 +118,25 @@ impl SqliteControl {
                 "UPDATE jobs SET lease = NULL, lease_until = NULL WHERE lease IS NOT NULL",
                 [],
             )?)
-        })
+        })?;
+        self.wakers.wake(Lane::Sync);
+        self.wakers.wake(Lane::Background);
+        Ok(released)
+    }
+
+    /// Makes every job of `t` due at `now` at the latest, with no failed
+    /// attempts: the retry backoff from before says nothing about the next run.
+    pub(crate) fn run_now(&self, t: TenantId, now: Timestamp) -> Result<(), StoreError> {
+        self.write(|c| {
+            c.execute(
+                "UPDATE jobs SET due = min(due, ?2), attempts = 0 WHERE tenant = ?1",
+                params![t.to_bytes(), us(now)],
+            )?;
+            Ok(())
+        })?;
+        self.wakers.wake(Lane::Sync);
+        self.wakers.wake(Lane::Background);
+        Ok(())
     }
 
     /// Tenants deleted by `delete_tenant` whose tombstone is still there (plan 3.4).
@@ -121,13 +152,7 @@ impl SqliteControl {
 
     /// Live tenants (without a tombstone).
     pub fn tenants(&self) -> Result<Vec<TenantId>, StoreError> {
-        self.read(|c| {
-            let mut st = c.prepare_cached("SELECT id FROM tenants WHERE deleted_at IS NULL")?;
-            let ids = st.query_map([], |r| r.get::<_, [u8; 16]>(0))?;
-            Ok(ids
-                .map(|id| id.map(TenantId::from_bytes))
-                .collect::<rusqlite::Result<_>>()?)
-        })
+        self.read(|c| live_tenants(c))
     }
 
     /// Whether `t` exists without a tombstone.
@@ -183,6 +208,37 @@ impl SqliteControl {
             }
             Ok(())
         })
+    }
+
+    /// Stores a sign-in in one transaction: the account, its `tokens`, its
+    /// `endpoint` (`None` keeps the stored one) and `discovery`, the job that
+    /// starts or resumes the account's reads. The account's error
+    /// goes.
+    pub fn sign_in(
+        &self,
+        a: &AccountRecord,
+        tokens: &SealedTokens,
+        endpoint: Option<&Endpoint>,
+        discovery: &JobSpec,
+    ) -> Result<(), StoreError> {
+        let endpoint = endpoint
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(crate::Error::from)?;
+        let (_, lane) = self.write(|c| {
+            upsert_account(c, a)?;
+            found(c.execute(
+                "UPDATE accounts SET tokens = ?2, endpoint = coalesce(?3, endpoint),
+                   err_message = NULL, err_at = NULL, err_permanent = NULL
+                 WHERE id = ?1",
+                params![a.id.to_bytes(), tokens.0, endpoint],
+            )?)?;
+            enqueue(c, discovery)
+        })?;
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("sign-in-committed", true);
+        self.wakers.wake(lane);
+        Ok(())
     }
 
     fn set_meta(&self, k: &str, v: i64) -> Result<(), StoreError> {
@@ -361,6 +417,77 @@ fn job_account(c: &Connection, kind: &JobKind) -> Result<Option<[u8; 16]>> {
     })
 }
 
+/// Inserts or updates the account `a`.
+fn upsert_account(c: &Connection, a: &AccountRecord) -> Result<()> {
+    // An account never moves to another tenant: the same id there is `AlreadyExists`.
+    let n = c
+        .execute(
+            "INSERT INTO accounts(id, tenant, provider, subject, state) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET provider = ?3, subject = ?4, state = ?5
+             WHERE tenant = ?2",
+            params![
+                a.id.to_bytes(),
+                a.tenant.to_bytes(),
+                a.provider.0,
+                a.subject,
+                enum_text(&a.state)?
+            ],
+        )
+        .map_err(unique)?;
+    if n == 0 {
+        return Err(StoreError::AlreadyExists.into());
+    }
+    Ok(())
+}
+
+/// Queues `job`, or moves the queued one with its dedup key forward; returns
+/// the job with its lane, to wake after the commit.
+fn enqueue(c: &Connection, job: &JobSpec) -> Result<(JobId, Lane)> {
+    let tenant = job.tenant.to_bytes();
+    if let Some(key) = &job.dedup {
+        // An unleased job, else one whose lease expired (its holder gets
+        // `LeaseLost`). `enqueue` has no `now`, so expiry is by the wall clock.
+        let existing: Option<(i64, String, i64, bool)> = c
+            .prepare_cached(
+                "SELECT id, lane, due, lease IS NOT NULL FROM jobs
+                 WHERE tenant = ?1 AND dedup = ?2 AND (lease IS NULL OR lease_until <= ?3)
+                 ORDER BY lease IS NOT NULL, id LIMIT 1",
+            )?
+            .query_row(params![tenant, key, us(Timestamp::now())], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        if let Some((id, lane, due, leased)) = existing {
+            // A job already queued no later stays as it is. Its row is
+            // from a synced commit (only leases commit with NORMAL), and
+            // a transaction that wrote nothing does no I/O.
+            if leased || due > us(job.due) {
+                c.prepare_cached(
+                    "UPDATE jobs SET due = min(due, ?2), lease = NULL, lease_until = NULL
+                     WHERE id = ?1",
+                )?
+                .execute(params![id, us(job.due)])?;
+            }
+            // The job keeps its lane, which may be another than asked for.
+            return Ok((JobId(id as u64), parse_enum(lane)?));
+        }
+    }
+    c.execute(
+        "INSERT INTO jobs(tenant, account, lane, kind, priority, due, dedup)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            tenant,
+            job_account(c, &job.kind)?,
+            enum_text(&job.lane)?,
+            serde_json::to_string(&job.kind)?,
+            job.priority,
+            us(job.due),
+            job.dedup
+        ],
+    )?;
+    Ok((JobId(c.last_insert_rowid() as u64), job.lane))
+}
+
 impl ControlStore for SqliteControl {
     fn insert_tenant(&self, t: TenantId) -> Result<(), StoreError> {
         self.write(|c| {
@@ -425,26 +552,7 @@ impl ControlStore for SqliteControl {
     }
 
     fn upsert_account(&self, a: &AccountRecord) -> Result<(), StoreError> {
-        self.write(|c| {
-            // An account never moves to another tenant: the same id there is `AlreadyExists`.
-            let n = c.execute(
-                "INSERT INTO accounts(id, tenant, provider, subject, state) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(id) DO UPDATE SET provider = ?3, subject = ?4, state = ?5
-                 WHERE tenant = ?2",
-                params![
-                    a.id.to_bytes(),
-                    a.tenant.to_bytes(),
-                    a.provider.0,
-                    a.subject,
-                    enum_text(&a.state)?
-                ],
-            )
-            .map_err(unique)?;
-            if n == 0 {
-                return Err(StoreError::AlreadyExists.into());
-            }
-            Ok(())
-        })
+        self.write(|c| upsert_account(c, a))
     }
 
     fn account(&self, id: AccountId) -> Result<Option<AccountRecord>, StoreError> {
@@ -499,12 +607,17 @@ impl ControlStore for SqliteControl {
     }
 
     fn set_account_state(&self, id: AccountId, s: AccountState) -> Result<(), StoreError> {
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("account-state", true);
         self.write(|c| {
             found(c.execute(
                 "UPDATE accounts SET state = ?2 WHERE id = ?1",
                 params![id.to_bytes(), enum_text(&s)?],
             )?)
-        })
+        })?;
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("account-state-committed", true);
+        Ok(())
     }
 
     fn write_tokens(&self, id: AccountId, sealed: &SealedTokens) -> Result<(), StoreError> {
@@ -566,6 +679,46 @@ impl ControlStore for SqliteControl {
                 .map(|j| serde_json::from_str(&j))
                 .transpose()?
                 .unwrap_or_default())
+        })
+    }
+
+    fn set_account_error(
+        &self,
+        id: AccountId,
+        e: Option<&CollectionError>,
+    ) -> Result<(), StoreError> {
+        self.write(|c| {
+            found(c.execute(
+                "UPDATE accounts SET err_message = ?2, err_at = ?3, err_permanent = ?4
+                 WHERE id = ?1",
+                params![
+                    id.to_bytes(),
+                    e.map(|e| &e.message),
+                    e.map(|e| us(e.at)),
+                    e.map(|e| e.permanent)
+                ],
+            )?)
+        })
+    }
+
+    fn account_error(&self, id: AccountId) -> Result<Option<CollectionError>, StoreError> {
+        self.read(|c| {
+            let row: (Option<String>, Option<i64>, Option<bool>) = c
+                .prepare_cached(
+                    "SELECT err_message, err_at, err_permanent FROM accounts WHERE id = ?1",
+                )?
+                .query_row([id.to_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            match row {
+                (None, None, None) => Ok(None),
+                (Some(message), Some(at), Some(permanent)) => Ok(Some(CollectionError {
+                    message,
+                    at: ts(at)?,
+                    permanent,
+                })),
+                _ => Err(StoreError::Corrupt("half an account error".into()).into()),
+            }
         })
     }
 
@@ -633,41 +786,24 @@ impl ControlStore for SqliteControl {
     }
 
     fn enqueue(&self, job: &JobSpec) -> Result<JobId, StoreError> {
-        self.write(|c| {
-            let tenant = job.tenant.to_bytes();
-            if let Some(key) = &job.dedup {
-                // An unleased job, else one whose lease expired (its holder gets
-                // `LeaseLost`). `enqueue` has no `now`, so expiry is by the wall clock.
-                let existing: Option<i64> = c
-                    .query_row(
-                        "UPDATE jobs SET due = min(due, ?3), lease = NULL, lease_until = NULL
-                         WHERE id = (SELECT id FROM jobs
-                           WHERE tenant = ?1 AND dedup = ?2 AND (lease IS NULL OR lease_until <= ?4)
-                           ORDER BY lease IS NOT NULL, id LIMIT 1)
-                         RETURNING id",
-                        params![tenant, key, us(job.due), us(Timestamp::now())],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(id) = existing {
-                    return Ok(JobId(id as u64));
-                }
-            }
-            c.execute(
-                "INSERT INTO jobs(tenant, account, lane, kind, priority, due, dedup)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    tenant,
-                    job_account(c, &job.kind)?,
-                    enum_text(&job.lane)?,
-                    serde_json::to_string(&job.kind)?,
-                    job.priority,
-                    us(job.due),
-                    job.dedup
-                ],
-            )?;
-            Ok(JobId(c.last_insert_rowid() as u64))
+        let (id, lane) = self.write(|c| enqueue(c, job))?;
+        self.wakers.wake(lane);
+        Ok(id)
+    }
+
+    fn next_due(&self, lane: Lane) -> Result<Option<Timestamp>, StoreError> {
+        self.read(|c| {
+            let at: Option<i64> = c
+                .prepare_cached(
+                    "SELECT min(max(due, ifnull(lease_until, due))) FROM jobs WHERE lane = ?1",
+                )?
+                .query_row([enum_text(&lane)?], |r| r.get(0))?;
+            at.map(ts).transpose()
         })
+    }
+
+    fn on_earlier_job(&self, wake: Weak<JobWaker>) {
+        self.wakers.add(wake);
     }
 
     fn lease_due(
@@ -752,13 +888,27 @@ impl ControlStore for SqliteControl {
         lease_for: Duration,
     ) -> Result<Timestamp, StoreError> {
         let until = after(now, lease_for)?;
-        self.write(|c| {
-            held(c.execute(
-                "UPDATE jobs SET lease_until = ?3 WHERE id = ?1 AND lease = ?2",
-                params![id.0 as i64, lease.0 as i64, us(until)],
-            )?)?;
-            Ok(until)
-        })
+        let (lane, before) = self.write(|c| {
+            let (id, lease) = (id.0 as i64, lease.0 as i64);
+            let held: (String, i64) = c
+                .query_row(
+                    "SELECT lane, lease_until FROM jobs WHERE id = ?1 AND lease = ?2",
+                    params![id, lease],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(StoreError::LeaseLost)?;
+            c.execute(
+                "UPDATE jobs SET lease_until = ?2 WHERE id = ?1",
+                params![id, us(until)],
+            )?;
+            Ok((parse_enum(held.0)?, held.1))
+        })?;
+        // Earlier than before only after the clock was set back.
+        if us(until) < before {
+            self.wakers.wake(lane);
+        }
+        Ok(until)
     }
 
     fn complete(&self, id: JobId, lease: LeaseId) -> Result<(), StoreError> {
@@ -777,13 +927,13 @@ impl ControlStore for SqliteControl {
         due: Timestamp,
         count_attempt: bool,
     ) -> Result<(), StoreError> {
-        self.write(|c| {
+        let lane = self.write(|c| {
             let (id, lease) = (id.0 as i64, lease.0 as i64);
-            let (tenant, dedup): ([u8; 16], Option<String>) = c
+            let (tenant, dedup, lane): ([u8; 16], Option<String>, String) = c
                 .query_row(
-                    "SELECT tenant, dedup FROM jobs WHERE id = ?1 AND lease = ?2",
+                    "SELECT tenant, dedup, lane FROM jobs WHERE id = ?1 AND lease = ?2",
                     params![id, lease],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?
                 .ok_or(StoreError::LeaseLost)?;
@@ -806,8 +956,10 @@ impl ControlStore for SqliteControl {
                  WHERE id = ?1",
                 params![id, due, i64::from(count_attempt)],
             )?;
-            Ok(())
-        })
+            parse_enum(lane)
+        })?;
+        self.wakers.wake(lane);
+        Ok(())
     }
 
     fn put_channel(&self, ch: &ChannelRecord) -> Result<(), StoreError> {
@@ -931,5 +1083,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(leased, 1, "the failed lease rolled back");
+    }
+
+    #[test]
+    fn run_now_wakes_both_lanes() {
+        let d = tempfile::tempdir().unwrap();
+        let c = SqliteControl::open(&d.path().join("control.db")).unwrap();
+        let tenant = TenantId::from_u128(1);
+        c.insert_tenant(tenant).unwrap();
+        let now = Timestamp::from_second(1_000).unwrap();
+        for lane in [Lane::Sync, Lane::Background] {
+            c.enqueue(&JobSpec {
+                tenant,
+                lane,
+                kind: JobKind::Maintain,
+                priority: 0,
+                due: now + jiff::SignedDuration::from_secs(60),
+                dedup: None,
+            })
+            .unwrap();
+        }
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let waker: Arc<JobWaker> = {
+            let woken = woken.clone();
+            Arc::new(move |lane| woken.lock().unwrap().push(lane))
+        };
+        c.on_earlier_job(Arc::downgrade(&waker));
+        c.run_now(tenant, now).unwrap();
+        assert_eq!(*woken.lock().unwrap(), [Lane::Sync, Lane::Background]);
+        for lane in [Lane::Sync, Lane::Background] {
+            assert_eq!(c.next_due(lane).unwrap(), Some(now));
+        }
     }
 }

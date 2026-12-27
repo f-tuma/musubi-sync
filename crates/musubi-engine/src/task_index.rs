@@ -57,9 +57,10 @@ pub(crate) fn task_occurrences(
         }
         Ok(zone) => index_series(key, anchor, zone.as_ref(), index, previous, |until| {
             let z = zone.clone();
-            let (rows, c) = expand_task(t, anchor, span, z, Timestamp::MIN, until, index.limit)?;
+            let (rows, c, last) =
+                expand_task(t, anchor, span, z, Timestamp::MIN, until, index.limit)?;
             clamped.set(clamped.get() || c);
-            Ok(rows)
+            Ok((rows, last))
         }),
     };
     if clamped.get() {
@@ -68,21 +69,22 @@ pub(crate) fn task_occurrences(
     o
 }
 
-/// Rows extending a stored task master's index from `from` to `until`.
+/// Rows extending a stored task master's index from `from` to `until`, and
+/// the end of its last occurrence.
 pub(crate) fn extension(
     canonical: &str,
     from: Timestamp,
     until: Timestamp,
     limit: usize,
-) -> Result<Vec<OccurrenceRow>, BoxError> {
+) -> Result<(Vec<OccurrenceRow>, Option<Timestamp>), BoxError> {
     let t: CalendarTask = serde_json::from_str(canonical)?;
     // An unresolved zone keeps the item in `unindexed`, never floating rows.
     let zone = task_zone(&t)?;
     let (anchor, span, _) =
         master_extent(&t, zone.as_ref())?.ok_or("task without a date has no series")?;
     // Clamped ends were reported when the item was written.
-    let (rows, _) = expand_task(&t, anchor, span, zone, from, until, limit)?;
-    Ok(rows)
+    let (rows, _, last) = expand_task(&t, anchor, span, zone, from, until, limit)?;
+    Ok((rows, last))
 }
 
 /// The task's zone, resolved as an event's ([`ingest::zone`]).
@@ -151,7 +153,8 @@ fn extent(
 /// through the anchor member (`start`, else `due`) and changes its length
 /// through the other members; its `progress` decides its done state, other
 /// occurrences take the master's. The flag says an override's end was
-/// clamped to its start ([`extent`]).
+/// clamped to its start ([`extent`]). The last value is the end of the
+/// series when it ended before `until` ([`expand_rows`]).
 fn expand_task(
     t: &CalendarTask,
     anchor: DateTime,
@@ -160,7 +163,7 @@ fn expand_task(
     from: Timestamp,
     until: Timestamp,
     limit: usize,
-) -> Result<(Vec<OccurrenceRow>, bool), RecurrenceError> {
+) -> Result<(Vec<OccurrenceRow>, bool, Option<Timestamp>), RecurrenceError> {
     let clamped = Cell::new(false);
     let mut done_at = HashMap::new();
     for (k, p) in &t.recurrence_overrides {
@@ -184,12 +187,12 @@ fn expand_task(
         |rid, p| override_extent(t, zone.as_ref(), rid, p, &clamped),
     );
     let master = done(t.progress);
-    let mut rows = expand_rows(&s, from, until, limit)?;
+    let (mut rows, end) = expand_rows(&s, from, until, limit)?;
     for r in &mut rows {
         let own = r.recurrence_id.and_then(|k| done_at.get(&k));
         r.done = own.copied().unwrap_or(master);
     }
-    Ok((rows, clamped.get()))
+    Ok((rows, clamped.get(), end))
 }
 
 /// A patched `progress`; `null` removes it, leaving the default `needs-action`.
@@ -492,11 +495,12 @@ mod tests {
                 .all(|r| r.recurrence_id == Some(r.start) && !r.floating)
         );
         let first: Timestamp = "2026-11-02T08:00:00Z".parse().unwrap();
+        // COUNT ends the series at the end of its third occurrence.
         assert_eq!(
             o.series,
             Some(SeriesSpan {
                 first,
-                last: None,
+                last: Some("2026-11-04T09:30:00Z".parse().unwrap()),
                 indexed_until: INDEX.horizon
             })
         );
@@ -640,13 +644,15 @@ mod tests {
         // Extending from the horizon gives what a fresh expansion does.
         let until: Timestamp = "2026-11-01T00:00:00Z".parse().unwrap();
         let ext = |t: &CalendarTask| {
-            extension(
+            let (rows, last) = extension(
                 &serde_json::to_string(t).unwrap(),
                 index.horizon,
                 until,
                 1000,
             )
-            .unwrap()
+            .unwrap();
+            assert_eq!(last, None, "an unbounded series has no end");
+            rows
         };
         let (ea, eb) = (ext(&iana), ext(&custom));
         assert_eq!(ea.len(), 214);

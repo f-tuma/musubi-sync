@@ -9,6 +9,6 @@
     { "op": "put", "ref": "g", "object": { "kind": "group", "name": "Group", "members": ["c"] } },
     { "op": "connect" },
     { "op": "expect", "converged": true },
-    { "op": "expect", "unchanged": true, "no_requests": ["REPORT calendar-multiget", "REPORT addressbook-multiget"], "quiet_ms": 4000 }
+    { "op": "expect", "unchanged": true, "no_requests": ["REPORT calendar-multiget", "REPORT addressbook-multiget"] }
   ]
 }

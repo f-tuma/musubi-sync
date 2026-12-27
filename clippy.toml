@@ -1,0 +1,3 @@
+[[disallowed-methods]]
+path = "musubi_engine::Engine::run_until_idle"
+reason = "it never returns while a job is always due; end the wait at a deadline (syncd tests: `common::run_jobs`)"

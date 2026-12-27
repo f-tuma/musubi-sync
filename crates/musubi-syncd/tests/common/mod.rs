@@ -2,10 +2,12 @@
 //! HTTP helpers and store fixtures (as in musubi-store-sqlite's tests).
 #![allow(dead_code)]
 
+pub mod standup;
 pub mod tasks;
 pub mod whole;
 pub mod writes;
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,14 +20,52 @@ use musubi_model::{
     AccountId, CollectionId, CollectionRef, ControlStore, EntityKind, Raw, RemoteKey, Seq, Storage,
     TenantId, TenantStore, Validator,
 };
-use musubi_syncd::App;
 use musubi_syncd::config::Config;
-use musubi_testkit::google::FakeGoogle;
+use musubi_syncd::{App, SyncEngine};
+use musubi_testkit::google::{Endpoint, FakeGoogle};
 use musubi_testkit::harness::{Api, Sse};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 pub const ADMIN_KEY: &str = "instance-admin-key-for-tests-0123456789";
+
+/// Longest wait for what must come.
+pub const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The result of `f`; panics when it takes longer than `limit`, whatever `f`
+/// is waiting for.
+pub async fn within<T>(limit: Duration, what: &str, f: impl Future<Output = T>) -> T {
+    tokio::time::timeout(limit, f)
+        .await
+        .unwrap_or_else(|_| panic!("timed out after {limit:?} waiting for {what}"))
+}
+
+/// Polls `f` until it gives a value; without a deadline of its own.
+pub async fn poll<T>(mut f: impl AsyncFnMut() -> Option<T>) -> T {
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Polls `f` until it gives a value. The deadline also ends a call of `f`
+/// that does not return.
+pub async fn until<T>(what: &str, f: impl AsyncFnMut() -> Option<T>) -> T {
+    within(PATIENCE, what, poll(f)).await
+}
+
+/// Runs the due jobs until none is left. Only for an engine whose polls are
+/// further apart than a job takes: with faster ones a job is always due and
+/// this fails at the deadline. There, run [`SyncEngine::start`] and wait for
+/// the result with [`until`].
+#[expect(clippy::disallowed_methods, reason = "the deadline is here")]
+pub async fn run_jobs(engine: &SyncEngine) {
+    within(PATIENCE, "the due jobs", engine.run_until_idle())
+        .await
+        .expect("jobs");
+}
 
 pub struct Node {
     pub app: Arc<App>,
@@ -105,6 +145,18 @@ impl Node {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("client"),
+        }
+    }
+
+    /// Asks for the deletion of `t` and gives up once it stops the first push
+    /// channel. That call is held until [`FakeGoogle::release_next`], so the
+    /// deletion runs at least until then.
+    pub async fn give_up_deleting(&self, t: TenantId) {
+        self.google.hold_next(Endpoint::Stop, 1);
+        let path = format!("/v1/admin/tenants/{t}");
+        tokio::select! {
+            r = self.call("DELETE", &path, Some(ADMIN_KEY), None) => panic!("not held: {r:?}"),
+            () = within(PATIENCE, "the deletion", self.google.holding(1)) => {}
         }
     }
 
@@ -294,11 +346,14 @@ pub fn page(col: CollectionId, upserts: Vec<ItemWrite>) -> PageWrite {
         read: None,
         last: false,
         cursor: None,
+        synced_at: None,
         upserts,
         unchanged: Vec::new(),
         removals: Vec::new(),
         conflicts: Vec::new(),
         merged: Vec::new(),
+        versions: Vec::new(),
+        exceptions: Vec::new(),
     }
 }
 
