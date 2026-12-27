@@ -560,6 +560,10 @@ fn movable(
     apart: impl FnOnce() -> Result<Apart, StoreError>,
 ) -> Result<(), EngineError> {
     let was = series::object(doc)?;
+    // The occurrences of what is no series do not move with it.
+    if series::occurrences(&was) != series::Occurrences::Series {
+        return Ok(());
+    }
     let times = ["start", "timeZone", "showWithoutTime"].into_iter();
     let mut fields: Vec<String> = times
         .chain(series::RULES)

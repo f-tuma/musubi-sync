@@ -8,6 +8,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use musubi_model::event::PatchObject;
 use musubi_model::patch::Map;
+use musubi_model::series::Occurrences as Shape;
 use musubi_model::store::{ConflictRow, EntityView, Include, ItemState, MutationOp, PlacementView};
 use musubi_model::{CalendarEvent, EntityId, EntityKind, MutationError, Storage};
 use musubi_model::{StoreError, TenantId, TenantStore};
@@ -258,19 +259,29 @@ fn has(
     rid: &str,
     at: Timestamp,
 ) -> Result<bool, MutationError> {
-    let mut series = ingest::event_series(ev, zone);
     // Those are occurrences whatever the rules say, wherever they moved.
     let mut named = ev.recurrence_overrides.iter();
     if let Some((_, o)) = named.find(|(k, _)| k.to_string() == rid) {
         return Ok(o.get("excluded") != Some(&Value::Bool(true)));
     }
+    let refused = || MutationError::UnsupportedField {
+        fields: vec![OVERRIDES.to_owned()],
+    };
+    // Some occurrences without their rules: the others are the item's own.
+    if ingest::event_shape(ev) == Shape::Some {
+        let own = ev.recurrence_id.map(|r| {
+            let zone = ingest::zone(ev.recurrence_id_time_zone.as_deref(), &ev.time_zones);
+            let zone = zone.map_err(|_| refused())?;
+            musubi_recurrence::recurrence_id(r, zone.as_ref()).map_err(|_| refused())
+        });
+        return Ok(own.transpose()? == Some(at));
+    }
+    let mut series = ingest::event_series(ev, zone);
     series.overrides.clear();
     let after = at.checked_add(1.second()).unwrap_or(Timestamp::MAX);
     let all = expand(&series, at..after, usize::MAX);
     // Not to be told from a rule this cannot follow: nothing is decided.
-    let all = all.map_err(|_| MutationError::UnsupportedField {
-        fields: vec![OVERRIDES.to_owned()],
-    })?;
+    let all = all.map_err(|_| refused())?;
     Ok(all.iter().any(|i| i.recurrence_id == at))
 }
 

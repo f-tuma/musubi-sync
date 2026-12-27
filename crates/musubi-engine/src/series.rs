@@ -25,7 +25,7 @@ mod until;
 
 use places::{Place, Places};
 
-pub(crate) use musubi_model::series::RULES;
+pub(crate) use musubi_model::series::{Occurrences, RULES, occurrences};
 pub(crate) use until::bounded;
 
 /// The member the exceptions of a series are in.
@@ -43,7 +43,8 @@ pub(crate) const TIMES: &[&str] = &[
 
 /// `patch` on the series `doc` with what it makes of the end of its rules and
 /// of the exceptions the client did not mention: the patch that is accepted,
-/// stored and shown. Unchanged unless it changes a member of [`TIMES`].
+/// stored and shown. Unchanged unless it changes a member of [`TIMES`] of a
+/// [`Occurrences::Series`].
 ///
 /// The end of a rule the patch leaves as it is follows the dates: its
 /// `UNTIL` stays or moves as they do ([`until::moved`]).
@@ -67,6 +68,10 @@ pub(crate) fn follow(
         return Ok(patch.clone());
     }
     let old = object(doc)?;
+    // Only the occurrences of a series follow its start and its rules.
+    if occurrences(&old) != Occurrences::Series {
+        return Ok(patch.clone());
+    }
     let mut new = object(&merge::apply_patch(kind, Some(doc), patch)?)?;
     if TIMES.iter().all(|k| old.get(*k) == new.get(*k)) {
         return Ok(patch.clone());
@@ -302,9 +307,10 @@ fn without_rules(times: &PatchObject) -> PatchObject {
     times.map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-/// `doc` has exceptions.
+/// `doc` is a series with exceptions, which follow it when it moves.
 pub(crate) fn excepted(doc: &Map) -> bool {
-    matches!(doc.get(OVERRIDES), Some(Value::Object(m)) if !m.is_empty())
+    occurrences(doc) == Occurrences::Series
+        && matches!(doc.get(OVERRIDES), Some(Value::Object(m)) if !m.is_empty())
 }
 
 /// `doc` has an exception that is more than a cancelled or an extra date.
