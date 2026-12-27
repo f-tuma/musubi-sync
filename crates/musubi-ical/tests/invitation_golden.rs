@@ -425,10 +425,17 @@ fn both_occurrences_are_cancelled_and_restored_in_either_order() {
             .unwrap_or_else(|e| panic!("CRLF {patch}: {e:?}"));
         assert_eq!(crlf, to.replace('\n', "\r\n"), "CRLF {patch}");
     };
-    // The reviewer's cases: the second cancelled after the first, and the
-    // first restored.
-    edit(&no_first, json!({"status": "cancelled"}), &neither);
-    edit(&no_first, json!({second: {"excluded": true}}), &neither);
+    // The second cancelled after the first is refused: the body would read
+    // back with the first as the base, whose members the item does not
+    // hold, so the engine would take it for a change by someone else.
+    for patch in [
+        json!({"status": "cancelled"}),
+        json!({second: {"excluded": true}}),
+    ] {
+        let e = encode(&no_first, patch.clone()).expect_err(&format!("{patch} is refused"));
+        assert!(!e.fields.is_empty(), "{patch}: {e:?}");
+    }
+    // The first restored.
     let back = replaced(&base, &[("SUMMARY:Sync\n", "SUMMARY:Back\n")]);
     edit(&no_first, json!({first: {"title": "Back"}}), &back);
     // Cancelled one after the other, in either order, and in one patch.

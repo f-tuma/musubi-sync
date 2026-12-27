@@ -13,6 +13,7 @@
 //!
 //! [`CodecWrite::project`]: musubi_model::write::CodecWrite::project
 
+use musubi_model::series::{Occurrences, occurrences_of};
 use std::collections::BTreeMap;
 
 use calcard::icalendar::{ICalendar, ICalendarComponentType, ICalendarProperty};
@@ -248,6 +249,8 @@ pub(super) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
         date: c.show_without_time,
         cancelled: super::Item::cancelled(&base),
     };
+    let rules = !(c.recurrence_rules.is_empty() && c.excluded_recurrence_rules.is_empty());
+    let own = own_key(c.recurrence_id, rules, &c.recurrence_overrides);
     c.recurrence_overrides = overrides(&mut c.recurrence_overrides, form, &mut lost, |at, o| {
         let mut plain = base.clone();
         plain.recurrence_rules.clear();
@@ -260,12 +263,24 @@ pub(super) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
         let changed: CalendarEvent = serde_json::from_value(doc).ok()?;
         let mut dropped = Lost::default();
         let after = event_part(&changed, &mut dropped);
-        if after.status == EventStatus::Cancelled {
+        if after.status == EventStatus::Cancelled && Some(at) != own {
             return Some((excluded(), true));
         }
         Some((super::diff(&before, &object(&after)), dropped.is_empty()))
     });
     (some_occurrences(c), lost)
+}
+
+/// The key of the item's own occurrence where it is one of some occurrences:
+/// an override there that cancels it cancels its component in place, which
+/// keeps its members.
+fn own_key(
+    rid: Option<DateTime>,
+    rules: bool,
+    overrides: &BTreeMap<DateTime, PatchObject>,
+) -> Option<DateTime> {
+    let shape = occurrences_of(rid.is_some(), rules, !overrides.is_empty());
+    rid.filter(|_| shape == Occurrences::Some)
 }
 
 fn excluded() -> PatchObject {
@@ -411,6 +426,11 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
         date: c.show_without_time,
         cancelled: super::Item::cancelled(&base),
     };
+    let own = own_key(
+        c.recurrence_id,
+        !c.recurrence_rules.is_empty(),
+        &c.recurrence_overrides,
+    );
     c.recurrence_overrides = overrides(&mut c.recurrence_overrides, form, &mut lost, |at, o| {
         let mut plain = base.clone();
         plain.recurrence_rules.clear();
@@ -421,7 +441,7 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
         let mut doc = Value::Object(before.clone());
         patch::apply(&mut doc, o).ok()?;
         let changed: CalendarTask = serde_json::from_value(doc).ok()?;
-        if changed.progress == TaskProgress::Cancelled {
+        if changed.progress == TaskProgress::Cancelled && Some(at) != own {
             return Some((excluded(), true));
         }
         Some((super::diff(&before, &object(&changed)), true))
@@ -435,9 +455,10 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
 /// base's own key patches the first occurrence alone and is folded into
 /// the base; a cancelled occurrence beside the base becomes an excluded
 /// one. Nothing is lost: the occurrences stay as they are. With every
-/// occurrence cancelled the item stays: the body decodes with the earliest
-/// as its base, whose members an item that holds it as excluded does not
-/// know (`write::some::same` compares such items).
+/// occurrence cancelled the earliest is the base, and the base excluded at
+/// its own key is the base cancelled. Where the earliest is one the item
+/// holds as excluded its members are not known and the item stays: a write
+/// of it is refused, as its body would not read back as it.
 fn some_occurrences<T>(c: T) -> T
 where
     T: serde::Serialize + serde::de::DeserializeOwned + super::Item,
@@ -486,7 +507,8 @@ where
         .iter()
         .chain((!all.contains_key(&first)).then_some((&first, &Map::new())))
     {
-        if dropped(o) {
+        // The base cancelled in place keeps its members.
+        if dropped(o) && at != first {
             occurrences.insert(at, (None, false));
             continue;
         }
@@ -494,8 +516,14 @@ where
             true => Value::Object(plain.clone()),
             false => at_key(&plain, at),
         };
-        if patch::apply(&mut v, o).is_err() {
-            return c;
+        let (member, value) = T::CANCELLED;
+        match dropped(o) {
+            true => drop(
+                v.as_object_mut()
+                    .map(|v| v.insert(member.into(), value.into())),
+            ),
+            false if patch::apply(&mut v, o).is_err() => return c,
+            false => {}
         }
         let Value::Object(v) = v else {
             return c;
@@ -504,7 +532,7 @@ where
         occurrences.insert(at, (Some(v), live));
     }
     let live = occurrences.iter().find(|(_, (_, live))| *live);
-    let Some((&base_at, (Some(base), _))) = live else {
+    let Some((&base_at, (Some(base), _))) = live.or(occurrences.iter().next()) else {
         return c;
     };
     if base_at == first && !all.contains_key(&first) {

@@ -46,7 +46,7 @@
 use std::collections::BTreeMap;
 
 use calcard::icalendar::{ICalendar, ICalendarEntry};
-use musubi_model::series::RULES;
+use musubi_model::series::{Occurrences, RULES, occurrences};
 use musubi_model::write::{CodecWrite, EventPatch, TaskPatch, Unsupported};
 use serde::de::DeserializeOwned;
 
@@ -192,11 +192,8 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let old_json = obj(&old)?;
     let new_json = obj(&expected)?;
     // An item of some occurrences keys them by their own recurrence ids.
-    let ruled = |k: &&str| {
-        let rules = old_json.get(*k).and_then(Value::as_array);
-        rules.is_some_and(|r| !r.is_empty())
-    };
-    let some = old_json.contains_key("recurrenceId") && !RULES.iter().any(ruled);
+    let some =
+        old_json.contains_key("recurrenceId") && occurrences(&old_json) != Occurrences::Series;
     // Its projection keeps no members of a cancelled occurrence beside its
     // base: the edit checks them against what the patch sets.
     if new_json == old_json && !zone_left && !some {
@@ -277,16 +274,16 @@ fn written<T: Writable>(doc: &Doc<ICalendar>, old: &Map, new: &Map, named: Named
             o.insert("sequence".into(), sequence);
         }
     }
-    let text = out;
     let out = Raw {
         media_type: MediaType::Calendar,
-        body: text.as_bytes().to_vec(),
+        body: out.as_bytes().to_vec(),
     };
     let got: T =
         super::decode(&out).map_err(|e| naming(Unsupported::new(e), || differing(old, &new)))?;
     let got = obj(&got.project().0)?;
     let wrong = differing(&got, &new);
-    if !wrong.is_empty() && !some::same::<T>(&text, &got, &new)? {
+    // Anything else would read back as a change by someone else.
+    if !wrong.is_empty() {
         return refuse_fields(
             wrong,
             "the patched body does not decode to the patched item",

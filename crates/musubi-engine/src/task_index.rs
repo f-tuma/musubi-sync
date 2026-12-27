@@ -11,6 +11,7 @@ use jiff::{Span, Timestamp, ToSpan, Unit};
 use musubi_model::RemoteKey;
 use musubi_model::error::BoxError;
 use musubi_model::event::PatchObject;
+use musubi_model::series::{Occurrences as Shape, occurrences_of};
 use musubi_model::store::{OccurrenceRow, Occurrences};
 use musubi_model::task::{CalendarTask, TaskProgress};
 use musubi_recurrence::{RecurrenceError, recurrence_id};
@@ -44,7 +45,12 @@ pub(crate) fn task_occurrences(
         }
     };
     let clamped = Cell::new(clamped);
-    let recurring = !(t.recurrence_rules.is_empty() && t.recurrence_overrides.is_empty());
+    let shape = occurrences_of(
+        t.recurrence_id.is_some(),
+        !t.recurrence_rules.is_empty(),
+        !t.recurrence_overrides.is_empty(),
+    );
+    let recurring = shape != Shape::One;
     let o = match zone {
         Err(e) => {
             tracing::warn!(key = %key.0, error = %e, "zone not resolvable; reported as unindexed");

@@ -17,7 +17,6 @@ use musubi_model::write::Unsupported;
 
 use super::in_place::{comp, edit_checked, exceptions, form};
 use super::value::member;
-use super::{Cx, HashMap, parts};
 use super::{
     DateTime, Form, Named, Value, Writable, alert_keys, cancelled, effective, excluded, key,
     local_in, overrides, own, zone,
@@ -160,7 +159,8 @@ pub(super) fn edit<T: Writable>(
             }
             // Excluded before: its members are those of its component; a
             // restored one loses its status. Its other lines and its
-            // `SEQUENCE` stay unless the patch sets one.
+            // `SEQUENCE` stay unless the patch sets one, its own or the
+            // item's, which it then takes as every occurrence does.
             (_, Some(Some((now, live)))) => {
                 let mut b = doc.block(c);
                 let mut was = own(p, base_part)?;
@@ -170,7 +170,8 @@ pub(super) fn edit<T: Writable>(
                 }
                 let mut now = now.clone();
                 let set = musubi_model::patch::at(named.patched, &format!("{field}/sequence"));
-                if set.is_none() && was.get("sequence") != now.get("sequence") {
+                let set = set.is_some() || named.names("sequence");
+                if !set && was.get("sequence") != now.get("sequence") {
                     let sequence = was.get("sequence").cloned().unwrap_or(Value::Null);
                     now.insert("sequence".into(), sequence.clone());
                     kept.push((key(at)?, sequence));
@@ -199,64 +200,6 @@ pub(super) fn edit<T: Writable>(
         changes.push((begin, end + 1, lines.collect()));
     }
     Ok((doc.render(changes)?, kept))
-}
-
-/// `body`, decoded as `got`, holds `new`, an item of some occurrences:
-/// the members shared by all as `new` has them, one component per
-/// occurrence of `new`, each with the members `new` gives it, cancelled
-/// ones too. Only which occurrence is the base may differ: the body
-/// decodes with [`decoded_base`]. An occurrence `new` holds as excluded, or
-/// cancelled beside that base, is a cancelled component, whose members the
-/// decoded item does not keep.
-pub(super) fn same<T: Writable>(body: &str, got: &Map, new: &Map) -> Res<bool> {
-    let shape = |m: &Map| {
-        let rules = m.get("recurrenceRules").and_then(Value::as_array);
-        m.get("recurrenceId").is_some()
-            && rules.is_none_or(|r| r.is_empty())
-            && m.get("recurrenceIdTimeZone") == m.get("timeZone")
-    };
-    // What every occurrence shares, besides which one is the base.
-    let shared = NOT_PATCHED
-        .iter()
-        .filter(|k| !["recurrenceId", "recurrenceOverrides"].contains(k))
-        .all(|k| got.get(*k) == new.get(*k));
-    if !shape(got) || !shape(new) || !shared {
-        return Ok(false);
-    }
-    let first = member::<DateTime>(new, "recurrenceId")?
-        .ok_or_else(|| Unsupported::new("no recurrence id"))?;
-    let want = occurrences::<T>(new, first)?;
-    let decoded = decoded_base(&want);
-    let doc = Doc::<ICalendar>::parse(body.as_bytes())?;
-    let mut cx = Cx {
-        cal: &doc.ast,
-        zones: HashMap::new(),
-    };
-    let (parts, base) = parts::<T>(&mut cx).map_err(Unsupported::new)?;
-    let base_part = &parts[base].1;
-    if parts.len() != want.len() {
-        return Ok(false);
-    }
-    for (_, p) in &parts {
-        let rid = p
-            .rid
-            .as_ref()
-            .ok_or_else(|| Unsupported::new("no RECURRENCE-ID"))?;
-        let at = local_in(rid, p.zone.as_ref()).map_err(Unsupported::new)?;
-        let Some(w) = want.get(&at) else {
-            return Ok(false);
-        };
-        let has = own(p, base_part)?;
-        let live = !gone::<T>(new, &has)?;
-        let ok = match &w.members {
-            Some(m) if w.live || Some(at) == decoded => has == *m && live == w.live,
-            _ => !live,
-        };
-        if !ok {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// The key of the base occurrence of `item`: that of `old` while its
@@ -322,6 +265,3 @@ fn gone<T: Writable>(item: &Map, m: &Map) -> Res<bool> {
     }
     cancelled::<T>(&full)
 }
-
-#[cfg(test)]
-mod tests;

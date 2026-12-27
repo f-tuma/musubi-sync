@@ -14,18 +14,23 @@
 //! A second law: the end of a series follows its dates when it moves, however
 //! it is written ([`ends`]). A third: no edit of a series brings
 //! a cancelled occurrence back or takes a change from one that is still
-//! there ([`exceptions`]).
+//! there ([`exceptions`]). A fourth: an edit of an item of some occurrences
+//! is written exactly or changes nothing ([`some`]).
 //!
 //! Accept checks an edit of one exception without the others of its series:
 //! how little it reads is counted ([`reads`]), and that it finds the same as
 //! the check of the whole is compared ([`short_check`]).
 
+#[path = "../../../musubi-ical/tests/some/mod.rs"]
+#[allow(dead_code, reason = "the codec's own tests use the rest")]
+mod check;
 mod edits;
 mod ends;
 mod exceptions;
 mod reads;
 mod shapes;
 mod short_check;
+mod some;
 mod world;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,7 +66,6 @@ const NOT_OWN: &str = "only the account's own reply is the user's to give";
 const NO_ADDRESS: &str =
     "a CalDAV account has no own address yet, so no reply is known to be its own";
 const CANCEL_DELETES: &str = "at Google a cancelled event is a deleted one";
-const NO_MASTER: &str = "the object holds single occurrences without their series";
 const INVITES: &[&str] = &[
     "invite_custom_zone.ics",
     "invite_google.ics",
@@ -191,7 +195,6 @@ const REFUSED: &[Refusal] = &[
             "apps_api_src_handlers_event_capabilities_integration_test_ts_44dce692465e.ics",
             "apps_api_src_sync_adapters_caldav_test_ts_72a557f52957.ics",
             "davx5_meeting.ics",
-            "exceptions_only.ics",
             "google_event_meet.ics",
             "outlook_recurring_exception.ics",
             "rdate_moved.ics",
@@ -210,36 +213,27 @@ const REFUSED: &[Refusal] = &[
     },
     Refusal {
         provider: "iCalendar event",
-        edit: "a day later",
-        shapes: &["exceptions_only.ics"],
-        fields: &["recurrenceOverrides/*", "recurrenceOverrides/*", "start"],
-        why: NO_MASTER,
-    },
-    Refusal {
-        provider: "iCalendar event",
-        edit: "an hour later",
-        shapes: &["exceptions_only.ics"],
-        fields: &["recurrenceOverrides/*", "recurrenceOverrides/*", "start"],
-        why: NO_MASTER,
-    },
-    Refusal {
-        provider: "iCalendar event",
         edit: "in another zone",
         shapes: &["exceptions_only.ics"],
-        fields: &["recurrenceOverrides/*/start", "timeZone"],
-        why: NO_MASTER,
+        fields: &["timeZone"],
+        why: OTHER_FORM,
     },
     Refusal {
         provider: "iCalendar event",
         edit: "floating",
         shapes: &["exceptions_only.ics"],
         fields: &["timeZone"],
-        why: NO_MASTER,
+        why: OTHER_FORM,
     },
     Refusal {
         provider: "iCalendar event",
         edit: "all day",
-        shapes: INVITES,
+        shapes: &[
+            "exceptions_only.ics",
+            "invite_custom_zone.ics",
+            "invite_google.ics",
+            "invite_outlook.ics",
+        ],
         fields: &["duration", "showWithoutTime", "start", "timeZone"],
         why: OTHER_FORM,
     },
