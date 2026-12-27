@@ -1,5 +1,5 @@
-//! A series that moves with its exceptions, through the write API: what a
-//! client reads back and what the servers hold.
+//! A series that moves or goes with its exceptions, through the write API: what
+//! a client reads back and what the servers hold.
 
 mod common;
 
@@ -8,6 +8,7 @@ use common::standup::{
     NOVEMBER, get, google_calendar, november, occurrences, on_23_november, post, renamed, standup,
     titles, until,
 };
+use common::whole::World;
 use musubi_testkit::dav::{Config as DavConfig, FakeDav, Host, Kind, Profile};
 use musubi_testkit::google;
 use musubi_testkit::harness::Api;
@@ -434,4 +435,66 @@ async fn a_refused_occurrence_is_named_and_never_reported_synced() {
     assert_eq!(occurrences(&w.api, &w.read).await, mondays);
     let want = ["Standup", "Review", "Standup", "Standup", "Standup"];
     assert_eq!(titles(&w).await, want);
+}
+
+/// `field` of the calendar once it is another time than `was`.
+async fn next(w: &World, field: &str, was: &Value) -> Value {
+    until(field, async || {
+        let v = get(&w.api, &w.read, "/v1/collections").await;
+        let all = v["collections"].as_array()?;
+        let c = all.iter().find(|c| c["remote"]["kind"] == "event")?;
+        Some(c[field].clone()).filter(|at| at != was)
+    })
+    .await
+}
+
+/// The standup with an occurrence that is an event of its own, deleted here
+/// within minutes of the change, once the read that follows (`field` of the
+/// calendar) is done: the deletion alone takes both, that read may bring the
+/// occurrence back.
+async fn deleted_with_an_exception(field: &str, before: impl FnOnce(&World)) -> World {
+    let (w, col) = google_calendar(google::Config::default()).await;
+    let whole = next(&w, "full_read_at", &Value::Null).await;
+    let (id, path) = standup(&w, &col).await;
+    let synced = next(&w, "synced_at", &whole).await;
+    let e = get(&w.api, &w.read, &path).await;
+    let body = json!({ "op": "update", "kind": "event", "entity": id, "base_rev": e["rev"],
+        "patch": { "recurrenceOverrides": { "2026-11-09T09:00:00": { "title": "Review" } } } });
+    let (s, v) = post(&w.api, &w.admin, "change", &body).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    let synced = next(&w, "synced_at", &synced).await;
+    assert_eq!(w.items().len(), 2);
+    before(&w);
+    let was = if field == "synced_at" { synced } else { whole };
+    let e = get(&w.api, &w.read, &path).await;
+    let body = json!({ "op": "delete", "kind": "event", "entity": id, "base_rev": e["rev"] });
+    let (s, v) = post(&w.api, &w.admin, "delete", &body).await;
+    assert_eq!((s, &v["state"]), (200, &json!("synced")), "{v}");
+    next(&w, field, &was).await;
+    w
+}
+
+/// Google keeps answering for the changed occurrence of a deleted series, as
+/// a cancelled event. It goes with the series all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_series_takes_its_changed_occurrence_along() {
+    let w = deleted_with_an_exception("synced_at", |_| {}).await;
+    assert_eq!(w.items(), w.expected());
+}
+
+/// The same when a full read finds it missing, as after a delta that never
+/// reported the deletion.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_read_takes_the_changed_occurrence_of_a_deleted_series() {
+    let w = deleted_with_an_exception("full_read_at", |w| {
+        let expired = google::Fault {
+            status: 410,
+            reason: "fullSyncRequired",
+            message: "Sync token is no longer valid, a full sync is required.",
+            ..google::Fault::forbidden()
+        };
+        w.fake.fail(google::Endpoint::EventsList, expired, 1);
+    })
+    .await;
+    assert_eq!(w.items(), w.expected());
 }
