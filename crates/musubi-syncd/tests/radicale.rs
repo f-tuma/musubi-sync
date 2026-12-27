@@ -2,7 +2,8 @@
 //! (plan K8): connect, first data in the API, and a change at Radicale in the
 //! change feed within two active-level intervals, a recurring task in the
 //! range (K12d), an event written through the API (K9), and the `N`
-//! components past vCard 3.0 that a write keeps. Needs
+//! components past vCard 3.0 that a write keeps, and a task's effort
+//! beside a due day. Needs
 //! `MUSUBI_RADICALE`;
 //! run by the CI job `conformance`.
 
@@ -10,7 +11,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{name_parts, tasks};
+use common::{keys, name_parts, task_effort, tasks};
 use musubi_testkit::google::FakeGoogle;
 use musubi_testkit::harness::{self, Api, Daemon, Sse};
 use musubi_testkit::radicale::{PASSWORD, Radicale, USER};
@@ -267,13 +268,36 @@ async fn radicale_keeps_name_parts_past_vcard_3() {
         r.put(&r.addressbook(), file, body).await;
     }
     let n = connected(&r).await;
-    let keys = name_parts::Keys {
+    let keys = keys::Keys {
         api: &n.api,
         admin: &n.admin,
         read: &n.read,
     };
     name_parts::check(&keys, async |file: &str| {
         let path = format!("{}{file}", r.addressbook());
+        let (s, body) = r.request("GET", &path, None, "").await;
+        assert_eq!(s, 200, "{path}: {body}");
+        body
+    })
+    .await;
+}
+
+/// [`task_effort`] on Radicale, which refuses a pair of `DUE` and
+/// `DURATION` from any client (`400`).
+#[tokio::test(flavor = "multi_thread")]
+async fn radicale_task_effort_beside_a_due_day() {
+    let r = Radicale::start().await;
+    for (file, body) in task_effort::TASKS {
+        r.put(&r.calendar(), file, body).await;
+    }
+    let n = connected(&r).await;
+    let keys = keys::Keys {
+        api: &n.api,
+        admin: &n.admin,
+        read: &n.read,
+    };
+    task_effort::check(&keys, "event", async |file: &str| {
+        let path = format!("{}{file}", r.calendar());
         let (s, body) = r.request("GET", &path, None, "").await;
         assert_eq!(s, 200, "{path}: {body}");
         body

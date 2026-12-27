@@ -157,6 +157,9 @@ fn lift<T: Writable>(base: &T, current: &Raw) -> Res<PatchObject> {
     Ok(patch::diff(&obj(base)?, &obj(&current.project().0)?))
 }
 
+/// The expected effort of a task, `DURATION` of a VTODO.
+const DURATION: &str = "estimatedDuration";
+
 fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let body = match base {
         Some(b) if b.media_type == MediaType::Calendar => b.body.clone(),
@@ -171,6 +174,16 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let expected: T = serde_json::from_value(patched)
         .map_err(|e| Unsupported::new(format!("patched item is invalid: {e}")))?;
     let patched = obj(&expected)?;
+    // DUE and DURATION together in a VTODO (RFC 5545 3.6.2): a patch may
+    // leave a pair another client wrote, never make or change one.
+    let both = |m: &Map| m.contains_key("due") && m.contains_key(DURATION);
+    let set = |k: &str| read.get(k) != patched.get(k);
+    if both(&patched) && (set("due") || set(DURATION)) {
+        return refuse_fields(
+            vec!["due".to_owned(), DURATION.to_owned()],
+            "a VTODO holds DUE or DURATION, not both",
+        );
+    }
     // What the object does not store may stay as it is, never be set or changed.
     let (old, before) = old.project();
     let (expected, lost) = expected.project();
@@ -178,7 +191,8 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let left = |f: &String| f == "timeZone" && !lost.changed.contains(f);
     let zone_left = before.changed.iter().any(left) && read.get(ZONE) != patched.get(ZONE);
     let mut before = before;
-    before.changed.retain(|f| !left(f));
+    // A pair of DUE and DURATION is judged above: a patch may undo it.
+    before.changed.retain(|f| !left(f) && f != DURATION);
     let lost = lost.refused(&before, &read, &patched);
     if !lost.is_empty() {
         return refuse_fields(lost, "not stored in iCalendar");

@@ -63,7 +63,7 @@ mod tests {
                 ("participants", Approximate),
             ],
         );
-        // Only with a start and no due.
+        // Never beside a due (RFC 5545 3.6.2): a pair stays as read.
         lossy(EntityKind::Task, &[("estimatedDuration", Approximate)]);
         // N of vCard 3.0 has no place for surname2 and generation.
         lossy(EntityKind::Contact, &[("name", Approximate)]);
