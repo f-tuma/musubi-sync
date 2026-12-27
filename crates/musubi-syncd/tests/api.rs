@@ -287,6 +287,13 @@ async fn every_route_checks_credential_scope_and_tenant() {
             Need::Read,
         ),
         r(
+            "POST",
+            "/v1/reread",
+            "/v1/reread".into(),
+            Some(json!({ "account": acc })),
+            Need::Admin,
+        ),
+        r(
             "DELETE",
             "/v1/accounts/{id}",
             format!("/v1/accounts/{leaving}"),
@@ -555,6 +562,31 @@ async fn connecting_an_account_being_removed_answers_409() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_reread_names_one_account_or_one_collection_of_its_tenant() {
+    let n = Node::start().await;
+    let (a, b) = (n.tenant().await, n.tenant().await);
+    let (a_admin, _) = n.key(a, "admin").await;
+    let (b_admin, _) = n.key(b, "admin").await;
+    let acc = account(&n, a, 5);
+    let (col, _) = n.write(a, acc, "cal", vec![event("e1", "1", 1)]);
+    let reread =
+        async |key: &str, body: Value| n.call("POST", "/v1/reread", Some(key), Some(body)).await;
+
+    let (s, v) = reread(&a_admin, json!({ "account": acc })).await;
+    assert_eq!((s, &v["collections"]), (202, &json!([col])), "{v}");
+    let (s, v) = reread(&a_admin, json!({ "collection": col })).await;
+    assert_eq!((s, &v["collections"]), (202, &json!([col])), "{v}");
+    for body in [json!({ "account": acc }), json!({ "collection": col })] {
+        let (s, v) = reread(&b_admin, body).await;
+        assert_eq!(s, 404, "{v}");
+        assert!(no_data(&v), "{v}");
+    }
+    for body in [json!({}), json!({ "account": acc, "collection": col })] {
+        assert_eq!(reread(&a_admin, body).await.0, 400);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tokens_carry_at_most_the_key_scope_and_need_no_database() {
     let n = Node::start().await;
     let a = n.tenant().await;
@@ -770,7 +802,8 @@ async fn webhook_rejects_unknown_and_forged_and_enqueues_a_valid_one_fast() {
         leased[0].spec.kind,
         JobKind::Sync {
             account: acc,
-            collection: col
+            collection: col,
+            whole: false,
         }
     );
 }
