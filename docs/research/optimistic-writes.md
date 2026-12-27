@@ -2,8 +2,11 @@
 
 Design study, 2026-12-22. No code was changed. musubi-sync was read at `de07b3d`, the Musubi app at
 `e682dba` (release 0.2.21); its paths start with `musubi:`. The study builds on
-`docs/research/client-offload.md` (draft PR #118) and on the owner decisions R1–R10 in
+`docs/research/client-offload.md` and on the owner decisions R1–R10 in
 `docs/research/migration-musubi.md` (clients reach the core only through the Musubi server).
+
+Checked again against `main` at `6779451` (2026-12-25): the broken promise of 3.2 was fixed by #124
+(2026-12-23); the rest of G5 and every other gap in 3.3 are still open.
 
 Marks: **[M]** measured, **[I]** inferred from code or documents, **[G]** guess.
 
@@ -19,7 +22,7 @@ Marks: **[M]** measured, **[I]** inferred from code or documents, **[G]** guess.
 3. **The core already carries most of this**: durable accept in about 2 ms, idempotency keys, revisions,
    per-placement delivery states and conflict records. **No gap needs the frozen contract v0.1.** The gaps
    are in the HTTP API, the engine and the change journal (chapter 3).
-4. **One gap is a broken promise, not a missing feature.** The API says a field the provider cannot hold is
+4. **One gap was a broken promise, not a missing feature; #124 fixed it.** The API says a field the provider cannot hold is
    refused with 422 before acceptance. The code does not check it: such a write is accepted and then fails,
    or, for some fields, is reported `synced` although the provider never got the value (3.2). An optimistic
    client would turn that into a false "done", so it must be fixed before the client relies on `synced`.
@@ -113,6 +116,11 @@ The proposed path is one stream per tenant, held by the Musubi server, which pas
 
 ### 3.2 Provider narrowing: the promise and the code
 
+**Fixed in #124 (2026-12-23), after this study.** Accept now checks the patch against every provider the
+entity is at, with the codec's own `project` and `encode`, and answers 422 `unsupported_field` naming the
+values. A value found unstorable only at delivery fails that mutation and returns the entity to the
+provider's state; it never ends `synced`. The text below describes `de07b3d`.
+
 The promise: `docs/plan/phase3.md:372`, `docs/architecture/proposal.md` 3.5, `openapi.yaml` and the comment in
 `crates/musubi-model/src/mutation.rs:21-27` all say that a write the only placement cannot carry is refused
 with 422 before acceptance, because "silent loss is not allowed".
@@ -144,7 +152,7 @@ No row needs the frozen contract. "API" means an HTTP change that needs the owne
 | G2 | The server draws the id of a new item (`write.rs:247`) | Optional `entity` on create, checked as a UUIDv7. The engine already takes the caller's id and answers `AlreadyExists` (`accept.rs:293-295`) | API |
 | G3 | The journal knows only entity, placement and collection (`crates/musubi-model/src/journal.rs`). A placement entry is written only when its delivery value changes (`crates/musubi-store-sqlite/src/tenant.rs:1825-1836`), so a second conflict on a placement already in `conflict` tells nobody | Journal targets `Mutation` and `Conflict`, written in the same transaction as the outcome (`journal` is not frozen) | API + store |
 | G4 | After a restart the client cannot ask "what is still open?"; `/v1/conflicts` requires an entity | List open mutations and unresolved conflicts per tenant, with a cursor | API |
-| G5 | Provider narrowing (3.2); collections do not expose capabilities, though `crates/musubi-model/src/capability.rs:1-2` says the API does | Check at accept, compensate late `unsupported`, expose capabilities per collection and kind, fill `field_fidelity` for DAV | API + engine |
+| G5 | Collections do not expose capabilities, though `crates/musubi-model/src/capability.rs:1-2` says the API does. The check at accept and the late compensation of 3.2 are done (#124) | Expose capabilities per collection and kind, fill `field_fidelity` for DAV | API + engine |
 | G6 | `failed` hides two cases: value taken back (`rejected`) or kept (`reauth_required`, `missing_scope`, `unsupported`, and a refusal when the entity has several placements) | Typed list of reasons in `openapi.yaml` and a `value: kept\|reverted` field per delivery | API |
 | G7 | A stale `base_rev` refuses the whole write, even if the fields do not overlap | Client: rebase on `current` and send with a new key (4.2). A merge at accept is possible later, but not needed | Client |
 | G8 | `/v1/changes` has no documents; a tenant may hold 16 streams | `include=canonical` (already in the client-offload study); the Musubi server holds one stream per tenant and fans out | API + Musubi |
@@ -162,7 +170,7 @@ No row needs the frozen contract. "API" means an HTTP change that needs the owne
 | 422 before acceptance | Never changed | Drops the op, shows the server value, keeps the typed text as a draft: "Google Tasks can't store a time. [Edit]" |
 | `failed: rejected`, one placement | Taken back by compensation | The same. The new `base` arrives as a normal change |
 | `failed: rejected`, several placements | Kept (proposal 12.5) | Keeps the value and marks the placement: "Not saved in Work calendar" |
-| `failed: unsupported` today | Kept, never sent | Must not exist after G5. Until then: "Not saved at the provider", with *Edit* |
+| `failed: unsupported` | Since #124: taken back to the provider's state | The same as `failed: rejected`, one placement |
 | `failed: reauth_required`, `missing_scope` | Kept, resumes after sign-in | "Sign in to Google to finish syncing", once per account and not per item |
 
 The best refusal never happens: with capabilities on the collection (G5) the editor hides or disables the
@@ -282,7 +290,7 @@ UI, including ids, revision, attendee rights and recurrence id.
 | --- | --- | --- |
 | **1. Instant while online** | Shared state machine. Web: event edit, move, delete. Mobile: event delete, task edit, complete and delete; the existing event create and update move onto the same machine. Same key after a lost answer. Offline still refuses, as today | G12 (owner's OK: Musubi API) |
 | **2. Durable and offline** | `ops` in SQLite and IndexedDB, replay, restart, "waiting to send", one sending tab | D1 and D2 |
-| **3. Core API ready** | G1–G6, G8, G10. G5 first: it corrects existing behaviour and is useful without any client work | Owner's OK for the API |
+| **3. Core API ready** | G1–G6, G8, G10. The part of G5 that corrected existing behaviour is done (#124) | Owner's OK for the API |
 | **4. Reads as fast as writes** | Prefetch and cache first in Musubi now; replica, `include=canonical` and device expansion with the R10 client | Client-offload order |
 | **5. Switch the transport to the core** | The same state machine, another adapter. Occurrence edits, conflict lines, RSVP | R1: after phase 7 |
 
@@ -337,13 +345,13 @@ Record ids, times and reason codes only, never titles or attendees.
 | D1 | "Nothing offline may look saved" (web) and "never an offline optimistic completion" (`musubi:apps/client/services/widgetTaskActions.ts:12-14`) forbid slice 2. Replace them? | Yes, with: *an unsent change is shown, always with a visible mark*. Keep the widget rule until the widget can show that mark |
 | D2 | May writes that notify other people wait offline? | Yes, but ask again after a day or once the event has passed |
 | D3 | Mark in-progress writes at once, or after a delay? | After about 1 s; offline and errors at once |
-| D4 | Allow the API changes G1–G6, G8 and G10? | Yes, G5 first |
+| D4 | Allow the API changes G1–G6, G8 and G10? | Yes, capabilities per collection (G5) first |
 | D5 | Allow the replay change in Musubi's API (G12)? | Yes; slice 1 depends on it |
 
 ## 8. Open risks
 
-- **Chapter 3.2 was read, not run.** The first step of G5 is the table test above, which will show the exact
-  list of affected fields.
+- **Chapter 3.2 was read, not run;** #124 has since fixed it with its own tests. The table test above
+  remains useful for the capabilities of G5.
 - **The core's write path is only partly verified live.** `docs/contract/v0.md`, chapter 3, lists what is
   not: replies, series on iCloud, moving or cancelling an occurrence, uncertain update and delete, 429 and 503.
 - **The provider dry run adds work to accept.** Its cost is not measured; the 1.9 ms median must be measured
