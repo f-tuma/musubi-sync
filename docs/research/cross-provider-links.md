@@ -2,6 +2,19 @@
 
 Basis: `main` at `de07b3d`. Research only; no code changed. "Link" here means what the proposal calls **one entity with several placements** (`docs/architecture/proposal.md` chapter 12): one event, task or contact kept as one logical record across several providers.
 
+**Status on `main` at `6779451` (2026-12-25).** This study is a snapshot of `de07b3d`: line numbers and the "Today" columns describe that commit. The [phase 4 plan](../plan/phase4.md) (#133) is built on it and is the current source for phase 4; its chapter 7 carries the contract text for C1 and C2 and leaves C3 out of v0.2. Of the packages in section 5:
+
+| Package | State |
+| --- | --- |
+| P1 codec projection properties | merged in #134 (2026-12-23); the accept check of #124 refuses a field a provider cannot store before acceptance |
+| P2 truthful capability descriptors | open: the DAV descriptor still sets no `recurrence`, `zones`, `reminders`, `tasks` or `field_fidelity` (`crates/musubi-dav/src/lib.rs`) |
+| P3 two-provider test world | merged in #130 (2026-12-23) |
+| P4 per-placement back-off | merged in #123 (2026-12-22) |
+| P5 Google exception hand-over | merged as S3b in #175, #177 and #179 (2026-12-25, schema `MAIN_V8` and `MAIN_V9`) |
+| P6 live test T2 | Google and Radicale answered in #136 (2026-12-22, [live-t2.md](phase4/live-t2.md)); iCloud is open |
+
+Decision D1 is taken: phase 4 starts after the Pilot A report (backlog decision D5, 2026-12-22, phase 4 plan chapter 2).
+
 Every statement is marked where it is not read directly from code or docs: **(inferred)** = concluded from what was read, **(not verified)** = not checked in this research.
 
 ## 0. Verdict
@@ -114,7 +127,7 @@ What it already gives links:
 
 | # | Gap | User impact | Needs | Real fix | How it is tested |
 | --- | --- | --- | --- | --- | --- |
-| G1 | No materialised entity: no `entities.canonical`, no `delivered` document / `local` / `fidelity` per placement, no fan-out, no origin tracking | The feature does not exist | P4 | Store schema 6 (`entities.canonical`, `placements.delivered`, `.local`, `.fidelity`, entity `policy`), fan-out in the projection (the insert-or-ignore step of `docs/plan/phase3.md:233` is already built for it), incoming merge per placement against its `delivered` | Model-based property test: random interleavings of edits on N fake placements and app mutations; invariants of 12.8 plus "all placements' projections equal `project(entity)` at quiescence". Two-fake e2e (P3 world). Crash and power-loss jobs extended with a second account |
+| G1 | No materialised entity: no `entities.canonical`, no `delivered` document / `local` / `fidelity` per placement, no fan-out, no origin tracking | The feature does not exist | P4 | The next free store schema version (`entities.canonical`, `placements.delivered`, `.local`, `.fidelity`, entity `policy`), fan-out in the projection (the insert-or-ignore step of `docs/plan/phase3.md:233` is already built for it), incoming merge per placement against its `delivered` | Model-based property test: random interleavings of edits on N fake placements and app mutations; invariants of 12.8 plus "all placements' projections equal `project(entity)` at quiescence". Two-fake e2e (P3 world). Crash and power-loss jobs extended with a second account |
 | G2 | Remote absence tombstones the entity | With links, a delete (or a mis-detected one) at one provider would remove the record; with `propagate` everywhere. Proposal names mistaken deletes as Musubi's worst bug class (12.7) | P4 | `finish_full_read`, `PageWrite.removals`, `PlacementWrite::gone`: end the placement; tombstone the entity only when it was the last one; `propagate` only on explicit evidence (delta tombstone or `404/410` on direct read), after the account's delta round (move pairing), behind the mass-delete hold | Store contract tests (`crates/musubi-store-sqlite/tests/contract.rs`) for each operation with 1 and 2 placements; fake-server scenarios: account loses access, collection vanishes, move between calendars, 21 deletes in 5 min; property: "no sequence of read failures deletes anything at another provider" |
 | G3 | Copies would carry attendees | A second invitation from a second organizer to real people; cannot be undone (risk 2) | P4 | Copy projection in the engine: strip `participants`, fresh `uid`, role gate (primary first), `diverged` when a foreign client adds attendees to a copy | Conformance scenario "one invitation": fake Google and fake DAV count scheduling messages; property: raw body of every `copy` placement has no ATTENDEE/`attendees` |
 | G4 | `project` is not total; `encode` refuses what `project` keeps | A richer entity cannot be placed at a weaker provider (task with due time → Google Tasks; event with absolute alarm → Google) | now (P1) | Make every codec's `project` drop or approximate exactly what its `encode` cannot write, so `encode(None, diff({}, project(c)))` never fails and decodes back to `project(c)`. The API keeps refusing lossy **mutations** for a single placement by comparing `project(doc) == doc` instead of relying on `encode` failing | Property tests per codec (P1). Golden files for each approximated field |
@@ -147,7 +160,7 @@ What it already gives links:
 | Live | Moves (T2), `429`, iCloud series, conditional deletes | T9, T13, T14, K10, K11 | P6 |
 | Pilot canary | Real normalisation and latency. After phase 4: one canary event, task and contact linked Google ↔ iCloud in the pilot collections; the verifier compares both raw sides against `project(entity)`; gates: zero duplicates, zero scheduling mail, write count per edit ≤ placements, convergence time reported | canary writes each provider separately (`docs/plan/pilot-a.md:87`) | A link canary is a new pilot (needs owner's OK; nothing in this report touches Pilot A) |
 
-A test that fails only under load is logged; heavy runs go through `/tmp/heavy-gate.lock`.
+A test that fails only under load is logged and fixed, not retried.
 
 ## 5. Packages that can start now
 
@@ -184,7 +197,7 @@ None changes a hashed module, the store schema's link shape, or adds a second pl
 **P5. Google exception hand-over record** (`deliver.rs:857`, `crates/musubi-google/src/write.rs:751`)
 - Goal: after our own Google series write, the instances we changed are never ingested as foreign items and never shown twice, also when the hand-over read fails or the node dies before it.
 - Done means: the pending hand-over is recorded in `main.db` in the delivery's transaction (the fix the comment at `deliver.rs:857` names) and completed by ingest or by the next pass; both `shortcut:` comments deleted; `write.rs:751` no longer reports an applied write as rejected.
-- Must not break: series writes on DAV; contract hashes; power-loss recovery of `main.db` (new table → schema 6 with migration test).
+- Must not break: series writes on DAV; contract hashes; power-loss recovery of `main.db` (new table → the next schema version, with a migration test).
 - Test level: `crates/musubi-syncd/tests/write.rs` case with the fake failing the instance read, plus `crash_write` at that point. Ask first: the schema bump.
 - Size: feature. Pilot A watches exactly this (shortcuts.md section 2); a finding there raises its priority.
 
