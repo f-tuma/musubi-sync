@@ -244,6 +244,8 @@ trait Item: Serialize + Sized {
     fn rebase(&mut self, from: Option<&Zone>, to: Option<&Zone>, base: &Self) -> Res<()>;
     /// `STATUS:CANCELLED`.
     fn cancelled(&self) -> bool;
+    /// The member and the value that say `STATUS:CANCELLED`.
+    const CANCELLED: (&'static str, &'static str);
 }
 
 /// Per-decode state: the object and the zones resolved so far.
@@ -680,6 +682,7 @@ fn person(e: &ICalendarEntry, fallback: impl FnOnce() -> String) -> (String, Par
 
 impl Item for CalendarEvent {
     const TYPE: ICalendarComponentType = ICalendarComponentType::VEvent;
+    const CANCELLED: (&'static str, &'static str) = ("status", "cancelled");
 
     fn read(cx: &mut Cx<'_>, c: &ICalendarComponent) -> Res<Part<Self>> {
         let uid = uid(c)?;
@@ -783,6 +786,7 @@ impl Item for CalendarEvent {
 
 impl Item for CalendarTask {
     const TYPE: ICalendarComponentType = ICalendarComponentType::VTodo;
+    const CANCELLED: (&'static str, &'static str) = ("progress", "cancelled");
 
     fn read(cx: &mut Cx<'_>, c: &ICalendarComponent) -> Res<Part<Self>> {
         let uid = uid(c)?;

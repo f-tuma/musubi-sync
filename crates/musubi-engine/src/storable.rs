@@ -18,6 +18,7 @@ use musubi_model::{
 use serde_json::Value;
 
 use crate::edits::{Beside, Change, Tree, edited, except, join, overlap, shown};
+use crate::series::OVERRIDES;
 use crate::{Codecs, EngineError, Inner, WriteFn, ingest, merge};
 
 mod judge;
@@ -428,9 +429,6 @@ fn keeping(v: &Value, keep: impl Fn(&String) -> bool) -> Value {
     Value::Object(kept.collect())
 }
 
-/// The member that makes a document long: the exceptions of a series.
-const OVERRIDES: &str = "recurrenceOverrides";
-
 /// A mutation being delivered.
 pub(crate) struct Sending {
     pub pos: Pos,
@@ -475,9 +473,11 @@ fn body_over(
 }
 
 /// [`body`] for `doc` over `theirs`. Of what the codec refuses, a value that
-/// is none of the `edits` is an old loss (an entry of a map can carry one
-/// under a key the provider does not know): if there is nothing else, its
-/// member is written as the provider stores it.
+/// is none of the `edits` and that the provider does not hold as `doc` does
+/// is an old loss (an entry of a map can carry one under a key the provider
+/// does not know): if there is nothing else, its member is written as the
+/// provider stores it. One the provider holds as it is the edits make a
+/// loss: an occurrence that inherits what they change.
 fn body_beside(
     wf: &WriteFn,
     doc: &Value,
@@ -492,7 +492,12 @@ fn body_beside(
     let (Some(stored), Value::Object(own)) = (project(wf, doc), doc) else {
         return Err(refused);
     };
-    if refused.fields.is_empty() || touch(edits, &refused.fields) {
+    let held = |f: &String| {
+        let at = |v: &Value| patch::at(v.as_object()?, f).cloned();
+        at(theirs.0) == at(doc)
+    };
+    if refused.fields.is_empty() || touch(edits, &refused.fields) || refused.fields.iter().any(held)
+    {
         return Err(refused);
     }
     let mut own = own.clone();

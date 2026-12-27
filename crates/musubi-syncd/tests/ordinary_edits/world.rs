@@ -119,7 +119,8 @@ impl World {
         w
     }
 
-    fn remote(&self) -> Option<Raw> {
+    /// The body the provider has.
+    pub fn remote(&self) -> Option<Raw> {
         let object = self.h.fake.object(&cal(&self.col), &RemoteKey(KEY.into()));
         object.map(|o| o.raw)
     }
@@ -197,15 +198,7 @@ impl World {
     /// What the provider has once it has all that was accepted of `s`,
     /// `last` the last of it.
     pub fn deliver(&mut self, s: &Shape, last: &Acceptance) -> Result<Written, String> {
-        let entity = self.h.entity_of(&self.col, KEY);
-        self.log.apply(&self.h);
-        let failed = |e: EngineError| format!("{e:?}");
-        let project = self.h.engine.project(TENANT);
-        self.rt.block_on(project).map_err(failed)?;
-        let (_, want) = self.document(entity);
-        let deliver = self.h.engine.deliver(TENANT);
-        self.rt.block_on(deliver).map_err(failed)?;
-        let states = states(&self.h, last.pos);
+        let (states, want) = self.delivered(last)?;
         if states != [DeliveryState::Synced] {
             let why = reason(&self.log, last.pos);
             return Err(format!("accepted, then {states:?}: {why:?}"));
@@ -219,5 +212,24 @@ impl World {
             ..*s
         };
         Ok(Written { want, shape })
+    }
+
+    /// Why the delivery of `last` ended as it did.
+    pub fn why(&self, last: &Acceptance) -> Option<String> {
+        reason(&self.log, last.pos)
+    }
+
+    /// Projects and delivers all that was accepted: the states of the
+    /// deliveries of `last`, and the entity as accept left it.
+    pub fn delivered(&mut self, last: &Acceptance) -> Result<(Vec<DeliveryState>, Value), String> {
+        let entity = self.h.entity_of(&self.col, KEY);
+        self.log.apply(&self.h);
+        let failed = |e: EngineError| format!("{e:?}");
+        let project = self.h.engine.project(TENANT);
+        self.rt.block_on(project).map_err(failed)?;
+        let (_, want) = self.document(entity);
+        let deliver = self.h.engine.deliver(TENANT);
+        self.rt.block_on(deliver).map_err(failed)?;
+        Ok((states(&self.h, last.pos), want))
     }
 }
