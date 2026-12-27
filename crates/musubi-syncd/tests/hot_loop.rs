@@ -4,9 +4,12 @@
 //! real Google adapter over ten minutes of simulated time, counting the
 //! calendar's requests.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::run_jobs;
 use jiff::{SignedDuration, Timestamp};
 use musubi_engine::{Codecs, Config, DecodeFn, Engine, PollBounds, Providers};
 use musubi_google::{GoogleCodec, GoogleConfig, GoogleProvider};
@@ -116,6 +119,7 @@ impl H {
                 requests_per_minute: Some(600),
             },
             Arc::new(clock.clone()),
+            |a| Ok(a.to_string()),
         )
         .expect("provider");
         let mut config = Config {
@@ -155,7 +159,13 @@ impl H {
 
     /// Connects and runs `span` of simulated time in `STEP`s.
     async fn run(&self, span: Duration) {
-        self.engine.connect(ACCOUNT).await.expect("connect");
+        let rec = self
+            .control
+            .account(ACCOUNT)
+            .expect("read")
+            .expect("account");
+        let discovery = self.engine.discovery(&rec);
+        self.control.enqueue(&discovery).expect("queue");
         self.advance(span, STEP).await;
     }
 
@@ -163,7 +173,7 @@ impl H {
     async fn advance(&self, span: Duration, step: Duration) {
         let mut left = span;
         loop {
-            self.engine.run_until_idle().await.expect("run");
+            run_jobs(&self.engine).await;
             if left.is_zero() {
                 break;
             }

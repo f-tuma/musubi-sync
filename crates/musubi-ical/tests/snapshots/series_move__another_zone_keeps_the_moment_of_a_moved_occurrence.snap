@@ -1,0 +1,15 @@
+---
+source: crates/musubi-ical/tests/series_move.rs
+expression: "times.join(\"\\n\")"
+---
+EXDATE;TZID=America/New_York:20261123T090000
+RDATE;TZID=America/New_York:20261125T090000
+DTSTART;TZID=America/New_York:20261102T090000
+RECURRENCE-ID;TZID=America/New_York:20261116T090000
+DTSTART;TZID=America/New_York:20261116T080000
+RECURRENCE-ID;TZID=America/New_York:20261130T090000
+DTSTART;TZID=America/New_York:20261130T090000
+X-KEEP:cancelled
+RECURRENCE-ID;TZID=America/New_York:20261207T090000
+ATTACH:https://example.com/demo.pdf
+DTSTART;TZID=America/New_York:20261207T090000

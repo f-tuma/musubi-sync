@@ -30,7 +30,9 @@ impl Node {
         let control = Arc::new(SqliteControl::open(&dir.join("control.db")).unwrap());
         for &t in tenants {
             control.insert_tenant(t).unwrap();
-            std::fs::create_dir_all(dir.join("tenants").join(t.to_string())).unwrap();
+            let dir = dir.join("tenants").join(t.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            Outbox::create(&dir.join("outbox.db")).unwrap();
         }
         Node {
             dir: dir.to_owned(),
@@ -125,6 +127,7 @@ fn body(key: &str) -> Vec<u8> {
         op: MutationOp::Update,
         base_rev: Some(1),
         patch: serde_json::value::to_raw_value(&serde_json::json!({ "title": key })).unwrap(),
+        edits: None,
         placements: vec![PlacementId::from_u128(1)],
         at: "2026-11-29T12:00:00Z".parse().unwrap(),
     }

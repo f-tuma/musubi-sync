@@ -7,6 +7,7 @@
 //! prints the time (`cargo test -p musubi-store-sqlite --release --lib
 //! tail_scan -- --nocapture`).
 
+use std::io::Write;
 use std::time::Instant;
 
 use musubi_model::TenantId;

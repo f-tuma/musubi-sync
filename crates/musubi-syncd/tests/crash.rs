@@ -217,6 +217,11 @@ async fn run(
             }
         };
         w.kill();
+        if hit == Some("backup") {
+            let to = backups.join(r.to_string());
+            assert!(!to.exists(), "a killed backup has its name");
+            assert!(to.with_extension("partial").exists());
+        }
         if let Some(p) = hit {
             reached.lock().expect("reached").insert(p);
         }

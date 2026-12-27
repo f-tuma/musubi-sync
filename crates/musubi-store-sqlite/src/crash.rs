@@ -34,6 +34,14 @@ pub fn point(name: &str, block: bool) {
     }
 }
 
+/// Prints `musubi-crashpoint: <name>` on every pass, in a run with a crash
+/// point set: what else the node does while a thread is parked at it.
+pub fn mark(name: &str) {
+    if std::env::var_os("MUSUBI_CRASH_AT").is_some() {
+        eprintln!("musubi-crashpoint: {name}");
+    }
+}
+
 /// The `MUSUBI_WAL_HARD` override.
 pub(crate) fn wal_hard() -> Option<u64> {
     static V: OnceLock<Option<u64>> = OnceLock::new();

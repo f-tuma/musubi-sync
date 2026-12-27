@@ -6,8 +6,8 @@
 //! kills the child either after a number of acknowledgements or parked at a
 //! named crash point (`MUSUBI_CRASH_AT`). Every crash point is one the child
 //! is sure to reach: batch writes and rotations by the volume it submits, the
-//! idle flush by going idle (`MUSUBI_AL_STOP`: each thread stops after that
-//! many commands and the child waits to be killed). The parent recovers a copy of the
+//! idle flush and the room by going idle (`MUSUBI_AL_STOP`: each thread stops
+//! after that many commands and the child waits to be killed). The parent recovers a copy of the
 //! directory, so the child of the next round runs recovery on the original.
 //! `MUSUBI_CRASH_ROUNDS` overrides the 200 rounds (the nightly job runs more).
 //! `accept_crash_replace` kills recovery while it replaces the only segment.
@@ -44,6 +44,8 @@ fn cmd(tid: u64, seq: u64) -> Cmd {
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir, LOG);
     o.segment_bytes = 8 << 10;
+    // A segment outgrows it: records go over the zeros first, then past them.
+    o.room = Some(4 << 10);
     o
 }
 
@@ -56,6 +58,9 @@ fn accept_crash_child() {
     let mut o = opts(Path::new(&dir));
     if std::env::var("MUSUBI_AL_IDLE0").is_ok() {
         o.commit_idle = Duration::ZERO;
+    }
+    if std::env::var("MUSUBI_AL_ONE_SEGMENT").is_ok() {
+        o.segment_bytes = 64 << 20;
     }
     let stop: Option<u64> = std::env::var("MUSUBI_AL_STOP")
         .ok()
@@ -76,8 +81,9 @@ fn accept_crash_child() {
         }
     });
     if stop.is_some() {
-        // Idle with the last batch's commit record unwritten: the writer
-        // flushes it after `commit_idle` and parks at the crash point.
+        // Idle with the last batch's commit record unwritten and, in one
+        // segment, the room used up: the writer flushes the record after
+        // `commit_idle`, then adds room, and parks at the crash point.
         loop {
             std::thread::park();
         }
@@ -164,7 +170,7 @@ fn accept_crash() {
     let mut sealed = false;
     let mut points: HashMap<&str, u64> = HashMap::new();
     for round in 0..rounds {
-        let kill = match round % 9 {
+        let kill = match round % 11 {
             1 if sealed => Kill::At("acceptlog-recover-cut", 1),
             0 | 1 | 4 => Kill::Acked(1 + rand(300)),
             2 => Kill::At("acceptlog-before-write", 2 + rand(60)),
@@ -172,7 +178,9 @@ fn accept_crash() {
             5 => Kill::At("acceptlog-after-sync", 2 + rand(60)),
             6 => Kill::At("acceptlog-idle-flush", 1),
             7 => Kill::At("acceptlog-rotate-sealed", 1 + rand(3)),
-            _ => Kill::At("acceptlog-segment-created", 1 + rand(3)),
+            8 => Kill::At("acceptlog-segment-created", 1 + rand(3)),
+            9 => Kill::At("acceptlog-segment-replace", 1 + rand(3)),
+            _ => Kill::At("acceptlog-room-written", 1),
         };
         let mut c = Command::new(&exe);
         c.args([
@@ -191,6 +199,11 @@ fn accept_crash() {
                 // Idle flushes may also come earlier, between batches.
                 c.env("MUSUBI_AL_IDLE0", "1")
                     .env("MUSUBI_AL_STOP", (1 + rand(30)).to_string());
+            }
+            if name == "acceptlog-room-written" {
+                // 120 records are longer than the room.
+                c.env("MUSUBI_AL_ONE_SEGMENT", "1")
+                    .env("MUSUBI_AL_STOP", (30 + rand(30)).to_string());
             }
         }
         let mut child = c.spawn().unwrap();

@@ -1,6 +1,6 @@
 {
   "name": "write_conflict_same_field",
-  "description": "A provider change of the same field before our write (412; People 400 FAILED_PRECONDITION): the incoming value wins and the node records a conflict. Event, task and contact in turn.",
+  "description": "A provider change of the same field before our write (412; People 400 FAILED_PRECONDITION): the incoming value wins, the node records a conflict and the update, with nothing left to write, ends as one. Event, task and contact in turn.",
   "kinds": ["event", "task", "contact"],
   "steps": [
     {"op": "connect"},
@@ -11,12 +11,12 @@
     {"op": "expect", "mutations": {"e": {"state": "synced"}, "t": {"state": "synced"}, "c": {"state": "synced"}}},
     {"op": "inject", "fault": {"type": "stale_validator", "kind": "event", "field": "label", "value": "Their title"}, "times": 1},
     {"op": "write", "action": "update", "ref": "e", "patch": {"title": "Our title"}},
-    {"op": "expect", "mutations": {"e": {"state": "synced"}}, "labels": {"e": "Their title"}, "conflicts": {"e": 1}, "remote": [{"ref": "e"}], "converged": true},
+    {"op": "expect", "mutations": {"e": {"state": "conflict"}}, "labels": {"e": "Their title"}, "conflicts": {"e": 1}, "remote": [{"ref": "e"}], "converged": true},
     {"op": "inject", "fault": {"type": "stale_validator", "kind": "task", "field": "label", "value": "Their task"}, "times": 1},
     {"op": "write", "action": "update", "ref": "t", "patch": {"title": "Our task"}},
-    {"op": "expect", "mutations": {"t": {"state": "synced"}}, "labels": {"t": "Their task"}, "conflicts": {"t": 1}, "remote": [{"ref": "t"}], "converged": true},
+    {"op": "expect", "mutations": {"t": {"state": "conflict"}}, "labels": {"t": "Their task"}, "conflicts": {"t": 1}, "remote": [{"ref": "t"}], "converged": true},
     {"op": "inject", "fault": {"type": "stale_validator", "kind": "contact", "field": "label", "value": "Their Name"}, "times": 1},
     {"op": "write", "action": "update", "ref": "c", "patch": {"name/full": "Our Name"}},
-    {"op": "expect", "mutations": {"c": {"state": "synced"}}, "labels": {"c": "Their Name"}, "conflicts": {"c": 1}, "remote": [{"ref": "c"}], "converged": true}
+    {"op": "expect", "mutations": {"c": {"state": "conflict"}}, "labels": {"c": "Their Name"}, "conflicts": {"c": 1}, "remote": [{"ref": "c"}], "converged": true}
   ]
 }

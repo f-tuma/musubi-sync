@@ -15,9 +15,9 @@ use crate::{EngineError, merge};
 /// What the account may write of participants in an entity's collections.
 pub(crate) struct Attendance {
     /// Addresses the account answers invitations under.
-    pub(crate) own: Vec<String>,
+    pub own: Vec<String>,
     /// Every collection has a provider that delivers invitations.
-    pub(crate) channel: bool,
+    pub channel: bool,
 }
 
 impl Attendance {
@@ -134,8 +134,11 @@ fn scopes(doc: Option<&CanonicalJson>, stored: bool) -> Result<Scopes, EngineErr
     let corrupt = |e: String| StoreError::Corrupt(format!("participants of a canonical form: {e}"));
     let d: Value = serde_json::from_str(doc.get()).map_err(|e| corrupt(e.to_string()))?;
     let master = json!({ "participants": d.get("participants").cloned().unwrap_or(json!({})) });
+    // An occurrence may have none of the series' participants (`null`).
     let parse = |v: &Value| {
-        serde_json::from_value(v["participants"].clone()).map_err(|e| corrupt(e.to_string()))
+        let people: Option<_> = serde_json::from_value(v["participants"].clone())
+            .map_err(|e| corrupt(e.to_string()))?;
+        Ok::<_, EngineError>(people.unwrap_or_default())
     };
     let mut out = Scopes::from([(String::new(), parse(&master)?)]);
     let overrides = d.get("recurrenceOverrides").and_then(Value::as_object);
@@ -292,6 +295,28 @@ mod tests {
             Err(EngineError::Mutation(MutationError::NoSchedulingChannel))
         ));
         assert!(refused(check(Some(&base), Some(&invited), &own)).is_empty());
+    }
+
+    /// An occurrence nobody attends, in a series with attendees: the other
+    /// edits of the series go on, and who is added there starts anew.
+    #[test]
+    fn an_occurrence_without_participants_is_checked() {
+        let own = who(&["me@example.test"]);
+        let with = |o: serde_json::Value| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(event("needs-action", "accepted").get()).unwrap();
+            v["recurrenceOverrides"] = json!({ "2026-12-08T09:00:00": o });
+            doc(v)
+        };
+        let alone = with(json!({ "participants": null }));
+        assert!(refused(check(Some(&alone), Some(&alone), &own)).is_empty());
+        let back = with(json!({ "participants": {
+            "org": { "email": "org@example.test", "roles": { "owner": true }, "participationStatus": "accepted" },
+        }}));
+        assert_eq!(
+            refused(check(Some(&alone), Some(&back), &own)),
+            ["recurrenceOverrides/2026-12-08T09:00:00/participants/org/participationStatus"]
+        );
     }
 
     #[test]

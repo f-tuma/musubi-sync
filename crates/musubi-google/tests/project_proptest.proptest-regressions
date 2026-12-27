@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b03c91b34d3fb10b01ecab99b208c960bf7c2a655dd33045d6506128fa8acc90 # shrinks to a = ContactCard { uid: "0aa0a00a0000", kind: Individual, name: None, nicknames: [], organizations: [Organization { name: Some("A"), units: [] }, Organization { name: Some("A"), units: [] }], titles: [], emails: [], phones: [], addresses: [], online_services: [], links: [], notes: [], anniversaries: [], photos: [], updated: None }, b = ContactCard { uid: "aa0a00aa0aaa", kind: Individual, name: None, nicknames: [], organizations: [Organization { name: None, units: ["A"] }], titles: [], emails: [], phones: [], addresses: [], online_services: [], links: [], notes: [], anniversaries: [], photos: [], updated: None }

@@ -14,21 +14,23 @@ use musubi_model::kind::EntityKind;
 use musubi_model::placement::{Delivery, Direction, Origin, Projection, Role};
 use musubi_model::remote::{Cursor, MediaType, Raw, RawHash, RemoteKey, Validator};
 use musubi_model::store::{
-    CanonicalJson, CheckpointInfo, CheckpointMode, CollectionError, CollectionState,
-    CollectionStatus, ConflictRow, Correlation, Coverage, DeliveryWrite, DiscoveryWrite,
-    DueDelivery, EntityProjection, EntityView, Include, ItemState, ItemView, ItemWrite, Mutation,
-    OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView, OccurrenceWrite, PageWrite, PlacementView,
-    PlacementWrite, Pos, ProjectionState, ProjectionWrite, PruneInfo, RangeCursor, RangePage,
-    RangeQuery, SeriesRef, StoreStats, TenantStore,
+    Answer, CanonicalJson, CollectionError, CollectionState, CollectionStatus, ConflictRow,
+    Correlation, Coverage, DeliveryWrite, DiscoveryWrite, DueDelivery, EntityProjection,
+    EntityView, ExceptionWrite, Include, ItemState, ItemView, ItemWrite, Mutation,
+    OCCURRENCE_KINDS, OccurrenceRow, OccurrenceView, OccurrenceWrite, PageWrite, PendingException,
+    PlacementView, PlacementWrite, Pos, ProjectionState, ProjectionWrite, PruneClock, PruneInfo,
+    PruneStage, PruneStep, RangeCursor, RangePage, RangeQuery, SeriesRef, SeriesSpan, StoreStats,
+    TenantStore, Versions,
 };
 use musubi_model::time::TimeWindow;
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde_json::value::RawValue;
 
-use crate::outbox::pos_sql;
+use crate::outbox::{Confirmed, OutboxStep, pos_sql};
 use crate::schema::LONG_SPAN;
 use crate::storage::SqliteTenant;
 use crate::{Result, corrupt, enum_text, opt_ts, parse_enum, ts, us};
+use crate::{exceptions, prune};
 
 /// `occurrences.rid` of an occurrence without a recurrence id; sorts first, as `None` does.
 const NO_RID: i64 = i64::MIN;
@@ -49,7 +51,7 @@ pub(crate) fn head(c: &Connection) -> Result<Seq> {
     Ok(Seq(v.unwrap_or(0) as u64))
 }
 
-fn meta(c: &Connection, k: &str) -> Result<i64> {
+pub(crate) fn meta(c: &Connection, k: &str) -> Result<i64> {
     Ok(c.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0))?)
 }
 
@@ -135,7 +137,90 @@ fn random_id(c: &Connection) -> Result<[u8; 16]> {
         .query_row([], |r| r.get(0))?)
 }
 
-/// Occurrence rows of `item`; their `kind` is the item's.
+/// What identifies an occurrence row of an entity besides the entity:
+/// start, end, rid, floating, done, collection, item and kind.
+type StoredOccurrence = (i64, i64, i64, bool, bool, [u8; 16], [u8; 16], String);
+
+/// Makes `rows` the occurrences of `entity`. A row that is there already stays
+/// as it is: each one written changes a page of the table and of every index.
+fn replace_occurrences(
+    c: &Connection,
+    entity: [u8; 16],
+    item: [u8; 16],
+    col: [u8; 16],
+    rows: &[OccurrenceRow],
+) -> Result<()> {
+    let stored: Vec<(i64, StoredOccurrence)> = c
+        .prepare_cached(
+            "SELECT rowid, start, end, rid, floating, done, collection, item, kind
+             FROM occurrences WHERE entity = ?1",
+        )?
+        .query_map([entity], |r| {
+            let row = (
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            );
+            Ok((r.get(0)?, row))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if stored.is_empty() {
+        return insert_occurrences(c, entity, item, col, rows);
+    }
+    let kind = item_kind(c, item)?;
+    let mut there: HashMap<StoredOccurrence, Vec<i64>> = HashMap::new();
+    for (rowid, row) in stored {
+        there.entry(row).or_default().push(rowid);
+    }
+    let mut missing = Vec::new();
+    for r in rows {
+        let row = (
+            us(r.start),
+            us(r.end),
+            r.recurrence_id.map_or(NO_RID, us),
+            r.floating,
+            r.done,
+            col,
+            item,
+            kind.clone(),
+        );
+        if there.get_mut(&row).and_then(Vec::pop).is_none() {
+            missing.push(*r);
+        }
+    }
+    let mut drop = c.prepare_cached("DELETE FROM occurrences WHERE rowid = ?1")?;
+    for rowid in there.into_values().flatten() {
+        drop.execute([rowid])?;
+    }
+    insert_occurrences(c, entity, item, col, &missing)
+}
+
+fn item_kind(c: &Connection, item: [u8; 16]) -> Result<String> {
+    Ok(c.prepare_cached("SELECT kind FROM items WHERE id = ?1")?
+        .query_row([item], |r| r.get(0))?)
+}
+
+/// Writes the series columns of `entity` if they change.
+fn set_series(c: &Connection, entity: [u8; 16], s: Option<SeriesSpan>) -> Result<()> {
+    c.prepare_cached(
+        "UPDATE entities SET series_first = ?2, series_last = ?3, indexed_until = ?4
+         WHERE id = ?1 AND (series_first, series_last, indexed_until) IS NOT (?2, ?3, ?4)",
+    )?
+    .execute(params![
+        entity,
+        s.map(|s| us(s.first)),
+        s.and_then(|s| s.last).map(us),
+        s.map(|s| us(s.indexed_until))
+    ])?;
+    Ok(())
+}
+
+/// Adds occurrence rows of `item`; their `kind` is the item's.
 fn insert_occurrences(
     c: &Connection,
     entity: [u8; 16],
@@ -146,9 +231,7 @@ fn insert_occurrences(
     if rows.is_empty() {
         return Ok(());
     }
-    let kind: String = c
-        .prepare_cached("SELECT kind FROM items WHERE id = ?1")?
-        .query_row([item], |r| r.get(0))?;
+    let kind = item_kind(c, item)?;
     // `range` over every kind relies on it: no other kind has rows to leak.
     debug_assert!(
         OCCURRENCE_KINDS.iter().any(|k| k.as_str() == kind),
@@ -251,6 +334,17 @@ fn read_state(c: &Connection, col: [u8; 16]) -> Result<ReadState> {
         .ok_or_else(|| StoreError::NotFound.into())
 }
 
+/// The stored row an [`ItemWrite`] replaces.
+struct Existing {
+    id: [u8; 16],
+    entity: [u8; 16],
+    validator: String,
+    raw_hash: [u8; 32],
+    schema_version: u32,
+    mapping_version: u32,
+    tombstone: bool,
+}
+
 fn upsert(
     c: &Connection,
     j: &mut Journal,
@@ -258,15 +352,6 @@ fn upsert(
     w: &ItemWrite,
     mark: Option<i64>,
 ) -> Result<()> {
-    struct Existing {
-        id: [u8; 16],
-        entity: [u8; 16],
-        validator: String,
-        raw_hash: [u8; 32],
-        schema_version: u32,
-        mapping_version: u32,
-        tombstone: bool,
-    }
     let existing = c
         .prepare_cached(
             "SELECT id, entity, validator, raw_hash, schema_version, mapping_version, tombstone
@@ -304,122 +389,156 @@ fn upsert(
             enum_text(&w.raw.media_type)?,
             w.raw.body
         ])?;
-    let observed = w.canonical.as_deref().map(RawValue::get);
-    let (uid, rid) = match &w.correlation {
+    let (item, entity) = match existing {
+        Some(e) => (e.id, update_item(c, j, &e, w, mark)?),
+        None => insert_item(c, j, col, w, mark)?,
+    };
+    set_series(c, entity, w.occurrences.series)?;
+    replace_occurrences(c, entity, item, col, &w.occurrences.rows)
+}
+
+/// The correlation columns `uid` and `recurrence_id` of `w`.
+fn correlation(w: &ItemWrite) -> (Option<&str>, Option<i64>) {
+    match &w.correlation {
         Some(k) => (Some(k.uid.as_str()), k.recurrence_id.map(us)),
         None => (None, None),
-    };
-    let kind = w.kind.as_str();
-    let (item, entity) = match existing {
-        Some(e) => {
-            c.prepare_cached(
-                "UPDATE items SET kind = ?2, validator = ?3, raw_hash = ?4, schema_version = ?5,
-                   mapping_version = ?6, observed = ?7, uid = ?8, recurrence_id = ?9,
-                   tombstone = 0, deleted_at = NULL, seen = coalesce(?10, seen), provisional = 0
-                 WHERE id = ?1",
-            )?
-            .execute(params![
-                e.id,
-                kind,
-                w.validator.0,
-                w.raw_hash.0,
-                w.schema_version,
-                w.mapping_version,
-                observed,
-                uid,
-                rid,
-                mark
-            ])?;
-            let op = if e.tombstone {
-                ChangeOp::Created
-            } else {
-                ChangeOp::Updated
-            };
-            let seq = j.record(ChangeTarget::Entity(EntityId::from_bytes(e.entity)), op);
-            c.prepare_cached(
-                "UPDATE entities SET kind = ?2, rev = rev + 1, seq = ?3, tombstone = 0, deleted_at = NULL
-                 WHERE id = ?1",
-            )?
-            .execute(params![e.entity, kind, seq as i64])?;
-            if e.tombstone {
-                let p: [u8; 16] = c
-                    .prepare_cached(
-                        "UPDATE placements SET tombstone = 0, deleted_at = NULL WHERE item = ?1
-                         RETURNING id",
-                    )?
-                    .query_row([e.id], |r| r.get(0))?;
-                j.record(
-                    ChangeTarget::Placement(PlacementId::from_bytes(p)),
-                    ChangeOp::Created,
-                );
-            }
-            c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
-                .execute([e.entity])?;
-            (e.id, e.entity)
-        }
-        None => {
-            let (item, entity, placement) = (random_id(c)?, random_id(c)?, random_id(c)?);
-            let seq = j.record(
-                ChangeTarget::Entity(EntityId::from_bytes(entity)),
-                ChangeOp::Created,
-            );
-            c.prepare_cached("INSERT INTO entities(id, kind, rev, seq) VALUES (?1, ?2, 1, ?3)")?
-                .execute(params![entity, kind, seq as i64])?;
-            c.prepare_cached(
-                "INSERT INTO items(id, collection, key, entity, kind, validator, raw_hash,
-                   schema_version, mapping_version, observed, uid, recurrence_id, seen)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )?
-            .execute(params![
-                item,
-                col,
-                w.key.0,
-                entity,
-                kind,
-                w.validator.0,
-                w.raw_hash.0,
-                w.schema_version,
-                w.mapping_version,
-                observed,
-                uid,
-                rid,
-                mark
-            ])?;
-            // Phase 1: every placement is the primary, synced, both-way, full one.
-            c.prepare_cached(
-                "INSERT INTO placements(id, entity, item, collection, role, direction, projection,
-                   origin, delivery)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )?
-            .execute(params![
-                placement,
-                entity,
-                item,
-                col,
-                enum_text(&Role::Primary)?,
-                enum_text(&Direction::Both)?,
-                enum_text(&Projection::Full)?,
-                enum_text(&Origin::Manual)?,
-                enum_text(&Delivery::Synced)?
-            ])?;
-            j.record(
-                ChangeTarget::Placement(PlacementId::from_bytes(placement)),
-                ChangeOp::Created,
-            );
-            (item, entity)
-        }
-    };
-    let s = w.occurrences.series;
+    }
+}
+
+/// Writes the correlation columns of `item` if they change: naming a column in
+/// an `UPDATE` rewrites the page of its index even for an equal value.
+fn set_correlation(c: &Connection, item: [u8; 16], w: &ItemWrite) -> Result<()> {
+    let (uid, rid) = correlation(w);
     c.prepare_cached(
-        "UPDATE entities SET series_first = ?2, series_last = ?3, indexed_until = ?4 WHERE id = ?1",
+        "UPDATE items SET uid = ?2, recurrence_id = ?3
+         WHERE id = ?1 AND (uid, recurrence_id) IS NOT (?2, ?3)",
+    )?
+    .execute(params![item, uid, rid])?;
+    Ok(())
+}
+
+/// Writes that `entity` lives as a `kind`, if that changes; else as
+/// [`set_correlation`].
+fn set_live(c: &Connection, entity: [u8; 16], kind: &str) -> Result<()> {
+    c.prepare_cached(
+        "UPDATE entities SET kind = ?2, tombstone = 0, deleted_at = NULL
+         WHERE id = ?1 AND (kind, tombstone) IS NOT (?2, 0)",
+    )?
+    .execute(params![entity, kind])?;
+    Ok(())
+}
+
+/// Writes `w` over the stored item `e`, reviving it when it was deleted.
+/// Returns its entity.
+fn update_item(
+    c: &Connection,
+    j: &mut Journal,
+    e: &Existing,
+    w: &ItemWrite,
+    mark: Option<i64>,
+) -> Result<[u8; 16]> {
+    let (kind, observed) = (w.kind.as_str(), w.canonical.as_deref().map(RawValue::get));
+    c.prepare_cached(
+        "UPDATE items SET kind = ?2, validator = ?3, raw_hash = ?4, schema_version = ?5,
+           mapping_version = ?6, observed = ?7,
+           tombstone = 0, deleted_at = NULL, seen = coalesce(?8, seen), provisional = 0
+         WHERE id = ?1",
     )?
     .execute(params![
-        entity,
-        s.map(|s| us(s.first)),
-        s.and_then(|s| s.last).map(us),
-        s.map(|s| us(s.indexed_until))
+        e.id,
+        kind,
+        w.validator.0,
+        w.raw_hash.0,
+        w.schema_version,
+        w.mapping_version,
+        observed,
+        mark
     ])?;
-    insert_occurrences(c, entity, item, col, &w.occurrences.rows)
+    set_correlation(c, e.id, w)?;
+    let op = if e.tombstone {
+        ChangeOp::Created
+    } else {
+        ChangeOp::Updated
+    };
+    let seq = j.record(ChangeTarget::Entity(EntityId::from_bytes(e.entity)), op);
+    c.prepare_cached("UPDATE entities SET rev = rev + 1, seq = ?2 WHERE id = ?1")?
+        .execute(params![e.entity, seq as i64])?;
+    set_live(c, e.entity, kind)?;
+    if e.tombstone {
+        let p: [u8; 16] = c
+            .prepare_cached(
+                "UPDATE placements SET tombstone = 0, deleted_at = NULL WHERE item = ?1
+                 RETURNING id",
+            )?
+            .query_row([e.id], |r| r.get(0))?;
+        j.record(
+            ChangeTarget::Placement(PlacementId::from_bytes(p)),
+            ChangeOp::Created,
+        );
+    }
+    Ok(e.entity)
+}
+
+/// Stores `w` as a new item with its entity and its placement. Returns the
+/// item and the entity.
+fn insert_item(
+    c: &Connection,
+    j: &mut Journal,
+    col: [u8; 16],
+    w: &ItemWrite,
+    mark: Option<i64>,
+) -> Result<([u8; 16], [u8; 16])> {
+    let (uid, rid) = correlation(w);
+    let (kind, observed) = (w.kind.as_str(), w.canonical.as_deref().map(RawValue::get));
+    let (item, entity, placement) = (random_id(c)?, random_id(c)?, random_id(c)?);
+    let seq = j.record(
+        ChangeTarget::Entity(EntityId::from_bytes(entity)),
+        ChangeOp::Created,
+    );
+    c.prepare_cached("INSERT INTO entities(id, kind, rev, seq) VALUES (?1, ?2, 1, ?3)")?
+        .execute(params![entity, kind, seq as i64])?;
+    c.prepare_cached(
+        "INSERT INTO items(id, collection, key, entity, kind, validator, raw_hash,
+           schema_version, mapping_version, observed, uid, recurrence_id, seen)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?
+    .execute(params![
+        item,
+        col,
+        w.key.0,
+        entity,
+        kind,
+        w.validator.0,
+        w.raw_hash.0,
+        w.schema_version,
+        w.mapping_version,
+        observed,
+        uid,
+        rid,
+        mark
+    ])?;
+    // Phase 1: every placement is the primary, synced, both-way, full one.
+    c.prepare_cached(
+        "INSERT INTO placements(id, entity, item, collection, role, direction, projection,
+           origin, delivery)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        placement,
+        entity,
+        item,
+        col,
+        enum_text(&Role::Primary)?,
+        enum_text(&Direction::Both)?,
+        enum_text(&Projection::Full)?,
+        enum_text(&Origin::Manual)?,
+        enum_text(&Delivery::Synced)?
+    ])?;
+    j.record(
+        ChangeTarget::Placement(PlacementId::from_bytes(placement)),
+        ChangeOp::Created,
+    );
+    Ok((item, entity))
 }
 
 fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
@@ -444,6 +563,7 @@ fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
     }
     let mark = st.active;
     let now = Timestamp::now();
+    let before = c.total_changes();
     let mut j = Journal::new(c)?;
     for w in &p.upserts {
         upsert(c, &mut j, col, w, mark)?;
@@ -466,21 +586,42 @@ fn apply_page(c: &Connection, p: &PageWrite) -> Result<Seq> {
             tombstone(c, &mut j, item, entity, now)?;
         }
     }
+    for (k, v) in &p.versions {
+        c.prepare_cached(
+            "UPDATE items SET versions = ?3, check_at = ?4 WHERE collection = ?1 AND key = ?2",
+        )?
+        .execute(params![
+            col,
+            k.0,
+            serde_json::to_string(v)?,
+            v.check_at.map(us)
+        ])?;
+    }
     for e in &p.merged {
         project_entity(c, &mut j, e, false, now)?;
     }
     conflict_rows(c, &mut j, &p.conflicts)?;
+    exceptions::write(c, &p.exceptions)?;
+    let seq = j.flush(c, now)?;
+    let wrote = c.total_changes() != before;
     c.prepare_cached(
-        "UPDATE collections SET cursor = coalesce(?2, cursor), active_read = ?3, read_complete = ?4
-         WHERE id = ?1",
+        "UPDATE collections SET cursor = coalesce(?2, cursor), active_read = ?3,
+           read_complete = ?4, synced_at = coalesce(?5, synced_at),
+           err_message = iif(?5 IS NULL, err_message, NULL),
+           err_at = iif(?5 IS NULL, err_at, NULL),
+           err_permanent = iif(?5 IS NULL, err_permanent, NULL)
+         WHERE id = ?1 AND (?6 OR active_read IS NOT ?3 OR read_complete <> ?4
+           OR (?2 IS NOT NULL AND cursor IS NOT ?2)
+           OR (?5 IS NOT NULL AND err_message IS NOT NULL))",
     )?
     .execute(params![
         col,
         p.cursor.as_ref().map(|c| &c.0),
         st.active,
-        st.complete
+        st.complete,
+        p.synced_at.map(us),
+        wrote
     ])?;
-    let seq = j.flush(c, now)?;
     // Everything of the page is written but not committed.
     #[cfg(feature = "crash-points")]
     crate::crash::point("apply-page", true);
@@ -676,23 +817,11 @@ fn redecode(c: &Connection, j: &mut Journal, col: [u8; 16], w: &ItemWrite) -> Re
         return Ok(());
     };
     let observed = w.canonical.as_deref().map(RawValue::get);
-    let (uid, rid) = match &w.correlation {
-        Some(k) => (Some(k.uid.as_str()), k.recurrence_id.map(us)),
-        None => (None, None),
-    };
     c.prepare_cached(
-        "UPDATE items SET schema_version = ?2, mapping_version = ?3, observed = ?4, uid = ?5,
-           recurrence_id = ?6
-         WHERE id = ?1",
+        "UPDATE items SET schema_version = ?2, mapping_version = ?3, observed = ?4 WHERE id = ?1",
     )?
-    .execute(params![
-        item,
-        w.schema_version,
-        w.mapping_version,
-        observed,
-        uid,
-        rid
-    ])?;
+    .execute(params![item, w.schema_version, w.mapping_version, observed])?;
+    set_correlation(c, item, w)?;
     if old.as_deref() != observed {
         let seq = j.record(
             ChangeTarget::Entity(EntityId::from_bytes(entity)),
@@ -701,19 +830,8 @@ fn redecode(c: &Connection, j: &mut Journal, col: [u8; 16], w: &ItemWrite) -> Re
         c.prepare_cached("UPDATE entities SET rev = rev + 1, seq = ?2 WHERE id = ?1")?
             .execute(params![entity, seq as i64])?;
     }
-    let s = w.occurrences.series;
-    c.prepare_cached(
-        "UPDATE entities SET series_first = ?2, series_last = ?3, indexed_until = ?4 WHERE id = ?1",
-    )?
-    .execute(params![
-        entity,
-        s.map(|s| us(s.first)),
-        s.and_then(|s| s.last).map(us),
-        s.map(|s| us(s.indexed_until))
-    ])?;
-    c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
-        .execute([entity])?;
-    insert_occurrences(c, entity, item, col, &w.occurrences.rows)
+    set_series(c, entity, w.occurrences.series)?;
+    replace_occurrences(c, entity, item, col, &w.occurrences.rows)
 }
 
 /// Wall time read as UTC, placed in `zone`.
@@ -739,47 +857,7 @@ fn range(c: &Connection, q: &RangeQuery) -> Result<RangePage> {
         });
     }
     let (ws, we) = (us(q.window.start()), us(q.window.end()));
-    let cols: Vec<[u8; 16]> = q
-        .collections
-        .iter()
-        .flatten()
-        .map(|c| c.to_bytes())
-        .collect();
-    // Kinds are literals of `EntityKind::as_str`, never caller text. Sorted
-    // and deduplicated, so one kind set is one cached statement.
-    let mut kinds: Vec<&str> = q.kinds.iter().map(|k| k.as_str()).collect();
-    kinds.sort_unstable();
-    kinds.dedup();
-    let kinds = kinds
-        .iter()
-        .map(|k| format!("'{k}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let kind_filter = |alias: &str| format!("AND {alias}.kind IN ({kinds})");
-    // Every kind with occurrences needs no filter: the merge walks
-    // `occurrences_time` and `occurrences_long` in page order. Fewer kinds walk
-    // their kind-first twins, which hold no row of another kind (risk R1).
-    let every = OCCURRENCE_KINDS.iter().all(|k| q.kinds.contains(k));
-    let (short, long, occ_kinds) = if every {
-        ("", "occurrences_long", String::new())
-    } else {
-        (
-            "INDEXED BY occurrences_kind_time",
-            "occurrences_kind_long",
-            kind_filter("o"),
-        )
-    };
-    // Collections bind as ?first, ?first+1, … (numbered: the range query uses them twice).
-    let col_filter = |alias: &str, first: usize| match &q.collections {
-        None => String::new(),
-        Some(_) => format!(
-            "AND {alias}.collection IN ({})",
-            (first..first + cols.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-    };
+    let filters = Filters::new(q);
     let after = q.after.map(|a| {
         (
             us(a.start),
@@ -792,48 +870,14 @@ fn range(c: &Connection, q: &RangeQuery) -> Result<RangePage> {
         ws.saturating_sub(FLOAT_WIDEN),
         we.saturating_add(FLOAT_WIDEN),
     );
-    // Candidates by index (widened for floating rows), exact overlap below. Short
-    // occurrences by start, which an overlap bounds to [lo - LONG_SPAN, hi); long
-    // ones by end through their partial index (forced: for the merge's order the
-    // planner would rather walk the time index from ?3). Both halves share the
-    // arguments.
-    let rest = format!(
-        "{keyset} {occ_kinds} {done} {cols}
-           AND NOT (o.rid <> {NO_RID} AND i.uid IS NOT NULL AND EXISTS (
-             SELECT 1 FROM items x WHERE x.collection = i.collection AND x.uid = i.uid
-               AND x.recurrence_id = o.rid AND x.tombstone = 0 AND x.id <> i.id))",
-        keyset = if after.is_some() {
-            "AND (o.start, o.entity, o.rid) > (?4, ?5, ?6)"
-        } else {
-            ""
-        },
-        done = match q.done {
-            None => "",
-            Some(true) => "AND o.done = 1",
-            Some(false) => "AND o.done = 0",
-        },
-        cols = col_filter("o", 7),
-    );
-    let sql = format!(
-        "SELECT o.start, o.end, o.entity, o.rid, o.floating, {doc}, o.kind, o.done
-         FROM occurrences o {short} JOIN items i ON i.id = o.item
-         WHERE o.start >= max(?1 - {LONG_SPAN}, ?3) AND o.start < ?2 AND o.end >= ?1
-           AND o.end - o.start <= {LONG_SPAN} {rest}
-         UNION ALL
-         SELECT o.start, o.end, o.entity, o.rid, o.floating, {doc}, o.kind, o.done
-         FROM occurrences o INDEXED BY {long} JOIN items i ON i.id = o.item
-         WHERE o.end - o.start > {LONG_SPAN} AND o.end >= ?1 AND o.start < ?2 AND o.start >= ?3
-           {rest}
-         ORDER BY 1, 3, 4",
-        doc = if q.ids_only { "NULL" } else { "i.observed" },
-    );
+    let sql = candidates_sql(q, &filters);
     let mut args: Vec<rusqlite::types::Value> = vec![lo.into(), hi.into(), floor.into()];
     // ?4..?6 are the keyset; unused (and NULL) on the first page.
     match after {
         Some((s, e, r)) => args.extend([s.into(), e.to_vec().into(), r.into()]),
         None => args.extend(std::iter::repeat_n(rusqlite::types::Value::Null, 3)),
     }
-    args.extend(cols.iter().map(|c| c.to_vec().into()));
+    args.extend(filters.args());
     let limit = q.limit.max(1) as usize;
     let mut st = c.prepare_cached(&sql)?;
     // Without collections the statement ends at the last parameter it uses.
@@ -876,39 +920,146 @@ fn range(c: &Connection, q: &RangeQuery) -> Result<RangePage> {
             recurrence_id: l.recurrence_id,
         }
     });
-    let mut unindexed = Vec::new();
-    if q.after.is_none() {
-        // Widened like the occurrences: the caller expands from `indexed_until` on.
-        let sql = format!(
-            // Driven by `entities_horizon`; a join from `items` would scan the collection.
-            "SELECT e.id, e.indexed_until FROM entities e
-             WHERE e.indexed_until IS NOT NULL AND e.tombstone = 0 AND e.indexed_until < ?1
-               AND e.series_first < ?1 AND (e.series_last IS NULL OR e.series_last >= ?2)
-               AND (e.series_last IS NULL OR e.series_last > e.indexed_until)
-               AND EXISTS (SELECT 1 FROM items i WHERE i.entity = e.id {} {})
-             ORDER BY e.indexed_until, e.id LIMIT {UNINDEXED_MAX}",
-            kind_filter("i"),
-            col_filter("i", 3)
-        );
-        let mut args: Vec<rusqlite::types::Value> = vec![
-            we.saturating_add(FLOAT_WIDEN).into(),
-            ws.saturating_sub(FLOAT_WIDEN).into(),
-        ];
-        args.extend(cols.iter().map(|c| c.to_vec().into()));
-        let mut st = c.prepare_cached(&sql)?;
-        let mut rows = st.query(params_from_iter(&args))?;
-        while let Some(r) = rows.next()? {
-            unindexed.push(SeriesRef {
-                entity: EntityId::from_bytes(r.get(0)?),
-                indexed_until: ts(r.get(1)?)?,
-            });
-        }
-    }
+    let unindexed = match q.after {
+        None => unindexed(c, &filters, lo, hi)?,
+        Some(_) => Vec::new(),
+    };
     Ok(RangePage {
         occurrences,
         next,
         unindexed,
     })
+}
+
+/// The kind and collection filters of one [`RangeQuery`].
+struct Filters {
+    /// The kinds as an SQL list.
+    kinds: String,
+    /// `None`: every collection.
+    cols: Option<Vec<[u8; 16]>>,
+}
+
+impl Filters {
+    fn new(q: &RangeQuery) -> Self {
+        // Kinds are literals of `EntityKind::as_str`, never caller text. Sorted
+        // and deduplicated, so one kind set is one cached statement.
+        let mut kinds: Vec<&str> = q.kinds.iter().map(|k| k.as_str()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        let kinds: Vec<_> = kinds.iter().map(|k| format!("'{k}'")).collect();
+        Self {
+            kinds: kinds.join(","),
+            cols: q
+                .collections
+                .as_ref()
+                .map(|v| v.iter().map(|c| c.to_bytes()).collect()),
+        }
+    }
+
+    fn kind(&self, alias: &str) -> String {
+        format!("AND {alias}.kind IN ({})", self.kinds)
+    }
+
+    /// Collections bind as ?first, ?first+1, … (numbered: the range query uses them twice).
+    fn col(&self, alias: &str, first: usize) -> String {
+        let Some(cols) = &self.cols else {
+            return String::new();
+        };
+        let binds: Vec<_> = (first..first + cols.len())
+            .map(|i| format!("?{i}"))
+            .collect();
+        format!("AND {alias}.collection IN ({})", binds.join(","))
+    }
+
+    /// The arguments of [`Filters::col`].
+    fn args(&self) -> impl Iterator<Item = rusqlite::types::Value> {
+        self.cols.iter().flatten().map(|c| c.to_vec().into())
+    }
+}
+
+/// The statement of [`range`]: candidates by index (widened for floating
+/// rows), the exact overlap is the caller's. The day of a series that an item
+/// of its own has is left out; so is one whose item was deleted here, until the
+/// provider shows that it keeps none ([`Versions::confirmed`]).
+/// Binds ?1 and ?2 the widened window, ?3 the least start, ?4 to ?6 the
+/// keyset, from ?7 the collections.
+fn candidates_sql(q: &RangeQuery, filters: &Filters) -> String {
+    // Every kind with occurrences needs no filter: the merge walks
+    // `occurrences_time` and `occurrences_long` in page order. Fewer kinds walk
+    // their kind-first twins, which hold no row of another kind (risk R1).
+    let every = OCCURRENCE_KINDS.iter().all(|k| q.kinds.contains(k));
+    let (short, long, occ_kinds) = if every {
+        ("", "occurrences_long", String::new())
+    } else {
+        (
+            "INDEXED BY occurrences_kind_time",
+            "occurrences_kind_long",
+            filters.kind("o"),
+        )
+    };
+    // Short occurrences by start, which an overlap bounds to [lo - LONG_SPAN, hi);
+    // long ones by end through their partial index (forced: for the merge's order
+    // the planner would rather walk the time index from ?3). Both halves share the
+    // arguments.
+    let rest = format!(
+        "{keyset} {occ_kinds} {done} {cols}
+           AND NOT (o.rid <> {NO_RID} AND i.uid IS NOT NULL AND EXISTS (
+             SELECT 1 FROM items x WHERE x.collection = i.collection AND x.uid = i.uid
+               AND x.recurrence_id = o.rid AND x.id <> i.id
+               AND (x.tombstone = 0 OR json_extract(x.versions, '$.confirmed') = 0)))",
+        keyset = if q.after.is_some() {
+            "AND (o.start, o.entity, o.rid) > (?4, ?5, ?6)"
+        } else {
+            ""
+        },
+        done = match q.done {
+            None => "",
+            Some(true) => "AND o.done = 1",
+            Some(false) => "AND o.done = 0",
+        },
+        cols = filters.col("o", 7),
+    );
+    format!(
+        "SELECT o.start, o.end, o.entity, o.rid, o.floating, {doc}, o.kind, o.done
+         FROM occurrences o {short} JOIN items i ON i.id = o.item
+         WHERE o.start >= max(?1 - {LONG_SPAN}, ?3) AND o.start < ?2 AND o.end >= ?1
+           AND o.end - o.start <= {LONG_SPAN} {rest}
+         UNION ALL
+         SELECT o.start, o.end, o.entity, o.rid, o.floating, {doc}, o.kind, o.done
+         FROM occurrences o INDEXED BY {long} JOIN items i ON i.id = o.item
+         WHERE o.end - o.start > {LONG_SPAN} AND o.end >= ?1 AND o.start < ?2 AND o.start >= ?3
+           {rest}
+         ORDER BY 1, 3, 4",
+        doc = if q.ids_only { "NULL" } else { "i.observed" },
+    )
+}
+
+/// Series with occurrences in `[lo, hi)`, widened like the occurrences, that
+/// are not indexed up to `hi`: the caller expands from `indexed_until` on.
+fn unindexed(c: &Connection, filters: &Filters, lo: i64, hi: i64) -> Result<Vec<SeriesRef>> {
+    // Driven by `entities_horizon`; a join from `items` would scan the collection.
+    let sql = format!(
+        "SELECT e.id, e.indexed_until FROM entities e
+         WHERE e.indexed_until IS NOT NULL AND e.tombstone = 0 AND e.indexed_until < ?1
+           AND e.series_first < ?1 AND (e.series_last IS NULL OR e.series_last >= ?2)
+           AND (e.series_last IS NULL OR e.series_last > e.indexed_until)
+           AND EXISTS (SELECT 1 FROM items i WHERE i.entity = e.id {} {})
+         ORDER BY e.indexed_until, e.id LIMIT {UNINDEXED_MAX}",
+        filters.kind("i"),
+        filters.col("i", 3)
+    );
+    let mut args: Vec<rusqlite::types::Value> = vec![hi.into(), lo.into()];
+    args.extend(filters.args());
+    let mut st = c.prepare_cached(&sql)?;
+    let mut rows = st.query(params_from_iter(&args))?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(SeriesRef {
+            entity: EntityId::from_bytes(r.get(0)?),
+            indexed_until: ts(r.get(1)?)?,
+        });
+    }
+    Ok(out)
 }
 
 /// Most series in `RangePage::unindexed`.
@@ -966,6 +1117,20 @@ fn changes(c: &Connection, since: Seq, limit: u32) -> Result<ChangesPage> {
     })
 }
 
+impl SqliteTenant {
+    /// Has the outbox's writer run `step`.
+    fn outbox_step(&self, step: OutboxStep) -> Result<(), StoreError> {
+        // Read now, not at open: a writer set after this handle opened counts.
+        let w = self
+            .outbox_writer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| StoreError::Backend("an outbox step without its writer".into()))?;
+        w(self.tenant, step)
+    }
+}
+
 impl TenantStore for SqliteTenant {
     fn head(&self) -> Result<Seq, StoreError> {
         Ok(self.shared.read(|c| head(c))?)
@@ -999,7 +1164,8 @@ impl TenantStore for SqliteTenant {
         Ok(self.shared.read(|c| {
             let mut st = c.prepare_cached(
                 "SELECT i.id, i.entity, i.validator, i.raw_hash, i.schema_version,
-                        i.mapping_version, i.tombstone, e.indexed_until
+                        i.mapping_version, i.tombstone, e.indexed_until,
+                        i.versions, i.check_at
                  FROM items i LEFT JOIN entities e ON e.id = i.entity
                  WHERE i.collection = ?1 AND i.key = ?2",
             )?;
@@ -1018,17 +1184,75 @@ impl TenantStore for SqliteTenant {
                                 mapping_version: r.get(5)?,
                                 tombstone: r.get(6)?,
                                 indexed_until: None,
+                                versions: None,
                             },
                             r.get::<_, Option<i64>>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                            r.get::<_, Option<i64>>(9)?,
                         ))
                     })
                     .optional()?;
-                if let Some((mut s, until)) = s {
+                if let Some((mut s, until, versions, check_at)) = s {
                     s.indexed_until = opt_ts(until)?;
+                    s.versions = match (versions, check_at) {
+                        (Some(json), at) => Some(Versions {
+                            check_at: opt_ts(at)?,
+                            ..serde_json::from_str(&json)
+                                .map_err(|e| corrupt(format!("versions of {}: {e}", s.item)))?
+                        }),
+                        (None, None) => None,
+                        (None, Some(_)) => {
+                            return Err(corrupt(format!("a check of {} without versions", s.item)));
+                        }
+                    };
                     out.push(s);
                 }
             }
             Ok(out)
+        })?)
+    }
+
+    fn checks_due(
+        &self,
+        col: CollectionId,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<RemoteKey>, StoreError> {
+        Ok(self.shared.read(|c| {
+            c.prepare_cached(
+                "SELECT key FROM items WHERE collection = ?1 AND check_at <= ?2
+                 ORDER BY check_at, key LIMIT ?3",
+            )?
+            .query_map(params![col.to_bytes(), us(now), limit], |r| {
+                Ok(RemoteKey(r.get(0)?))
+            })?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(Into::into)
+        })?)
+    }
+
+    fn next_check(&self, col: CollectionId) -> Result<Option<Timestamp>, StoreError> {
+        Ok(self.shared.read(|c| {
+            let at = c
+                .prepare_cached(
+                    "SELECT min(check_at) FROM items
+                     WHERE collection = ?1 AND check_at IS NOT NULL",
+                )?
+                .query_row([col.to_bytes()], |r| r.get(0))?;
+            opt_ts(at)
+        })?)
+    }
+
+    fn collection_gone(&self, p: PlacementId) -> Result<bool, StoreError> {
+        Ok(self.shared.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT NOT EXISTS (SELECT 1 FROM collections c
+                                    WHERE c.id = p.collection AND c.gone = 0)
+                 FROM placements p WHERE p.id = ?1",
+            )?
+            .query_row([p.to_bytes()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false))
         })?)
     }
 
@@ -1049,6 +1273,58 @@ impl TenantStore for SqliteTenant {
                 }
             }
             Ok(out)
+        })?)
+    }
+
+    fn exception_at(
+        &self,
+        col: CollectionId,
+        master: &RemoteKey,
+        at: Timestamp,
+    ) -> Result<Option<RemoteKey>, StoreError> {
+        Ok(self.shared.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT key FROM items
+                     WHERE collection = ?1 AND uid = ?2 AND recurrence_id = ?3 AND key <> ?2
+                     ORDER BY tombstone, deleted_at DESC LIMIT 1",
+            )?
+            .query_row(params![col.to_bytes(), master.0, us(at)], |r| r.get(0))
+            .optional()?
+            .map(RemoteKey))
+        })?)
+    }
+
+    fn pending_exceptions(&self, col: CollectionId) -> Result<Vec<PendingException>, StoreError> {
+        Ok(self.shared.read(|c| exceptions::of(c, col))?)
+    }
+
+    fn write_exceptions(&mut self, w: &[ExceptionWrite]) -> Result<(), StoreError> {
+        self.shared.write(|c| exceptions::write(c, w))?;
+        // The rows are committed; the caller has not seen it yet.
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("exceptions-written", true);
+        Ok(())
+    }
+
+    fn stray_exceptions(&self, col: CollectionId) -> Result<Vec<ItemView>, StoreError> {
+        Ok(self.shared.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT e.id FROM items e
+                 WHERE e.collection = ?1 AND e.uid IS NOT NULL AND e.uid <> e.key
+                   AND e.tombstone = 0 AND e.provisional = 0
+                   AND NOT EXISTS (SELECT 1 FROM items m
+                                   WHERE m.collection = ?1 AND m.key = e.uid AND m.tombstone = 0)
+                 ORDER BY e.key",
+            )?;
+            let ids = st
+                .query_map([col.to_bytes()], |r| r.get::<_, [u8; 16]>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ids.into_iter()
+                .map(|id| {
+                    item(c, ItemId::from_bytes(id), Include::default())?
+                        .ok_or_else(|| corrupt("listed item vanished"))
+                })
+                .collect()
         })?)
     }
 
@@ -1356,7 +1632,13 @@ impl TenantStore for SqliteTenant {
     }
 
     fn apply_page(&mut self, p: &PageWrite) -> Result<Seq, StoreError> {
-        Ok(self.shared.write(|c| apply_page(c, p))?)
+        let seq = self.shared.write(|c| apply_page(c, p))?;
+        // `main.db` has the occurrences the page took over from their series.
+        #[cfg(feature = "crash-points")]
+        if !p.exceptions.is_empty() {
+            crate::crash::point("exceptions-handed", true);
+        }
+        Ok(seq)
     }
 
     fn redecode(&mut self, col: CollectionId, items: &[ItemWrite]) -> Result<Seq, StoreError> {
@@ -1457,6 +1739,25 @@ impl TenantStore for SqliteTenant {
         })?)
     }
 
+    fn set_collection_errors(
+        &mut self,
+        cols: &[CollectionId],
+        e: &CollectionError,
+    ) -> Result<(), StoreError> {
+        Ok(self.shared.write(|c| {
+            let mut st = c.prepare_cached(
+                "UPDATE collections SET err_message = ?2, err_at = ?3, err_permanent = ?4
+                 WHERE id = ?1",
+            )?;
+            for col in cols {
+                if st.execute(params![col.to_bytes(), e.message, us(e.at), e.permanent])? == 0 {
+                    return Err(StoreError::NotFound.into());
+                }
+            }
+            Ok(())
+        })?)
+    }
+
     fn extend_occurrences(&mut self, w: &OccurrenceWrite) -> Result<(), StoreError> {
         Ok(self.shared.write(|c| {
             for ext in &w.extensions {
@@ -1470,57 +1771,52 @@ impl TenantStore for SqliteTenant {
                     .query_row([entity], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .optional()?;
                 // Re-indexed meanwhile (or gone): the rows were computed from a stale horizon.
-                let Some((until, item, col)) = found.filter(|f| f.0 == us(ext.from)) else {
+                let Some((_, item, col)) = found.filter(|f| f.0 == us(ext.from)) else {
                     continue;
                 };
-                let _ = until;
                 insert_occurrences(c, entity, item, col, &ext.rows)?;
-                c.prepare_cached("UPDATE entities SET indexed_until = ?2 WHERE id = ?1")?
-                    .execute(params![entity, us(ext.indexed_until)])?;
+                c.prepare_cached(
+                    "UPDATE entities SET indexed_until = ?2, series_last = ?3 WHERE id = ?1",
+                )?
+                .execute(params![
+                    entity,
+                    us(ext.indexed_until),
+                    ext.last.map(us)
+                ])?;
             }
             Ok(())
         })?)
     }
 
-    fn prune(&mut self, older_than: Timestamp) -> Result<PruneInfo, StoreError> {
-        Ok(self.shared.write(|c| {
-            let cut = us(older_than);
-            // Walks seq order up to the first young entry: cost follows what is
-            // pruned, not the journal size. Entries after a young one stay.
-            let first_kept: Option<i64> = c
-                .query_row(
-                    "SELECT seq FROM changes WHERE at >= ?1 ORDER BY seq LIMIT 1",
-                    [cut],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let last: Option<i64> = match first_kept {
-                Some(k) => Some(k - 1).filter(|l| *l > 0),
-                None => c.query_row("SELECT max(seq) FROM changes", [], |r| r.get(0))?,
-            };
-            let mut info = PruneInfo::default();
-            if let Some(last) = last {
-                info.changes = c.execute("DELETE FROM changes WHERE seq <= ?1", [last])? as u64;
-                c.execute("UPDATE meta SET v = max(v, ?1) WHERE k = 'oldest'", [last])?;
-            }
-            for table in ["placements", "items", "entities"] {
-                info.tombstones += c.execute(
-                    &format!("DELETE FROM {table} WHERE tombstone = 1 AND deleted_at < ?1"),
-                    [cut],
-                )? as u64;
-            }
-            // Bodies no item refers to any more (replaced content, pruned items).
-            info.raw = c.execute(
-                "DELETE FROM raw WHERE NOT EXISTS (SELECT 1 FROM items WHERE raw_hash = raw.hash)",
-                [],
-            )? as u64;
-            info.oldest = Seq(meta(c, "oldest")? as u64);
-            Ok(info)
-        })?)
+    fn prune_clock(
+        &mut self,
+        now: Timestamp,
+        older_than: Timestamp,
+    ) -> Result<PruneClock, StoreError> {
+        Ok(self.shared.write(|c| prune::clock(c, now, older_than))?)
     }
 
-    fn checkpoint(&mut self, mode: CheckpointMode) -> Result<CheckpointInfo, StoreError> {
-        Ok(self.shared.checkpoint(mode)?)
+    fn prune(&mut self, older_than: Timestamp, step: PruneStep) -> Result<PruneInfo, StoreError> {
+        if step.stage == PruneStage::Mutations {
+            let limit = prune::BATCH as usize;
+            let ended = self.shared.outbox(|o| o.ended(older_than, limit))?.len();
+            if ended > 0 {
+                self.outbox_step(OutboxStep::PruneEnded {
+                    before: older_than,
+                    limit,
+                })?;
+            }
+            return Ok(PruneInfo {
+                mutations: ended as u64,
+                oldest: Seq(self.shared.read(|c| meta(c, "oldest"))? as u64),
+                next: (ended == limit).then_some(step),
+                ..PruneInfo::default()
+            });
+        }
+        let unsettled = prune::Unsettled::new(&self.shared.outbox(|o| o.unsettled())?)?;
+        Ok(self
+            .shared
+            .write(|c| prune::step(c, us(older_than), &unsettled, step))?)
     }
 
     fn projection(&self) -> Result<ProjectionState, StoreError> {
@@ -1538,7 +1834,8 @@ impl TenantStore for SqliteTenant {
     }
 
     fn outstanding(&self, entity: EntityId) -> Result<Vec<Mutation>, StoreError> {
-        self.shared.outbox(|o| o.outstanding(entity))
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.outstanding(&confirmed, entity))
     }
 
     fn insert_deliveries(
@@ -1547,16 +1844,11 @@ impl TenantStore for SqliteTenant {
         d: &[DeliveryWrite],
         stale: &[Pos],
     ) -> Result<(), StoreError> {
-        // Read now, not at open: a writer set after this handle opened counts.
-        let w = self
-            .outbox_writer
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                StoreError::Backend("projection step 1 without the outbox writer".into())
-            })?;
-        w(self.tenant, recomputed, d, stale)?;
+        self.outbox_step(OutboxStep::Deliveries {
+            recomputed: recomputed.to_vec(),
+            deliveries: d.to_vec(),
+            stale: stale.to_vec(),
+        })?;
         // Step 1 is committed in `outbox.db`, step 2 has not started.
         #[cfg(feature = "crash-points")]
         crate::crash::point("deliveries-committed", true);
@@ -1571,16 +1863,43 @@ impl TenantStore for SqliteTenant {
     }
 
     fn project(&mut self, w: &ProjectionWrite) -> Result<Seq, StoreError> {
-        let seq = self.shared.write(|c| project(c, w))?;
+        let recorded = if w.placements.iter().any(|p| !p.settled.is_empty()) {
+            let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+            self.shared.outbox(|o| o.recorded(&confirmed))?
+        } else {
+            Vec::new()
+        };
+        let seq = self.shared.write(|c| project(c, w, &recorded))?;
         // `main.db` has the projection; the caller has not seen it yet.
         #[cfg(feature = "crash-points")]
-        crate::crash::point("project-committed", true);
+        {
+            crate::crash::point("project-committed", true);
+            let refused =
+                |s: &musubi_model::store::Settled| matches!(s.answer, Answer::Refused { .. });
+            // The outcomes of the refusal are not recorded yet.
+            if w.placements.iter().flat_map(|p| &p.settled).any(refused) {
+                crate::crash::point("refused", true);
+            }
+        }
         Ok(seq)
     }
 
     fn due_deliveries(&self, limit: u32) -> Result<Vec<DueDelivery>, StoreError> {
-        let projected = Pos(self.shared.read(|c| meta(c, "projected"))? as u64);
-        self.shared.outbox(|o| o.due_deliveries(projected, limit))
+        let (projected, confirmed) = self
+            .shared
+            .read(|c| Ok((Pos(meta(c, "projected")? as u64), Confirmed::read(c)?)))?;
+        self.shared
+            .outbox(|o| o.due_deliveries(&confirmed, projected, limit))
+    }
+
+    fn unrecorded(&self) -> Result<Vec<DueDelivery>, StoreError> {
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.unrecorded(&confirmed))
+    }
+
+    fn sent_deliveries(&self, kind: EntityKind) -> Result<Vec<DueDelivery>, StoreError> {
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.sent_deliveries(&confirmed, kind))
     }
 
     fn mutation(&self, pos: Pos) -> Result<Option<Mutation>, StoreError> {
@@ -1588,7 +1907,9 @@ impl TenantStore for SqliteTenant {
     }
 
     fn deliveries_of(&self, mutation: Pos) -> Result<Vec<DueDelivery>, StoreError> {
-        self.shared.outbox(|o| o.deliveries_of(mutation))
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared
+            .outbox(|o| o.deliveries_of(&confirmed, mutation))
     }
 
     fn lost_in_restore(&self, pos: Pos) -> Result<bool, StoreError> {
@@ -1596,7 +1917,8 @@ impl TenantStore for SqliteTenant {
     }
 
     fn revivable(&self) -> Result<Vec<DueDelivery>, StoreError> {
-        self.shared.outbox(|o| o.revivable())
+        let confirmed = self.shared.read(|c| Confirmed::read(c))?;
+        self.shared.outbox(|o| o.revivable(&confirmed))
     }
 
     fn conflicts(&self, entity: EntityId) -> Result<Vec<(u64, ConflictRow)>, StoreError> {
@@ -1638,8 +1960,57 @@ impl TenantStore for SqliteTenant {
     }
 }
 
-/// [`TenantStore::project`] in the writer's transaction.
-fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
+/// Validator of an item whose stored state may differ from the provider's: it
+/// equals none a provider gives, so the next full read fetches the item, and
+/// it is not empty, which means "never delivered".
+const UNKNOWN_VALIDATOR: &str = "outbox-lost";
+
+/// For a tenant whose outbox is gone ([`crate::outbox_loss`]), in one
+/// transaction: no delivery and no conflict is left open, and every collection
+/// is read again in full, item by item. Returns the placements that were not
+/// `synced` and the collections.
+pub(crate) fn read_again(c: &mut Connection, now: Timestamp) -> Result<(usize, usize)> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut j = Journal::new(&tx)?;
+    let placements: Vec<[u8; 16]> = tx
+        .prepare(
+            "UPDATE placements SET delivery = ?1 WHERE delivery <> ?1 AND tombstone = 0
+             RETURNING id",
+        )?
+        .query_map([enum_text(&Delivery::Synced)?], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &p in &placements {
+        j.record(
+            ChangeTarget::Placement(PlacementId::from_bytes(p)),
+            ChangeOp::Updated,
+        );
+    }
+    tx.execute(
+        "UPDATE conflicts SET resolved = ?1 WHERE resolved IS NULL",
+        [us(now)],
+    )?;
+    // Not provisional: a created item the provider never got is then absent
+    // from the full read like any other and goes with it.
+    tx.execute(
+        "UPDATE items SET validator = ?1, provisional = 0",
+        [UNKNOWN_VALIDATOR],
+    )?;
+    // Without a cursor the next sync is a full read.
+    let collections = tx.execute(
+        "UPDATE collections SET cursor = NULL, active_read = NULL, read_complete = 0",
+        [],
+    )?;
+    j.flush(&tx, now)?;
+    tx.commit()?;
+    Ok((placements.len(), collections))
+}
+
+/// [`TenantStore::project`] in the writer's transaction. `recorded` are the
+/// rows of `settled_deliveries` and `refused_deliveries` the outbox no longer
+/// needs ([`Outbox::recorded`]).
+///
+/// [`Outbox::recorded`]: crate::outbox::Outbox::recorded
+fn project(c: &Connection, w: &ProjectionWrite, recorded: &[(i64, String)]) -> Result<Seq> {
     if let Some(t) = w.through
         && t.0 <= meta(c, "projected")? as u64
     {
@@ -1652,6 +2023,15 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     }
     for p in &w.placements {
         placement_write(c, &mut j, p, now)?;
+        settled(c, p)?;
+    }
+    for (mutation, placement) in recorded {
+        for table in ["settled_deliveries", "refused_deliveries"] {
+            c.prepare_cached(&format!(
+                "DELETE FROM {table} WHERE mutation = ?1 AND hex(placement) = ?2"
+            ))?
+            .execute(params![mutation, placement])?;
+        }
     }
     conflict_rows(c, &mut j, &w.conflicts)?;
     if let Some(t) = w.through {
@@ -1664,6 +2044,28 @@ fn project(c: &Connection, w: &ProjectionWrite) -> Result<Seq> {
     #[cfg(feature = "crash-points")]
     crate::crash::point("project", true);
     Ok(seq)
+}
+
+/// Writes [`PlacementWrite::settled`], also when the placement itself is gone:
+/// the delivery has ended either way.
+fn settled(c: &Connection, p: &PlacementWrite) -> Result<()> {
+    let mut applied = c.prepare_cached(
+        "INSERT OR REPLACE INTO settled_deliveries(mutation, placement, sent_at)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    let mut refused = c.prepare_cached(
+        "INSERT OR REPLACE INTO refused_deliveries(mutation, placement, outcome)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    let id = p.placement.to_bytes();
+    for s in &p.settled {
+        let m = pos_sql(s.mutation.0)?;
+        match &s.answer {
+            Answer::Applied { sent_at } => applied.execute(params![m, id, us(*sent_at)])?,
+            Answer::Refused { outcome } => refused.execute(params![m, id, outcome])?,
+        };
+    }
+    Ok(())
 }
 
 /// Inserts `rows` into `conflicts`, with the mutations each settles into
@@ -1729,7 +2131,7 @@ fn conflict_row(
 /// made another item and entity of it: that entity goes, and its item takes
 /// the reserved key `item` frees, so `key` moves to `item` and the provider
 /// keeps one object behind one placement (docs/plan/phase3.md 5.2, K10). The
-/// engine failed that entity's deliveries before (`absorbed`). Only a create
+/// engine records this only once that entity has no edit on its way. Only a create
 /// (`item` provisional) absorbs: an ingested item never takes another's key.
 fn absorb_echo(
     c: &Connection,
@@ -1793,7 +2195,7 @@ fn placement_write(
         // counts it seen, so a listing taken before our write cannot tombstone it.
         c.prepare_cached(
             "UPDATE items SET validator = ?2, raw_hash = ?3, schema_version = ?4,
-               mapping_version = ?5, provisional = 0, key = ?6,
+               mapping_version = ?5, provisional = 0,
                seen = coalesce((SELECT active_read FROM collections WHERE id = items.collection), seen)
              WHERE id = ?1",
         )?
@@ -1802,9 +2204,10 @@ fn placement_write(
             o.validator.0,
             hash.0,
             o.schema_version,
-            o.mapping_version,
-            o.key.0
+            o.mapping_version
         ])?;
+        c.prepare_cached("UPDATE items SET key = ?2 WHERE id = ?1 AND key <> ?2")?
+            .execute(params![item, o.key.0])?;
     }
     if p.gone {
         let item_live = c
@@ -1821,6 +2224,10 @@ fn placement_write(
                 .execute(params![id, at])?;
             j.record(ChangeTarget::Placement(p.placement), ChangeOp::Deleted);
         }
+    }
+    if let Some(v) = &p.versions {
+        c.prepare_cached("UPDATE items SET versions = ?2, check_at = ?3 WHERE id = ?1")?
+            .execute(params![item, serde_json::to_string(v)?, v.check_at.map(us)])?;
     }
     if let Some(h) = &p.delivered_hash {
         c.prepare_cached("UPDATE placements SET delivered_hash = ?2 WHERE id = ?1")?
@@ -1970,11 +2377,9 @@ fn project_entity(
                     ChangeOp::Updated
                 };
                 let seq = j.record(ChangeTarget::Entity(e.entity), op);
-                c.prepare_cached(
-                    "UPDATE entities SET kind = ?2, rev = ?3, seq = ?4, tombstone = 0, deleted_at = NULL
-                     WHERE id = ?1",
-                )?
-                .execute(params![id, kind, rev, seq as i64])?;
+                c.prepare_cached("UPDATE entities SET rev = ?2, seq = ?3 WHERE id = ?1")?
+                    .execute(params![id, rev, seq as i64])?;
+                set_live(c, id, kind)?;
                 c.prepare_cached("UPDATE items SET observed = ?2 WHERE entity = ?1")?
                     .execute(params![id, doc.get()])?;
             }
@@ -2003,19 +2408,10 @@ fn project_entity(
             }
         }
     }
-    c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
-        .execute([id])?;
-    let s = e.occurrences.series;
-    c.prepare_cached(
-        "UPDATE entities SET series_first = ?2, series_last = ?3, indexed_until = ?4 WHERE id = ?1",
-    )?
-    .execute(params![
-        id,
-        s.map(|s| us(s.first)),
-        s.and_then(|s| s.last).map(us),
-        s.map(|s| us(s.indexed_until))
-    ])?;
+    set_series(c, id, e.occurrences.series)?;
     if e.canonical.is_none() || e.occurrences.rows.is_empty() {
+        c.prepare_cached("DELETE FROM occurrences WHERE entity = ?1")?
+            .execute([id])?;
         return Ok(());
     }
     let (item, col): ([u8; 16], [u8; 16]) = c
@@ -2026,7 +2422,7 @@ fn project_entity(
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .ok_or_else(|| corrupt(format!("entity {} without a placement", e.entity)))?;
-    insert_occurrences(c, id, item, col, &e.occurrences.rows)
+    replace_occurrences(c, id, item, col, &e.occurrences.rows)
 }
 
 #[cfg(test)]

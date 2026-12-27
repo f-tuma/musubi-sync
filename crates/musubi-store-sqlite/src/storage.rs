@@ -1,13 +1,16 @@
 //! [`SqliteStorage`]: tenant files, the LRU of open tenants, the checkpointer
 //! and backups.
 //!
-//! Checkpoints (phase-0 condition 4, measured in `docs/research/phase0/storage.md`):
-//! a background thread samples every open tenant's WAL every 50 ms and runs
-//! `PASSIVE` from 8 MB (smaller WALs at most once a second). Resetting the WAL
-//! (`TRUNCATE`) is the writer's job, after a commit that left the WAL at 64 MB or
-//! more: it already owns the write lock between its transactions, a separate
-//! thread would be starved by a busy writer. The reset waits for readers at most
-//! 10 ms; if they are still there it backs off for 1 s or 32 MB of WAL growth.
+//! Checkpoints (phase-0 condition 4, measured in
+//! `docs/research/phase0/storage.md`): a background thread runs `PASSIVE` on
+//! the WALs of open tenants that hold a commit not yet in `main.db`, every 50
+//! ms from 8 MB and below that ten minutes after the first such commit, or
+//! after the open that found one (see [`crate::wal`]); while there is none it
+//! sleeps. Resetting the WAL (`TRUNCATE`) is the writer's job, after a commit
+//! that left the WAL at 64 MB or more: it already owns the write lock between
+//! its transactions, a separate thread would be starved by a busy writer. The
+//! reset waits for readers at most 10 ms; if they are still there it backs off
+//! for 1 s or 32 MB of WAL growth.
 //!
 //! Waiting for readers alone does not work under steady read load: overlapping
 //! readers keep the WAL read marks share-locked at old frames, so SQLite can
@@ -24,36 +27,37 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use musubi_model::Chain;
 use musubi_model::error::StoreError;
 use musubi_model::id::{Seq, TenantId};
-use musubi_model::store::{BackupInfo, CheckpointInfo, CheckpointMode, Storage};
+use musubi_model::store::{BackupInfo, Storage};
 use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
+use crate::lost::{LostOutboxes, never_had_outbox, projected};
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
-use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, sync_dir};
+use crate::wal::{
+    Bell, CHECKPOINT_AFTER, Wal, cut_to_frames, gains_from_ahead, wal_end, wal_hard, write_ahead,
+};
+use crate::{BUSY_TIMEOUT, Error, Result, checkpoint_close, connect, connect_new, sync_dir};
 
-const WAL_SOFT: u64 = 8 << 20;
-const WAL_HARD: u64 = 64 << 20;
-
-fn wal_hard() -> u64 {
-    #[cfg(feature = "crash-points")]
-    if let Some(v) = crate::crash::wal_hard() {
-        return v;
-    }
-    WAL_HARD
-}
 const CKPT_WAIT: Duration = Duration::from_millis(10);
 const RESET_BACKOFF: Duration = Duration::from_secs(1);
 const RESET_BACKOFF_GROWTH: u64 = 32 << 20;
-const SWEEP: Duration = Duration::from_millis(50);
 /// `wal_autocheckpoint` (pages) of tenant files: a 256 MB fuse behind the checkpointer.
 const TENANT_AUTOCHECKPOINT: u32 = 65536;
-/// Suffix of a tenant directory under construction.
+/// Suffix of a tenant directory under construction or deletion.
 const TMP_SUFFIX: &str = ".new";
 /// How long a backup retries a busy or locked source.
 const BACKUP_BUSY: Duration = Duration::from_secs(30);
+/// How long a tenant nobody opens stays cached. Its connections hold about 1 MB
+/// (page caches, prepared statements), but a poll that has to open it again
+/// syncs once more and rewrites both WAL indexes. So this is longer than the
+/// longest poll interval of an account in use (15 minutes, 10 % of jitter) and
+/// shorter than that of a sleeping one or of one with push (an hour).
+const TENANT_IDLE: Duration = Duration::from_secs(20 * 60);
 /// Idle read connections kept per tenant.
 const IDLE_READERS: usize = 4;
 
@@ -67,39 +71,103 @@ struct Inner {
     tenants: PathBuf,
     capacity: usize,
     open: Mutex<Open>,
-    stop: AtomicBool,
+    /// What the checkpointer sleeps on.
+    bell: Arc<Bell>,
+    checkpoint_after: Duration,
+    tenant_idle: Duration,
+    /// Set only by the tests' `write_ahead_everywhere`, false without it.
+    ahead_everywhere: AtomicBool,
     outbox_writer: Arc<Mutex<Option<OutboxWriter>>>,
+    lost: LostOutboxes,
+    /// The tenants found with a `main.db` of a newer binary since the start:
+    /// the schema version found.
+    too_new: Mutex<HashMap<TenantId, u32>>,
 }
 
-/// Open tenants. `lru` holds the cached ones; `live` every tenant that still
-/// has a handle somewhere, so that a reopen after eviction finds the same
-/// writer instead of creating a second one for the file.
+/// Open tenants. `lru` holds the cached ones with the time of their last open;
+/// `live` every tenant that still has a handle somewhere, so that a reopen after
+/// eviction finds the same writer instead of creating a second one for the file.
 #[derive(Default)]
 struct Open {
-    tick: u64,
-    lru: HashMap<TenantId, (Arc<Shared>, u64)>,
+    lru: HashMap<TenantId, (Arc<Shared>, Instant)>,
     live: HashMap<TenantId, Weak<Shared>>,
+    /// The WAL of every tenant in `live` and of each closed one that kept its
+    /// own: that holds its first commit not moved for as long as if the tenant
+    /// had stayed open.
+    wals: HashMap<TenantId, Arc<Mutex<Wal>>>,
+}
+
+impl Open {
+    /// Drops the tenants without a handle, and their WALs unless kept.
+    fn forget_closed(&mut self) {
+        let Self { live, wals, .. } = self;
+        live.retain(|t, shared| {
+            let open = shared.strong_count() > 0;
+            if !open && wals.get(t).is_some_and(|w| !lock_wal(w).kept_at_close()) {
+                wals.remove(t);
+            }
+            open
+        });
+    }
 }
 
 impl SqliteStorage {
     /// Opens the data directory `dir` (created if missing), keeping at most
-    /// `capacity` tenants open (at least 1), and starts the background checkpointer.
+    /// `capacity` tenants open (at least 1), each for 20 minutes after its last
+    /// open, and starts the background checkpointer.
     pub fn new(dir: &Path, capacity: usize) -> Result<Self, StoreError> {
+        Self::with(dir, capacity, CHECKPOINT_AFTER, TENANT_IDLE)
+    }
+
+    /// [`Self::new`] that closes a tenant `idle` after its last open.
+    pub fn with_tenant_idle(
+        dir: &Path,
+        capacity: usize,
+        idle: Duration,
+    ) -> Result<Self, StoreError> {
+        Self::with(dir, capacity, CHECKPOINT_AFTER, idle)
+    }
+
+    /// [`Self::new`] whose small WALs are moved to the database file `after`
+    /// their first commit that is not there, instead of ten minutes.
+    pub fn with_checkpoint_after(
+        dir: &Path,
+        capacity: usize,
+        after: Duration,
+    ) -> Result<Self, StoreError> {
+        Self::with(dir, capacity, after, TENANT_IDLE)
+    }
+
+    fn with(
+        dir: &Path,
+        capacity: usize,
+        after: Duration,
+        idle: Duration,
+    ) -> Result<Self, StoreError> {
         let tenants = dir.join("tenants");
         fs::create_dir_all(&tenants).map_err(StoreError::Io)?;
-        // Tenants whose creation was interrupted (see `create_tenant`).
+        // Tenants whose creation or deletion was interrupted, and outboxes
+        // whose creation was (see `create_tenant`, `delete_tenant` and
+        // `Outbox::create`).
         for e in fs::read_dir(&tenants).map_err(StoreError::Io)? {
             let e = e.map_err(StoreError::Io)?;
             if e.file_name().to_string_lossy().ends_with(TMP_SUFFIX) {
                 fs::remove_dir_all(e.path()).map_err(StoreError::Io)?;
+            } else if e.file_type().map_err(StoreError::Io)?.is_dir() {
+                crate::outbox::remove_unfinished(&e.path()).map_err(StoreError::Io)?;
             }
         }
         let inner = Arc::new(Inner {
             tenants,
             capacity: capacity.max(1),
             open: Mutex::default(),
-            stop: AtomicBool::new(false),
+            bell: Arc::default(),
+            checkpoint_after: after,
+            tenant_idle: idle,
+            ahead_everywhere: AtomicBool::new(false),
             outbox_writer: Arc::default(),
+            lost: LostOutboxes::default(),
+            too_new: Mutex::default(),
         });
         let bg = inner.clone();
         let checkpointer = std::thread::Builder::new()
@@ -110,6 +178,27 @@ impl SqliteStorage {
             inner,
             checkpointer: Some(checkpointer),
         })
+    }
+
+    /// The tenants refused for a lost outbox, for the accept log
+    /// ([`crate::acceptlog::AcceptorOptions::lost`]).
+    pub fn lost_outboxes(&self) -> LostOutboxes {
+        self.inner.lost.clone()
+    }
+
+    /// The error of a tenant this storage refuses until the node restarts:
+    /// `Corrupt` for a lost outbox, `SchemaTooNew` once its `main.db` was found
+    /// to be a newer binary's (by [`SqliteStorage::probe_tenant`] or an open).
+    pub fn check_tenant(&self, t: TenantId) -> Result<(), StoreError> {
+        self.inner.check(t)
+    }
+
+    /// [`SqliteStorage::check_tenant`] after reading the version of the
+    /// tenant's `main.db`, without changing the file.
+    pub fn probe_tenant(&self, t: TenantId) -> Result<(), StoreError> {
+        self.inner.check(t)?;
+        let found = probe_version(&self.inner.dir(t).join("main.db"))?;
+        Ok(self.inner.supported(t, found)?)
     }
 
     /// Projection step 1 of every tenant, open handles included, goes through `w`,
@@ -124,14 +213,29 @@ impl SqliteStorage {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(w);
     }
+
+    /// Tenants opened from now on write their WAL ahead on every file system,
+    /// not only where it saves a flush: for the tests of it, which run on any.
+    /// The node has no such switch.
+    #[cfg(feature = "crash-points")]
+    pub fn write_ahead_everywhere(&self) {
+        self.inner.ahead_everywhere.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for SqliteStorage {
     fn drop(&mut self) {
-        self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.bell.stop();
         if let Some(h) = self.checkpointer.take() {
             let _ = h.join();
         }
+    }
+}
+
+fn schema_too_new(found: u32) -> StoreError {
+    StoreError::SchemaTooNew {
+        found,
+        supported: MAIN_VERSION,
     }
 }
 
@@ -144,32 +248,75 @@ impl Inner {
         self.open.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn too_new(&self) -> MutexGuard<'_, HashMap<TenantId, u32>> {
+        self.too_new.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// See [`SqliteStorage::check_tenant`].
+    fn check(&self, t: TenantId) -> Result<(), StoreError> {
+        self.lost.check(t, &self.dir(t))?;
+        match self.too_new().get(&t) {
+            Some(&found) => Err(schema_too_new(found)),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses tenant `t` from now on if `found`, the version of its `main.db`,
+    /// is a newer binary's; logged (and reported) once.
+    fn supported(&self, t: TenantId, found: u32) -> Result<()> {
+        if found <= MAIN_VERSION {
+            return Ok(());
+        }
+        let e = schema_too_new(found);
+        if self.too_new().insert(t, found).is_none() {
+            tracing::error!(tenant = %t, error = %format!("main.db: {e}"), "tenant not opened");
+        }
+        Err(e.into())
+    }
+
     fn open(&self, t: TenantId) -> Result<Arc<Shared>> {
+        // A cached tenant too: its outbox may go under a running node.
+        self.check(t)?;
         let mut o = self.open_mut();
         // Every cached tenant is also live.
         let shared = match o.live.get(&t).and_then(Weak::upgrade) {
             Some(s) => s,
             None => {
+                let known = o.wals.get(&t).cloned();
                 // Opening may migrate: not under the lock every tenant's open takes.
                 drop(o);
-                let opened = Arc::new(Shared::open(&self.dir(t))?);
+                let since = known.and_then(|w| lock_wal(&w).waiting_since());
+                let dir = self.dir(t);
+                // Before any pragma or write touches a newer file.
+                self.supported(t, probe_version(&dir.join("main.db"))?)?;
+                let opened = Arc::new(Shared::open(
+                    &dir,
+                    self.bell.clone(),
+                    since.unwrap_or_else(Instant::now),
+                    self.checkpoint_after,
+                    self.ahead_everywhere.load(Ordering::Relaxed),
+                )?);
                 o = self.open_mut();
                 // A concurrent open of the same tenant may have won; keep one writer.
                 match o.live.get(&t).and_then(Weak::upgrade) {
                     Some(s) => s,
                     None => {
                         o.live.insert(t, Arc::downgrade(&opened));
+                        o.wals.insert(t, opened.wal.clone());
+                        // Its WAL may hold frames of an earlier run or of the migration.
+                        self.bell.ring();
                         opened
                     }
                 }
             }
         };
-        o.tick += 1;
-        let tick = o.tick;
+        let now = Instant::now();
         if let Some((_, used)) = o.lru.get_mut(&t) {
-            *used = tick;
+            *used = now;
             return Ok(shared);
         }
+        // Closed after the lock: that may checkpoint, and every open takes it.
+        let mut evicted = None;
         if o.lru.len() >= self.capacity
             && let Some(oldest) = o
                 .lru
@@ -177,40 +324,57 @@ impl Inner {
                 .min_by_key(|(_, (_, used))| *used)
                 .map(|(k, _)| *k)
         {
-            o.lru.remove(&oldest);
+            evicted = o.lru.remove(&oldest);
         }
-        o.lru.insert(t, (shared.clone(), tick));
-        o.live.retain(|_, w| w.strong_count() > 0);
+        let first = o.lru.is_empty() && evicted.is_none();
+        o.lru.insert(t, (shared.clone(), now));
+        o.forget_closed();
+        drop(o);
+        drop(evicted);
+        // The checkpointer closes it once idle. With others cached it wakes up
+        // for the oldest of them anyway.
+        if first {
+            self.bell.ring();
+        }
         Ok(shared)
     }
 
+    /// Lets go of the cached tenants not opened for [`Self::tenant_idle`]: the
+    /// last handle closes the files. When the next one is due.
+    fn close_idle(&self) -> Option<Instant> {
+        let mut o = self.open_mut();
+        let now = Instant::now();
+        // Closed after the lock: that may checkpoint, and every open takes it.
+        let idle: Vec<_> = o
+            .lru
+            .extract_if(|_, (_, used)| *used + self.tenant_idle <= now)
+            .collect();
+        let next = o.lru.values().map(|(_, used)| *used).min();
+        drop(o);
+        drop(idle);
+        next.map(|used| used + self.tenant_idle)
+    }
+
     fn checkpoint_loop(&self) {
-        let mut last: HashMap<TenantId, Instant> = HashMap::new();
-        while !self.stop.load(Ordering::Relaxed) {
-            let live: Vec<(TenantId, Arc<Shared>)> = self
+        loop {
+            let mut next = self.close_idle();
+            let live: Vec<Arc<Shared>> = self
                 .open_mut()
                 .live
-                .iter()
-                .filter_map(|(t, w)| Some((*t, w.upgrade()?)))
+                .values()
+                .filter_map(Weak::upgrade)
                 .collect();
-            last.retain(|t, _| live.iter().any(|(l, _)| l == t));
-            for (t, s) in live {
-                let size = s.wal_size();
-                if size == 0 {
-                    continue;
+            for s in live {
+                if s.wal().due().is_some_and(|at| at <= Instant::now()) {
+                    // Still due after an error; the fuse bounds the WAL meanwhile.
+                    let failed = s.passive().err();
+                    s.passive_failed(failed);
                 }
-                // Over the hard limit the writer resets the WAL; a PASSIVE here
-                // would hold the checkpoint lock and make that reset fail.
-                let since = last.entry(t).or_insert_with(Instant::now);
-                let throttle = !(WAL_SOFT..wal_hard()).contains(&size);
-                if throttle && since.elapsed() < Duration::from_secs(1) {
-                    continue;
-                }
-                *since = Instant::now();
-                // Errors are retried on the next sweep; the fuse bounds the WAL meanwhile.
-                let _ = s.passive();
+                next = next.into_iter().chain(s.wal().due()).min();
             }
-            std::thread::sleep(SWEEP);
+            if !self.bell.wait(next) {
+                return;
+            }
         }
     }
 }
@@ -238,11 +402,11 @@ impl Storage for SqliteStorage {
         let tmp = self.inner.tenants.join(format!(".{t}.{nanos}{TMP_SUFFIX}"));
         let built = (|| {
             fs::create_dir(&tmp)?;
-            let mut c = connect(&tmp.join("main.db"), "NORMAL", TENANT_AUTOCHECKPOINT)?;
+            let mut c = connect_new(&tmp.join("main.db"), "NORMAL", TENANT_AUTOCHECKPOINT)?;
             migrate(&mut c, MAIN_MIGRATIONS)?;
             checkpoint_close(c)?;
             // Synced inside.
-            drop(Outbox::open(&tmp.join("outbox.db"))?);
+            Outbox::create(&tmp.join("outbox.db"))?;
             sync_dir(&tmp)?;
             // Replaces a missing or empty directory; a non-empty one is a tenant.
             fs::rename(&tmp, &dir).map_err(|e| match e.kind() {
@@ -265,11 +429,35 @@ impl Storage for SqliteStorage {
             let mut o = self.inner.open_mut();
             o.lru.remove(&t);
             o.live.remove(&t);
+            o.wals.remove(&t);
         }
-        // Handles still held elsewhere keep working on the unlinked files until dropped.
-        match fs::remove_dir_all(self.inner.dir(t)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StoreError::NotFound),
-            r => r.map_err(StoreError::Io),
+        // Renamed aside first, so the tenant goes at once: a half-deleted
+        // directory would look like a tenant that lost its outbox. `new`
+        // removes what a crash leaves. Handles still held elsewhere keep
+        // working on the unlinked files until dropped.
+        let tenants = &self.inner.tenants;
+        let nanos = jiff::Timestamp::now().as_nanosecond();
+        let tmp = tenants.join(format!(".{t}.{nanos}{TMP_SUFFIX}"));
+        match fs::rename(self.inner.dir(t), &tmp) {
+            Ok(()) => sync_dir(tenants).map_err(StoreError::Io)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+        // Also what an earlier call renamed and failed to remove.
+        let mut found = false;
+        for e in fs::read_dir(tenants).map_err(StoreError::Io)? {
+            let e = e.map_err(StoreError::Io)?;
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&format!(".{t}.")) && name.ends_with(TMP_SUFFIX) {
+                fs::remove_dir_all(e.path()).map_err(StoreError::Io)?;
+                found = true;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(StoreError::NotFound)
         }
     }
 
@@ -293,17 +481,37 @@ impl Storage for SqliteStorage {
         // Order is fixed (plan 3.2): main.db first, then outbox.db (phase 3).
         for name in ["main.db", "outbox.db"] {
             let src = dir.join(name);
-            if !src.exists() {
-                continue;
-            }
             let out = dest.join(name);
-            let dst = snapshot(&src, &out)?;
-            if name == "main.db" {
-                info.head = crate::tenant::head(&dst)?;
+            if name == "outbox.db" && !src.try_exists().map_err(StoreError::Io)? {
+                // A tenant from before phase 3 that was not opened since has
+                // none: nothing was accepted for it, which an empty one says.
+                let left = crate::left_behind(&src).map_err(StoreError::Io)?;
+                if !left.is_empty() || !never_had_outbox(&dest.join("main.db"))? {
+                    return Err(StoreError::Corrupt(format!(
+                        "{} was lost: it is missing",
+                        src.display()
+                    )));
+                }
+                Outbox::create(&out)?;
+            } else {
+                let dst = snapshot(&src, &out)?;
+                if name == "main.db" {
+                    info.head = crate::tenant::head(&dst)?;
+                }
             }
-            drop(dst);
             info.bytes += fs::metadata(&out).map_err(StoreError::Io)?.len();
             info.files.push(out);
+        }
+        // Projection reads the outbox, so main.db is never ahead of one that
+        // was not lost: an earlier version put an empty one in its place.
+        let projected = projected(&dest.join("main.db"))?;
+        let applied = Outbox::read_meta(&dest.join("outbox.db"))?.applied;
+        if projected > applied {
+            return Err(StoreError::Corrupt(format!(
+                "{} was lost: main.db holds mutations up to position {projected}, the outbox up \
+                 to {applied}",
+                dir.join("outbox.db").display()
+            )));
         }
         Ok(info)
     }
@@ -361,15 +569,23 @@ impl SqliteTenant {
     pub fn gate_wait_max(&self) -> Duration {
         Duration::from_micros(self.shared.gate.wait_max_us.load(Ordering::Relaxed))
     }
+
+    /// `PASSIVE` checkpoints run beside the writer since the tenant was
+    /// opened. Not part of `StoreStats` (a model type).
+    pub fn passive_checkpoints(&self) -> u64 {
+        self.shared.stats.passives.load(Ordering::Relaxed)
+    }
 }
 
 pub(crate) struct Shared {
     dir: PathBuf,
     main: PathBuf,
-    wal: PathBuf,
+    wal_path: PathBuf,
+    wal: Arc<Mutex<Wal>>,
+    bell: Arc<Bell>,
     writer: Mutex<Writer>,
     readers: Mutex<Vec<Connection>>,
-    /// `outbox.db` for reading, opened (and created) by the first read.
+    /// `outbox.db` for reading, opened by the first read.
     outbox: Mutex<Option<Outbox>>,
     gate: Gate,
     pub(crate) stats: Stats,
@@ -466,6 +682,9 @@ struct Writer {
     conn: Connection,
     /// No reset before this instant unless the WAL reaches this size.
     next_reset: (Instant, u64),
+    /// Whether the WAL is written ahead: not where nothing is gained, nor
+    /// after it failed once.
+    ahead: bool,
 }
 
 /// Checkpoint metrics since the tenant was opened (phase-0 condition 8).
@@ -475,37 +694,48 @@ pub(crate) struct Stats {
     pub(crate) truncates: AtomicU64,
     pub(crate) truncate_max_us: AtomicU64,
     pub(crate) reset_failures: AtomicU64,
+    passives: AtomicU64,
+    /// Whether the last background PASSIVE failed.
+    passive_failing: AtomicBool,
+}
+
+fn lock_wal(wal: &Mutex<Wal>) -> MutexGuard<'_, Wal> {
+    wal.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Shared {
-    /// Opens and, if older, migrates a tenant file. A newer file is
-    /// `SchemaTooNew` before any pragma or write touches it.
-    fn open(dir: &Path) -> Result<Self> {
+    /// Opens and, if older, migrates a tenant file. The caller has checked
+    /// that it is not newer ([`Inner::supported`]). What its WAL holds waits
+    /// for a checkpoint since `since`.
+    fn open(
+        dir: &Path,
+        bell: Arc<Bell>,
+        since: Instant,
+        checkpoint_after: Duration,
+        ahead_everywhere: bool,
+    ) -> Result<Self> {
         let main = dir.join("main.db");
         if !main.exists() {
             return Err(StoreError::NotFound.into());
-        }
-        let found = probe_version(&main)?;
-        if found > MAIN_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found,
-                supported: MAIN_VERSION,
-            }
-            .into());
         }
         // FULL: SQLite syncs the WAL before readers see a commit, so nothing a
         // client saw (ids, journal seqs, entities its writes name) is lost to
         // a power loss.
         let mut conn = connect(&main, "FULL", TENANT_AUTOCHECKPOINT)?;
         migrate(&mut conn, MAIN_MIGRATIONS)?;
-        let wal = dir.join("main.db-wal");
+        let wal_path = dir.join("main.db-wal");
+        let size = wal_end(&conn)?;
+        let ahead = ahead_everywhere || gains_from_ahead(dir)?;
         Ok(Self {
             dir: dir.to_owned(),
             main,
-            wal,
+            wal_path,
+            wal: Arc::new(Mutex::new(Wal::found(since, size, checkpoint_after))),
+            bell,
             writer: Mutex::new(Writer {
                 conn,
                 next_reset: (Instant::now(), 0),
+                ahead,
             }),
             readers: Mutex::default(),
             outbox: Mutex::default(),
@@ -529,9 +759,13 @@ impl Shared {
     }
 
     pub(crate) fn wal_size(&self) -> u64 {
-        let size = fs::metadata(&self.wal).map_or(0, |m| m.len());
+        let size = fs::metadata(&self.wal_path).map_or(0, |m| m.len());
         self.stats.wal_max.fetch_max(size, Ordering::Relaxed);
         size
+    }
+
+    fn wal(&self) -> MutexGuard<'_, Wal> {
+        lock_wal(&self.wal)
     }
 
     pub(crate) fn main_size(&self) -> u64 {
@@ -578,17 +812,34 @@ impl Shared {
             tx.commit()?;
             Ok(r)
         })()?;
-        let size = self.wal_size();
+        let len = self.wal_size();
+        // The page is committed, so nothing below fails it.
+        let size = wal_end(&w.conn).unwrap_or_else(|e| {
+            tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL taken for full");
+            len
+        });
+        if self.wal().committed(Instant::now(), size) {
+            // The commit is in the WAL and the checkpointer does not know.
+            #[cfg(feature = "crash-points")]
+            crate::crash::point("checkpoint-ring", true);
+            self.bell.ring();
+        }
         if size >= wal_hard() && (Instant::now() >= w.next_reset.0 || size >= w.next_reset.1) {
-            // The page is committed; a failed reset only delays the next one.
+            // A failed reset only delays the next one.
             if let Err(e) = self.truncate(&mut w, size) {
-                tracing::warn!(error = %e.0, dir = %self.dir.display(), "WAL reset failed");
+                tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL reset failed");
             }
+        } else if w.ahead
+            && let Err(e) = write_ahead(&self.wal_path, len, size)
+        {
+            // Without room ahead the next commits are only slower.
+            w.ahead = false;
+            tracing::warn!(error = %e, dir = %self.dir.display(), "WAL not written ahead");
         }
         Ok(r)
     }
 
-    fn truncate(&self, w: &mut Writer, size: u64) -> Result<(bool, Duration)> {
+    fn truncate(&self, w: &mut Writer, size: u64) -> Result<()> {
         // Copy what readers allow while they still run; busy (a background
         // PASSIVE) only leaves more for the TRUNCATE.
         let _ = w
@@ -613,8 +864,7 @@ impl Shared {
             }
             None => Ok(1),
         };
-        let took = start.elapsed();
-        let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.stats
             .truncate_max_us
             .fetch_max(micros, Ordering::Relaxed);
@@ -638,35 +888,138 @@ impl Shared {
             self.stats.reset_failures.fetch_add(1, Ordering::Relaxed);
             w.next_reset = (Instant::now() + RESET_BACKOFF, size + RESET_BACKOFF_GROWTH);
         }
-        Ok((reset?, took))
+        reset?;
+        Ok(())
     }
 
     fn passive(&self) -> Result<()> {
         let _read = self.gate.enter(true);
-        let c = self.reader()?;
-        let r = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
-        self.put_reader(c);
-        Ok(r?)
+        // Before the checkpoint: a commit during it counts as not moved.
+        let seen = self.wal().commits();
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("checkpoint-start", true);
+        let all = (|| -> Result<bool> {
+            let c = self.reader()?;
+            let all = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                let (busy, log, moved): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                Ok(busy == 0 && log == moved)
+            });
+            self.put_reader(c);
+            Ok(all?)
+        })();
+        #[cfg(feature = "crash-points")]
+        if let Ok(true) = all {
+            crate::crash::point("checkpoint-moved", true);
+        }
+        self.stats.passives.fetch_add(1, Ordering::Relaxed);
+        let moved = matches!(all, Ok(true));
+        self.wal().passed(Instant::now(), seen, moved);
+        all.map(drop)
     }
 
-    pub(crate) fn checkpoint(&self, mode: CheckpointMode) -> Result<CheckpointInfo> {
-        let wal_bytes_before = self.wal_size();
-        let start = Instant::now();
-        let reset = match mode {
-            CheckpointMode::Passive => {
-                self.passive()?;
-                false
+    /// Logs the first of a row of failed background checkpoints.
+    fn passive_failed(&self, e: Option<Error>) {
+        let failing = &self.stats.passive_failing;
+        if !failing.swap(e.is_some(), Ordering::Relaxed)
+            && let Some(e) = e
+        {
+            tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL checkpoint failed");
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if !self.wal().kept_at_close() {
+            return;
+        }
+        // The last connection to close decides, so each is told.
+        let writer = self.writer.get_mut().unwrap_or_else(|p| p.into_inner());
+        // Whoever holds the lock has the tenant open, and cuts the file at its own close.
+        let cut = writer
+            .conn
+            .busy_timeout(Duration::ZERO)
+            .map_err(Error::from)
+            .and_then(|()| cut_to_frames(&writer.conn, &self.wal_path));
+        if let Err(e) = cut {
+            tracing::warn!(error = %Chain(&e.0), dir = %self.dir.display(), "WAL not cut at close");
+        }
+        let readers = self.readers.get_mut().unwrap_or_else(|p| p.into_inner());
+        for c in std::iter::once(&writer.conn).chain(readers.iter()) {
+            if let Err(e) = c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true) {
+                tracing::warn!(error = %e, dir = %self.dir.display(), "closing checkpoints the WAL");
             }
-            CheckpointMode::Truncate => {
-                let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
-                self.truncate(&mut w, wal_bytes_before)?.0
-            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_tenant_is_remembered_only_for_the_wal_it_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let s = SqliteStorage::new(d.path(), 1).unwrap();
+        let [moved, grown, kept, last] = [1, 2, 3, 4].map(TenantId::from_u128);
+        // The cache holds one tenant: each open closes the one before.
+        let open = |t| {
+            s.create_tenant(t).unwrap();
+            s.inner.open(t).map_err(|e| e.0).unwrap()
         };
-        Ok(CheckpointInfo {
-            mode,
-            reset,
-            wal_bytes_before,
-            took: start.elapsed(),
-        })
+        let commit = |shared: &Shared, sql: &str| {
+            let r = shared.write(|tx| Ok(tx.execute_batch(sql)?));
+            r.map_err(|e| e.0).unwrap();
+        };
+        let small = "PRAGMA user_version = user_version";
+
+        let shared = open(moved);
+        commit(&shared, small);
+        shared.passive().map_err(|e| e.0).unwrap();
+        assert!(shared.wal().due().is_none());
+        drop(shared);
+        commit(
+            &open(grown),
+            "CREATE TABLE big (b); INSERT INTO big VALUES (zeroblob(1 << 20))",
+        );
+        commit(&open(kept), small);
+        open(last);
+        // Purges `kept`, which `open(last)` closed.
+        s.inner.open_mut().forget_closed();
+
+        let o = s.inner.open_mut();
+        let mut wals: Vec<_> = o.wals.keys().copied().collect();
+        wals.sort();
+        assert_eq!(wals, [kept, last]);
+    }
+
+    /// No clock runs here: the checkpoint stays due at the same instant.
+    #[test]
+    fn a_close_and_a_new_open_do_not_put_a_checkpoint_off() {
+        let d = tempfile::tempdir().unwrap();
+        let s = SqliteStorage::new(d.path(), 1).unwrap();
+        let [t, other] = [1, 2].map(TenantId::from_u128);
+        s.create_tenant(t).unwrap();
+        s.create_tenant(other).unwrap();
+        let commit = |shared: &Shared| {
+            let r = shared.write(|tx| Ok(tx.execute_batch("PRAGMA user_version = user_version")?));
+            r.map_err(|e| e.0).unwrap();
+        };
+        let open = |t| s.inner.open(t).map_err(|e| e.0).unwrap();
+
+        let first = open(t);
+        commit(&first);
+        let due = first.wal().due();
+        assert!(due.is_some());
+        let closed = Arc::downgrade(&first);
+        drop(first);
+        // The cache holds one tenant.
+        open(other);
+        assert_eq!(closed.strong_count(), 0);
+
+        let again = open(t);
+        assert_eq!(again.wal().due(), due);
+        commit(&again);
+        assert_eq!(again.wal().due(), due);
     }
 }

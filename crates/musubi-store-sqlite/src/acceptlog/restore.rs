@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use musubi_model::TenantId;
 use musubi_model::store::{CmdKind, Pos};
 
-use super::{AcceptLog, AcceptLogError, Options, recover};
+use super::{AcceptLog, AcceptLogError, Options, Record, recover};
 
 /// The gap above every position a backup knows when the log is missing: it
 /// covers what the node acknowledged after the backup.
@@ -20,9 +20,9 @@ pub const RESTORE_GAP: u64 = 1 << 40;
 pub struct Restore {
     /// The node's accept-log directory.
     pub dir: PathBuf,
-    /// `meta.backup_log_head` of the backup (0 for a phase-2 backup).
+    /// The backup's `backup_log_head` ([`crate::backup`]).
     pub backup_log_head: u64,
-    /// Every restored tenant with its outbox's `meta.applied` (0 without an outbox).
+    /// Every restored tenant with its outbox's `meta.applied`.
     pub applied: Vec<(TenantId, u64)>,
     /// Set a log behind the backup aside instead of failing.
     pub discard_log: bool,
@@ -44,6 +44,9 @@ pub struct RestoreMarker {
     /// The first position `lost` covers: the log's first record, `r + 1`
     /// without a record or a log. Below it, whose a position was is not known.
     pub known_from: Pos,
+    /// `lost` has every key accepted since the backup: the log reaches back to
+    /// what each restored outbox had applied.
+    pub keys_complete: bool,
     /// Where a log behind the backup went.
     pub discarded: Option<PathBuf>,
 }
@@ -52,8 +55,55 @@ pub struct RestoreMarker {
 /// without a segment.
 pub fn log_head(dir: &Path) -> Result<Option<(u64, Pos)>, AcceptLogError> {
     recover::log_id_of(dir)?
-        .map(|id| Ok((id, Pos(AcceptLog::read(Options::new(dir, id))?.found.head))))
+        .map(|id| {
+            let opening = AcceptLog::read(Options::new(dir, id), &mut |_, _| {})?;
+            Ok((id, Pos(opening.found.head)))
+        })
         .transpose()
+}
+
+/// What the log has of one tenant ([`log_keys`]).
+pub(crate) struct LogKeys {
+    /// The first position the log still has, `head + 1` without a record.
+    pub first: u64,
+    /// The last position, 0 for a node without a log.
+    pub head: u64,
+    /// The tenant's `Accept` keys.
+    pub keys: Vec<(String, Pos)>,
+}
+
+/// The keys of tenant `t` in the log `id` in `dir`. Recovery is finished
+/// first, so the head is durable before anything is written that names it.
+pub(crate) fn log_keys(
+    dir: &Path,
+    id: Option<u64>,
+    t: TenantId,
+) -> Result<LogKeys, AcceptLogError> {
+    if recover::list_segments(dir)?.is_empty() {
+        return Ok(LogKeys {
+            first: 1,
+            head: 0,
+            keys: Vec::new(),
+        });
+    }
+    let id = id.ok_or_else(|| AcceptLogError::UnnamedLog(dir.to_owned()))?;
+    let mut first = None;
+    let mut keys = Vec::new();
+    let mut visit = |_, r: Record| {
+        first.get_or_insert(r.pos.0);
+        if r.cmd.tenant == t
+            && let CmdKind::Accept { idem_key, .. } = r.cmd.kind
+        {
+            keys.push((idem_key, r.pos));
+        }
+    };
+    let (log, rec) = AcceptLog::read(Options::new(dir, id), &mut visit)?.start(None)?;
+    log.close()?;
+    Ok(LogKeys {
+        first: first.unwrap_or(rec.head + 1),
+        head: rec.head,
+        keys,
+    })
 }
 
 /// Computes `R` (plan 3.5). An existing log is first read, writing nothing:
@@ -70,33 +120,36 @@ pub fn restore_log(o: &Restore) -> Result<RestoreMarker, AcceptLogError> {
         .iter()
         .map(|&(_, a)| a)
         .fold(o.backup_log_head, u64::max);
+    let from: HashMap<TenantId, u64> = o.applied.iter().copied().collect();
+    let mut first = None;
+    let mut lost: HashMap<TenantId, Vec<(String, Pos)>> = HashMap::new();
+    let mut visit = |_, r: Record| {
+        first.get_or_insert(r.pos);
+        if let (Some(&applied), CmdKind::Accept { idem_key, .. }) =
+            (from.get(&r.cmd.tenant), r.cmd.kind)
+            && r.pos.0 > applied
+        {
+            lost.entry(r.cmd.tenant)
+                .or_default()
+                .push((idem_key, r.pos));
+        }
+    };
     let read = recover::log_id_of(&o.dir).and_then(|id| {
-        id.map(|id| Ok((id, AcceptLog::read(Options::new(&o.dir, id))?)))
+        id.map(|id| Ok((id, AcceptLog::read(Options::new(&o.dir, id), &mut visit)?)))
             .transpose()
     });
     let behind = match read {
         Ok(None) => None,
         Ok(Some((log_id, opening))) if opening.found.head >= needed => {
-            let from: HashMap<TenantId, u64> = o.applied.iter().copied().collect();
             let (log, rec) = opening.start(None)?;
             log.close()?;
-            let known_from = Pos(rec.records.first().map_or(rec.head + 1, |r| r.pos.0));
-            let mut lost: HashMap<TenantId, Vec<(String, Pos)>> = HashMap::new();
-            for r in rec.records {
-                if let (Some(&applied), CmdKind::Accept { idem_key, .. }) =
-                    (from.get(&r.cmd.tenant), r.cmd.kind)
-                    && r.pos.0 > applied
-                {
-                    lost.entry(r.cmd.tenant)
-                        .or_default()
-                        .push((idem_key, r.pos));
-                }
-            }
+            let known_from = first.unwrap_or(Pos(rec.head + 1));
             return Ok(RestoreMarker {
                 r: Pos(rec.head),
                 log_id,
                 lost,
                 known_from,
+                keys_complete: o.applied.iter().all(|&(_, a)| known_from.0 <= a + 1),
                 discarded: None,
             });
         }
@@ -139,6 +192,7 @@ pub fn restore_log(o: &Restore) -> Result<RestoreMarker, AcceptLogError> {
         log_id,
         lost: HashMap::new(),
         known_from: Pos(r + 1),
+        keys_complete: false,
         discarded,
     })
 }

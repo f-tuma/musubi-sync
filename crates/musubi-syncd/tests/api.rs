@@ -13,7 +13,7 @@ use musubi_model::control::{
     Lane, Scope,
 };
 use musubi_model::provider::{ChannelId, Subscription};
-use musubi_model::store::{ConflictRow, ProjectionWrite};
+use musubi_model::store::{ConflictRow, ProjectionWrite, PruneStep};
 use musubi_model::{
     AccountId, CollectionRef, ControlStore, EntityKind, Storage, StoreError, TenantId, TenantStore,
     TokenVault,
@@ -499,6 +499,9 @@ async fn every_route_checks_credential_scope_and_tenant() {
                 continue;
             }
             assert!((200..300).contains(&s), "{what} with {cred}: {s} {v}");
+            if rt.template == "/v1/admin/tenants/{id}/stats" {
+                assert_eq!(v["late_wakes"], json!(0), "{what}: {v}");
+            }
             if rt.need == Need::Instance || rt.template == "/v1/conflicts/{id}/resolve" {
                 break; // deletes, backups and dismissals succeed once
             }
@@ -628,7 +631,10 @@ async fn sealed_account_tokens_do_not_open_in_another_row() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn webhook_rejects_unknown_and_forged_and_enqueues_a_valid_one_fast() {
-    let n = Node::start().await;
+    // The answer waits for one sync of `control.db` (counted in `syncs.rs`). In
+    // memory the limit below judges the node, not a disk busy with other work.
+    let ram = tempfile::tempdir_in("/dev/shm").expect("tempdir");
+    let n = Node::start_with(|c| c["data_dir"] = json!(ram.path())).await;
     let a = n.tenant().await;
     let acc = account(&n, a, 9);
     let (col, _) = n.write(a, acc, "cal", vec![]);
@@ -799,8 +805,11 @@ async fn a_pruned_cursor_needs_a_new_initial_sync() {
     assert_eq!(n.get("/v1/changes?since=0", &key).await.0, 200);
 
     let mut t = n.app.storage().open(a).expect("open");
-    t.prune(Timestamp::now() + SignedDuration::from_hours(1))
-        .expect("prune");
+    let cut = Timestamp::now() + SignedDuration::from_hours(1);
+    let mut next = Some(PruneStep::default());
+    while let Some(step) = next {
+        next = t.prune(cut, step).expect("prune").next;
+    }
     t.apply_page(&common::page(
         t.collections().expect("cols")[0].id,
         vec![event("e2", "1", 2)],

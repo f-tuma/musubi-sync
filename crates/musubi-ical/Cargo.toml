@@ -18,6 +18,7 @@ serde_json.workspace = true
 [dev-dependencies]
 insta.workspace = true
 musubi-recurrence.workspace = true
+musubi-testkit.workspace = true
 proptest.workspace = true
 
 [[bench]]
