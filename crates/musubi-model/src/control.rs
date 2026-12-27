@@ -431,6 +431,13 @@ pub enum JobKind {
         account: AccountId,
         /// Collection.
         collection: CollectionId,
+        /// A full read asked for by a client: once no full read of the
+        /// collection runs, the window after the last has passed and a
+        /// failed sync's retry is due, forget its delta cursor and queue the
+        /// read. Stored only when set, so that a node without this field
+        /// runs the row as an ordinary sync instead of failing its lane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole: bool,
     },
     /// Renew a watch channel.
     RenewChannel {

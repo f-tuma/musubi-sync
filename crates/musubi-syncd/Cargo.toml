@@ -69,6 +69,10 @@ name = "crash_write"
 required-features = ["crash-points"]
 
 [[test]]
+name = "reread"
+required-features = ["crash-points"]
+
+[[test]]
 name = "crash_replay"
 required-features = ["crash-points"]
 
