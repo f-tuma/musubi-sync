@@ -2,7 +2,7 @@
 
 Status: plan draft, 2026-12-22. **Phase 4 has not started.** The owner decided (backlog decision D5, 2026-12-22) that it starts after the Pilot A report (A9, [pilot-a.md](pilot-a.md)); this document, the contract text in chapter 7 and the script of live test T2 are the preparation. Nothing here changes code under `crates/`, the frozen contract v0.1 or its hashes ([contract/v0.md](../contract/v0.md) chapter 5).
 
-Sources: [architecture proposal](../architecture/proposal.md) chapters 11.1, 12 (decisions of 11 November 2026 in 12.14 and 11.4), 4.4 and 5.1; [phase 3 plan](phase3.md) (chapters 4.1, 5.2, 11.2); [migration study](../research/migration-musubi.md) decision R8; the links study `docs/research/cross-provider-links.md` on draft PR #119 (gaps G1–G13, contract findings C1–C3); [providers.md](../research/phase0/providers.md) (live test plans, T2). Code facts are from `main` at `de07b3d`. What is not verified is marked **(not verified)**; a number the proposal only suggests is marked **(proposed)**.
+Sources: [architecture proposal](../architecture/proposal.md) chapters 11.1, 12 (decisions of 11 November 2026 in 12.14 and 11.4), 4.4 and 5.1; [phase 3 plan](phase3.md) (chapters 4.1, 5.2, 11.2); [migration study](../research/migration-musubi.md) decision R8; the [links study](../research/cross-provider-links.md) (gaps G1–G13, contract findings C1–C3); [providers.md](../research/phase0/providers.md) (live test plans, T2). Code facts are from `main` at `de07b3d`. What is not verified is marked **(not verified)**; a number the proposal only suggests is marked **(proposed)**.
 
 ## 1. Goal and exit criteria
 
