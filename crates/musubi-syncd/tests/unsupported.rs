@@ -6,7 +6,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::Node;
+use common::{Node, name_parts};
 use musubi_testkit::dav::{Config as DavConfig, FakeDav, Kind};
 use musubi_testkit::harness::Api;
 use serde_json::{Value, json};
@@ -44,12 +44,20 @@ impl World {
     }
 
     async fn dav() -> (Self, FakeDav) {
+        Self::dav_with(&[]).await
+    }
+
+    /// [`World::dav`] with `cards` in its address book from the start.
+    async fn dav_with(cards: &[(&str, &str)]) -> (Self, FakeDav) {
         let d = FakeDav::start(DavConfig::default())
             .await
             .expect("fake dav");
         d.add_collection(Kind::Calendar(&["VEVENT"]), "work", "Work");
         d.add_collection(Kind::Calendar(&["VTODO"]), "todo", "Todo");
-        d.add_collection(Kind::AddressBook, "contacts", "Contacts");
+        let book = d.add_collection(Kind::AddressBook, "contacts", "Contacts");
+        for (file, body) in cards {
+            d.put(&book, file, body);
+        }
         let w = Self::start().await;
         let connect = json!({ "profile": "generic", "server_url": d.server_url(),
                               "username": "alice", "password": "secret" });
@@ -267,6 +275,43 @@ async fn carddav_contacts() {
                 "anniversaries": [{ "kind": "wedding", "date": { "year": 1835, "month": 7, "day": 8 } }] }),
     )
     .await;
+}
+
+/// [`name_parts`]: what the fake DAV server stores of an `N` with seven
+/// components is kept, and setting a part past vCard 3.0 refused; a create
+/// that sets one is refused naming its member, and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn carddav_name_parts_past_vcard_3() {
+    let (w, d) = World::dav_with(&name_parts::CARDS).await;
+    let keys = name_parts::Keys {
+        api: &w.api,
+        admin: &w.admin,
+        read: &w.read,
+    };
+    let book = d.addressbook_home() + "contacts/";
+    name_parts::check(&keys, async |file: &str| {
+        let all = d.bodies(&book);
+        all.get(file)
+            .cloned()
+            .unwrap_or_else(|| panic!("{file}: {all:?}"))
+    })
+    .await;
+    let held = d.bodies(&book);
+    let col = w.collection("contact").await;
+    let name = json!({ "full": "Ada Lovelace", "components": [
+        { "kind": "given", "value": "Ada" },
+        { "kind": "generation", "value": "III" },
+    ] });
+    let create = json!({ "op": "create", "kind": "contact", "collection": col,
+                         "patch": { "uid": "parts-new", "name": name } });
+    let (s, v) = w.post("parts-new", &create).await;
+    let refused = (s, &v["error"], &v["fields"]);
+    assert_eq!(
+        refused,
+        (422, &json!("unsupported_field"), &json!(["name"])),
+        "{v}"
+    );
+    assert_eq!(d.bodies(&book), held);
 }
 
 /// What the patch leaves as it was is no change to refuse; a server-set value

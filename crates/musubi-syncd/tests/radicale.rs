@@ -1,7 +1,8 @@
 //! The whole musubi-syncd binary with a DAV account on the pinned Radicale
 //! (plan K8): connect, first data in the API, and a change at Radicale in the
-//! change feed within two active-level intervals, and a recurring task in
-//! the range (K12d), and an event written through the API (K9). Needs
+//! change feed within two active-level intervals, a recurring task in the
+//! range (K12d), an event written through the API (K9), and the `N`
+//! components past vCard 3.0 that a write keeps. Needs
 //! `MUSUBI_RADICALE`;
 //! run by the CI job `conformance`.
 
@@ -9,7 +10,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::tasks;
+use common::{name_parts, tasks};
 use musubi_testkit::google::FakeGoogle;
 use musubi_testkit::harness::{self, Api, Daemon, Sse};
 use musubi_testkit::radicale::{PASSWORD, Radicale, USER};
@@ -255,4 +256,27 @@ async fn an_event_written_through_the_api_reaches_radicale() {
     let (s, body) = r.request("GET", &r.calendar(), None, "").await;
     assert_eq!(s, 200, "{body}");
     assert!(body.contains("SUMMARY:water plants"), "{body}");
+}
+
+/// [`name_parts`]: what Radicale stores of an `N` with seven components is
+/// kept, and setting a part past vCard 3.0 refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn radicale_keeps_name_parts_past_vcard_3() {
+    let r = Radicale::start().await;
+    for (file, body) in name_parts::CARDS {
+        r.put(&r.addressbook(), file, body).await;
+    }
+    let n = connected(&r).await;
+    let keys = name_parts::Keys {
+        api: &n.api,
+        admin: &n.admin,
+        read: &n.read,
+    };
+    name_parts::check(&keys, async |file: &str| {
+        let path = format!("{}{file}", r.addressbook());
+        let (s, body) = r.request("GET", &path, None, "").await;
+        assert_eq!(s, 200, "{path}: {body}");
+        body
+    })
+    .await;
 }

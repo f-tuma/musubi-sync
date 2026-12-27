@@ -366,6 +366,7 @@ Every package runs only its own fast check while it is built; the project's full
 - **Tests:** `contract_freeze`, `contract_additive`; the conformance matrix equals the table in `v0.md` chapter 3.
 - **Files:** `docs/contract/v0.md`.
 - **Depends on:** L14.
+- **From S18:** each adapter's fidelity table is derived from its codec's projection and checked both ways by the conformance step `fidelity`; v0.1 left the type unchanged. CardDAV `name` is approximate: a write keeps the `N` components past vCard 3.0 as the server stores them and refuses setting them. L15 lists this among the v0.2 changes of `v0.md`.
 
 ## 6. Out of scope
 
