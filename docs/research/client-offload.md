@@ -1,7 +1,8 @@
 # Moving server work to the user's devices
 
 Design study, 2026-12-22. No code changed and no benchmark was run for it: every number is taken from
-this repository's earlier measurements or derived from them. The Musubi app was read at `e682dba`
+this repository's earlier measurements or derived from them. Checked again against `main` at `6779451`
+(2026-12-25): chapter 5 marks the gaps that have been fixed since, with their pull request. The Musubi app was read at `e682dba`
 (2026-11-28); its paths start with `musubi:`.
 
 Marks: **[M]** measured in the cited document, **[I]** inferred from measurements or code,
@@ -199,7 +200,7 @@ product decision. If the concern is trust in the host, self-hosting answers it w
 
 ## 5. Gaps found, and their fixes
 
-These are existing gaps this study ran into. None is fixed here, because code changes were outside the
+These are existing gaps this study ran into. The study fixed none, because code changes were outside the
 task. None needs the frozen contract or phase 4.
 
 | Gap | Real fix | Decision needed |
@@ -207,13 +208,13 @@ task. None needs the frozen contract or phase 4.
 | Interest covers the whole tenant, and a repeated touch does nothing | chapter 3.4, with tests for foreign ids, the union of devices and the budget | HTTP API change |
 | No counters for provider requests, CPU or memory: `/v1/admin/tenants/{id}/stats` has only sizes and counts | request, byte and outcome counters per provider, kind and level, plus index size, in the stats endpoint (proposal 3.6 and 5.7 ask for this) | HTTP API change |
 | `Scope` is only `Read` or `Admin` (`crates/musubi-model/src/control.rs`): whoever may write an event may also connect accounts, and `Read` reaches the whole tenant including raw data | a `Write` scope without account management, optional account and collection limits in the claims, raw data only for `Admin`; unknown scope means refused. Required before option 4 | HTTP API change |
-| Events cannot be listed without a time range (`kind=event` answers 400, `crates/musubi-syncd/src/read.rs:354`), so a replica cannot bootstrap | allow the listing of masters and overrides, paged, with the journal cursor it is valid from | HTTP API change |
+| Events cannot be listed without a time range (`kind=event` answers 400, `crates/musubi-syncd/src/read.rs:362`), so a replica cannot bootstrap | allow the listing of masters and overrides, paged, with the journal cursor it is valid from | HTTP API change |
 | `/v1/changes` has no documents, so a replica makes one request per changed entity | `include=canonical` on `/v1/changes`, with the page size limited in bytes | HTTP API change |
 | A range read cannot return masters without occurrences | `expand=none`, returning series that can intersect the range, with their overrides | HTTP API change |
 | `index_forward` is fixed at five years and not in the `sync` configuration (`crates/musubi-syncd/src/config.rs`) | make it configurable, and expand on demand for ranges past the horizon instead of only listing them in `unindexed` | none beyond approval of the code change |
-| Ended series are expanded again by the daily extension when their end is unknown (`ingest.rs`, near line 408) | store the computed last occurrence so `series_to_extend` skips them | none beyond approval of the code change |
-| `Maintain` does nothing (`jobs.rs`, near line 126), so `TenantStore::prune` is never called and old journal and raw rows stay in `main.db` | make the job call the existing `prune`, with a test that an old cursor then gets `410` | retention period: product decision |
-| Every sleeping account occupies memory | profile it first, then load account state on demand and evict idle accounts | none beyond approval of the code change |
+| **Fixed in #176 (2026-12-25).** Ended series were expanded again by the daily extension when their end was unknown | the end of a finite series is stored in `series_last`, so an ended index is not extended | – |
+| **Fixed in #131 (2026-12-23).** `Maintain` did nothing, so `TenantStore::prune` was never called and old journal and raw rows stayed in `main.db` | each tenant prunes daily; `sync.retention_days` sets the period (default 30) | – |
+| Every sleeping account occupies memory. **Partly fixed in #163 (2026-12-24):** a tenant nobody opened for 20 minutes is closed, and its connections held about 1 MB of heap (`docs/plan/phase1.md`). The engine's own state per account was not measured again | profile the rest first, then load account state on demand | none beyond approval of the code change |
 | Google Tasks quota is shared by the whole project | request a higher quota, which [Google does not guarantee](https://developers.google.com/workspace/tasks/limits), and schedule Tasks polls against a project-wide daily budget so that they slow down evenly instead of failing | acceptable delay for tasks: product decision |
 | Generic CalDAV servers are only polled | WebDAV-Push where the server offers it (proposal, after 1.0); check first that it fits `PushSource` in the frozen `provider.rs`, and stop if it does not | phase order; possibly contract |
 
@@ -221,7 +222,8 @@ task. None needs the frozen contract or phase 4.
 
 ### 6.1 Measure first
 
-Pilot A is too small to show load (237 entities, `main.db` under 2 MB [M]), but it can show the shape
+Pilot A is too small to show load (237 to 242 entities, `main.db` 0.9 to 5.3 MB from 13 to 22 December
+[M], `docs/research/perf-baseline-2026-12.md`), but it can show the shape
 of real use. Collect for one normal week:
 
 1. Provider requests per day by provider, kind and polling level, and the share that found no change.
@@ -255,7 +257,7 @@ One change in `musubi-syncd` and `musubi-engine`: `POST /v1/interest` accepts th
 
 ### 6.3 Order after that
 
-1. Server fixes that need no client: Tasks budget, index horizon, ended series, memory.
+1. Server fixes that need no client: Tasks budget, index horizon, memory. Ended series are done (#176).
 2. `expand=none`, event listing and documents in `/v1/changes`, together with the R10 client.
 3. `musubi-recurrence` as WASM and native, replacing rrule.js in the app.
 4. Narrower scopes, and only then R6 B, if the proxy hop proves to be slow.
