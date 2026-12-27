@@ -199,8 +199,32 @@ impl Env {
         call.await
     }
 
+    /// `req` applied; an update the engine reads back ([`ApplyOutcome::Applied`]
+    /// with `refetch`) as it reads it, at the version the answer names.
     async fn apply(&self, req: &WriteRequest) -> ApplyOutcome {
-        self.p.apply(&self.cx, req).await.unwrap()
+        let out = self.p.apply(&self.cx, req).await.unwrap();
+        let (
+            ApplyOutcome::Applied {
+                object: None,
+                validator,
+                refetch: true,
+                ..
+            },
+            WriteOp::Update { target, .. },
+        ) = (&out, &req.op)
+        else {
+            return out;
+        };
+        let o = self
+            .p
+            .fetch(&self.cx, std::slice::from_ref(target))
+            .await
+            .unwrap();
+        let o = o.into_iter().next().expect("the object read back");
+        if let Some(v) = validator {
+            assert_eq!(&o.validator, v, "read back at the version written");
+        }
+        ApplyOutcome::applied(o)
     }
 
     async fn locate(&self, req: &WriteRequest) -> Located {
@@ -465,22 +489,41 @@ async fn calendar_instance_ids_follow_the_original_start() {
     );
 }
 
+/// An edit that moves nothing writes the occurrence first and the series last,
+/// conditional on the etag the occurrence's write gave it (measured E2), so a
+/// refused occurrence leaves the series as it is.
 #[tokio::test]
-async fn calendar_the_series_goes_first_then_its_instances() {
+async fn calendar_an_edit_that_moves_nothing_writes_its_instances_first() {
     let e = env().await;
     let s = series(&e, "k1", event_patch("Daily")).await;
     let both = json!({
         "title": "Daily 2",
         "recurrenceOverrides": { "2026-12-08T09:00:00": { "description": "Bring cake" } },
     });
-    let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both))).unwrap();
-    let o = applied(e.apply(&update(EntityKind::Event, &s, cal(), raw)).await);
-    assert_eq!(body(&o)["summary"], "Daily 2");
+    let req = |s: &RemoteObject| {
+        let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both.clone()))).unwrap();
+        update(EntityKind::Event, s, cal(), raw)
+    };
     let id = format!("{}_20261208T080000Z", s.key.0);
+    let refused = Fault {
+        status: 400,
+        reason: "invalid",
+        message: "Invalid value",
+        ..Fault::forbidden()
+    };
+    e.g.fail(Endpoint::EventsPatch, refused, 1);
+    let out = e.apply(&req(&s)).await;
+    assert!(matches!(out, ApplyOutcome::Rejected { .. }), "{out:?}");
+    assert_eq!(e.g.snapshot("primary")[&s.key.0], body(&now(&e, &s.key.0).await));
+    assert_eq!(e.g.snapshot("primary")[&s.key.0]["summary"], "Daily");
+
+    let o = applied(e.apply(&req(&s)).await);
+    assert_eq!(body(&o)["summary"], "Daily 2");
+    // The refused write, then the two of the resend.
     let patches = writes(&e.g, "PATCH");
-    assert_eq!(patches.len(), 2, "{patches:?}");
+    assert_eq!(patches.len(), 3, "{patches:?}");
     assert!(
-        !patches[0].contains(&id) && patches[1].contains(&id),
+        patches[1].contains(&id) && !patches[2].contains(&id),
         "{patches:?}"
     );
     // The instance has the series' change too.
@@ -519,8 +562,9 @@ async fn calendar_existing_exception_is_never_written_over() {
     applied(e.apply(&req).await);
     let id = format!("{}_20261208T080000Z", s.key.0);
     // Someone retitles the exception on Google; the old override comes again
-    // with a change of the series (H2). That gave the series a new etag
-    // (measured, E2): a conflict, nothing written.
+    // with a change of the series (H2). The occurrence goes first, and is
+    // theirs: a conflict with the series, which their write gave a new etag
+    // (measured, E2), nothing written.
     let mut theirs = e.g.snapshot("primary")[&id].clone();
     theirs["summary"] = json!("Z");
     e.g.put_event("primary", theirs);
@@ -534,20 +578,17 @@ async fn calendar_existing_exception_is_never_written_over() {
     };
     let before = writes(&e.g, "PATCH").len();
     let out = e.apply(&retitle(&s)).await;
-    assert_eq!(out, ApplyOutcome::conflict(None));
+    assert_eq!(out, ApplyOutcome::conflict(Some(now(&e, &s.key.0).await)));
+    assert_eq!(writes(&e.g, "PATCH").len(), before);
     assert_eq!(e.g.snapshot("primary")[&s.key.0]["summary"], "Daily");
-    // Over the series as it is: the title goes out, the exception stays, and
-    // the conflict brings the series first, then the exception itself.
+    // Over the series as it is: the conflict brings the exception itself,
+    // and nothing is written.
     let s = now(&e, &s.key.0).await;
-    let out = e.apply(&retitle(&s)).await;
-    let s = now(&e, &s.key.0).await;
-    assert_eq!(out, ApplyOutcome::conflict(Some(s.clone())));
     assert_eq!(instance(e.apply(&retitle(&s)).await, &id)["summary"], "Z");
-    assert_eq!(writes(&e.g, "PATCH").len(), before + 2);
-    let before = before + 2;
+    assert_eq!(writes(&e.g, "PATCH").len(), before);
     let snap = e.g.snapshot("primary");
     assert_eq!(snap[&id]["summary"], "Z");
-    assert_eq!(snap[&s.key.0]["summary"], "Daily 2");
+    assert_eq!(snap[&s.key.0]["summary"], "Daily");
     // An exception we never saw, and a cancelled occurrence, alike.
     let other = format!("{}_20261209T080000Z", s.key.0);
     let mut inst = snap[&id].clone();
@@ -642,8 +683,8 @@ async fn calendar_lost_or_stale_instance_writes() {
     let (_, req) = series_and_moved(&e, "k1").await;
     e.g.lose_answers(Endpoint::EventsPatch, 1);
     assert_eq!(e.apply(&req).await, ApplyOutcome::Uncertain);
-    // A stale series: a conflict before anything is written; the merged
-    // resend writes both.
+    // A stale series: its occurrence is not the one Google has, a conflict
+    // before anything is written; the merged resend writes both.
     let s = series(&e, "k2", event_patch("Daily")).await;
     let mut retitle = Map::new();
     retitle.insert("title".into(), json!("Other"));
@@ -655,7 +696,7 @@ async fn calendar_lost_or_stale_instance_writes() {
     });
     let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(both.clone()))).unwrap();
     let out = e.apply(&update(EntityKind::Event, &s, cal(), raw)).await;
-    assert_eq!(out, ApplyOutcome::conflict(None));
+    assert_eq!(out, ApplyOutcome::conflict(Some(newer.clone())));
     assert_eq!(e.g.snapshot("primary")[&s.key.0], body(&newer));
     let n = writes(&e.g, "PATCH").len();
     let raw = GoogleCodec::encode(Some(&newer.raw), &EventPatch(map(both))).unwrap();
@@ -723,6 +764,58 @@ async fn calendar_a_moved_series_takes_its_changed_occurrence_along() {
         assert_eq!(of(&id), 1, "{lost:?} {patches:?}");
         assert!(!patches[0].contains(&id), "{patches:?}");
     }
+}
+
+/// A move drops every changed occurrence at Google (measured M1): one that
+/// Google then refuses does not keep the others from being put back. The
+/// write is uncertain (it took the series), and the resend over the series as
+/// it is then is refused, naming that occurrence.
+#[tokio::test]
+async fn calendar_a_refused_occurrence_of_a_move_does_not_keep_the_others_back() {
+    let e = env().await;
+    let s = series(&e, "k1", event_patch("Daily")).await;
+    let moved = json!({
+        "start": "2026-12-07T10:00:00",
+        "recurrenceOverrides": {
+            "2026-12-08T10:00:00": { "title": "Refused" },
+            "2026-12-09T10:00:00": { "title": "Kept" },
+        },
+    });
+    let req = |s: &RemoteObject| {
+        let raw = GoogleCodec::encode(Some(&s.raw), &EventPatch(map(moved.clone()))).unwrap();
+        update(EntityKind::Event, s, cal(), raw)
+    };
+    let refused = Fault {
+        status: 400,
+        reason: "invalid",
+        message: "Invalid value",
+        ..Fault::forbidden()
+    };
+    // The read of the first occurrence, after the series is written.
+    e.g.hold_next(Endpoint::EventsGet, 1);
+    let first = req(&s);
+    let (out, ()) = tokio::join!(e.apply(&first), async {
+        e.g.holding(1).await;
+        e.g.fail(Endpoint::EventsPatch, refused.clone(), 1);
+        e.g.release_next();
+    });
+    assert_eq!(out, ApplyOutcome::Uncertain);
+    let snap = e.g.snapshot("primary");
+    let kept = format!("{}_20261209T090000Z", s.key.0);
+    let lost = format!("{}_20261208T090000Z", s.key.0);
+    assert_eq!(snap[&kept]["summary"], "Kept");
+    assert!(!snap.contains_key(&lost), "{snap:#?}");
+
+    e.g.fail(Endpoint::EventsPatch, refused, 1);
+    let out = e.apply(&req(&now(&e, &s.key.0).await)).await;
+    let ApplyOutcome::Rejected {
+        rejection: Rejection::Other(why),
+        ..
+    } = &out
+    else {
+        panic!("{out:?}");
+    };
+    assert!(why.starts_with("occurrence 2026-12-08T10:00:00: "), "{why}");
 }
 
 // ------------------------------------------------------------------ Tasks

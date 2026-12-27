@@ -143,6 +143,29 @@ async fn deleted(w: &World) -> String {
     own
 }
 
+/// [`deleted`], with the reads that follow Google's deletion failing with
+/// `fault` `times`. The series was written after the occurrence was read,
+/// which gave the occurrence a new etag (measured E2): the first deletion
+/// meets a stale one (E3), and the read of the conflict brings the new one.
+async fn deleted_failing(w: &World, fault: google::Fault, times: u32) -> String {
+    let own = titled(w, "Theirs").await;
+    let deletions = || {
+        let all = w.fake.requests();
+        all.iter().filter(|r| r.starts_with("DELETE ")).count()
+    };
+    let before = deletions();
+    w.fake.hold_next(google::Endpoint::EventsDelete, 1);
+    tokio::join!(delete(w, &own), async {
+        until("the stale deletion", async || (deletions() > before).then_some(())).await;
+        w.fake.hold_next(google::Endpoint::EventsDelete, 1);
+        until("the deletion again", async || (deletions() > before + 1).then_some(())).await;
+        w.fake.holding(1).await;
+        w.fake.fail(google::Endpoint::EventsGet, fault, times);
+        w.fake.release_next();
+    });
+    own
+}
+
 /// A sync brings the occurrence `own` deleted here, as Google keeps it.
 async fn listed_cancelled(w: &World, own: &str) {
     let path = format!("/v1/entities/{own}");
@@ -200,8 +223,7 @@ async fn a_restore_during_the_deletion_of_the_occurrence_works_after_it() {
 async fn a_deleted_occurrence_that_cannot_be_read_back_is_restored_after_a_sync() {
     let (w, id) = lost_to(|e| e["summary"] = json!("Theirs")).await;
     let refused = google::Fault::insufficient_permissions();
-    w.fake.fail(google::Endpoint::EventsGet, refused, u32::MAX);
-    let own = deleted(&w).await;
+    let own = deleted_failing(&w, refused, u32::MAX).await;
     assert_eq!(titles(&w).await, WITHOUT_23RD);
     waits(&w, &id, UNTIL_A_CHECK).await;
     w.fake.clear_faults();
@@ -250,8 +272,7 @@ async fn a_listing_from_before_the_deletion_does_not_show_what_is_kept() {
     until("the second page", async || (seconds() > done).then_some(())).await;
 
     let refused = google::Fault::insufficient_permissions();
-    w.fake.fail(google::Endpoint::EventsGet, refused, 1);
-    let own = deleted(&w).await;
+    let own = deleted_failing(&w, refused, 1).await;
     // The second page goes on, the next listing waits.
     w.fake.hold_next(list, 1);
     until("the end of the listing", async || {
@@ -277,12 +298,16 @@ async fn a_deleted_occurrence_without_a_conflict_is_not_read_back() {
     assert_eq!(reads(&w), before);
     let want = ["Daily", "Daily", "Theirs", "Daily"];
     assert_eq!(titles(&w).await, want);
+    // The read of the deletion's conflict (its etag is stale since the series
+    // was written, measured E2 and E3), then the one read back.
     deleted(&w).await;
-    assert_eq!(reads(&w), before + 1);
+    assert_eq!(reads(&w), before + 2);
 
+    // A deletion answers without the etag it gave the series (measured E2):
+    // the sync tells by a read that it lists the series after it.
     w.fake.clear_faults();
     listed_cancelled(&w, &own).await;
-    assert_eq!(reads(&w), before + 1);
+    assert_eq!(reads(&w), before + 3);
     assert_eq!(titles(&w).await, ["Daily", "Daily", "Daily"]);
 }
 
@@ -307,7 +332,9 @@ async fn a_deleted_occurrence_brought_back_at_google_is_read_once() {
         (titles(&w).await == want).then_some(())
     })
     .await;
-    assert_eq!(reads(&w), before + 1);
+    // And the series and its other occurrence, which the deletion gave an
+    // etag no answer named (measured E2), once each.
+    assert_eq!(reads(&w), before + 3);
 }
 
 /// The deletion is done, and nothing more goes to Google for now.
@@ -315,8 +342,7 @@ async fn a_deleted_occurrence_brought_back_at_google_is_read_once() {
 async fn a_rate_limit_of_the_read_back_makes_the_account_wait() {
     let (w, id) = lost_to(|e| e["summary"] = json!("Theirs")).await;
     let limited = google::Fault::rate_limited(Some(3600));
-    w.fake.fail(google::Endpoint::EventsGet, limited, u32::MAX);
-    deleted(&w).await;
+    deleted_failing(&w, limited, u32::MAX).await;
     assert_eq!(titles(&w).await, WITHOUT_23RD);
     waits(&w, &id, UNTIL_A_CHECK).await;
     w.fake.clear_faults();
