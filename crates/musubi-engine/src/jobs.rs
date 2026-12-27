@@ -1,14 +1,14 @@
 //! Job bodies: account gating and tokens, discovery, the collection read
 //! state machine, push channels and the occurrence index horizon.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use musubi_model::capability::{DeltaSupport, PushSupport};
 use musubi_model::control::{
     AccountRecord, AccountState, AccountTokens, ChannelRecord, ChannelState, Credentials, Job,
@@ -20,19 +20,20 @@ use musubi_model::provider::{
 use musubi_model::remote::RemoteRef;
 use musubi_model::store::{
     CollectionError, CollectionState, CollectionStatus, Coverage, DiscoveryWrite, Include,
-    OccurrenceWrite, PageWrite, SeriesExtension,
+    OccurrenceWrite, PageWrite, PruneClock, PruneInfo, PruneStep, SeriesExtension,
 };
 use musubi_model::{
-    AccountId, ChangePage, CollectionId, ControlStore, Cursor, Provider, ReadId, ReauthReason,
-    RemoteKey, RemoteObject, Seq, Storage, StoreError, SyncError, TenantId, TenantStore,
-    TimeWindow, TokenVault,
+    AccountId, ChangePage, CollectionId, ControlStore, Cursor, EntityKind, Provider, ReadId,
+    ReauthReason, RemoteKey, RemoteObject, Seq, Storage, StoreError, SyncError, TenantId,
+    TenantStore, TimeWindow, TokenVault,
 };
 use secrecy::SecretString;
 use tokio::sync::Semaphore;
 
+use crate::asof::{self, AsOf};
 use crate::{
     AccountRt, Codecs, CollectionRt, Engine, EngineError, MISSING_SCOPE, after, blocking,
-    discover_job, gone_ok, ingest, project, sync_dedup,
+    discover_job, extend_job, gone_ok, ingest, maintain_job, sync_dedup,
 };
 
 /// An account's provider context: the adapter's [`AccountCx`] with the
@@ -50,6 +51,25 @@ impl Deref for Cx {
     fn deref(&self) -> &AccountCx {
         &self.cx
     }
+}
+
+/// The listing a page belongs to.
+struct Listing {
+    /// The full read it is part of.
+    read: Option<ReadId>,
+    /// When it began; `None` if it goes on where another one stopped.
+    began: Option<Timestamp>,
+}
+
+/// How a sync that worked ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// A full read.
+    Full,
+    /// A delta that listed the whole collection.
+    Listed,
+    /// A delta. Its last page stored the state ([`PageWrite::synced_at`]).
+    Delta,
 }
 
 /// What becomes of a job after it ran.
@@ -96,12 +116,21 @@ const FETCH_BATCH: u32 = 100;
 const HASH_VALIDATOR: &str = "musubi:sha256:";
 
 /// `base` doubled `n` times, at most [`BACKOFF_CAP`].
-fn backoff(base: Duration, n: u32) -> Duration {
+pub(crate) fn backoff(base: Duration, n: u32) -> Duration {
     base.saturating_mul(1 << n.min(12)).min(BACKOFF_CAP)
 }
 
 impl<S: Storage + 'static> Engine<S> {
     pub(crate) async fn run_job(&self, job: &Job) -> Outcome {
+        // A tenant that cannot be opened is not synced: nothing is asked of
+        // its providers. One without a store goes on, its accounts may still
+        // have to be removed.
+        let (storage, tenant) = (self.inner.storage.clone(), job.spec.tenant);
+        let opened = blocking(move || Ok(storage.open(tenant).map(drop)?)).await;
+        match opened {
+            Ok(()) | Err(EngineError::Store(StoreError::NotFound)) => {}
+            Err(e) => return self.retry(job, e),
+        }
         let (account, work) = match &job.spec.kind {
             JobKind::Discover { account } => (*account, Work::Discover),
             JobKind::Sync {
@@ -123,9 +152,12 @@ impl<S: Storage + 'static> Engine<S> {
                     Err(e) => self.retry(job, e),
                 };
             }
-            // shortcut: a no-op; pruning and WAL checkpoints come with the
-            // maintenance checkpoint, before tenants accumulate tombstones.
-            JobKind::Maintain => return Outcome::Done,
+            JobKind::Maintain => {
+                return match self.maintain(job.spec.tenant).await {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => self.retry(job, e),
+                };
+            }
         };
         self.account_job(job, account, work).await
     }
@@ -179,19 +211,17 @@ impl<S: Storage + 'static> Engine<S> {
                 count: false,
             };
         };
-        // `max_concurrency_per_account` (plan 7.4): over it, back in a second.
-        let running = match work {
-            Work::Renew(_) => None,
-            _ => self.rt(&rec).running,
+        // `max_concurrency_per_account` (plan 7.4): over it, back when a job of
+        // the account ends, in a second at the latest.
+        let slot = match work {
+            Work::Renew(_) => Ok(None),
+            _ => self.with_rt(&rec, |rt| rt.slot(&job.spec)),
         };
-        let _slot = match running.map(Semaphore::try_acquire_owned) {
-            Some(Err(_)) => {
-                return Outcome::Retry {
-                    due: after(self.now(), BUSY_WAIT),
-                    count: false,
-                };
-            }
-            slot => slot,
+        let Ok(slot) = slot else {
+            return Outcome::Retry {
+                due: after(self.now(), BUSY_WAIT),
+                count: false,
+            };
         };
         let res = match self.cx(&rec, rev, false).await {
             Ok(cx) => match self.work(&rec, &cx, job, &work).await {
@@ -215,15 +245,37 @@ impl<S: Storage + 'static> Engine<S> {
             },
             Err(e) => Err(e),
         };
-        match res {
+        let outcome = match res {
             Ok(()) => {
-                self.with_rt(&rec, |rt| rt.unauthorized = false);
+                self.with_rt(&rec, |rt| rt.unauthorized = None);
+                self.account_answers(rec.tenant, account);
                 if let Work::Sync(c) = work {
                     self.with_col(c, |r| r.rediscovered = None);
                 }
                 Outcome::Done
             }
-            Err(e) => self.failed(job, &rec, &work, e, rev).await,
+            Err(e) => {
+                if matches!(e, EngineError::Sync(SyncError::Transient(_))) {
+                    self.account_fails(account);
+                }
+                self.failed(job, &rec, &work, e, rev).await
+            }
+        };
+        if let Some(slot) = slot {
+            drop(slot);
+            self.next_waiting(&rec).await;
+        }
+        outcome
+    }
+
+    /// Makes the job that waits longest for a slot of the account due.
+    async fn next_waiting(&self, rec: &AccountRecord) {
+        let Some(spec) = self.with_rt(rec, |rt| rt.waiting.pop_front()) else {
+            return;
+        };
+        let due = self.now();
+        if let Err(e) = self.enqueue(JobSpec { due, ..spec }).await {
+            tracing::warn!(account = %rec.id, error = %e, "a job waiting for its account stays until its retry");
         }
     }
 
@@ -257,32 +309,34 @@ impl<S: Storage + 'static> Engine<S> {
             // `Unauthorized` right after a refresh may be a provider hiccup:
             // one counted retry before the user is asked to sign in again.
             EngineError::Sync(SyncError::Unauthorized)
-                if !self.with_rt(rec, |rt| std::mem::replace(&mut rt.unauthorized, true)) =>
+                if self.with_rt(rec, |rt| rt.unauthorized.replace(rev)) != Some(rev) =>
             {
-                self.record_error(rec.tenant, col, e.to_string(), false)
+                self.record_error(&job.spec, rev, e.to_string(), false)
                     .await;
                 self.retry(job, e)
             }
             EngineError::Sync(SyncError::ReauthRequired { .. } | SyncError::Unauthorized) => {
-                self.with_rt(rec, |rt| rt.unauthorized = false);
                 match self.require_reauth(rec, rev, &e).await {
-                    Ok(()) => Outcome::Done,
+                    Ok(()) => {
+                        self.with_rt(rec, |rt| rt.unauthorized = None);
+                        Outcome::Done
+                    }
                     Err(e) => self.retry(job, e),
                 }
             }
-            EngineError::Sync(SyncError::RateLimited { retry_after }) => {
-                let until = after(self.now(), retry_after.unwrap_or(RATE_LIMIT_WAIT));
-                self.with_rt(rec, |rt| rt.blocked_until = Some(until));
-                Outcome::Retry {
-                    due: until,
-                    count: false,
-                }
-            }
+            EngineError::Sync(SyncError::RateLimited { retry_after }) => Outcome::Retry {
+                due: self.rate_limited(rec, retry_after),
+                count: false,
+            },
             // Not retried until a discovery finds the kind authorised again.
             EngineError::Sync(SyncError::MissingScope { kind }) => {
                 tracing::warn!(collection = ?col, %kind, "missing permission; rediscovering");
-                self.record_error(rec.tenant, col, MISSING_SCOPE.into(), true)
-                    .await;
+                if let Err(e) = self
+                    .set_error(&job.spec, rev, MISSING_SCOPE.into(), true)
+                    .await
+                {
+                    return self.retry(job, e);
+                }
                 match self
                     .enqueue(discover_job(rec.tenant, rec.id, self.now()))
                     .await
@@ -315,7 +369,7 @@ impl<S: Storage + 'static> Engine<S> {
                     // transient error until the ask expires.
                     Some((at, n)) if after(at, REDISCOVER_QUIET) > now && worked > n => {
                         tracing::warn!(collection = ?col, "collection still moved after a rediscovery");
-                        self.record_error(rec.tenant, col, e.to_string(), false)
+                        self.record_error(&job.spec, rev, e.to_string(), false)
                             .await;
                         self.retry(job, e)
                     }
@@ -333,42 +387,65 @@ impl<S: Storage + 'static> Engine<S> {
             }
             EngineError::Sync(SyncError::Permanent(err)) => {
                 tracing::warn!(job = job.id.0, collection = ?col, error = %err, "permanent provider error");
-                self.record_error(rec.tenant, col, err.to_string(), true)
-                    .await;
-                Outcome::Done
+                let recorded = self.set_error(&job.spec, rev, err.to_string(), true).await;
+                // The regular discovery goes on: nothing else lists the
+                // account again, or finds that the error is gone.
+                let next = match (recorded, work) {
+                    (Ok(()), Work::Discover) => {
+                        let due = after(self.now(), self.inner.config.rediscover_every);
+                        self.enqueue(discover_job(rec.tenant, rec.id, due)).await
+                    }
+                    (r, _) => r,
+                };
+                match next {
+                    Ok(()) => Outcome::Done,
+                    Err(e) => self.retry(job, e),
+                }
             }
             e => {
-                self.record_error(rec.tenant, col, e.to_string(), false)
+                self.record_error(&job.spec, rev, e.to_string(), false)
                     .await;
                 self.retry(job, e)
             }
         }
     }
 
-    /// Marks the account `ReauthRequired` after `e` (an `Unauthorized` or
-    /// `ReauthRequired` of a job or a delivery that started at revision
-    /// `rev`) and records the reason on its collections; nothing if it was
-    /// reconnected since.
+    /// Records the reason of `e` (an `Unauthorized` or `ReauthRequired` of a
+    /// job or a delivery that started at revision `rev`) on the account's
+    /// collections and then marks the account `ReauthRequired`; nothing if it
+    /// was reconnected since.
+    ///
+    /// A marked account runs no job that could make up for a reason not
+    /// recorded, so it is marked last: after an error or a crash before that
+    /// the caller runs again, and a read that works clears the reason. Once it
+    /// is marked, a read that still ran does not ([`Engine::set_status`]).
     pub(crate) async fn require_reauth(
         &self,
         rec: &AccountRecord,
         rev: u64,
         e: &EngineError,
     ) -> Result<(), EngineError> {
-        // A reconnect since the job started wins (it queued a
-        // discovery); a running removal stays `Removing`.
-        let id = rec.id;
-        let marked = self.write_account(id, rev, move |c, _| {
-            let state = c.account(id)?.map(|r| r.state);
-            if matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
-                c.set_account_state(id, AccountState::ReauthRequired)?;
-            }
-            Ok(())
-        });
-        if !marked.await? {
+        let listing = self.rt(rec).listing;
+        let _listing = listing.lock().await;
+        if self.revision(rec.id) != rev {
             return Ok(());
         }
-        tracing::warn!(account = %rec.id, error = %e, "account requires sign-in");
+        self.with_rt(rec, |rt| rt.refused = Some(rev));
+        let marked = self.mark_refused(rec, rev, e).await;
+        if marked.is_err() {
+            self.with_rt(rec, |rt| rt.refused = None);
+        }
+        marked
+    }
+
+    /// The writes of [`Engine::require_reauth`].
+    async fn mark_refused(
+        &self,
+        rec: &AccountRecord,
+        rev: u64,
+        e: &EngineError,
+    ) -> Result<(), EngineError> {
+        let id = rec.id;
         // The reason's stable name (`endpoint_moved`, `rejected`) on every
         // collection of the account, also when a discovery raised it.
         let code = match e {
@@ -378,31 +455,54 @@ impl<S: Storage + 'static> Engine<S> {
             _ => None,
         }
         .unwrap_or_else(|| "rejected".into());
-        // A `missing_scope` marker stays: it keeps the collection's
-        // retry guard over the reconnect.
-        let cols = self.collections(rec.tenant).await.unwrap_or_default();
-        for c in cols.iter().filter(|c| {
-            c.account == rec.id
-                && !c.gone
-                && c.status
-                    .error
-                    .as_ref()
-                    .is_none_or(|e| e.message != MISSING_SCOPE)
-        }) {
-            self.record_error(rec.tenant, Some(c.id), code.clone(), true)
-                .await;
+        let reason = self.error(code, true);
+        // One transaction, as `listing` is held; none for the next refused job
+        // of the account. A `missing_scope` marker stays: it keeps the
+        // collection's retry guard over the reconnect.
+        let new = reason.clone();
+        self.write(rec.tenant, move |s| {
+            let lacks = |c: &CollectionState| match &c.status.error {
+                Some(has) => {
+                    has.message != MISSING_SCOPE
+                        && (&has.message, has.permanent) != (&new.message, new.permanent)
+                }
+                None => true,
+            };
+            let cols: Vec<_> = s
+                .collections()?
+                .iter()
+                .filter(|c| c.account == id && !c.gone && lacks(c))
+                .map(|c| c.id)
+                .collect();
+            if cols.is_empty() {
+                return Ok(());
+            }
+            s.set_collection_errors(&cols, &new)
+        })
+        .await?;
+        // A reconnect since the job started wins (it queued a discovery, whose
+        // reads clear the reason); a running removal stays `Removing`.
+        let marked = self.write_account(id, rev, move |c, _| {
+            let state = c.account(id)?.map(|r| r.state);
+            if matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
+                c.set_account_error(id, Some(&reason))?;
+                c.set_account_state(id, AccountState::ReauthRequired)?;
+            }
+            Ok(())
+        });
+        if marked.await? {
+            tracing::warn!(account = %id, error = %e, "account requires sign-in");
         }
         Ok(())
     }
 
-    /// A job that panicked: recorded on its collection and retried with
-    /// backoff like any failure.
+    /// A job that panicked: recorded and retried with backoff like any failure.
     pub(crate) async fn panicked(&self, job: &Job, message: String) -> Outcome {
-        let col = match &job.spec.kind {
-            JobKind::Sync { collection, .. } => Some(*collection),
-            _ => None,
+        let rev = match &job.spec.kind {
+            JobKind::Discover { account } => self.revision(*account),
+            _ => 0,
         };
-        self.record_error(job.spec.tenant, col, message.clone(), false)
+        self.record_error(&job.spec, rev, message.clone(), false)
             .await;
         self.retry(job, message)
     }
@@ -416,27 +516,76 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
-    pub(crate) async fn record_error(
+    async fn record_error(&self, job: &JobSpec, rev: u64, message: String, permanent: bool) {
+        if let Err(e) = self.set_error(job, rev, message, permanent).await {
+            tracing::warn!(kind = ?job.kind, error = %e, "recording sync error failed");
+        }
+    }
+
+    /// Records an error of `job`, started at revision `rev`, where a person
+    /// sees it: on the collection of a sync, on the account of a discovery
+    /// (unless it was reconnected since). Other jobs have no such place. A
+    /// caller that then gives up the job runs it again after an error of this:
+    /// nothing else would record it.
+    async fn set_error(
         &self,
-        tenant: TenantId,
-        col: Option<CollectionId>,
+        job: &JobSpec,
+        rev: u64,
         message: String,
         permanent: bool,
-    ) {
-        let Some(col) = col else { return };
-        let at = self.now();
-        let res = self
-            .set_status(tenant, col, move |s| {
-                s.error = Some(CollectionError {
-                    message,
-                    at,
-                    permanent,
-                });
-            })
-            .await;
-        if let Err(e) = res {
-            tracing::warn!(collection = %col, error = %e, "recording sync error failed");
+    ) -> Result<(), EngineError> {
+        let e = self.error(message, permanent);
+        match job.kind {
+            JobKind::Sync {
+                account,
+                collection,
+            } => {
+                self.set_status(job.tenant, account, collection, |s| s.error = Some(e))
+                    .await
+            }
+            JobKind::Discover { account } => self.discovery_error(account, rev, Some(e)).await,
+            _ => Ok(()),
         }
+    }
+
+    /// Stores how a discovery started at revision `rev` ended. An account that
+    /// needs a new sign-in keeps the reason of that.
+    async fn discovery_error(
+        &self,
+        account: AccountId,
+        rev: u64,
+        e: Option<CollectionError>,
+    ) -> Result<(), EngineError> {
+        self.write_account(account, rev, move |c, _| {
+            let state = c.account(account)?.map(|r| r.state);
+            if state == Some(AccountState::ReauthRequired) || c.account_error(account)? == e {
+                return Ok(());
+            }
+            c.set_account_error(account, e.as_ref())
+        })
+        .await
+        .map(drop)
+    }
+
+    fn error(&self, message: String, permanent: bool) -> CollectionError {
+        CollectionError {
+            message,
+            at: self.now(),
+            permanent,
+        }
+    }
+
+    /// Marks `col` as lacking its permission: no sync and no delivery of it
+    /// is tried until a discovery finds the kind authorised again.
+    pub(crate) async fn set_missing_scope(
+        &self,
+        tenant: TenantId,
+        account: AccountId,
+        col: CollectionId,
+    ) -> Result<(), EngineError> {
+        let e = self.error(MISSING_SCOPE.into(), true);
+        self.set_status(tenant, account, col, |s| s.error = Some(e))
+            .await
     }
 
     /// The account's provider context with its stored endpoint. OAuth:
@@ -550,6 +699,18 @@ impl<S: Storage + 'static> Engine<S> {
         .await
     }
 
+    /// The provider asked to wait: no request of the account goes out until
+    /// the time returned.
+    pub(crate) fn rate_limited(
+        &self,
+        rec: &AccountRecord,
+        retry_after: Option<Duration>,
+    ) -> Timestamp {
+        let until = after(self.now(), retry_after.unwrap_or(RATE_LIMIT_WAIT));
+        self.with_rt(rec, |rt| rt.blocked_until = Some(until));
+        until
+    }
+
     pub(crate) fn rt(&self, rec: &AccountRecord) -> AccountRt {
         self.with_rt(rec, |rt| rt.clone())
     }
@@ -565,13 +726,6 @@ impl<S: Storage + 'static> Engine<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         f(map.entry(id).or_default())
-    }
-
-    /// Counts a provider state of an item of `col` the delivery worker is
-    /// about to record: a full read that listed `col` before it then
-    /// verifies what it did not see ([`Engine::finish`]).
-    pub(crate) fn recording(&self, col: CollectionId) {
-        self.with_col(col, |rt| rt.recorded += 1);
     }
 
     /// The account's in-memory state, made with its provider's limits.
@@ -594,8 +748,11 @@ impl<S: Storage + 'static> Engine<S> {
                 limiter: Arc::new(Pacer::new(limit(|l| l.requests_per_minute))),
                 running: limit(|l| l.max_concurrency_per_account)
                     .map(|n| Arc::new(Semaphore::new(n.max(1) as usize))),
+                waiting: VecDeque::new(),
                 blocked_until: None,
-                unauthorized: false,
+                unauthorized: None,
+                refused: None,
+                listing: Arc::default(),
                 discoveries: 0,
                 discovered: 0,
             }
@@ -613,6 +770,7 @@ impl<S: Storage + 'static> Engine<S> {
         // `missing`: the kinds without permission after this round. `keep`:
         // the kinds whose stored collections stay although the listing lacks
         // them (plan 3.5). `skipped`: a kind was not listed this round.
+        let mut broke_off = None;
         let (mut collections, complete, missing, keep, skipped, endpoint) =
             match cx.provider.discover(cx).await {
                 Ok(d) => {
@@ -634,12 +792,16 @@ impl<S: Storage + 'static> Engine<S> {
                 // is not gone, and no missing permission is cleared.
                 Err(SyncError::PartialDiscovery { found, source }) => {
                     tracing::warn!(%account, error = %source, "partial discovery");
+                    broke_off = Some(self.error(source.to_string(), false));
                     (found, false, was_missing.clone(), Vec::new(), true, None)
                 }
                 Err(e) => return Err(e.into()),
             };
         // Under the account lock the state cannot become `Removing` meanwhile:
-        // `remove_account` waits for it.
+        // `remove_account` waits for it. Under `listing` it cannot become
+        // `ReauthRequired` until the collections and how it ended are stored.
+        let listing = self.rt(rec).listing;
+        let listing = listing.lock().await;
         let state = self.account(account).await?.map(|r| r.state);
         if !matches!(state, Some(AccountState::Active | AccountState::Connecting)) {
             return Ok(());
@@ -676,13 +838,18 @@ impl<S: Storage + 'static> Engine<S> {
             let kinds = missing.clone();
             self.ctl(move |c| c.set_missing(account, &kinds)).await?;
         }
+        self.discovery_error(account, cx.rev, broke_off).await?;
+        drop(listing);
         self.with_rt(rec, |rt| rt.discovered = rt.discovered.max(number));
-        let cols: Vec<_> = self
+        let mut cols: Vec<_> = self
             .collections(tenant)
             .await?
             .into_iter()
             .filter(|c| c.account == account)
             .collect();
+        // Calendars are queued first: the account's requests are spaced, so a
+        // new account shows its events before its tasks and contacts are read.
+        cols.sort_by_key(|c| c.remote.kind != EntityKind::Event);
         for col in cols.iter().filter(|c| c.gone) {
             // A job still on it: the next discovery drops it.
             let Ok(_lock) = self.lock(col.id).try_lock_owned() else {
@@ -718,7 +885,8 @@ impl<S: Storage + 'static> Engine<S> {
                 continue;
             }
             if scoped.is_some() {
-                self.set_status(tenant, col.id, |s| s.error = None).await?;
+                self.set_status(tenant, account, col.id, |s| s.error = None)
+                    .await?;
             }
             self.enqueue(sync_job(tenant, account, col.id, Lane::Sync, now))
                 .await?;
@@ -734,15 +902,10 @@ impl<S: Storage + 'static> Engine<S> {
         };
         self.enqueue(discover_job(tenant, account, after(now, every)))
             .await?;
-        self.enqueue(JobSpec {
-            tenant,
-            lane: Lane::Background,
-            kind: JobKind::ExtendIndex,
-            priority: -10,
-            due: after(now, c.extend_every),
-            dedup: Some("extend".into()),
-        })
-        .await
+        self.enqueue(extend_job(tenant, after(now, c.extend_every)))
+            .await?;
+        self.enqueue(maintain_job(tenant, after(now, c.maintain_every)))
+            .await
     }
 
     async fn drop_collection(
@@ -915,11 +1078,10 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(());
         }
         let background = lane == Lane::Background;
-        let recorded = Some(self.with_col(id, |rt| rt.recorded));
+        self.run_checks(tenant, cx, &col).await?;
         if let Some(r) = col.active_read {
-            // Started by an earlier pass: what was recorded since is unknown.
             if col.read_complete {
-                return self.finish(rec, cx, &col, r, true, None).await;
+                return self.finish(rec, cx, &col, r, Ended::Full).await;
             }
             if !background {
                 return self.ensure_full(tenant, rec.id, id).await;
@@ -933,12 +1095,12 @@ impl<S: Storage + 'static> Engine<S> {
                 }
                 res => res.map(|_| r)?,
             };
-            return self.finish(rec, cx, &col, r, true, None).await;
+            return self.finish(rec, cx, &col, r, Ended::Full).await;
         }
         let wants_full = col.cursor.is_none() || col.status.coverage != Coverage::Full;
         if background && wants_full {
             let r = self.full_read(tenant, cx, &col).await?;
-            return self.finish(rec, cx, &col, r, true, recorded).await;
+            return self.finish(rec, cx, &col, r, Ended::Full).await;
         }
         // A background job with no full read left is one whose finish
         // committed before a crash took its `synced`: the delta below
@@ -987,12 +1149,12 @@ impl<S: Storage + 'static> Engine<S> {
                     }
                 }
                 let r = self.full_read(tenant, cx, &col).await?;
-                self.finish(rec, cx, &col, r, true, recorded).await
+                self.finish(rec, cx, &col, r, Ended::Full).await
             }
             // The delta listed the whole collection (`Pass::Full`, a ctag
             // change): what it did not list is gone, as after a full read.
-            Ok(Some(r)) => self.finish(rec, cx, &col, r, false, recorded).await,
-            Ok(None) => self.synced(rec, cx, &col, false).await,
+            Ok(Some(r)) => self.finish(rec, cx, &col, r, Ended::Listed).await,
+            Ok(None) => self.synced(rec, cx, &col, Ended::Delta).await,
             Err(e) => Err(e),
         }
     }
@@ -1013,8 +1175,10 @@ impl<S: Storage + 'static> Engine<S> {
         };
         self.read_pass(tenant, cx, col, None, Start::Window(w), None)
             .await?;
-        self.set_status(tenant, col.id, move |s| s.coverage = Coverage::Window(w))
-            .await
+        self.set_status(tenant, col.account, col.id, move |s| {
+            s.coverage = Coverage::Window(w)
+        })
+        .await
     }
 
     /// A full read from scratch under a new read id.
@@ -1045,26 +1209,34 @@ impl<S: Storage + 'static> Engine<S> {
         col: &CollectionState,
         cursor: Option<Cursor>,
         start: Start,
-        mut read: Option<ReadId>,
+        read: Option<ReadId>,
     ) -> Result<Option<ReadId>, EngineError> {
+        // Whether the stored cursor is one inside a listing is known only of
+        // what this process read.
+        let ended = self.with_col(col.id, |rt| std::mem::take(&mut rt.listed));
+        let mut listing = Listing {
+            read,
+            began: (cursor.is_none() || ended).then(|| self.now()),
+        };
         let mut hint = FetchHint::new(start);
         hint.page_size = self.inner.config.page_size;
         let mut pages = cx.provider.changes(cx, &col.remote.remote, cursor, hint);
         let mut exceptions = Vec::new();
         while let Some(page) = pages.next().await {
             let page = page?;
-            if read.is_none() && page.pass == Pass::Full {
+            if listing.read.is_none() && page.pass == Pass::Full {
                 let last = col.active_read.max(col.last_read).map_or(0, |r| r.0);
-                read = Some(ReadId(last + 1));
+                listing.read = Some(ReadId(last + 1));
             }
             let last = page.last;
-            self.ingest(tenant, cx, col, page, read, &mut exceptions)
+            self.ingest(tenant, cx, col, page, &listing, &mut exceptions)
                 .await?;
             if last {
+                self.with_col(col.id, |rt| rt.listed = true);
                 break;
             }
         }
-        Ok(read)
+        Ok(listing.read)
     }
 
     /// Fetches the page's changed stubs (plan 3.4), decodes and expands the
@@ -1078,7 +1250,7 @@ impl<S: Storage + 'static> Engine<S> {
         cx: &Cx,
         col: &CollectionState,
         page: ChangePage,
-        read: Option<ReadId>,
+        listing: &Listing,
         exceptions: &mut Vec<ingest::Exception>,
     ) -> Result<Seq, EngineError> {
         let ChangePage {
@@ -1105,7 +1277,7 @@ impl<S: Storage + 'static> Engine<S> {
             .collect();
         let known = blocking(move || Ok(storage.open(tenant)?.items_by_remote(id, &keys)?)).await?;
         let mut unchanged = Vec::new();
-        let mut refs = Vec::new();
+        let mut direct = Vec::new();
         for stub in stubs {
             // An equal validator is unchanged whatever its versions: a stale
             // view is the re-decode's job, not a reason to download.
@@ -1114,15 +1286,14 @@ impl<S: Storage + 'static> Engine<S> {
             });
             match same {
                 true => unchanged.push(stub.key),
-                false => refs.push(RemoteRef {
-                    collection: col.remote.remote.clone(),
-                    key: stub.key,
-                }),
+                false => direct.push(stub.key),
             }
         }
         // An object `fetch` does not return was deleted since the listing:
         // absence removes it after a full read, the next delta otherwise.
+        let refs = asof::refs(col, direct.iter().cloned());
         upserts.extend(self.fetch(cx, refs).await?);
+        let asof = AsOf::listing(listing.began, &known, direct, &removals);
         // A delta's exceptions, and the stored ones of the masters it removes.
         let delta = pass == Pass::Delta;
         let listed_keys: Vec<RemoteKey> = upserts.iter().map(|o| o.key.clone()).collect();
@@ -1149,7 +1320,11 @@ impl<S: Storage + 'static> Engine<S> {
         .await?;
         exceptions.extend(listed);
         unchanged.extend(more);
-        // shortcut: a delta interrupted before its last page (provider error, expired cursor, crash) forgets the exceptions it collected; the orphans then stay until the next full read (stale only, nothing live is removed). Persist them with the cursor if that shows up.
+        // A delta that may go on where another one stopped has only its own
+        // exceptions; the store has those of the pages before.
+        if delta && last && listing.began.is_none() {
+            self.strays(tenant, cx, col, exceptions).await?;
+        }
         if delta && last && !exceptions.is_empty() {
             let orphans = self
                 .orphans(tenant, id, exceptions, listed_keys, &removals)
@@ -1165,19 +1340,80 @@ impl<S: Storage + 'static> Engine<S> {
             rt.changed |= changed;
             rt.hashed |= hashed;
         });
+        let end = (last && pass != Pass::Window).then(|| cursor.clone());
+        // The end of a full listing is `finish`, once its deletions are done.
+        // In the precision of the store, so that memory and row compare equal.
+        let synced_at = (last && delta && listing.read.is_none()).then(|| {
+            let now = self.now();
+            now - SignedDuration::from_nanos(i64::from(now.subsec_nanosecond() % 1000))
+        });
         let w = PageWrite {
             collection: id,
             pass,
-            read,
+            read: listing.read,
             last,
             cursor,
+            synced_at,
             upserts,
             unchanged,
             removals,
             conflicts: Vec::new(),
             merged: Vec::new(),
+            versions: Vec::new(),
+            exceptions: Vec::new(),
         };
-        Ok(self.commit_page(tenant, cx.codecs, w).await?.0)
+        let seq = self.commit_page(tenant, cx, col, w, asof).await?.0;
+        if synced_at.is_some() {
+            self.with_col(id, |rt| rt.synced_at = synced_at);
+        }
+        if end.is_some() {
+            self.with_col(id, |rt| rt.listed_to = end);
+            self.listing_ended(tenant, id);
+        }
+        Ok(seq)
+    }
+
+    /// Adds to the delta's `exceptions` those that the store knows of series
+    /// not live. One stored as not cancelled is read directly first, unless
+    /// this delta listed it: a deletion took it, or it stays without its
+    /// series (an invitation to one occurrence), and the store looks alike.
+    async fn strays(
+        &self,
+        tenant: TenantId,
+        cx: &Cx,
+        col: &CollectionState,
+        exceptions: &mut Vec<ingest::Exception>,
+    ) -> Result<(), EngineError> {
+        let id = col.id;
+        let listed: HashSet<RemoteKey> = exceptions
+            .iter()
+            .filter(|e| e.seen == ingest::Seen::Live)
+            .map(|e| e.key.clone())
+            .collect();
+        let unsure = self
+            .read(tenant, move |s| {
+                let views = s.stray_exceptions(id)?;
+                let live = ingest::stored_exceptions(&views)?;
+                let live = live.iter().filter(|e| e.seen == ingest::Seen::Live);
+                let live: Vec<_> = live.filter(|e| !listed.contains(&e.key)).collect();
+                let masters: Vec<_> = live.iter().map(|e| e.master.clone()).collect();
+                // Without a master there was no deletion to miss.
+                let masters = s.items_by_remote(id, &masters)?;
+                let gone: HashSet<_> = masters.iter().map(|m| &m.key).collect();
+                let keys = live.iter().filter(|e| gone.contains(&e.master));
+                let keys: Vec<_> = keys.map(|e| e.key.clone()).collect();
+                s.items_by_remote(id, &keys)
+            })
+            .await?;
+        self.verify(tenant, cx, col, unsure, None).await?;
+        let stored = self
+            .read(tenant, move |s| {
+                ingest::stored_exceptions(&s.stray_exceptions(id)?)
+            })
+            .await?;
+        let cancelled = |e: &ingest::Exception| e.seen == ingest::Seen::Cancelled;
+        exceptions.extend(stored.into_iter().filter(cancelled));
+        Ok(())
     }
 
     /// The delta's `exceptions` whose series is gone, from whether each
@@ -1203,23 +1439,15 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// Ends a completed full read: deletes what it did not see. Above the
-    /// guard threshold every missing item is first fetched again; those that
-    /// still exist are marked seen and survive.
-    ///
-    /// So is every missing item when the delivery worker recorded a provider
-    /// state in the collection since `recorded`, taken before the read's
-    /// listing (`None`: unknown, a read an earlier pass started): such an
-    /// item may be newer than the listing. The store marks the states
-    /// recorded once the read is active as seen by it; this covers those
-    /// recorded before its first page.
+    /// guard threshold every missing item is read directly first; below it,
+    /// those a listing never overrules (`crate::asof`).
     async fn finish(
         &self,
         rec: &AccountRecord,
         cx: &Cx,
         col: &CollectionState,
         r: ReadId,
-        full: bool,
-        recorded: Option<u64>,
+        ended: Ended,
     ) -> Result<(), EngineError> {
         let (tenant, id) = (rec.tenant, col.id);
         let missing = self.read(tenant, move |s| s.unseen_count(id, r)).await?;
@@ -1227,56 +1455,28 @@ impl<S: Storage + 'static> Engine<S> {
             self.with_col(id, |rt| rt.changed = true);
         }
         let batch = self.inner.config.guard_batch.max(1);
-        let raced = recorded != Some(self.with_col(id, |rt| rt.recorded));
-        if missing > self.inner.config.guard_threshold || (missing > 0 && raced) {
+        let all = missing > self.inner.config.guard_threshold;
+        if all {
             tracing::info!(collection = %id, missing, "verifying missing items before deletion");
-            let mut from: Option<RemoteKey> = None;
-            loop {
-                let keys = self
-                    .read(tenant, move |s| s.unseen(id, r, from.as_ref(), batch))
-                    .await?;
-                let Some(last) = keys.last().cloned() else {
-                    break;
-                };
-                let more = keys.len() >= batch as usize;
-                let refs: Vec<RemoteRef> = keys
-                    .into_iter()
-                    .map(|key| RemoteRef {
-                        collection: col.remote.remote.clone(),
-                        key,
-                    })
-                    .collect();
-                let found = self.fetch(cx, refs).await?;
-                if !found.is_empty() {
-                    let mut page = ChangePage::new(Pass::Full, None, false);
-                    page.upserts = found;
-                    self.ingest(tenant, cx, col, page, Some(r), &mut Vec::new())
-                        .await?;
-                }
-                if !more {
-                    break;
-                }
-                from = Some(last);
-            }
+        }
+        let mut from: Option<RemoteKey> = None;
+        let mut more = missing > 0;
+        while more {
+            let (keys, mut known) = self
+                .read(tenant, move |s| {
+                    let keys = s.unseen(id, r, from.as_ref(), batch)?;
+                    let known = s.items_by_remote(id, &keys)?;
+                    Ok((keys, known))
+                })
+                .await?;
+            known.retain(|s| all || s.versions.is_some());
+            self.verify(tenant, cx, col, known, Some(r)).await?;
+            more = keys.len() >= batch as usize;
+            from = keys.last().cloned();
         }
         self.write(tenant, move |s| s.finish_full_read(id, r))
             .await?;
-        self.synced(rec, cx, col, full).await
-    }
-
-    /// Writes an incoming page, merged with the mutations still on their way
-    /// ([`project::rebase_page`]). Returns the mutations it left stale.
-    pub(crate) async fn commit_page(
-        &self,
-        tenant: TenantId,
-        codecs: Codecs,
-        mut w: PageWrite,
-    ) -> Result<(Seq, Vec<musubi_model::store::Pos>), EngineError> {
-        let (ov, index, now) = (self.inner.overlays.of(tenant), self.index(), self.now());
-        self.write(tenant, move |s| {
-            project::commit_page(s, &mut w, &codecs, &ov, now, index)
-        })
-        .await
+        self.synced(rec, cx, col, ended).await
     }
 
     /// [`Provider::fetch`] in calls of at most `limits.max_batch` refs.
@@ -1305,9 +1505,10 @@ impl<S: Storage + 'static> Engine<S> {
         rec: &AccountRecord,
         cx: &Cx,
         col: &CollectionState,
-        full: bool,
+        ended: Ended,
     ) -> Result<(), EngineError> {
         let now = self.now();
+        let full = ended == Ended::Full;
         let c = &self.inner.config;
         let no_delta = delta_support(&*cx.provider, col) == Some(DeltaSupport::None);
         let (full_reads, full_only, quiet, hashed) = self.with_col(col.id, |rt| {
@@ -1341,15 +1542,18 @@ impl<S: Storage + 'static> Engine<S> {
                 permanent: false,
             }
         });
-        self.set_status(rec.tenant, col.id, move |s| {
-            if full {
-                s.coverage = Coverage::Full;
-                s.full_read_at = Some(now);
-            }
-            s.synced_at = Some(now);
-            s.error = error;
-        })
-        .await?;
+        // A delta has no error to store: `full_reads` is 0 after it.
+        if ended != Ended::Delta {
+            self.set_status(rec.tenant, rec.id, col.id, move |s| {
+                if full {
+                    s.coverage = Coverage::Full;
+                    s.full_read_at = Some(now);
+                }
+                s.synced_at = Some(now);
+                s.error = error;
+            })
+            .await?;
+        }
         let push = self.ensure_channel(rec, cx, col).await?;
         let adaptive = || self.adaptive(rec.tenant, quiet, hashed);
         let every = match push {
@@ -1366,7 +1570,10 @@ impl<S: Storage + 'static> Engine<S> {
             Push::None => adaptive(),
         };
         let mut job = sync_job(rec.tenant, rec.id, col.id, Lane::Sync, now);
-        job.due = after(now, every);
+        let id = col.id;
+        let check = self.read(rec.tenant, move |s| s.next_check(id)).await?;
+        let due = after(now, every);
+        job.due = check.map_or(due, |at| due.min(at.max(now)));
         self.enqueue(job).await
     }
 
@@ -1584,11 +1791,12 @@ impl<S: Storage + 'static> Engine<S> {
                         continue;
                     };
                     match ingest::extension(kind, json.get(), r.indexed_until, until, row_limit) {
-                        Ok(rows) => out.push(SeriesExtension {
+                        Ok((rows, last)) => out.push(SeriesExtension {
                             entity: r.entity,
                             from: r.indexed_until,
                             rows,
                             indexed_until: until,
+                            last,
                         }),
                         Err(e) => tracing::warn!(entity = %r.entity, error = %e, "series index not extended"),
                     }
@@ -1605,29 +1813,94 @@ impl<S: Storage + 'static> Engine<S> {
                 break;
             }
         }
-        self.enqueue(JobSpec {
-            tenant,
-            lane: Lane::Background,
-            kind: JobKind::ExtendIndex,
-            priority: -10,
-            due: after(now, c.extend_every),
-            dedup: Some("extend".into()),
-        })
-        .await
+        self.enqueue(extend_job(tenant, after(now, c.extend_every)))
+            .await
     }
 
+    /// Prunes what the tenant's store kept longer than [`Config::retention`]
+    /// and asks for the next pass. The tenant's other writes run between its
+    /// steps. A run whose clock is in doubt is skipped
+    /// ([`TenantStore::prune_clock`]). SQLite reuses the freed pages, so
+    /// `main.db` stops growing once a retention period is full; it never
+    /// shrinks.
+    ///
+    /// [`Config::retention`]: crate::Config::retention
+    async fn maintain(&self, tenant: TenantId) -> Result<(), EngineError> {
+        let c = &self.inner.config;
+        let now = self.now();
+        // Out of range keeps everything.
+        let cut = now.saturating_sub(c.retention).unwrap_or(Timestamp::MIN);
+        match self.write(tenant, move |s| s.prune_clock(now, cut)).await? {
+            PruneClock::Steady => {
+                let mut p = PruneInfo::default();
+                let mut next = Some(PruneStep::default());
+                while let Some(step) = next {
+                    p = p.and(self.write(tenant, move |s| s.prune(cut, step)).await?);
+                    next = p.next;
+                }
+                tracing::info!(
+                    %tenant,
+                    changes = p.changes,
+                    tombstones = p.tombstones,
+                    raw = p.raw,
+                    conflicts = p.conflicts,
+                    mutations = p.mutations,
+                    oldest = p.oldest.0,
+                    "tenant pruned"
+                );
+            }
+            PruneClock::Behind { newest } => {
+                tracing::warn!(%tenant, %now, %newest, "pruning skipped once: the clock is behind what is stored")
+            }
+            PruneClock::Ahead { last } => {
+                tracing::warn!(%tenant, %now, %last, "pruning skipped once: the clock is ahead by more than the retention, or the node was off that long")
+            }
+        }
+        self.enqueue(maintain_job(tenant, after(now, c.maintain_every)))
+            .await
+    }
+
+    /// Whether, once called, `account` has the reason of its mark
+    /// `ReauthRequired` on its collections and was not reconnected since. Asked
+    /// inside a write of `main.db`: a reason written later then wins, and one
+    /// written before is seen.
+    pub(crate) fn refused(&self, account: AccountId) -> impl Fn() -> bool + Send + 'static {
+        let (rev, inner) = (self.revision(account), self.inner.clone());
+        move || {
+            let map = inner.accounts.lock().unwrap_or_else(|e| e.into_inner());
+            let refused = map.get(&account).and_then(|rt| rt.refused);
+            refused.is_some_and(|r| r >= rev)
+        }
+    }
+
+    /// Changes the status of a collection of `account`. A refused account
+    /// keeps the stored error, which says why it needs a new sign-in; only the
+    /// `missing_scope` marker replaces it, as [`Engine::require_reauth`] keeps
+    /// that one.
     async fn set_status(
         &self,
         tenant: TenantId,
+        account: AccountId,
         id: CollectionId,
         f: impl FnOnce(&mut CollectionStatus) + Send + 'static,
     ) -> Result<(), EngineError> {
+        let refused = self.refused(account);
+        let seen = self.with_col(id, |rt| rt.synced_at);
         self.write(tenant, move |s| {
             let Some(col) = s.collections()?.into_iter().find(|c| c.id == id) else {
                 return Ok(());
             };
             let mut status = col.status;
+            status.synced_at = status.synced_at.max(seen);
+            let stored = status.error.clone();
             f(&mut status);
+            let marker = status
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message == MISSING_SCOPE);
+            if !marker && refused() {
+                status.error = stored;
+            }
             s.set_collection_state(id, &status)
         })
         .await
@@ -1640,7 +1913,7 @@ impl<S: Storage + 'static> Engine<S> {
         self.read(tenant, |s| s.collections()).await
     }
 
-    async fn collection(
+    pub(crate) async fn collection(
         &self,
         tenant: TenantId,
         id: CollectionId,

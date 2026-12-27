@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use musubi_engine::{CommitSink, Codecs, Config, DecodeFn, Engine, Providers};
+use musubi_engine::{CommitSink, Codecs, Config, DecodeFn, Engine, Exception, Exceptions, Providers};
 use musubi_model::capability::{
     DeltaSupport, KindCapabilities, Limits, ProviderId, PushSupport, RecurrenceSupport, ZoneSupport,
 };
@@ -125,9 +125,9 @@ impl H {
             musubi_store_sqlite::outbox::Outbox::open(&outbox).unwrap(),
         ));
         let writer = outbox.clone();
-        storage.set_outbox_writer(Arc::new(move |t, recomputed, d, stale| {
+        storage.set_outbox_writer(Arc::new(move |t, step| {
             assert_eq!(t, TENANT);
-            writer.lock().unwrap().insert_deliveries(recomputed, d, stale)
+            writer.lock().unwrap().step(step)
         }));
         let control = Arc::new(SqliteControl::open(&dir.0.join("control.db")).unwrap());
         control.insert_tenant(TENANT).unwrap();
@@ -159,6 +159,8 @@ impl H {
         let mut config = Config {
             guard_threshold: 0,
             callback: Some("https://musubi.example.test/push".parse().unwrap()),
+            // A lost wake-up must fail the test, not end within its wait.
+            max_sleep: None,
             ..Config::default()
         };
         tune(&mut config);
@@ -169,8 +171,7 @@ impl H {
                 &control,
                 vault.clone(),
                 &clock,
-                &fake,
-                Codecs::default(),
+                Providers::new().with(Arc::new(fake.clone()), Codecs::default()),
                 &commits,
                 &config,
             ),
@@ -208,13 +209,17 @@ impl H {
 
     /// A new engine over the same stores with these codecs.
     fn engine_codecs(&self, vault: Arc<dyn TokenVault>, codecs: Codecs) -> TestEngine {
+        self.engine_providers(vault, Providers::new().with(Arc::new(self.fake.clone()), codecs))
+    }
+
+    /// A new engine over the same stores that serves `providers`.
+    fn engine_providers(&self, vault: Arc<dyn TokenVault>, providers: Providers) -> TestEngine {
         engine_for(
             &self.storage,
             &self.control,
             vault,
             &self.clock,
-            &self.fake,
-            codecs,
+            providers,
             &self.commits,
             &self.config,
         )
@@ -245,8 +250,14 @@ impl H {
         self.clock.advance(SignedDuration::try_from(d).unwrap());
     }
 
+    /// Queues the discovery that a sign-in of the account queues.
+    fn connect(&self) {
+        let rec = self.control.account(ACCOUNT).unwrap().unwrap();
+        self.control.enqueue(&self.engine.discovery(&rec)).unwrap();
+    }
+
     async fn connect_and_sync(&self) {
-        self.engine.connect(ACCOUNT).await.unwrap();
+        self.connect();
         self.engine.run_until_idle().await.unwrap();
     }
 
@@ -354,17 +365,16 @@ impl H {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn engine_for(
     storage: &Arc<SqliteStorage>,
     control: &Arc<SqliteControl>,
     vault: Arc<dyn TokenVault>,
     clock: &ManualClock,
-    fake: &FakeProvider,
-    codecs: Codecs,
+    providers: Providers,
     commits: &Arc<Mutex<Vec<Seq>>>,
     config: &Config,
 ) -> TestEngine {
+    PerThread::install();
     let commits = commits.clone();
     let sink: CommitSink = Arc::new(move |tenant, head| {
         assert_eq!(tenant, TENANT);
@@ -372,7 +382,7 @@ fn engine_for(
     });
     Engine::new(
         storage.clone(),
-        Providers::new().with(Arc::new(fake.clone()), codecs),
+        providers,
         control.clone(),
         vault,
         Arc::new(clock.clone()),
@@ -396,14 +406,26 @@ fn ts(s: &str) -> Timestamp {
     s.parse().unwrap()
 }
 
-/// Waits until `f` holds, failing after five seconds.
+/// Lets `d` pass in paused time, which moves only while no task and no store
+/// call can run on. After it, everything that was going on has ended or waits
+/// for a lock, for a held provider call or for a timer later than `d`. Panics
+/// on a multi-thread runtime and in a test that already paused its time.
+async fn idle_for(d: Duration) {
+    tokio::time::pause();
+    tokio::time::sleep(d).await;
+    tokio::time::resume();
+}
+
+/// Longest wait for what must come. A step can cost tens of syncs, so a busy
+/// disk decides how long it takes; only a failing test waits this long.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Waits until `f` holds, failing after [`PATIENCE`].
 async fn until(mut f: impl FnMut() -> bool) {
-    for _ in 0..500 {
-        if f() {
-            return;
-        }
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "condition not reached");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("condition not reached");
 }
 

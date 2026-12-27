@@ -8,10 +8,11 @@
 //! `/v1/stream`, the signal a test waits on for committed changes. [`Rng`]
 //! makes every random choice reproducible from a printed seed.
 
-use std::io::{BufRead, BufReader};
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufRead, BufReader, ErrorKind};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,12 +48,26 @@ pub fn config(listen: SocketAddr, data: &Path, g: &FakeGoogle) -> Value {
     })
 }
 
-/// A free loopback port. The node rebinds it on every restart: the fake's
-/// channels deliver to the address in the configuration.
+/// An address for a server the caller starts, restarts included: no other
+/// call, test process or outgoing connection gets it meanwhile.
+///
+/// Linux only: the IP is this process's own, and only Linux answers on all of
+/// `127.0.0.0/8` without setup. A port the system hands out on `127.0.0.1`
+/// never collides with it. The port is below the range the system hands out,
+/// past those a server on `0.0.0.0` has.
 pub fn free_addr() -> SocketAddr {
-    // shortcut: another process may take the port before the node binds it; fine on a test runner.
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr")
+    static PORT: AtomicU16 = AtomicU16::new(10_000);
+    // A pid has at most 22 bits (`PID_MAX_LIMIT`).
+    let [_, a, b, c] = std::process::id().to_be_bytes();
+    let ip = Ipv4Addr::new(127, 128 | a, b, c);
+    loop {
+        let addr = SocketAddr::from((ip, PORT.fetch_add(1, Ordering::Relaxed)));
+        match TcpListener::bind(addr) {
+            Ok(_) => return addr,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+            Err(e) => panic!("bind {addr}: {e}"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -61,7 +76,8 @@ struct Log {
     closed: bool,
 }
 
-/// A child process whose stderr is collected; killed (SIGKILL) on drop.
+/// A child process whose stderr is collected; killed (SIGKILL) on drop. A drop
+/// by a panic prints the end of its log: a failed request says only "internal".
 pub struct Daemon {
     child: Child,
     log: Arc<(Mutex<Log>, Condvar)>,
@@ -130,10 +146,30 @@ impl Daemon {
         .expect("log waiter")
     }
 
+    /// Whether the node started by [`Self::serve`] writes the WAL of `main.db`
+    /// ahead with zeros, which it says before it listens; `None` if it does
+    /// not say.
+    pub fn writes_wal_ahead(&self) -> Option<bool> {
+        const SAYS: &str = "musubi-syncd: WAL of main.db written ahead: ";
+        let line = self.wait_line(SAYS, Duration::ZERO)?;
+        let (_, ahead) = line.split_once(SAYS).expect("the line has it");
+        let ahead = ahead.split(' ').next().expect("a word");
+        Some(ahead.parse().expect("true or false"))
+    }
+
     /// The last `n` stderr lines.
     pub fn tail(&self, n: usize) -> String {
         let log = self.log.0.lock().expect("log");
         log.lines[log.lines.len().saturating_sub(n)..].join("\n")
+    }
+
+    /// Kills the process and returns everything it wrote to stderr.
+    pub fn into_log(mut self) -> String {
+        self.kill();
+        let (log, closed) = &*self.log;
+        let log = log.lock().expect("log");
+        let log = closed.wait_while(log, |l| !l.closed).expect("log");
+        log.lines.join("\n")
     }
 
     /// Process id.
@@ -182,6 +218,19 @@ fn wait_any(log: &(Mutex<Log>, Condvar), needles: &[&str], timeout: Duration) ->
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.kill();
+        if std::thread::panicking() {
+            // Killed, so the reader comes to the end of the log.
+            if let Ok(log) = self.log.0.lock()
+                && let Ok(log) = self.log.1.wait_while(log, |l| !l.closed)
+            {
+                let from = log.lines.len().saturating_sub(40);
+                eprintln!(
+                    "log of process {}:\n{}",
+                    self.pid(),
+                    log.lines[from..].join("\n")
+                );
+            }
+        }
     }
 }
 
@@ -422,5 +471,23 @@ impl Api {
     ) -> reqwest::Result<(u16, Value)> {
         let path = format!("/v1/changes?since={since}&limit={limit}");
         self.call("GET", &path, Some(key), None).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_free_address_stays_free() {
+        let addr = free_addr();
+        let _same_port = TcpListener::bind(("127.0.0.1", addr.port()));
+        let _any: Vec<_> = (0..200)
+            .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind"))
+            .collect();
+        let _others: Vec<_> = (0..200)
+            .map(|_| TcpListener::bind(free_addr()).expect("bind"))
+            .collect();
+        TcpListener::bind(addr).expect("still free");
     }
 }

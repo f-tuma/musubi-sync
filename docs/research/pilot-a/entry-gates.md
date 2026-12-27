@@ -22,13 +22,17 @@ deferred); the copy of `main.db` in section 4 is the only one.
 | --- | --- | --- | --- |
 | E1 | CI green on the pinned commit | **PASS** | `ca516fe`: push run [49145421583](https://github.com/f-tuma/musubi-sync/actions/runs/49145421583), `test`, `conformance`, `deny`, `clippy`, `fmt`, `image` green; `bench-smoke` green on PR #113 ([49143128141](https://github.com/f-tuma/musubi-sync/actions/runs/49143128141)). Earlier `d112848`: [49121368699](https://github.com/f-tuma/musubi-sync/actions/runs/49121368699) |
 | E2 | Power loss, 200 rounds, on the pinned commit | **PASS** | `ca516fe`: `workflow_dispatch` run [49156605410](https://github.com/f-tuma/musubi-sync/actions/runs/49156605410), job `powerloss`: `ok rounds=200`; `d112848`: [49126060238](https://github.com/f-tuma/musubi-sync/actions/runs/49126060238); section 1 |
-| E3 | Backup and restore drill | **DEFERRED** | the owner deferred backups; A3 not run |
-| E4 | Scheduled backup | **DEFERRED** | as E3; no backup timer installed |
+| E3 | Backup and restore drill | **DEFERRED** | the owner deferred backups; A3 not run. Since 2026-12-23 done on a made-up node: `restore-drill.md` |
+| E4 | Scheduled backup | **DEFERRED** | as E3; no backup timer installed. Since 2026-12-23 not a gate of Pilot A (plan 2.3) |
 | E5 | Error reporting, scrubbed | **PASS** | Rustrak events `83310219-5d3b-440e-acc6-5b44007d5f3f` (`d112848`) and `1df63832-4a8c-4989-9c19-124ecf162866` (`ca516fe`); section 2 |
 | E6 | Monitoring | **PASS** | two days of hourly captures without a problem, uptime and cron monitors `ok`; section 3 |
 | E7 | Verifier and canary, one full cycle | **PASS** on `ca516fe` | canary PASS; verifier FAIL on `d112848` (musubi-sync bug, fixed in #113), PASS on `ca516fe` after a one-off full read; section 4 |
 | E8 | Shortcut triage merged | **PASS** | `docs/research/pilot-a/shortcuts.md`, #108 |
 | E9 | Stop and rollback rehearsed | **PASS** | section 5 |
+
+**For the redeploy** (`028b7ddf8927b7e01c6db9bc6889bab5486a74d5`, 2026-12-23; `../../ops/pilot-a-redeploy.md`
+section 1): E1 **PASS** (`scripts/ci.sh`, 25 of 25 steps), E2 **PASS** (LazyFS and dm-log-writes,
+`../phase3/powerloss.md` sections 5 and 6), E3 **PASS** on a made-up node (`restore-drill.md`), E4 not a gate.
 
 The owner started the pilot on the real accounts on 2026-12-14 with E3/E4 still deferred; see
 `run-log.md`.

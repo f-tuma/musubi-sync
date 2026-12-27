@@ -1,5 +1,5 @@
 //! Type test of the paging contract (docs/plan/phase1.md, K0): the `Provider`
-//! interface can be implemented without `unsafe` or `todo!()`, and a consumer
+//! interface can be implemented in full and without `unsafe`, and a consumer
 //! written against it handles empty mid-stream pages, cursor resume, deltas,
 //! expired cursors and window reads. Phase 2 K0: a collection with ctag+etag
 //! delta lists its full read as stubs whose bodies come from `fetch`.

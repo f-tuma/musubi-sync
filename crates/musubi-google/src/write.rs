@@ -16,8 +16,9 @@
 //!   from `sent_at` on.
 //! - **People:** `createContact` with the client key in `clientData`,
 //!   `updateContact` with the etag in the body and `updatePersonFields`,
-//!   `deleteContact` (no etag: compared by a `get` first). One People write
-//!   or `locate` at a time per account.
+//!   `deleteContact` (no etag: compared by a `get` first). One contact is
+//!   delivered at a time per Google user, whichever accounts are theirs: the
+//!   caller takes [`GoogleProvider::turn`] before it records a write as sent.
 //!
 //! An update sends only the top-level fields that differ from the base, and
 //! `null` for a removed one: Google keeps everything else as stored. The
@@ -38,25 +39,31 @@
 //! and the write is [`Rejection::RemoteIdCollision`], never an overwrite.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, Weak};
 
 use jiff::{SignedDuration, Timestamp};
 use musubi_model::provider::Provider;
 use musubi_model::remote::RemoteRef;
+use musubi_model::store::CanonicalJson;
 use musubi_model::{
     AccountCx, AccountId, ApplyOutcome, CollectionRef, EntityKind, Located, PlacementId,
-    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, SyncError, Validator,
-    WriteOp, WriteRequest,
+    ProviderWrite, Raw, Rejection, RemoteKey, RemoteObject, SendUpdates, StoreError, SyncError,
+    Validator, WriteOp, WriteRequest,
 };
 use reqwest::header::{IF_MATCH, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::encode::{INSTANCES, event_view, same_task};
-use crate::people::PERSON_FIELDS;
-use crate::provider::{GoogleProvider, Target, classify, join, permanent, raw_object, retry_after};
+use crate::people::{PERSON_FIELDS, written};
+use crate::provider::{
+    GoogleProvider, Target, body, classify, join, permanent, raw_object, retry_after,
+};
+use crate::tasks::list_error;
 
 /// `clientData` key of the People marker; its value is the client key, the
 /// placement id in text form (plan 5.3).
@@ -82,15 +89,70 @@ const UPDATABLE: &[&str] = &[
     "urls",
 ];
 
-/// One lock per account for People writes.
-// shortcut: per process and per AccountId, so two daemons or two tenants on one Google user can still write at once; upgrade to a lock keyed by the Google user across processes if O8's limit shows up as People errors.
-#[derive(Debug, Default)]
-pub(crate) struct PeopleLocks(Mutex<HashMap<AccountId, Arc<futures_util::lock::Mutex<()>>>>);
+/// The Google user (`sub`) an account belongs to.
+/// It reads a store, so it runs on the blocking pool.
+pub(crate) type UserOf = Arc<dyn Fn(AccountId) -> Result<String, StoreError> + Send + Sync>;
+
+/// The locks that are held or waited for.
+type Locks<K> = Mutex<HashMap<K, Weak<tokio::sync::Mutex<()>>>>;
+
+/// Who delivers a contact: Google asks for one mutate request at a time per
+/// user (O8), and two tenants may connect the same one. The node is the only
+/// process on its accounts (`musubi-syncd` holds the data directory's lock),
+/// so the order lives in memory. The accounts of a user take turns, each with
+/// the first of its own queue: a tenant that writes a thousand contacts does
+/// not make another wait for them.
+pub(crate) struct PeopleLocks {
+    user_of: UserOf,
+    accounts: Locks<AccountId>,
+    users: Locks<String>,
+}
+
+/// The turn to deliver one contact, until dropped ([`GoogleProvider::turn`]).
+#[derive(Debug)]
+pub struct PeopleTurn {
+    _user: OwnedMutexGuard<()>,
+    _account: OwnedMutexGuard<()>,
+}
+
+/// The lock of `key`; waiters get it in the order of asking.
+async fn acquire<K: Eq + Hash>(locks: &Locks<K>, key: K) -> OwnedMutexGuard<()> {
+    let lock = {
+        let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, l| l.strong_count() > 0);
+        let known = map.get(&key).and_then(Weak::upgrade);
+        known.unwrap_or_else(|| {
+            let new = Arc::default();
+            map.insert(key, Arc::downgrade(&new));
+            new
+        })
+    };
+    lock.lock_owned().await
+}
 
 impl PeopleLocks {
-    fn of(&self, account: AccountId) -> Arc<futures_util::lock::Mutex<()>> {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(account).or_default().clone()
+    pub(crate) fn new(user_of: UserOf) -> Self {
+        Self {
+            user_of,
+            accounts: Mutex::default(),
+            users: Mutex::default(),
+        }
+    }
+
+    /// Waits for the account's turn. An unknown user is an error, not a write
+    /// out of turn.
+    async fn turn(&self, account: AccountId) -> Result<PeopleTurn, SyncError> {
+        let of_account = acquire(&self.accounts, account).await;
+        let user_of = self.user_of.clone();
+        let user = match tokio::task::spawn_blocking(move || user_of(account)).await {
+            Ok(user) => user.map_err(|e| SyncError::Transient(e.into()))?,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => return Err(SyncError::Transient(e.into())),
+        };
+        Ok(PeopleTurn {
+            _user: acquire(&self.users, user).await,
+            _account: of_account,
+        })
     }
 }
 
@@ -213,25 +275,65 @@ pub(crate) fn changes(old: &Map<String, Value>, new: &Map<String, Value>) -> Map
 
 /// One changed occurrence of an event body ([`INSTANCES`]).
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Instance {
     /// Suffix of the instance event id.
     id: String,
+    /// The original start of the occurrence, as `recurrenceOverrides` has it.
+    recurrence_id: String,
     patch: Map<String, Value>,
     /// Comparable views of the occurrence, unchanged and changed.
     before: Map<String, Value>,
     after: Map<String, Value>,
 }
 
-/// The exceptions an applied series update `req` made of its occurrences
-/// ([`INSTANCES`]), each its own event now: its key and the
-/// `recurrenceOverrides` member it takes over from the series. The
-/// engine's `Codecs::exceptions`.
-pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String)> {
+/// What Google holds of an [`Instance`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// The occurrence as the series has it.
+    Unchanged,
+    /// What we write.
+    Ours,
+    /// Anything else: changed or cancelled by someone, or nothing.
+    Changed,
+}
+
+impl Instance {
+    fn seen(&self, now: Option<&RemoteObject>) -> Seen {
+        let now = now.and_then(|o| object(&o.raw).ok());
+        match now.and_then(|m| content(&m)) {
+            Some(c) if c == self.after => Seen::Ours,
+            Some(c) if c == self.before => Seen::Unchanged,
+            _ => Seen::Changed,
+        }
+    }
+
+    /// `out`, a refusal naming the occurrence.
+    fn named(&self, out: ApplyOutcome) -> ApplyOutcome {
+        match out {
+            ApplyOutcome::Rejected {
+                rejection: Rejection::Other(why),
+                ..
+            } => ApplyOutcome::rejected(Rejection::Other(format!(
+                "occurrence {}: {why}",
+                self.recurrence_id
+            ))),
+            out => out,
+        }
+    }
+}
+
+/// The occurrences the series update `req` makes events of their own
+/// ([`INSTANCES`]): the engine's `Exceptions::of`, each the event's key, the
+/// `recurrenceOverrides` member it takes over from the series and the content
+/// it is to have, as [`holds`] compares it.
+pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String, CanonicalJson)> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Entry {
         id: String,
         recurrence_id: String,
+        after: Map<String, Value>,
     }
     let WriteOp::Update { target, body, .. } = &req.op else {
         return Vec::new();
@@ -247,9 +349,23 @@ pub fn exceptions(req: &WriteRequest) -> Vec<(RemoteKey, String)> {
         .into_iter()
         .map(|e| {
             let key = RemoteKey(format!("{}_{}", target.key.0, e.id));
-            (key, e.recurrence_id)
+            let after = serde_json::value::to_raw_value(&e.after).expect("a JSON object");
+            (key, e.recurrence_id, after)
         })
         .collect()
+}
+
+/// Whether the event `raw` has the content `wanted` of [`exceptions`]. A
+/// cancelled one has none.
+pub fn holds(raw: &Raw, wanted: &CanonicalJson) -> bool {
+    let wanted = serde_json::from_str::<Map<String, Value>>(wanted.get());
+    object(raw).is_ok_and(|m| wanted.is_ok_and(|w| content(&m) == Some(w)))
+}
+
+/// The comparable view of an instance ([`event_view`]), none once cancelled.
+fn content(m: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let cancelled = m.get("status").and_then(Value::as_str) == Some("cancelled");
+    (!cancelled).then(|| event_view(m)).flatten()
 }
 
 /// The outcome of a write of a delivery that already wrote (`wrote`) an
@@ -270,7 +386,8 @@ fn after_write(
     }
 }
 
-/// The stored object from a write response, keyed by `id` or `resourceName`.
+/// The stored object from a write response, keyed by `id` or `resourceName`;
+/// an occurrence that is an event of its own names its series.
 fn stored(kind: EntityKind, body: &[u8]) -> Result<RemoteObject, SyncError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -278,6 +395,7 @@ fn stored(kind: EntityKind, body: &[u8]) -> Result<RemoteObject, SyncError> {
         id: Option<String>,
         resource_name: Option<String>,
         etag: Option<String>,
+        recurring_event_id: Option<String>,
     }
     let raw: Box<RawValue> =
         serde_json::from_slice(body).map_err(|e| permanent(format!("write response: {e}")))?;
@@ -288,7 +406,9 @@ fn stored(kind: EntityKind, body: &[u8]) -> Result<RemoteObject, SyncError> {
         _ => meta.id,
     }
     .ok_or_else(|| permanent("write response without a key"))?;
-    Ok(raw_object(&raw, &key, kind, meta.etag.as_deref()))
+    let mut object = raw_object(&raw, &key, kind, meta.etag.as_deref());
+    object.master = meta.recurring_event_id.map(RemoteKey);
+    Ok(object)
 }
 
 /// A `2xx` write answer: the stored object, or `Uncertain` when the body does
@@ -400,11 +520,7 @@ impl ProviderWrite for GoogleProvider {
         match o.target {
             Target::Calendar => self.apply_event(cx, req, o.collection).await,
             Target::Tasks(list) => self.apply_task(cx, req, list).await,
-            Target::People => {
-                let lock = self.people_locks.of(cx.account);
-                let _held = lock.lock().await;
-                self.apply_person(cx, req).await
-            }
+            Target::People => self.apply_person(cx, req).await,
         }
     }
 
@@ -412,11 +528,6 @@ impl ProviderWrite for GoogleProvider {
         let o = op(req)?;
         let found = |obj: Option<RemoteObject>| obj.map_or(Located::Absent, Located::found);
         match (&req.op, o.target) {
-            (WriteOp::Update { target, .. } | WriteOp::Delete { target, .. }, Target::People) => {
-                let lock = self.people_locks.of(cx.account);
-                let _held = lock.lock().await;
-                Ok(found(self.current(cx, target.clone()).await?))
-            }
             // shortcut: a series update with instances is located by the series alone, so a lost answer is resent and the resend finds its instances ours (`patch_instances`); locate the instances too if a resend ever costs more than one read each.
             (WriteOp::Update { target, .. } | WriteOp::Delete { target, .. }, _) => {
                 Ok(found(self.current(cx, target.clone()).await?))
@@ -441,8 +552,6 @@ impl ProviderWrite for GoogleProvider {
                     .await
             }
             (WriteOp::Create { client_key, .. }, Target::People) => {
-                let lock = self.people_locks.of(cx.account);
-                let _held = lock.lock().await;
                 self.locate_person(cx, client_key, req.sent_at).await
             }
             _ => Err(permanent("unknown write operation")),
@@ -451,6 +560,22 @@ impl ProviderWrite for GoogleProvider {
 }
 
 impl GoogleProvider {
+    /// Waits for the account's turn to deliver an entity of `kind`: one
+    /// contact at a time per Google user, `None` for the other kinds. Held
+    /// from before a write is recorded as sent until its answer, `locate`
+    /// included: `locate` takes a lost create for absent some minutes after
+    /// `sent_at`, so the time in the queue must not count.
+    pub async fn turn(
+        &self,
+        account: AccountId,
+        kind: EntityKind,
+    ) -> Result<Option<PeopleTurn>, SyncError> {
+        match kind {
+            EntityKind::Contact => self.people_locks.turn(account).await.map(Some),
+            _ => Ok(None),
+        }
+    }
+
     async fn apply_event(
         &self,
         cx: &AccountCx,
@@ -650,8 +775,7 @@ impl GoogleProvider {
                     .into_iter()
                     .filter(|(k, _)| UPDATABLE.contains(&k.as_str()))
                     .map(|(k, _)| {
-                        // A removed list is sent empty: the field mask clears it.
-                        let v = new.get(&k).cloned().unwrap_or(Value::Array(Vec::new()));
+                        let v = written(&k, new.get(&k));
                         (k, v)
                     })
                     .collect();
@@ -713,11 +837,10 @@ impl GoogleProvider {
     /// only while it is no exception yet: the instance as `events.get` gives
     /// it (Google has one for every occurrence, changed or not) must still
     /// be the unchanged occurrence, or already ours (a resend). Anything
-    /// else is never written over: a `Conflict` when the series moved past
-    /// `validator` (the merge computes the occurrence anew), else someone's
-    /// exception, which no resend changes: `Rejected`. The `If-Match` is the
-    /// instance read's etag. `Ok(wrote)` once all are applied; else the
-    /// outcome of the delivery.
+    /// else is never written over ([`Self::instance_conflict`]). The
+    /// `If-Match` is the instance read's etag. A refusal names the
+    /// occurrence. `Ok(wrote)` once all are applied; else the outcome of the
+    /// delivery.
     async fn patch_instances(
         &self,
         cx: &AccountCx,
@@ -729,49 +852,72 @@ impl GoogleProvider {
         let col = &series.collection;
         let mut wrote = false;
         for i in instances.iter().filter(|i| !i.patch.is_empty()) {
-            let key = RemoteKey(format!("{}_{}", series.key.0, i.id));
             let at = RemoteRef {
                 collection: col.clone(),
-                key: key.clone(),
+                key: RemoteKey(format!("{}_{}", series.key.0, i.id)),
             };
-            let now = match self.current(cx, at).await {
+            let now = match self.current(cx, at.clone()).await {
                 Ok(now) => now,
                 Err(e) => return after_write(Err(e), wrote).map(Err),
             };
-            let seen = now
-                .as_ref()
-                .and_then(|o| object(&o.raw).ok())
-                .filter(|m| m.get("status") != Some(&"cancelled".into()))
-                .and_then(|m| event_view(&m));
-            if seen.as_ref() == Some(&i.after) {
+            let seen = i.seen(now.as_ref());
+            if seen == Seen::Ours {
                 continue;
             }
-            let (Some(now), true) = (now, seen.as_ref() == Some(&i.before)) else {
-                let out = match self.current(cx, series.clone()).await {
-                    // shortcut: our own earlier write of the instance, applied but never handed over (`deliver::hand_over` returned false) and changed at Google since, is refused here too, reporting a write that applied as rejected; a `Conflict` would resend forever over the unchanged series, so tell it apart only once such a hand-over failure is seen.
-                    Ok(Some(s)) if s.validator == *validator => ApplyOutcome::rejected(
-                        Rejection::Other("the occurrence is an exception on Google".into()),
-                    ),
-                    Ok(s) => ApplyOutcome::conflict(s),
-                    Err(e) => return after_write(Err(e), wrote).map(Err),
-                };
-                return after_write(Ok(out), wrote).map(Err);
+            let (Some(now), Seen::Unchanged) = (&now, seen) else {
+                let out = self.instance_conflict(cx, series, validator, i, now).await;
+                return after_write(out, wrote).map(Err);
             };
-            let mut url = self.url(&["calendars", &col.0, "events", &key.0]);
+            let mut url = self.url(&["calendars", &col.0, "events", &at.key.0]);
             url.query_pairs_mut()
                 .append_pair("sendUpdates", send_updates(req));
             let rb = self
                 .request(Method::PATCH, url, Some(&i.patch))
                 .header(IF_MATCH, &now.validator.0);
-            let out = self
+            let mut out = self
                 .finish_update(cx, rb, EntityKind::Event, "events.patch")
                 .await;
-            match after_write(out, wrote)? {
+            if matches!(out, Ok(ApplyOutcome::Conflict { .. })) {
+                // It changed since the read above.
+                out = match self.current(cx, at).await {
+                    Ok(now) if i.seen(now.as_ref()) == Seen::Changed => {
+                        self.instance_conflict(cx, series, validator, i, now).await
+                    }
+                    Ok(_) => out,
+                    Err(e) => Err(e),
+                };
+            }
+            match after_write(out.map(|out| i.named(out)), wrote)? {
                 ApplyOutcome::Applied { .. } => wrote = true,
                 out => return Ok(Err(out)),
             }
         }
         Ok(Ok(wrote))
+    }
+
+    /// The outcome for the occurrence `i` that Google holds as `now`, neither
+    /// unchanged nor ours: a `Conflict` with the series when that moved past
+    /// `validator` (the merge computes the occurrence anew), else with the
+    /// occurrence's own event, under its own key (someone changed or
+    /// cancelled it: the engine takes it over from the series). `Rejected`
+    /// when Google has no such occurrence.
+    async fn instance_conflict(
+        &self,
+        cx: &AccountCx,
+        series: &RemoteRef,
+        validator: &Validator,
+        i: &Instance,
+        now: Option<RemoteObject>,
+    ) -> Result<ApplyOutcome, SyncError> {
+        Ok(match self.current(cx, series.clone()).await? {
+            Some(s) if s.validator == *validator => match now {
+                Some(now) => ApplyOutcome::conflict(Some(now)),
+                None => i.named(ApplyOutcome::rejected(Rejection::Other(
+                    "Google has no such occurrence".into(),
+                ))),
+            },
+            s => ApplyOutcome::conflict(s),
+        })
     }
 
     /// Calendar and Tasks `patch` with `If-Match`.
@@ -847,11 +993,12 @@ impl GoogleProvider {
                     p.append_pair("pageToken", t);
                 }
             }
-            let body = self
-                .call(cx, self.http.get(url), Some(EntityKind::Task))
-                .await?;
-            let resp: Page =
-                serde_json::from_slice(&body).map_err(|e| permanent(format!("tasks.list: {e}")))?;
+            let resp = self.send(cx, self.http.get(url)).await?;
+            if !resp.status().is_success() {
+                return Err(list_error(resp, cx.clock.now()).await);
+            }
+            let resp: Page = serde_json::from_slice(&body(resp).await?)
+                .map_err(|e| permanent(format!("tasks.list: {e}")))?;
             for item in resp.items {
                 let raw = Raw {
                     media_type: sent.media_type,
@@ -977,7 +1124,62 @@ fn person_id(key: &RemoteKey) -> Result<&str, SyncError> {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
+
     use super::*;
+
+    /// Without it the answer to a write of a changed occurrence takes the
+    /// event out of its series, which then shows the occurrence too.
+    #[test]
+    fn a_written_occurrence_keeps_its_series() {
+        let body = br#"{"id":"m_20261109T080000Z","etag":"\"2\"","recurringEventId":"m"}"#;
+        let o = stored(EntityKind::Event, body).unwrap();
+        assert_eq!(o.master, Some(RemoteKey("m".into())));
+        let o = stored(EntityKind::Event, br#"{"id":"m"}"#).unwrap();
+        assert_eq!(o.master, None);
+    }
+
+    /// One tenant has a queue of writes: the user's other tenant goes after
+    /// the one that is out, not after the queue.
+    #[test]
+    fn a_waiting_tenant_gets_its_turn_while_the_other_keeps_writing() {
+        // With one thread, a lookup is done when a task given after it is.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(turns_alternate());
+    }
+
+    async fn turns_alternate() {
+        let locks = PeopleLocks::new(Arc::new(|_| Ok("ada".into())));
+        let (busy, other) = (AccountId::from_u128(1), AccountId::from_u128(2));
+
+        let first = locks.turn(busy).await.unwrap();
+        let mut second = Box::pin(locks.turn(busy));
+        let mut waiting = Box::pin(locks.turn(other));
+        // Each is as far as it gets before the next one asks.
+        for turn in [&mut second, &mut waiting] {
+            assert!(turn.as_mut().now_or_never().is_none());
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(turn.as_mut().now_or_never().is_none());
+        }
+
+        drop(first);
+        let turn = tokio::select! {
+            biased;
+            _ = &mut second => panic!("jumped the queue"),
+            t = &mut waiting => t.unwrap(),
+        };
+        assert!(second.as_mut().now_or_never().is_none(), "two at once");
+        drop(turn);
+        drop(second.await.unwrap());
+
+        // Only the locks in use are kept.
+        let _third = locks.turn(other).await.unwrap();
+        assert_eq!(locks.accounts.lock().unwrap().len(), 1);
+        assert_eq!(locks.users.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn event_id_is_the_reserved_key_and_nothing_else() {

@@ -14,12 +14,13 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use super::answer::{Params, St, bad_request, error, not_found, ok, params, req_line};
+use super::faults::Endpoint;
+use super::instance::event_or_instance;
 use super::people::{self, masked, person_fields};
+use super::state::{is_cancelled, when};
 use super::tasks;
-use super::{
-    Endpoint, FakeGoogle, Params, St, State, bad_request, error, event_or_instance, is_cancelled,
-    not_found, ok, params, req_line, when,
-};
+use super::{FakeGoogle, State};
 
 impl FakeGoogle {
     /// Makes the next `times` writes to `endpoint` commit and then drop the
@@ -57,6 +58,10 @@ impl FakeGoogle {
     }
 }
 
+/// Marks the answer of a write that was handled, for [`FakeGoogle::answering`].
+#[derive(Clone)]
+pub(super) struct Committed;
+
 /// How the answer of a committed write is spoiled.
 #[derive(Clone, Copy)]
 pub(super) enum Spoil {
@@ -92,19 +97,21 @@ impl State {
     }
 }
 
-/// Ends the connection task without an answer; the panic hook is skipped.
-fn drop_answer() -> ! {
-    std::panic::resume_unwind(Box::new("answer lost after commit"))
-}
-
 /// Answers `resp` unless the answer is to be spoiled.
-fn finish(mut s: std::sync::MutexGuard<'_, State>, endpoint: Endpoint, resp: Response) -> Response {
+fn finish(
+    mut s: std::sync::MutexGuard<'_, State>,
+    endpoint: Endpoint,
+    mut resp: Response,
+) -> Response {
     match s.spoil(endpoint) {
-        None => resp,
+        None => {
+            resp.extensions_mut().insert(Committed);
+            resp
+        }
         Some(Spoil::Garbled) => (StatusCode::OK, "<html>garbled</html>").into_response(),
         Some(Spoil::Dropped) => {
             drop(s);
-            drop_answer()
+            crate::served::lose_answer()
         }
     }
 }
@@ -363,7 +370,8 @@ pub(super) async fn events_patch(
 /// the organizer's to `needsAction`, the organizer's earlier writes of
 /// replies included (docs/research/phase3/live-t9.md).
 fn reset_replies(event: &mut Value) {
-    for a in event["attendees"].as_array_mut().into_iter().flatten() {
+    let attendees = event.get_mut("attendees").and_then(Value::as_array_mut);
+    for a in attendees.into_iter().flatten() {
         if a["organizer"] != true {
             a["responseStatus"] = json!("needsAction");
         }
@@ -570,6 +578,15 @@ pub(super) async fn person_write(
     }
 }
 
+/// The fields `people.updateContact` takes at most one entry of.
+const SINGLETONS: [&str; 4] = ["biographies", "birthdays", "genders", "names"];
+
+/// The entry is of the contact source, as one without a source is taken.
+fn of_contact(entry: &Value) -> bool {
+    let source = &entry["metadata"]["source"]["type"];
+    source.as_str().is_none_or(|t| t == "CONTACT")
+}
+
 async fn update_contact(
     AxState(g): St,
     id: &str,
@@ -618,13 +635,22 @@ async fn update_contact(
     }
     let mut person = old.clone();
     for f in update.split(',') {
-        match patch.get(f) {
-            Some(v) if v.as_array().is_none_or(|a| !a.is_empty()) => person[f] = v.clone(),
-            _ => {
-                if let Some(o) = person.as_object_mut() {
-                    o.remove(f);
-                }
-            }
+        let sent = patch[f].as_array().cloned().unwrap_or_default();
+        if SINGLETONS.contains(&f) && sent.len() > 1 {
+            let msg = format!("person.{f} is a singleton for contact sources.");
+            return rpc(StatusCode::BAD_REQUEST, "INVALID_ARGUMENT", &msg);
+        }
+        // Data of other sources in the request is ignored, in the person kept.
+        let kept = old[f].as_array().cloned().unwrap_or_default();
+        let all: Vec<Value> = sent
+            .into_iter()
+            .filter(of_contact)
+            .chain(kept.into_iter().filter(|e| !of_contact(e)))
+            .collect();
+        if !all.is_empty() {
+            person[f] = all.into();
+        } else if let Some(o) = person.as_object_mut() {
+            o.remove(f);
         }
     }
     people::put_contact(&mut s, g.config.epoch, person);

@@ -12,14 +12,21 @@ use serde_json::Value;
 use super::value::{changed, member, moment};
 use crate::patch::{Doc, Map, Res, escape, head, head_parts, raw_value, refuse_fields, str_of};
 
-/// Years an open series is checked for, from its start or its last
-/// modification (`updated`, `created`, the body's DTSTAMP), the later.
+/// Years the VTIMEZONE of an open series (no COUNT or UNTIL, or one
+/// reaching further) covers, from its start or its last modification
+/// (`updated`, `created`, the body's DTSTAMP), the later.
 ///
-/// shortcut: a series without COUNT or UNTIL (or one reaching past the
-/// horizon) gets a VTIMEZONE checked against tzdb up to 30 years past its
-/// last modification; its zone needs `n`th-weekday yearly rules from that
-/// modification's year to the horizon (Cairo, Santiago and Nuuk are
-/// refused), extrapolated past it; upgrade if such zones need open series.
+/// Where the zone follows `n`th-weekday yearly rules from some year on,
+/// the VTIMEZONE ends in those rules and holds past the horizon as far as
+/// tzdb's own rule does. Where it does not (Africa/Cairo, America/Santiago,
+/// America/Nuuk), it lists every transition tzdb has up to the horizon and
+/// nothing after: a reader that takes the VTIMEZONE over its own zone data
+/// keeps the last offset from the horizon on. Every edit of the item's
+/// times, length, rules or overrides writes the VTIMEZONE anew from the
+/// tzdb then bundled, with the horizon counted from that edit
+/// ([`regenerated`]); so does one after a tzdb change that makes the old
+/// lines wrong for the item, and an item nobody edits keeps the lines it
+/// has.
 const HORIZON_YEARS: i16 = 30;
 
 /// The wall times an item's VTIMEZONE must cover.
@@ -27,7 +34,8 @@ const HORIZON_YEARS: i16 = 30;
 struct Reach {
     from: DateTime,
     to: DateTime,
-    /// The series reaches the horizon: its zone must follow yearly rules.
+    /// The series reaches the horizon: its VTIMEZONE ends in the zone's
+    /// yearly rules where it has some, else at the horizon.
     open: bool,
 }
 
@@ -183,6 +191,10 @@ pub(super) fn zone_lines(
     times: &[(&str, &str)],
     stamp: Option<Timestamp>,
 ) -> Res<Option<Vec<String>>> {
+    if let Some(id) = name.strip_prefix('/') {
+        let rule = item.get("timeZones").and_then(|z| z.get(name));
+        return super::custom_zone::lines(id, str_of(rule)).map(Some);
+    }
     let Ok(tz) = jiff::tz::db().get(name) else {
         return refuse_fields(vec!["timeZone".into()], "unknown time zone");
     };
@@ -446,10 +458,9 @@ fn vtimezone(name: &str, tz: &TimeZone, reach: Reach) -> Res<Vec<String>> {
                 let fixed = rules.iter().all(|o| o.rule.is_none());
                 (y <= newest || fixed).then(|| (year_start(y), rules))
             }) else {
-                return refuse_fields(
-                    vec!["timeZone".into(), "recurrenceRules".into()],
-                    "the zone's transitions follow no yearly rule",
-                );
+                // No yearly rule holds to the horizon (Cairo, Santiago,
+                // Nuuk): every transition tzdb has up to it, none guessed.
+                return lines_of(name, tz, explicit(tz, t0, t1, reach.from), t0, t1);
             };
             let before = cut.checked_sub(1.second()).unwrap_or(cut);
             let mut out = explicit(tz, t0, before, reach.from);
@@ -463,6 +474,18 @@ fn vtimezone(name: &str, tz: &TimeZone, reach: Reach) -> Res<Vec<String>> {
         }
         None => explicit(tz, t0, t1, reach.from),
     };
+    lines_of(name, tz, observances, t0, t1)
+}
+
+/// The VTIMEZONE lines of `observances`, checked against tzdb from `t0` to
+/// `t1`.
+fn lines_of(
+    name: &str,
+    tz: &TimeZone,
+    observances: Vec<Observance>,
+    t0: Timestamp,
+    t1: Timestamp,
+) -> Res<Vec<String>> {
     check(
         tz,
         observances.iter().flat_map(|o| onsets(o, t1)).collect(),
@@ -702,7 +725,7 @@ fn explicit(tz: &TimeZone, t0: Timestamp, t1: Timestamp, from: DateTime) -> Vec<
 }
 
 /// `±hhmm[ss]`.
-fn utc_offset(o: Offset) -> String {
+pub(super) fn utc_offset(o: Offset) -> String {
     let s = o.seconds();
     let sign = if s < 0 { '-' } else { '+' };
     let a = s.unsigned_abs();

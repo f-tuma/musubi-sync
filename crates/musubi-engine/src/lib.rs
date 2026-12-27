@@ -10,46 +10,59 @@
 //! Every committed page is reported to the [`CommitSink`] given at
 //! construction; the HTTP layer connects it to its change bus.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use http::Uri;
 use jiff::Timestamp;
+use jiff::civil::DateTime;
 use musubi_model::capability::{ProviderId, SchedulingMode};
 use musubi_model::control::{
-    AccountRecord, AccountState, ChannelRecord, Job, JobKind, JobSpec, Lane,
+    AccountRecord, AccountState, Alarm, ChannelRecord, Job, JobKind, JobSpec, Lane,
 };
 use musubi_model::event::PatchObject;
-use musubi_model::provider::{Clock, Limiter};
-use musubi_model::remote::{CollectionRef, RemoteKey};
-use musubi_model::store::CollectionState;
-use musubi_model::write::{CodecWrite, KindWrite, Unsupported, WriteRequest};
+use musubi_model::provider::Limiter;
+use musubi_model::remote::{CollectionRef, Cursor, RemoteKey};
+use musubi_model::store::{CollectionState, Include};
+use musubi_model::write::{CodecWrite, KindWrite, Unsupported};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, EntityKind,
-    Event, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task, TenantId,
-    TenantStore, TokenVault,
+    Event, ItemId, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task,
+    TenantId, TenantStore, TokenVault,
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 mod accept;
+mod asof;
 mod attendee;
 mod deliver;
+mod edits;
+mod exceptions;
 mod ingest;
 mod jobs;
 mod merge;
 mod overlay;
 mod project;
+mod reapply;
 mod redecode;
+mod restore;
+mod schedule;
+mod series;
+mod storable;
 mod task_index;
 mod writer;
 
 pub use accept::{Acceptance, Body, Proposal, Submitted};
-pub use deliver::RecordLog;
-pub use deliver::resolve::{Resolve, Resolved, candidates};
+pub use deliver::resolve::{Resolve, Resolved, candidates, deleted_candidates};
 pub use deliver::status::MutationStatus;
+pub use deliver::{Durable, RecordLog};
+pub use exceptions::{Exception, Exceptions};
 pub use overlay::OVERLAY_CAP;
+pub use restore::Restoring;
 
 use writer::Writer;
 
@@ -161,19 +174,23 @@ pub struct Codecs {
     /// object before the answer finds our item. `None`: the provider names
     /// the object itself.
     pub created_key: Option<CreatedKeyFn>,
-    /// The occurrences an applied update of a series made exceptions of
-    /// their own at the provider (Google's instances), each its key and the
-    /// `recurrenceOverrides` member it takes over. The delivery hands them over before it records the write.
-    /// `None`: the provider keeps exceptions in the series.
-    pub exceptions: Option<ExceptionsFn>,
+    /// How the provider keeps the changed occurrences of a series as objects
+    /// of their own (Google's instances). An incoming page takes each over
+    /// from the series. `None`: it keeps them in the series.
+    pub exceptions: Option<Exceptions>,
     /// The address under which the account answers invitations in a
     /// collection: its own attendee there may change its reply (plan 5.5,
     /// K8). `None`, or a collection it gives none for: no reply is written.
     pub own_address: Option<OwnAddressFn>,
+    /// The content of a series without its exceptions but those that may be
+    /// at the given times, in the zone of the series, so that a mutation is
+    /// checked without reading the exceptions it does not concern. `None`, or
+    /// an object it gives none for: the whole content is read.
+    pub excerpt: Option<ExcerptFn>,
 }
 
-/// [`Codecs::exceptions`].
-pub type ExceptionsFn = fn(&WriteRequest) -> Vec<(RemoteKey, String)>;
+/// [`Codecs::excerpt`].
+pub type ExcerptFn = fn(&Raw, &BTreeSet<DateTime>) -> Option<Raw>;
 
 /// [`Codecs::own_address`].
 pub type OwnAddressFn = fn(&CollectionRef) -> Option<String>;
@@ -193,11 +210,23 @@ impl Codecs {
     }
 }
 
+/// The turn of one delivery, given back when dropped.
+pub type Turn = Box<dyn Send>;
+
+/// Waits for the turn of an account to deliver an entity of a kind; `None`
+/// where the provider sets no order.
+pub type TurnFn = Arc<
+    dyn Fn(AccountId, EntityKind) -> BoxFuture<'static, Result<Option<Turn>, SyncError>>
+        + Send
+        + Sync,
+>;
+
 /// The providers an engine serves, by [`ProviderId`]; an account's provider
 /// selects its instance (plan 3.6). The engine never branches on the id.
 #[derive(Clone, Default)]
 pub struct Providers {
     map: HashMap<ProviderId, (Arc<dyn Provider>, Codecs)>,
+    turns: HashMap<ProviderId, TurnFn>,
 }
 
 impl Providers {
@@ -213,6 +242,26 @@ impl Providers {
         self
     }
 
+    /// Provider `id` orders deliveries: each takes its turn from `turns`
+    /// before it is recorded as sent, and holds it until it is answered.
+    pub fn with_turns(mut self, id: ProviderId, turns: TurnFn) -> Self {
+        self.turns.insert(id, turns);
+        self
+    }
+
+    /// Waits for the turn of a delivery, where the provider sets an order.
+    async fn turn(
+        &self,
+        id: &ProviderId,
+        account: AccountId,
+        kind: EntityKind,
+    ) -> Result<Option<Turn>, SyncError> {
+        match self.turns.get(id) {
+            Some(turns) => turns(account, kind).await,
+            None => Ok(None),
+        }
+    }
+
     fn get(&self, id: &ProviderId) -> Option<&(Arc<dyn Provider>, Codecs)> {
         self.map.get(id)
     }
@@ -226,14 +275,18 @@ impl<S: Storage> Inner<S> {
         kind: EntityKind,
         client_key: &RemoteKey,
     ) -> Result<Option<RemoteKey>, StoreError> {
+        Ok(self
+            .codecs(col)?
+            .and_then(|c| c.created_key)
+            .and_then(|f| f(&col.remote.remote, kind, client_key)))
+    }
+
+    /// The codecs of the provider of `col`; `None` without its account.
+    fn codecs(&self, col: &CollectionState) -> Result<Option<Codecs>, StoreError> {
         let Some(rec) = self.control.account(col.account)? else {
             return Ok(None);
         };
-        Ok(self
-            .providers
-            .get(&rec.provider)
-            .and_then(|(_, c)| c.created_key)
-            .and_then(|f| f(&col.remote.remote, kind, client_key)))
+        Ok(self.providers.get(&rec.provider).map(|(_, c)| *c))
     }
 
     /// What the account may write of participants in `cols` (plan 5.5):
@@ -254,6 +307,37 @@ impl<S: Storage> Inner<S> {
         }
         Ok(attendee::Attendance::of(cols, found))
     }
+
+    /// Whether a provider of the series at `placements` keeps its exceptions
+    /// as objects of their own ([`Codecs::exceptions`]), and has any.
+    fn exceptions_apart<T: TenantStore>(
+        &self,
+        store: &T,
+        targets: &[(CollectionId, Option<ItemId>)],
+    ) -> Result<accept::Apart, StoreError> {
+        let cols = store.collections()?;
+        let mut apart = accept::Apart::No;
+        for (col, item) in targets {
+            let Some(c) = cols.iter().find(|c| c.id == *col) else {
+                continue;
+            };
+            let rec = self.control.account(c.account)?;
+            let codecs = rec.and_then(|r| self.providers.get(&r.provider).map(|(_, c)| *c));
+            if codecs.is_none_or(|c| c.exceptions.is_none()) {
+                continue;
+            }
+            let item = item.map(|id| store.item(id, Include::default()));
+            let held = match item.transpose()?.flatten() {
+                Some(i) => !store.exceptions_of(c.id, &[i.key])?.is_empty(),
+                None => false,
+            };
+            if held {
+                return Ok(accept::Apart::Objects { held });
+            }
+            apart = accept::Apart::Objects { held };
+        }
+        Ok(apart)
+    }
 }
 
 /// Who delivers the invitations of `col` (plan 5.5): its own mode, else its
@@ -267,6 +351,15 @@ fn scheduled(p: &dyn Provider, col: &CollectionState) -> bool {
 }
 
 impl<S: Storage> Engine<S> {
+    /// When a read of `col` last worked: the stored time, or a newer one of
+    /// this process that had nothing to write with it.
+    pub fn synced_at(&self, col: &CollectionState) -> Option<Timestamp> {
+        let map = self.inner.collections.lock();
+        let map = map.unwrap_or_else(|e| e.into_inner());
+        let seen = map.get(&col.id).and_then(|rt| rt.synced_at);
+        col.status.synced_at.max(seen)
+    }
+
     /// The channel of the participants of events in `col` (plan 5.5, proposal
     /// 14.6): `provider` where its provider delivers invitations, else
     /// `none`. Phase 3 has no local participants.
@@ -314,6 +407,11 @@ pub struct Config {
     pub rediscover_every: Duration,
     /// Moving the occurrence index horizon.
     pub extend_every: Duration,
+    /// Pruning of a tenant's store.
+    pub maintain_every: Duration,
+    /// How long the change journal and deleted items are kept. A client whose
+    /// cursor is older needs a new initial sync ([`StoreError::CursorTooOld`]).
+    pub retention: Duration,
     /// Push callback; `None` disables push channels.
     pub callback: Option<Uri>,
     /// More items missing from a full read than this are verified one by one
@@ -325,8 +423,10 @@ pub struct Config {
     pub sync_concurrency: usize,
     /// Concurrent jobs of the background lane.
     pub background_concurrency: usize,
-    /// How often an idle scheduler looks for due jobs.
-    pub tick: Duration,
+    /// Longest sleep of a lane with a free slot: bounds the delay of a job
+    /// whose wake-up was lost ([`Engine::late_wakes`]). `None` never makes one
+    /// up, so that a test sees the loss.
+    pub max_sleep: Option<Duration>,
     /// A tenant writer without a write for this long drops its store handle.
     pub writer_idle: Duration,
     /// Adaptive polling (plan 7.2) of a collection without an open push
@@ -371,12 +471,14 @@ impl Default for Config {
             poll_every_push: Duration::from_secs(3600),
             rediscover_every: Duration::from_secs(6 * 3600),
             extend_every: DAY,
+            maintain_every: DAY,
+            retention: 30 * DAY,
             callback: None,
             guard_threshold: 20,
             guard_batch: 50,
             sync_concurrency: 16,
             background_concurrency: 4,
-            tick: Duration::from_millis(50),
+            max_sleep: Some(schedule::MAX_SLEEP),
             writer_idle: Duration::from_secs(30),
             poll_active: PollBounds {
                 min: Duration::from_secs(15),
@@ -416,12 +518,12 @@ struct Inner<S: Storage> {
     providers: Providers,
     control: Arc<dyn ControlStore>,
     vault: Arc<dyn TokenVault>,
-    clock: Arc<dyn Clock>,
+    clock: Arc<dyn Alarm>,
     sink: CommitSink,
     config: Config,
     writers: Mutex<HashMap<TenantId, Arc<Writer<S::Tenant>>>>,
-    /// Wakes a lane (by [`lane_ix`]) before its next tick.
-    wake: [Notify; 2],
+    /// See [`Engine::late_wakes`].
+    late_wakes: Arc<AtomicU64>,
     // shortcut: in-process only; two engine processes on one control store could
     // run two jobs of one collection at once. Upgrade to a lease per collection then.
     locks: Mutex<HashMap<CollectionId, Arc<tokio::sync::Mutex<()>>>>,
@@ -431,7 +533,8 @@ struct Inner<S: Storage> {
     /// Reconnects per account (see [`Engine::account_writes`]); in-process
     /// like the jobs it guards against.
     reconnects: Arc<Mutex<HashMap<AccountId, u64>>>,
-    // Same shortcut, and lost on restart: one extra full read or watch request per restart.
+    /// In-process only: a restart costs each collection at most one extra full
+    /// read or watch request.
     collections: Mutex<HashMap<CollectionId, CollectionRt>>,
     /// The last [`Engine::touch`] of each tenant. Lost on restart by design
     /// (plan 7.3): at most one normal interval.
@@ -450,12 +553,40 @@ struct AccountRt {
     limiter: Arc<dyn Limiter>,
     /// `limits.max_concurrency_per_account` (plan 7.4); `None` without a limit.
     running: Option<Arc<Semaphore>>,
+    /// Jobs turned away because of that limit, longest wait first.
+    waiting: VecDeque<JobSpec>,
     blocked_until: Option<Timestamp>,
-    unauthorized: bool,
+    /// The reconnect revision ([`Engine::account_writes`]) at which the last
+    /// job was refused as `Unauthorized`; `None` after one that worked.
+    unauthorized: Option<u64>,
+    /// The reconnect revision at which the account's collections got (or are
+    /// getting) the reason of its mark `ReauthRequired`: until a reconnect no
+    /// job that still runs replaces it.
+    refused: Option<u64>,
+    /// Held while a discovery stores the collections it found and while a
+    /// refused account gets its reason on each of them and then its mark: no
+    /// collection is added to a marked account without the reason.
+    listing: Arc<tokio::sync::Mutex<()>>,
     /// Discoveries started since the engine started.
     discoveries: u64,
     /// The start number (of `discoveries`) of the last discovery that worked.
     discovered: u64,
+}
+
+impl AccountRt {
+    /// A slot for `job` (`None` without a limit), else the job waits. Both under
+    /// the lock of the accounts: a slot given back later finds the job.
+    fn slot(&mut self, job: &JobSpec) -> Result<Option<OwnedSemaphorePermit>, TryAcquireError> {
+        self.waiting.retain(|w| w.kind != job.kind);
+        let Some(running) = &self.running else {
+            return Ok(None);
+        };
+        let slot = running.clone().try_acquire_owned();
+        if slot.is_err() {
+            self.waiting.push_back(job.clone());
+        }
+        slot.map(Some)
+    }
 }
 
 /// In-memory per-collection state: full reads ended since the last delta
@@ -469,6 +600,8 @@ struct CollectionRt {
     push_refused_until: Option<Timestamp>,
     /// Reads in a row without a change (plan 7.2).
     quiet: u32,
+    /// The last listing read to its end: the stored cursor starts a new one.
+    listed: bool,
     /// The running read wrote a change (an upsert or a removal).
     changed: bool,
     /// The provider gives synthetic `musubi:sha256:` validators (plan 7.2).
@@ -476,9 +609,14 @@ struct CollectionRt {
     /// When a read of it last asked for a rediscovery, with the account's
     /// [`AccountRt::discoveries`] then; cleared by a read that works.
     rediscovered: Option<(Timestamp, u64)>,
-    /// Provider states of its items the delivery worker recorded
-    /// ([`Engine::recording`]), counted before each write.
-    recorded: u64,
+    /// Where the last listing of it that got to its end leaves off (`None`
+    /// inside: the provider gave no cursor); `None` before this process
+    /// finished one. The stored cursor may be of the middle of one, which it
+    /// only resumes.
+    listed_to: Option<Option<Cursor>>,
+    /// End of the last delta that worked. Newer than the stored
+    /// `CollectionStatus::synced_at` while deltas find nothing to write.
+    synced_at: Option<Timestamp>,
 }
 
 /// The guard of [`Engine::account_writes`].
@@ -513,7 +651,7 @@ impl<S: Storage + 'static> Engine<S> {
         providers: Providers,
         control: Arc<dyn ControlStore>,
         vault: Arc<dyn TokenVault>,
-        clock: Arc<dyn Clock>,
+        clock: Arc<dyn Alarm>,
         sink: CommitSink,
         config: Config,
     ) -> Self {
@@ -528,7 +666,7 @@ impl<S: Storage + 'static> Engine<S> {
                 sink,
                 config,
                 writers: Default::default(),
-                wake: Default::default(),
+                late_wakes: Default::default(),
                 locks: Default::default(),
                 account_locks: Default::default(),
                 accounts: Default::default(),
@@ -541,12 +679,12 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
-    /// Starts discovery of an account left in `Connecting` by the OAuth
-    /// callback. Discovery moves it to `Active` and schedules its collections.
-    pub async fn connect(&self, account: AccountId) -> Result<(), EngineError> {
-        let rec = self.account(account).await?.ok_or(StoreError::NotFound)?;
-        self.enqueue(discover_job(rec.tenant, account, self.now()))
-            .await
+    /// The discovery a sign-in of `rec` queues, due now: it moves a new account
+    /// from `Connecting` to `Active` and schedules the account's collections. It
+    /// is stored in one transaction with the sign-in: without it nothing of the
+    /// account would run.
+    pub fn discovery(&self, rec: &AccountRecord) -> JobSpec {
+        discover_job(rec.tenant, rec.id, self.now())
     }
 
     /// The lock over account writes, held by a reconnect (`POST
@@ -769,49 +907,48 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(channels.len())
     }
 
-    /// Starts the scheduler: each lane leases due jobs up to its concurrency.
+    /// Queues the pruning of `tenants`, due now. Call once at startup with
+    /// every tenant: discovery queues it only once it succeeds.
+    pub async fn queue_maintain(&self, tenants: Vec<TenantId>) -> Result<(), EngineError> {
+        let now = self.now();
+        for tenant in tenants {
+            self.enqueue(maintain_job(tenant, now)).await?;
+        }
+        Ok(())
+    }
+
+    /// How often since the start a due job had no wake-up and was found only by
+    /// the bound on a lane's sleep. Anything but 0 is a fault of the scheduler.
+    pub fn late_wakes(&self) -> u64 {
+        self.inner.late_wakes.load(Ordering::Relaxed)
+    }
+
+    /// Starts the scheduler: each lane leases due jobs up to its concurrency
+    /// and otherwise sleeps until the next one is due.
     pub fn start(&self) -> Running {
         let c = &self.inner.config;
         let lanes = [
             (Lane::Sync, c.sync_concurrency),
             (Lane::Background, c.background_concurrency),
         ];
+        let start = |(lane, slots): (Lane, usize)| {
+            let engine = self.clone();
+            tokio::spawn(schedule::run(schedule::LaneLoop {
+                control: self.inner.control.clone(),
+                clock: self.inner.clock.clone(),
+                lane,
+                slots: slots.max(1),
+                lease_for: c.lease_for,
+                max_sleep: c.max_sleep,
+                late_wakes: self.inner.late_wakes.clone(),
+                execute: move |job| {
+                    let engine = engine.clone();
+                    async move { engine.execute(job).await }
+                },
+            }))
+        };
         Running {
-            tasks: lanes
-                .into_iter()
-                .map(|(lane, n)| tokio::spawn(self.clone().lane_loop(lane, n.max(1))))
-                .collect(),
-        }
-    }
-
-    async fn lane_loop(self, lane: Lane, concurrency: usize) {
-        let slots = Arc::new(Semaphore::new(concurrency));
-        loop {
-            let free = slots.available_permits();
-            if free > 0 {
-                let (now, lease_for) = (self.now(), self.inner.config.lease_for);
-                let limit = u32::try_from(free).unwrap_or(u32::MAX);
-                match self
-                    .ctl(move |c| c.lease_due(lane, now, limit, lease_for))
-                    .await
-                {
-                    Ok(jobs) => {
-                        for job in jobs {
-                            let Ok(slot) = slots.clone().acquire_owned().await else {
-                                return;
-                            };
-                            let engine = self.clone();
-                            tokio::spawn(async move {
-                                engine.execute(job).await;
-                                drop(slot);
-                            });
-                        }
-                    }
-                    Err(e) => tracing::warn!(?lane, error = %e, "leasing jobs failed"),
-                }
-            }
-            let wake = self.inner.wake[lane_ix(lane)].notified();
-            let _ = tokio::time::timeout(self.inner.config.tick, wake).await;
+            tasks: lanes.into_iter().map(start).collect(),
         }
     }
 
@@ -850,20 +987,52 @@ impl<S: Storage + 'static> Engine<S> {
         }
     }
 
+    /// Extends the job's lease every third of it, and returns when the job is
+    /// to be given up: the lease is lost, or a third of it is left. That end is
+    /// fixed by the lease held, not by the calls: one that takes longer is not
+    /// waited for, and one that fails is tried again until then. So the job
+    /// stops before another runner can take it.
     async fn heartbeat(&self, job: &Job) {
         let lease_for = self.inner.config.lease_for;
+        let beat = lease_for / 3;
         let (id, lease) = (job.id, job.lease);
+        let give_up = |until| before(until, beat);
+        let mut end = give_up(job.lease_until);
+        let mut next = before(end, beat);
         loop {
-            tokio::time::sleep(lease_for / 3).await;
+            tokio::time::sleep(self.until(next)).await;
             let now = self.now();
-            if let Err(e) = self
-                .ctl(move |c| c.extend_lease(id, lease, now, lease_for))
-                .await
-            {
-                tracing::warn!(job = id.0, error = %e, "lease lost; job abandoned");
-                return;
+            let left = self.until(end);
+            let extended = if left.is_zero() {
+                None
+            } else {
+                let call = self.ctl(move |c| c.extend_lease(id, lease, now, lease_for));
+                tokio::time::timeout(left, call).await.ok()
+            };
+            match extended {
+                Some(Ok(until)) => {
+                    end = give_up(until);
+                    next = before(end, beat);
+                }
+                Some(Err(EngineError::Store(StoreError::LeaseLost))) => {
+                    tracing::warn!(job = id.0, "lease lost; job abandoned");
+                    return;
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(job = id.0, error = %e, "extending the lease failed; trying again");
+                    next = after(self.now(), beat / 4).min(end);
+                }
+                None => {
+                    tracing::warn!(job = id.0, "lease runs out; job abandoned");
+                    return;
+                }
             }
         }
+    }
+
+    /// How long until `t`; zero once it passed.
+    fn until(&self, t: Timestamp) -> Duration {
+        Duration::try_from(t.duration_since(self.now())).unwrap_or_default()
     }
 
     fn now(&self) -> Timestamp {
@@ -882,22 +1051,7 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     async fn enqueue(&self, spec: JobSpec) -> Result<(), EngineError> {
-        let (lane, due) = (spec.lane, spec.due);
-        self.ctl(move |c| c.enqueue(&spec).map(drop)).await?;
-        // A job due soon (a coalesced push) runs when due, not up to a tick
-        // later; later jobs are found by the tick.
-        let wait = due.duration_since(self.now());
-        if wait <= jiff::SignedDuration::from_secs(1) {
-            let wait = Duration::try_from(wait).unwrap_or_default();
-            let inner = Arc::downgrade(&self.inner);
-            tokio::spawn(async move {
-                tokio::time::sleep(wait).await;
-                if let Some(inner) = inner.upgrade() {
-                    inner.wake[lane_ix(lane)].notify_one();
-                }
-            });
-        }
-        Ok(())
+        self.ctl(move |c| c.enqueue(&spec).map(drop)).await
     }
 
     async fn account(&self, account: AccountId) -> Result<Option<AccountRecord>, EngineError> {
@@ -938,7 +1092,7 @@ impl<S: Storage + 'static> Engine<S> {
             let mut s = storage.open(tenant)?;
             let head = s.head()?;
             let keys = |c: &_, k, key: &_| inner.created_key(c, k, key);
-            project::project(&mut s, tenant, &ov, index, &keys)?;
+            project::project(&mut s, tenant, &ov, index, &keys, &|c| inner.codecs(c))?;
             // Replayed: deliveries cut short by a restart resume now.
             delivery.wake(tenant);
             Ok((s, head))
@@ -1017,15 +1171,12 @@ async fn blocking<R: Send + 'static>(
     }
 }
 
-fn lane_ix(lane: Lane) -> usize {
-    match lane {
-        Lane::Sync => 0,
-        Lane::Background => 1,
-    }
-}
-
 fn after(t: Timestamp, d: Duration) -> Timestamp {
     t.saturating_add(d).unwrap_or(Timestamp::MAX)
+}
+
+fn before(t: Timestamp, d: Duration) -> Timestamp {
+    t.saturating_sub(d).unwrap_or(Timestamp::MIN)
 }
 
 /// `NotFound` from a step that deletes something means it is done already.
@@ -1033,6 +1184,28 @@ fn gone_ok(r: Result<(), EngineError>) -> Result<(), EngineError> {
     match r {
         Err(EngineError::Store(StoreError::NotFound)) => Ok(()),
         r => r,
+    }
+}
+
+/// The tenant's next move of the occurrence index horizon.
+fn extend_job(tenant: TenantId, due: Timestamp) -> JobSpec {
+    upkeep_job(tenant, JobKind::ExtendIndex, "extend", due)
+}
+
+/// The tenant's next pruning.
+fn maintain_job(tenant: TenantId, due: Timestamp) -> JobSpec {
+    upkeep_job(tenant, JobKind::Maintain, "maintain", due)
+}
+
+/// A periodic job of a tenant, queued at most once per `dedup`.
+fn upkeep_job(tenant: TenantId, kind: JobKind, dedup: &str, due: Timestamp) -> JobSpec {
+    JobSpec {
+        tenant,
+        lane: Lane::Background,
+        kind,
+        priority: -10,
+        due,
+        dedup: Some(dedup.into()),
     }
 }
 
@@ -1065,6 +1238,13 @@ mod tests {
     use super::*;
 
     const TENANT: TenantId = TenantId::from_u128(0x7e);
+
+    /// The tests of the engine run without this bound, so only this one sees
+    /// a node that lost it.
+    #[test]
+    fn a_sleep_of_a_node_ends_after_30_seconds() {
+        assert_eq!(Config::default().max_sleep, Some(Duration::from_secs(30)));
+    }
 
     fn collection(name: String) -> RemoteCollection {
         RemoteCollection::new(

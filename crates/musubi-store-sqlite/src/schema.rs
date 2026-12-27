@@ -10,7 +10,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::Result;
 
 /// `MAIN_MIGRATIONS[i]` takes a tenant file from version `i` to `i + 1`.
-pub(crate) const MAIN_MIGRATIONS: &[&str] = &[MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4, MAIN_V5];
+pub(crate) const MAIN_MIGRATIONS: &[&str] = &[
+    MAIN_V1, MAIN_V2, MAIN_V3, MAIN_V4, MAIN_V5, MAIN_V6, MAIN_V7, MAIN_V8, MAIN_V9,
+];
 
 /// Schema version this binary writes.
 pub(crate) const MAIN_VERSION: u32 = MAIN_MIGRATIONS.len() as u32;
@@ -123,16 +125,63 @@ CREATE TABLE conflict_mutations(
 CREATE INDEX conflict_mutations_conflict ON conflict_mutations(conflict);
 "#;
 
+/// Version 6: what is known of the versions an item went through
+/// (`musubi_model::store::Versions`). `items.versions` is its JSON without
+/// `check_at`, which is a column of its own (µs since the epoch) so that the
+/// items due for a direct read are found by index. Both are NULL for an item
+/// whose state came only from listings, as every item of an older file.
+const MAIN_V6: &str = r#"
+ALTER TABLE items ADD COLUMN versions TEXT;
+ALTER TABLE items ADD COLUMN check_at INTEGER;
+CREATE INDEX items_check ON items(collection, check_at) WHERE check_at IS NOT NULL;
+"#;
+
+/// Version 7: the deliveries the provider confirmed, each written with the
+/// provider's state (`musubi_model::store::Settled`). `mutation` is a position
+/// of the accept log, which is never used again, and `sent_at` (µs since the
+/// epoch) that of the `Sent` the provider answered: a row speaks for that send
+/// of that delivery and for no other. It proves the delivery `synced` until
+/// the outbox has its `Outcome`; the next rows written remove it then.
+const MAIN_V7: &str = r#"
+CREATE TABLE settled_deliveries(
+  mutation INTEGER NOT NULL, placement BLOB NOT NULL, sent_at INTEGER NOT NULL,
+  PRIMARY KEY(mutation, placement)) WITHOUT ROWID;
+"#;
+
+/// Version 8: the changed occurrences of a series that a write of ours makes
+/// events of their own at a provider that keeps them apart
+/// (`musubi_model::store::PendingException`). `key` is the provider's key of
+/// that event, `occurrence` the member of `recurrenceOverrides` it takes over,
+/// `mutation` the last position of the accept log the write carries, `wanted`
+/// the document the provider is to hold there. `state` has no `CHECK`: a new
+/// one is refused by the reader that does not know it, not by the file.
+const MAIN_V8: &str = r#"
+CREATE TABLE pending_exceptions(
+  placement BLOB NOT NULL, occurrence TEXT NOT NULL, key TEXT NOT NULL,
+  entity BLOB NOT NULL, mutation INTEGER NOT NULL, wanted TEXT NOT NULL,
+  state TEXT NOT NULL, PRIMARY KEY(placement, occurrence)) WITHOUT ROWID;
+"#;
+
+/// Version 9: the deliveries refused for good, each written with the entity
+/// without the refused edit (`musubi_model::store::Answer::Refused`). The
+/// columns are those of `settled_deliveries`, but for `outcome`, the JSON the
+/// delivery fails with: a refusal is final, so it speaks for every send.
+const MAIN_V9: &str = r#"
+CREATE TABLE refused_deliveries(
+  mutation INTEGER NOT NULL, placement BLOB NOT NULL, outcome TEXT NOT NULL,
+  PRIMARY KEY(mutation, placement)) WITHOUT ROWID;
+"#;
+
 /// Occurrences longer than this (7 days, µs) are found through `occurrences_long`
 /// and `occurrences_kind_long`; the literals in [`MAIN_V1`], [`MAIN_V3`] and in
 /// the range query must match it.
 pub(crate) const LONG_SPAN: i64 = 7 * 24 * 3600 * 1_000_000;
 
-/// Schema version stored in a tenant or control file; 0 if it has none yet.
-/// Schema version of the file at `path` without changing it: a missing file
-/// is 0. The probe is read-only, so it never checkpoints WAL frames a newer
-/// binary left behind. Without a `-wal` the main file is complete and is read
-/// `immutable`, because even a read-only open would create `-wal` and `-shm`.
+/// Schema version of the file at `path` without changing it or its `-wal`: a
+/// missing file is 0. The probe is read-only, so it never checkpoints WAL frames
+/// a newer binary left behind; a `-wal` without its `-shm` gets a new `-shm`,
+/// which is only an index of it. Without a `-wal` the main file is complete and is
+/// read `immutable`, because even a read-only open would create `-wal` and `-shm`.
 pub(crate) fn probe_version(path: &std::path::Path) -> Result<u32> {
     match open_probe(path)? {
         Some(c) => main_version(&c),
@@ -140,8 +189,9 @@ pub(crate) fn probe_version(path: &std::path::Path) -> Result<u32> {
     }
 }
 
-/// A read-only connection to the file at `path` that never changes it (see
-/// [`probe_version`]); `None` if the file is missing.
+/// A read-only connection to the file at `path` that never changes it or its
+/// `-wal`, but may create a `-shm` (see [`probe_version`]); `None` if the file is
+/// missing.
 pub(crate) fn open_probe(path: &std::path::Path) -> Result<Option<Connection>> {
     use rusqlite::OpenFlags;
     if !path.exists() {
@@ -214,7 +264,7 @@ pub(crate) fn migrate(c: &mut Connection, steps: &[&str]) -> Result<()> {
 
 /// `CONTROL_MIGRATIONS[i]` takes a `control.db` from version `i` to `i + 1`
 /// (docs/plan/phase2.md 4.3). Version 1 is the phase-1 schema.
-pub(crate) const CONTROL_MIGRATIONS: &[&str] = &[CONTROL, CONTROL_V2, CONTROL_V3];
+pub(crate) const CONTROL_MIGRATIONS: &[&str] = &[CONTROL, CONTROL_V2, CONTROL_V3, CONTROL_V4];
 
 /// Version 2: the account's discovered endpoint (JSON [`musubi_model::provider::Endpoint`])
 /// and the kinds it has no permission for (JSON array of entity kinds).
@@ -230,8 +280,16 @@ const CONTROL_V3: &str = r#"
 ALTER TABLE tenants ADD COLUMN deleted_at INTEGER;
 "#;
 
+/// Version 4: the account's own error (`ControlStore::set_account_error`), all
+/// three NULL without one.
+const CONTROL_V4: &str = r#"
+ALTER TABLE accounts ADD COLUMN err_message TEXT;
+ALTER TABLE accounts ADD COLUMN err_at INTEGER;
+ALTER TABLE accounts ADD COLUMN err_permanent INTEGER;
+"#;
+
 /// `OUTBOX_MIGRATIONS[i]` takes a tenant's `outbox.db` from version `i` to `i + 1`.
-pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1, OUTBOX_V2];
+pub(crate) const OUTBOX_MIGRATIONS: &[&str] = &[OUTBOX_V1, OUTBOX_V2, OUTBOX_V3, OUTBOX_V4];
 
 /// `outbox.db` (docs/plan/phase3.md 4.2). `meta` keys: `schema`, `applied`,
 /// `durable`, `restored_from`, `restored_at_pos`, `restored_keys_from`. A key in `mutations_idem`
@@ -264,6 +322,24 @@ CREATE TABLE lost_in_restore(
 /// ([`SentBody::write`](musubi_model::store::SentBody::write)), for `locate`.
 const OUTBOX_V2: &str = r#"
 ALTER TABLE deliveries ADD COLUMN sent BLOB;
+"#;
+
+/// `deliveries.ended_at`: when the applier wrote the delivery's end (`synced`,
+/// `conflict`, `failed` or `cancelled`); a replay after a crash may write it
+/// later, never earlier. The retention of a mutation counts from it. For a
+/// delivery that ended before this version it counts from the migration.
+const OUTBOX_V3: &str = r#"
+ALTER TABLE deliveries ADD COLUMN ended_at INTEGER;
+UPDATE deliveries SET ended_at = unixepoch() * 1000000
+  WHERE state IN ('synced', 'conflict', 'failed', 'cancelled');
+"#;
+
+/// `mutations.edits`: what of the patch is a change, as a JSON array of
+/// pointers ([`Mutation::edits`](musubi_model::store::Mutation::edits));
+/// NULL when it is not known, as for every mutation accepted before this
+/// version.
+const OUTBOX_V4: &str = r#"
+ALTER TABLE mutations ADD COLUMN edits TEXT;
 "#;
 
 /// Brings a `control.db` to the last of [`CONTROL_MIGRATIONS`]. A phase-1 file
@@ -456,10 +532,14 @@ mod tests {
             MAIN_V3,
             MAIN_V4,
             MAIN_V5,
+            MAIN_V6,
+            MAIN_V7,
+            MAIN_V8,
+            MAIN_V9,
             "ALTER TABLE raw ADD COLUMN extra INTEGER NOT NULL DEFAULT 7",
         ];
         migrate(&mut c, &next).unwrap();
-        assert_eq!(main_version(&c).unwrap(), 6);
+        assert_eq!(main_version(&c).unwrap(), 10);
         let extra: i64 = c
             .query_row("SELECT extra FROM raw", [], |r| r.get(0))
             .unwrap();
@@ -469,8 +549,8 @@ mod tests {
         assert!(matches!(
             err.0,
             StoreError::SchemaTooNew {
-                found: 6,
-                supported: 5
+                found: 10,
+                supported: 9
             }
         ));
     }
@@ -529,7 +609,7 @@ mod tests {
             [],
         )
         .unwrap();
-        migrate(&mut c, MAIN_MIGRATIONS).unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..5]).unwrap();
         assert_eq!(main_version(&c).unwrap(), 5);
         let one = |q: &str| -> i64 { c.query_row(q, [], |r| r.get(0)).unwrap() };
         assert_eq!(
@@ -547,11 +627,133 @@ mod tests {
         ));
     }
 
-    /// `OUTBOX_V2` keeps every row of an `OUTBOX_V1` file; existing
-    /// deliveries have no sent write. A binary that knows only `OUTBOX_V1`
-    /// refuses the result.
+    /// `MAIN_V6` keeps every item of a `MAIN_V5` file and knows no version of
+    /// any. A binary that knows only `MAIN_V5` refuses the result.
     #[test]
-    fn outbox_v2_adds_sent_and_keeps_rows() {
+    fn v6_adds_item_versions_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..5]).unwrap();
+        c.execute(
+            "INSERT INTO items(id, collection, key, entity, kind, validator, raw_hash,
+               schema_version, mapping_version) VALUES
+               (x'01', x'c0', 'e', x'e1', 'event', 'v', x'00', 2, 3)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..6]).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 6);
+        let kept: i64 = c
+            .query_row(
+                "SELECT count(*) FROM items WHERE key = 'e' AND validator = 'v'
+                   AND versions IS NULL AND check_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+        let err = migrate(&mut c, &MAIN_MIGRATIONS[..5]).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 6,
+                supported: 5
+            }
+        ));
+    }
+
+    /// `MAIN_V7` keeps the placements of a `MAIN_V6` file and knows no
+    /// confirmed delivery. A binary that knows only `MAIN_V6` refuses the
+    /// result.
+    #[test]
+    fn v7_adds_settled_deliveries_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..6]).unwrap();
+        c.execute(
+            "INSERT INTO conflict_mutations(pos, conflict) VALUES (5, 1)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..7]).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 7);
+        let count = |t: &str| -> i64 {
+            c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("conflict_mutations"), 1);
+        assert_eq!(count("settled_deliveries"), 0);
+        let err = migrate(&mut c, &MAIN_MIGRATIONS[..6]).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 7,
+                supported: 6
+            }
+        ));
+    }
+
+    /// `MAIN_V8` keeps the rows of a `MAIN_V7` file and knows no pending
+    /// exception; a binary that knows no `MAIN_V8` refuses the file.
+    #[test]
+    fn v8_adds_pending_exceptions_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..7]).unwrap();
+        c.execute(
+            "INSERT INTO settled_deliveries(mutation, placement, sent_at) VALUES (5, x'01', 9)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..8]).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 8);
+        let count = |t: &str| -> i64 {
+            c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("settled_deliveries"), 1);
+        assert_eq!(count("pending_exceptions"), 0);
+        let err = migrate(&mut c, &MAIN_MIGRATIONS[..7]).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 8,
+                supported: 7
+            }
+        ));
+    }
+
+    /// `MAIN_V9` keeps the rows of a `MAIN_V8` file and knows no refused
+    /// delivery; a binary that knows no `MAIN_V9` refuses the file.
+    #[test]
+    fn v9_adds_refused_deliveries_and_keeps_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..8]).unwrap();
+        c.execute(
+            "INSERT INTO settled_deliveries(mutation, placement, sent_at) VALUES (5, x'01', 9)",
+            [],
+        )
+        .unwrap();
+        migrate(&mut c, &MAIN_MIGRATIONS[..9]).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 9);
+        let count = |t: &str| -> i64 {
+            c.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("settled_deliveries"), 1);
+        assert_eq!(count("refused_deliveries"), 0);
+        let err = migrate(&mut c, &MAIN_MIGRATIONS[..8]).unwrap_err();
+        assert!(matches!(
+            err.0,
+            StoreError::SchemaTooNew {
+                found: 9,
+                supported: 8
+            }
+        ));
+    }
+
+    /// `OUTBOX_V2` and `V3` keep every row of an `OUTBOX_V1` file; existing
+    /// deliveries have no sent write, and one that ended did so at the
+    /// migration. A binary that knows only `OUTBOX_V1` refuses the result.
+    #[test]
+    fn outbox_migrations_add_columns_and_keep_rows() {
         let mut c = Connection::open_in_memory().unwrap();
         migrate(&mut c, &OUTBOX_MIGRATIONS[..1]).unwrap();
         c.execute_batch(
@@ -566,8 +768,17 @@ mod tests {
              INSERT INTO lost_in_restore VALUES ('k1', 1, 50);",
         )
         .unwrap();
-        migrate(&mut c, OUTBOX_MIGRATIONS).unwrap();
-        assert_eq!(main_version(&c).unwrap(), 2);
+        let before = crate::us(jiff::Timestamp::now()) - 1_000_000;
+        migrate(&mut c, &OUTBOX_MIGRATIONS[..3]).unwrap();
+        assert_eq!(main_version(&c).unwrap(), 3);
+        let ended: Vec<Option<i64>> = c
+            .prepare("SELECT ended_at FROM deliveries ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(ended[0].is_none() && ended[1] > Some(before), "{ended:?}");
         let rows: Vec<(String, i64, Option<i64>, bool, bool)> = c
             .prepare(
                 "SELECT state, attempts, sent_at, outcome IS NOT NULL, sent IS NULL
@@ -598,9 +809,77 @@ mod tests {
         assert!(matches!(
             err.0,
             StoreError::SchemaTooNew {
-                found: 2,
+                found: 3,
                 supported: 1
             }
         ));
+    }
+
+    /// `OUTBOX_V4` keeps every row of a filled `OUTBOX_V2` or `V3` file;
+    /// what of an existing mutation is a change is not known. A binary that
+    /// knows only `OUTBOX_V3` refuses the result.
+    #[test]
+    fn outbox_v4_adds_edits_and_keeps_rows() {
+        for from in [2, 3] {
+            let mut c = Connection::open_in_memory().unwrap();
+            migrate(&mut c, &OUTBOX_MIGRATIONS[..from]).unwrap();
+            c.execute_batch(
+                "INSERT INTO meta VALUES ('applied', 6), ('durable', 6);
+                 INSERT INTO mutations(pos, entity, kind, op, collection, base_rev, patch,
+                   idem_key, request_hash, accepted_at) VALUES
+                   (5, x'e1', 'event', 'create', x'c0', NULL, x'7b7d', 'k5', x'00', 100),
+                   (6, x'e1', 'event', 'update', NULL, 3, x'7b7d', 'k6', x'01', 200);
+                 INSERT INTO deliveries(mutation, placement, remote_key, state, attempts, sent_at,
+                   outcome, sent) VALUES
+                   (5, x'a1', 'r', 'synced', 1, 150, x'7b7d', x'01'),
+                   (6, x'a1', NULL, 'pending', 0, NULL, NULL, NULL);",
+            )
+            .unwrap();
+            if from == 3 {
+                c.execute(
+                    "UPDATE deliveries SET ended_at = 160 WHERE mutation = 5",
+                    [],
+                )
+                .unwrap();
+            }
+            // Every value of every row, as SQL literals.
+            let rows = |c: &Connection, table: &str, cols: &str| -> Vec<String> {
+                let quoted: Vec<_> = cols.split(' ').map(|c| format!("quote({c})")).collect();
+                let q = format!(
+                    "SELECT {} FROM {table} ORDER BY 1",
+                    quoted.join(" || ',' || ")
+                );
+                let mut st = c.prepare(&q).unwrap();
+                let rows = st.query_map([], |r| r.get(0)).unwrap();
+                rows.collect::<rusqlite::Result<_>>().unwrap()
+            };
+            let mutations =
+                "pos entity kind op collection base_rev patch idem_key request_hash accepted_at";
+            let ended = if from == 3 { " ended_at" } else { "" };
+            let deliveries = format!(
+                "id mutation placement remote_key state attempts sent_at outcome sent{ended}"
+            );
+            let all = |c: &Connection| {
+                let (m, d) = (
+                    rows(c, "mutations", mutations),
+                    rows(c, "deliveries", &deliveries),
+                );
+                (m, d, rows(c, "meta", "k"))
+            };
+            let before = all(&c);
+            assert_eq!((before.0.len(), before.1.len()), (2, 2));
+            migrate(&mut c, OUTBOX_MIGRATIONS).unwrap();
+            assert_eq!(main_version(&c).unwrap(), 4);
+            assert_eq!(all(&c), before, "from version {from}");
+            assert_eq!(rows(&c, "mutations", "edits"), ["NULL", "NULL"]);
+            let err = migrate(&mut c, &OUTBOX_MIGRATIONS[..3]).unwrap_err();
+            assert!(matches!(
+                err.0,
+                StoreError::SchemaTooNew {
+                    found: 4,
+                    supported: 3
+                }
+            ));
+        }
     }
 }

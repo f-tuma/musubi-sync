@@ -1,0 +1,29 @@
+BEGIN:VCARD
+VERSION:3.0
+UID:shapes
+FN:Ann Shape
+N:Shape;Ann;;;
+EMAIL;X-A=1:a@example.com
+EMAIL;TYPE=INTERNET;TYPE=WORK:b@example.com
+item1.EMAIL;TYPE=INTERNET:c@example.com
+item1.X-ABLabel:Club
+TEL;TYPE=CELL;X-SIM=2:+1 555 0100
+TEL;TYPE=WORK:+1 555 0101
+item2.ADR;TYPE=HOME:;;Long Street 1;Prague;;110 00;CZ
+item2.X-ABADR:cz
+item3.ADR;TYPE=WORK:PO Box 5;Floor 2;Short Street 2;Brno;;602 00;CZ
+item3.X-ABADR:cz
+NOTE;LANGUAGE=cs;X-A=1:ahoj
+NOTE:second
+TITLE:Engineer
+TITLE;LANGUAGE=en:Lead
+ORG:Acme;R&D
+ORG;X-ID=7:Globex
+URL;X-KIND=blog:https://example.org/blog
+URL:https://example.org
+X-SOCIALPROFILE;TYPE=mastodon;X-USER=ann:https://example.social/@ann
+IMPP;X-SERVICE-TYPE=Jabber:xmpp:ann@example.org
+BDAY;X-B=1:19850412
+ANNIVERSARY:20100506
+X-FOREIGN:keep
+END:VCARD

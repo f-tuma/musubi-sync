@@ -20,6 +20,11 @@ RUN apt-get update \
     && useradd --system --uid 10001 --gid musubi --no-create-home --home-dir /nonexistent musubi \
     && install -d -o musubi -g musubi -m 0700 /data
 COPY --from=build /out/musubi-syncd /usr/local/bin/musubi-syncd
+# Memory of closed tenants goes back to the system. A free block of 32 KiB or more
+# does at once, which is most of what SQLite holds for a tenant. Two arenas bound
+# the smaller ones: by default threads get up to 8 arenas per core, and each keeps
+# what tenants opened on its threads have freed.
+ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=32768
 USER musubi:musubi
 VOLUME ["/data"]
 EXPOSE 8080

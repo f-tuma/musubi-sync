@@ -1,0 +1,27 @@
+{
+  "kind": "tasks#task",
+  "id": "doctask1",
+  "etag": "\"LTE\"",
+  "title": "Pay the invoice",
+  "updated": "2026-11-12T10:00:00.000Z",
+  "selfLink": "https://www.googleapis.com/tasks/v1/lists/l/tasks/doctask1",
+  "parent": "parent1",
+  "position": "00000000000000000001",
+  "notes": "Before the end of the month",
+  "status": "needsAction",
+  "due": "2026-11-30T00:00:00.000Z",
+  "deleted": false,
+  "hidden": false,
+  "links": [
+    {
+      "type": "email",
+      "description": "Invoice",
+      "link": "https://mail.google.com/mail/#all/abc"
+    }
+  ],
+  "webViewLink": "https://tasks.google.com/task/doctask1",
+  "assignmentInfo": {
+    "linkToTask": "https://docs.google.com/document/d/1",
+    "surfaceType": "DOCUMENT"
+  }
+}

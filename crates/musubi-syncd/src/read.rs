@@ -16,8 +16,8 @@ use musubi_model::control::{AccountRecord, AccountState, ApiKeyHash, Scope};
 use musubi_model::placement::Delivery;
 use musubi_model::remote::{MediaType, RemoteKey};
 use musubi_model::store::{
-    CollectionState, Coverage, EntityView, Include, ItemView, OCCURRENCE_KINDS, Pos, RangeCursor,
-    RangeQuery,
+    CollectionError, CollectionState, Coverage, EntityView, Include, ItemView, OCCURRENCE_KINDS,
+    Pos, RangeCursor, RangeQuery,
 };
 use musubi_model::{
     AccountId, CollectionId, ControlStore, EntityId, EntityKind, ItemId, Seq, Storage, TenantId,
@@ -70,6 +70,7 @@ pub(crate) fn account_view(a: &App, rec: &AccountRecord) -> Result<Value, ApiErr
     let mut v = json!({
         "id": rec.id, "provider": rec.provider, "subject": rec.subject, "state": rec.state,
         "missing": a.control.missing(rec.id)?,
+        "error": a.control.account_error(rec.id)?.as_ref().map(error_json),
     });
     if v["missing"] != json!([]) {
         // Plan 6.1: the way to grant the missing kinds.
@@ -113,7 +114,7 @@ pub(crate) async fn collections(State(app): State<Arc<App>>, caller: Caller) -> 
                     EntityKind::Event => Some(a.engine.channel(c)?),
                     _ => None,
                 };
-                Ok::<_, ApiError>(collection_json(c, channel))
+                Ok::<_, ApiError>(collection_json(c, a.engine.synced_at(c), channel))
             };
             cols.iter().map(json).collect::<Result<Vec<Value>, _>>()
         })
@@ -138,8 +139,13 @@ fn password_rejected<'a>(reasons: impl Iterator<Item = &'a str>) -> bool {
     rejected
 }
 
-/// `channel`: of the participants of an event collection ([`musubi_engine::Engine::channel`]).
-fn collection_json(c: &CollectionState, channel: Option<Channel>) -> Value {
+/// `synced_at`: [`musubi_engine::Engine::synced_at`]. `channel`: of the
+/// participants of an event collection ([`musubi_engine::Engine::channel`]).
+fn collection_json(
+    c: &CollectionState,
+    synced_at: Option<Timestamp>,
+    channel: Option<Channel>,
+) -> Value {
     let s = &c.status;
     let coverage = match s.coverage {
         Coverage::None => json!({ "type": "none" }),
@@ -153,12 +159,14 @@ fn collection_json(c: &CollectionState, channel: Option<Channel>) -> Value {
         "channel": channel,
         "gone": c.gone,
         "coverage": coverage,
-        "synced_at": s.synced_at,
+        "synced_at": synced_at,
         "full_read_at": s.full_read_at,
-        "error": s.error.as_ref().map(|e| json!({
-            "message": e.message, "at": e.at, "permanent": e.permanent,
-        })),
+        "error": s.error.as_ref().map(error_json),
     })
+}
+
+fn error_json(e: &CollectionError) -> Value {
+    json!({ "message": e.message, "at": e.at, "permanent": e.permanent })
 }
 
 #[derive(Deserialize)]
