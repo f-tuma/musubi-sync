@@ -368,8 +368,8 @@ fn content(m: &Map<String, Value>) -> Option<Map<String, Value>> {
     (!cancelled).then(|| event_view(m)).flatten()
 }
 
-/// The outcome of a write of a delivery that already wrote (`wrote`) an
-/// instance: anything but `Applied` or a `Conflict` (which the engine
+/// The outcome of a write of a delivery that already wrote (`wrote`) the
+/// series or an instance: anything but `Applied` or a `Conflict` (which the engine
 /// merges and resends) is `Uncertain`, since an error or a rejection would
 /// claim nothing was applied.
 fn after_write(
@@ -380,7 +380,7 @@ fn after_write(
         Ok(out @ (ApplyOutcome::Applied { .. } | ApplyOutcome::Conflict { .. })) => Ok(out),
         out if !wrote => out,
         _ => {
-            tracing::warn!("Google write failed after an instance was written");
+            tracing::warn!("Google write failed after a part of it was written");
             Ok(ApplyOutcome::Uncertain)
         }
     }
@@ -636,35 +636,39 @@ impl GoogleProvider {
                     None => Vec::new(),
                 };
                 let patch = changes(&object(&base.raw)?, &new);
-                // The instances first: their etags change with the series.
                 let at = RemoteRef {
                     collection: col.clone(),
                     key: target.key.clone(),
                 };
-                let wrote = match self
-                    .patch_instances(cx, req, &at, &base.validator, &instances)
-                    .await?
-                {
-                    Ok(wrote) => wrote,
-                    Err(out) => return Ok(out),
-                };
-                if patch.is_empty() && !instances.is_empty() {
-                    // Only occurrences changed: the series stays as it is.
-                    let o = RemoteObject::new(
-                        target.key.clone(),
-                        kind,
-                        base.validator.clone(),
-                        base.raw.clone(),
-                    );
-                    return Ok(ApplyOutcome::applied(o));
+                // The series first: a move of it drops its instances and names
+                // them anew. One that changed since `base`, which each write
+                // of an instance does too, is a conflict before anything is
+                // written.
+                let mut wrote = false;
+                if !patch.is_empty() || instances.is_empty() {
+                    let mut url = self.url(&["calendars", &col.0, "events", &target.key.0]);
+                    url.query_pairs_mut().append_pair("sendUpdates", notify);
+                    let rb = self
+                        .request(Method::PATCH, url, Some(&patch))
+                        .header(IF_MATCH, &base.validator.0);
+                    let out = self.finish_update(cx, rb, kind, "events.patch").await?;
+                    if instances.is_empty() || !matches!(out, ApplyOutcome::Applied { .. }) {
+                        return Ok(out);
+                    }
+                    wrote = true;
                 }
-                let mut url = self.url(&["calendars", &col.0, "events", &target.key.0]);
-                url.query_pairs_mut().append_pair("sendUpdates", notify);
-                let rb = self
-                    .request(Method::PATCH, url, Some(&patch))
-                    .header(IF_MATCH, &base.validator.0);
-                let out = self.finish_update(cx, rb, kind, "events.patch").await;
-                after_write(out, wrote)
+                let refused = self
+                    .patch_instances(cx, req, &at, &base.validator, &instances, wrote)
+                    .await?;
+                if let Some(out) = refused {
+                    return Ok(out);
+                }
+                // Each instance written gave the series a new etag.
+                let now = self.current(cx, at).await.map(|now| match now {
+                    Some(o) => ApplyOutcome::applied(o),
+                    None => ApplyOutcome::conflict(None),
+                });
+                after_write(now, true)
             }
             WriteOp::Delete {
                 target, validator, ..
@@ -839,8 +843,8 @@ impl GoogleProvider {
     /// be the unchanged occurrence, or already ours (a resend). Anything
     /// else is never written over ([`Self::instance_conflict`]). The
     /// `If-Match` is the instance read's etag. A refusal names the
-    /// occurrence. `Ok(wrote)` once all are applied; else the outcome of the
-    /// delivery.
+    /// occurrence. `wrote`: the series was written before. `None` once
+    /// all are applied; else the outcome of the delivery.
     async fn patch_instances(
         &self,
         cx: &AccountCx,
@@ -848,9 +852,9 @@ impl GoogleProvider {
         series: &RemoteRef,
         validator: &Validator,
         instances: &[Instance],
-    ) -> Result<Result<bool, ApplyOutcome>, SyncError> {
+        mut wrote: bool,
+    ) -> Result<Option<ApplyOutcome>, SyncError> {
         let col = &series.collection;
-        let mut wrote = false;
         for i in instances.iter().filter(|i| !i.patch.is_empty()) {
             let at = RemoteRef {
                 collection: col.clone(),
@@ -858,7 +862,7 @@ impl GoogleProvider {
             };
             let now = match self.current(cx, at.clone()).await {
                 Ok(now) => now,
-                Err(e) => return after_write(Err(e), wrote).map(Err),
+                Err(e) => return after_write(Err(e), wrote).map(Some),
             };
             let seen = i.seen(now.as_ref());
             if seen == Seen::Ours {
@@ -866,7 +870,7 @@ impl GoogleProvider {
             }
             let (Some(now), Seen::Unchanged) = (&now, seen) else {
                 let out = self.instance_conflict(cx, series, validator, i, now).await;
-                return after_write(out, wrote).map(Err);
+                return after_write(out, wrote).map(Some);
             };
             let mut url = self.url(&["calendars", &col.0, "events", &at.key.0]);
             url.query_pairs_mut()
@@ -889,15 +893,16 @@ impl GoogleProvider {
             }
             match after_write(out.map(|out| i.named(out)), wrote)? {
                 ApplyOutcome::Applied { .. } => wrote = true,
-                out => return Ok(Err(out)),
+                out => return Ok(Some(out)),
             }
         }
-        Ok(Ok(wrote))
+        Ok(None)
     }
 
     /// The outcome for the occurrence `i` that Google holds as `now`, neither
     /// unchanged nor ours: a `Conflict` with the series when that moved past
-    /// `validator` (the merge computes the occurrence anew), else with the
+    /// `validator`, by our own write of it too (the merge computes the
+    /// occurrence anew over the series as it is), else with the
     /// occurrence's own event, under its own key (someone changed or
     /// cancelled it: the engine takes it over from the series). `Rejected`
     /// when Google has no such occurrence.
