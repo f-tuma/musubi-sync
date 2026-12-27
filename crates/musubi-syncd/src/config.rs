@@ -229,6 +229,9 @@ pub struct GoogleSettings {
     /// Token endpoint.
     #[serde(default = "default_token_url")]
     pub token_url: String,
+    /// Revocation endpoint (`DELETE /v1/accounts/{id}?revoke=true`).
+    #[serde(default = "default_revoke_url")]
+    pub revoke_url: String,
     /// Calendar API root.
     #[serde(default = "default_api_base")]
     pub api_base: String,
@@ -249,6 +252,9 @@ fn default_auth_url() -> String {
 }
 fn default_token_url() -> String {
     "https://oauth2.googleapis.com/token".into()
+}
+fn default_revoke_url() -> String {
+    "https://oauth2.googleapis.com/revoke".into()
 }
 fn default_api_base() -> String {
     "https://www.googleapis.com/calendar/v3".into()
@@ -300,6 +306,7 @@ impl fmt::Debug for GoogleSettings {
             .field("client_secret", &REDACTED)
             .field("auth_url", &self.auth_url)
             .field("token_url", &self.token_url)
+            .field("revoke_url", &self.revoke_url)
             .field("api_base", &self.api_base)
             .field("tasks_api_base", &self.tasks_api_base)
             .field("people_api_base", &self.people_api_base)
@@ -385,6 +392,7 @@ mod tests {
                 client_secret: "client-secret".into(),
                 auth_url: default_auth_url(),
                 token_url: default_token_url(),
+                revoke_url: default_revoke_url(),
                 api_base: default_api_base(),
                 tasks_api_base: default_tasks_api_base(),
                 people_api_base: default_people_api_base(),

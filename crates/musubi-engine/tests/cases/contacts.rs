@@ -269,3 +269,45 @@ async fn a_contact_that_gets_no_turn_is_not_sent_and_tried_again() {
     h.engine.deliver(TENANT).await.unwrap();
     assert_eq!(states(&h, edits[0]), [DeliveryState::Synced]);
 }
+
+/// A write already at the provider is answered before its account goes:
+/// the account stays `Removing` meanwhile, and the delivery ends `synced`.
+#[tokio::test]
+async fn a_removal_waits_for_a_write_at_the_provider() {
+    const LIMIT: Duration = Duration::from_secs(20);
+    let h = address_book(&["a"], None).await;
+    let edits = renamed(&h, &["a"]).await;
+    h.fake.hold(Op::Apply);
+    let engine = h.engine.clone();
+    let run = tokio::spawn(async move { engine.deliver(TENANT).await });
+    tokio::time::timeout(LIMIT, h.fake.reached(Op::Apply, 1))
+        .await
+        .expect("the write is at the provider");
+
+    let engine = h.engine.clone();
+    let remove = tokio::spawn(async move { engine.remove_account(ACCOUNT).await });
+    until(|| h.state() == Some(AccountState::Removing)).await;
+    idle_for(Duration::from_secs(60)).await;
+    assert!(!remove.is_finished(), "the removal waits for the write");
+    assert_eq!(h.state(), Some(AccountState::Removing));
+
+    h.fake.release(Op::Apply);
+    run.await.unwrap().unwrap();
+    remove.await.unwrap().unwrap();
+    assert_eq!(h.state(), None);
+    assert_eq!(h.fake.calls().apply, 1);
+    assert_eq!(states(&h, edits[0]), [DeliveryState::Synced]);
+}
+
+/// A delivery that comes due once its account is `Removing` is not sent.
+#[tokio::test]
+async fn a_delivery_of_an_account_being_removed_is_not_sent() {
+    let h = address_book(&["a"], None).await;
+    let edits = renamed(&h, &["a"]).await;
+    h.control
+        .set_account_state(ACCOUNT, AccountState::Removing)
+        .unwrap();
+    h.engine.deliver(TENANT).await.unwrap();
+    assert_eq!(h.fake.calls().apply, 0);
+    assert_eq!(states(&h, edits[0]), [DeliveryState::Failed]);
+}
