@@ -2,8 +2,8 @@
 
 The `Dockerfile` at the repository root builds `musubi-syncd` in release mode
 with the Rust of `rust-toolchain.toml` and copies it into a Debian slim image.
-CI (step `image` of `scripts/ci.sh`) builds it for every commit it checks; it
-does not push it anywhere.
+CI (step `image` of `scripts/ci.sh`) builds it for amd64 and arm64 for every
+commit it checks; it does not push it anywhere.
 
 ## Build
 
@@ -12,29 +12,47 @@ docker build --build-arg REVISION="$(git rev-parse HEAD)" -t musubi-syncd .
 ```
 
 `REVISION` is required: it becomes the `org.opencontainers.image.revision`
-label, and the build fails without it.
+label, and the build fails without it. For the other architecture add
+`--platform linux/arm64` (or `linux/amd64`): it is cross-compiled, so the
+building machine needs no emulation.
+
+## Published image
+
+No image is published yet; build it yourself. The workflow that would do it is
+`docs/ops/publish-image.yml`. It is not active, because GitHub runs only what is
+in `.github/workflows`. To turn it on:
+
+1. Move the file to `.github/workflows/publish-image.yml` on `main`.
+2. Run it by hand from the Actions page, on `main`, for a commit whose CI passed.
+   It pushes `ghcr.io/<owner>/<repository>/musubi-syncd:<full commit>` for amd64
+   and arm64, then starts the [Compose](#compose) example with it on both.
+3. A new package is private. Make it public in its settings on GitHub.
+
+There is no `latest` tag: name the commit, or better the digest.
 
 ## What the image expects
 
-- **Config file** at `/etc/musubi-syncd/config.json` (the default command is
-  `serve --config /etc/musubi-syncd/config.json`). The file format is in
-  `crates/musubi-syncd/src/config.rs`. It holds every secret of the node, so
-  mount it read-only as a file, mode `0600`, owned by the image user; never
-  pass its values as environment variables or arguments. Nothing secret is
-  baked into the image.
+- **Settings**, from a file or from the environment, never from both:
+  - The default command is `serve --config /etc/musubi-syncd/config.json`. The
+    file format is in `crates/musubi-syncd/src/config.rs`. It holds every secret
+    of the node, so mount it read-only as a file, mode `0600`, owned by the
+    image user.
+  - With the command `serve` alone the settings come from the
+    [environment](#settings-from-the-environment).
+
+  Never pass a secret as an argument. Nothing secret is baked into the image.
 - **`data_dir` = `/data`**, a volume. The accept log defaults to
   `/data/accept-log`, so one volume holds the whole node state. Run a single
   container per volume: `musubi.lock` refuses a second node.
   Do not leave it in the container's own layer: besides being lost with the
   container, on overlayfs a commit waits for two disk flushes where on a volume
   on ext4 or XFS it mostly waits for one.
-- **`listen` = `0.0.0.0:8080`**, the exposed port. There is no health route;
-  any HTTP answer (e.g. `401` from `GET /v1/collections`) shows the node is up.
+- **`listen` = `0.0.0.0:8080`**, the exposed port. See [Health](#health).
 - **User** `musubi`, uid and gid `10001`. A named volume takes the image's
   `/data` ownership; a bind-mounted directory and the config file must be owned
   by `10001:10001`.
-- **Environment** (optional): `MUSUBI_LOG` (`error` … `trace`, default `info`),
-  `SENTRY_DSN`, `SENTRY_ENVIRONMENT`. The image sets `MALLOC_ARENA_MAX=2`
+- **Environment** (optional), also with a config file: `MUSUBI_LOG` (`error` …
+  `trace`, default `info`), `SENTRY_DSN`, `SENTRY_ENVIRONMENT`. The image sets `MALLOC_ARENA_MAX=2`
   and `MALLOC_MMAP_THRESHOLD_=32768`, see [Memory or CPU](#memory-or-cpu).
 
 Minimal config for the container (see `config.rs` for the rest):
@@ -90,7 +108,88 @@ docker run -d --name musubi-syncd \
 ```
 
 `docker stop` sends SIGTERM; the node stops taking requests, waits up to 5 s
-for open ones and exits 0.
+for open ones and up to 5 s more for running work, and exits 0.
+
+## Settings from the environment
+
+Without `--config` every command (`serve`, `health`, `backup`, `restore`,
+`accept-outbox-loss`) reads the environment. With `--config` only the file
+counts; a variable of the table that is set anyway is named in a warning at the
+start.
+
+The name is `MUSUBI_` and the name in the file in capitals, with `_` for each
+dot. What a setting means and its default are in `config.rs`.
+
+| Variable | Value |
+| --- | --- |
+| `MUSUBI_LISTEN` | required; `0.0.0.0:8080` in the container |
+| `MUSUBI_DATA_DIR` | required; `/data` in the container |
+| `MUSUBI_PUBLIC_URL` | required; `http` or `https` URL |
+| `MUSUBI_ADMIN_KEY` | required, secret; at least 32 characters |
+| `MUSUBI_SIGNING_KEY`, `MUSUBI_TOKEN_KEY` | required, secret; base64 of 32 bytes |
+| `MUSUBI_GOOGLE_CLIENT_ID` | required |
+| `MUSUBI_GOOGLE_CLIENT_SECRET` | required, secret |
+| `MUSUBI_ACCEPT_LOG_DIR`, `MUSUBI_OPEN_OUTBOXES` | |
+| `MUSUBI_DAV_ALLOW_PRIVATE` | `true` or `false` |
+| `MUSUBI_SYNC_ACTIVE_MIN`, `_ACTIVE_MAX`, `_NORMAL_MIN`, `_NORMAL_MAX`, `_SLEEPING_MIN`, `_SLEEPING_MAX` | seconds; the two ends of an interval only together |
+| `MUSUBI_SYNC_REDISCOVER_EVERY`, `MUSUBI_SYNC_REREAD_EVERY` | seconds |
+| `MUSUBI_SYNC_PAGE_SIZE`, `MUSUBI_SYNC_RETENTION_DAYS` | |
+| `MUSUBI_GOOGLE_AUTH_URL`, `_TOKEN_URL`, `_REVOKE_URL`, `_API_BASE`, `_TASKS_API_BASE`, `_PEOPLE_API_BASE`, `_REQUESTS_PER_MINUTE` | only for tests |
+| `SENTRY_DSN` | secret; turns on error reporting |
+| `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` | |
+| `MUSUBI_LOG` | `off`, `error`, `warn`, `info`, `debug` or `trace` |
+
+- A secret can come from a file instead: `MUSUBI_ADMIN_KEY_FILE` holds the path,
+  and so on for the five marked secret. Prefer it: `docker inspect` shows the
+  environment to everyone who may use Docker. Setting both is refused.
+- An empty variable counts as unset.
+- The node refuses to start with a missing or wrong setting, and with a
+  `MUSUBI_` variable it does not know. It lists all of them at once, one line
+  each, by name; it never prints a value. So do not hand it the environment file
+  of another service.
+
+## Health
+
+`GET /v1/health` needs no credential and answers `200 {"status":"ready"}` when
+the stores are open, the scheduler and the delivery worker run, and the accept
+log takes changes; otherwise `503` with the reason in `message`. Before the node
+listens there is no answer. It does not say whether a provider or one account
+works (`GET /v1/accounts`).
+
+`musubi-syncd health` asks the node in the same container and exits 0 or 1. It
+takes the settings the same way as `serve`: give it the same `--config`, or none.
+
+The image has no `HEALTHCHECK` of its own, because the command depends on where
+the settings are. Docker only marks an unhealthy container; Swarm replaces it, so
+give a node with much data a `start_period` longer than its start.
+
+## Compose
+
+`docs/ops/compose.yaml` is a complete service for one small server, with the
+settings from the environment and the secrets from files. Make the secrets once,
+beside the file, readable by the image user only:
+
+```sh
+mkdir -m 0700 secrets
+for s in admin_key signing_key token_key; do head -c 32 /dev/urandom | base64 > secrets/$s; done
+printf %s '<client secret from Google>' > secrets/google_client_secret
+sudo chown -R 10001:10001 secrets && sudo chmod 0400 secrets/*
+export MUSUBI_SYNCD_IMAGE=musubi-syncd SYNC_PUBLIC_URL=https://sync.example.com GOOGLE_CLIENT_ID=...
+docker compose up --detach --wait
+```
+
+Keep a copy of `token_key` with the backups: without it the stored accounts
+cannot be opened. An app in the same Compose project reaches the node at
+`http://musubi-syncd:8080` and can wait for it with
+`depends_on: { musubi-syncd: { condition: service_healthy } }`.
+
+- **One replica.** The node owns its volume; a second one refuses to start. In
+  Swarm also set `update_config: { order: stop-first }`.
+- **Stop time 30 s.** A clean stop takes up to 10 s, which is also when Docker
+  kills by default.
+- **Memory limit 512 MB.** The most measured is 217 to 240 MiB, with 256
+  accounts (`docs/research/perf-baseline-2026-12.md`); the rest is room for
+  the page cache and an import. It is an estimate, not a measured limit.
 
 ## Many tenants
 
@@ -133,6 +232,8 @@ with 10,000 tenants.
 ```sh
 docker exec musubi-syncd musubi-syncd backup --config /etc/musubi-syncd/config.json --to /backup/<name>
 ```
+
+With the settings from the environment leave `--config` out, here and in the commands below.
 
 The node writes `/backup/<name>.partial`, syncs it, writes `backup-complete.json` as its last file
 and renames the directory to `<name>`, so `<name>` is always a complete backup. A failed or killed

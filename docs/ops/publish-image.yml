@@ -1,0 +1,73 @@
+# Publishes the container image for amd64 and arm64 to GitHub's registry.
+# Not active: GitHub runs only what is in .github/workflows. How to turn it on is in
+# docs/ops/container.md, "Published image". Actions are pinned as in ci.yml.
+
+name: publish-image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-image
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}/musubi-syncd:${{ github.sha }}
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # The BuildKit of the step `image` in scripts/ci/steps.toml.
+      - name: Build and push
+        run: |
+          docker buildx create --use --driver docker-container \
+            --driver-opt image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --build-arg REVISION="$GITHUB_SHA" -t "$IMAGE" .
+
+  # The example service with the pushed image, on a machine of each architecture.
+  start:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    env:
+      SYNC_PUBLIC_URL: http://127.0.0.1:8080
+      GOOGLE_CLIENT_ID: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Start until healthy, then stop
+        working-directory: docs/ops
+        run: |
+          export MUSUBI_SYNCD_IMAGE="$IMAGE"
+          mkdir -m 0700 secrets
+          for s in admin_key signing_key token_key google_client_secret; do
+            head -c 32 /dev/urandom | base64 > "secrets/$s"
+          done
+          sudo chown -R 10001:10001 secrets
+          docker compose up --detach --wait
+          docker compose stop
+          test "$(docker inspect "$(docker compose ps --all --quiet)" -f '{{.State.ExitCode}}')" = 0
