@@ -187,12 +187,13 @@ efficiently" and "Push notifications" guides, and the OAuth 2.0
 ## OAuth token endpoint
 
 - Grants: `refresh_token` and `authorization_code`; anything else answers
-  `unsupported_grant_type`. `client_secret` and `scope` are not validated;
+  `unsupported_grant_type`. `client_secret` is not validated;
   `client_id` is checked only against the authorization code.
 - **The consent screen grants at once.** `GET /o/oauth2/v2/auth` answers
   `302` to `redirect_uri?code=…&state=…` without a login or consent page. It
   requires `response_type=code` and PKCE with `code_challenge_method=S256`
-  (Google also accepts `plain` and no PKCE) and ignores `scope`,
+  (Google also accepts `plain` and no PKCE) and a `scope`, grants whatever it
+  names (Google: only known scopes the user leaves ticked) and ignores
   `access_type`, `prompt` and `login_hint`. Errors answer the token
   endpoint's JSON `400`; Google shows an HTML error page instead.
 - **Authorization codes are spent by their first redemption**, failed ones
@@ -206,7 +207,13 @@ efficiently" and "Push notifications" guides, and the OAuth 2.0
   one only on first consent or with `prompt=consent`.
 - **Access tokens never expire by time.** `expires_in` is always `3599`;
   `FakeGoogle::expire_access_tokens` invalidates all of them at once.
-- `scope` in the response is always `calendar.readonly`.
+- **A token covers what its consent granted** (`src/google/scopes.rs`, from
+  Google's API discovery documents); a refreshed token what the last consent
+  did. With `include_granted_scopes=true` a consent adds to the earlier one.
+  The response's `scope` lists it. A token no consent issued
+  (`FakeGoogle::access_token`, a refresh token before the first consent)
+  covers every route. Scopes for only some calendars, events or fields
+  (`calendar.app.created`, `calendar.events.owned`) cover nothing here.
 - Errors, scripted faults included, use OAuth's shape
   `{"error","error_description"}`. A scripted fault's `reason` (for example
   `rateLimitExceeded`) becomes `error` and its message `error_description`;
@@ -333,9 +340,9 @@ People "sync" guide and is marked below.
   API enabled gets `ErrorInfo.reason: SERVICE_DISABLED`, from Tasks also with
   `errors[].reason: accessNotConfigured`: `Fault::tasks_api_disabled()` and
   `Fault::api_disabled()` (People). `Fault::legacy` adds the `errors[]` entry
-  to an AIP-193 fault. The adapter treats both like a missing scope. Without a
-  scripted fault every scope is granted: the token endpoint reports
-  `calendar.readonly`, `tasks.readonly` and `contacts.readonly`.
+  to an AIP-193 fault. The adapter treats both like a missing scope. A call
+  the token's consent does not cover gets the same answers without a fault,
+  Calendar's in the Tasks shape (T13).
 
 ## Writes (K5)
 
@@ -396,10 +403,10 @@ People `people:createContact`, `people/{id}:updateContact` and
   before its answer; `reached(n)` waits until `n` requests wait (in the
   latency or held) and `max_in_flight()` is the most that ever waited at
   once.
-- **Write scopes are not modelled**: any valid access token may write;
-  `calendar.app.created`'s limit to app-created calendars (T13) is not
-  checked. A missing scope comes from `fail` with
-  `Fault::insufficient_permissions` or `Fault::scope_insufficient`.
+- **Write scopes**: a write needs `calendar.events` (or `calendar`), `tasks`
+  or `contacts` in the token's consent, see "OAuth token endpoint". `fail`
+  with `Fault::insufficient_permissions` or `Fault::scope_insufficient`
+  withdraws one in between.
 
 # Fake DAV server: fidelity
 

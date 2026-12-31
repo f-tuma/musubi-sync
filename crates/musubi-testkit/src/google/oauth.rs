@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 use super::answer::{St, oauth_error, ok, req_line};
 use super::faults::Endpoint;
+use super::scopes::Grant;
 use super::{AuthCode, Inner};
 
 /// The user's browser at the consent screen: consent is granted at once and
@@ -28,6 +29,7 @@ pub(super) async fn authorize(
     if get("response_type") != "code"
         || get("client_id").is_empty()
         || get("redirect_uri").is_empty()
+        || get("scope").trim().is_empty()
         || get("code_challenge_method") != "S256"
         || get("code_challenge").is_empty()
     {
@@ -45,6 +47,8 @@ pub(super) async fn authorize(
             client_id: get("client_id").into(),
             redirect_uri: get("redirect_uri").into(),
             challenge: get("code_challenge").into(),
+            scopes: get("scope").split_whitespace().map(str::to_owned).collect(),
+            incremental: get("include_granted_scopes") == "true",
         },
     );
     let mut to = format!("{}?code={}", get("redirect_uri"), pct(&code));
@@ -95,20 +99,20 @@ pub(super) async fn token(
         );
     };
     let mut s = g.lock();
-    if !s.refresh_tokens.contains(refresh) {
+    let Some(grant) = s.refresh_tokens.get(refresh).cloned() else {
         return oauth_error("invalid_grant", "Token has been expired or revoked.");
-    }
-    let access = s.issue_access();
+    };
+    let access = s.issue_access(grant.clone());
     let mut body = json!({
         "access_token": access,
         "expires_in": 3599,
-        "scope": SCOPES,
+        "scope": grant.to_string(),
         "token_type": "Bearer",
     });
     if g.config.rotate_refresh_tokens {
         s.refresh_tokens.remove(refresh);
         let next = format!("1//fake-refresh-{}", s.issued);
-        s.refresh_tokens.insert(next.clone());
+        s.refresh_tokens.insert(next.clone(), grant);
         body["refresh_token"] = json!(next);
     }
     ok(body)
@@ -137,8 +141,13 @@ fn redeem(g: &Inner, f: &BTreeMap<String, String>) -> Response {
     if b64(&Sha256::digest(verifier.as_bytes())) != code.challenge {
         return bad("invalid_grant", "Invalid code verifier.");
     }
-    let access = s.issue_access();
-    let refresh = s.refresh_tokens.iter().next().cloned().unwrap_or_default();
+    let refresh = s.refresh_tokens.keys().next().cloned().unwrap_or_default();
+    let before = s.refresh_tokens.get(&refresh);
+    let grant = Grant::consent(code.scopes, before.filter(|_| code.incremental));
+    if let Some(g) = s.refresh_tokens.get_mut(&refresh) {
+        *g = grant.clone();
+    }
+    let access = s.issue_access(grant.clone());
     let now = Timestamp::now().as_second();
     let claims = json!({
         "iss": "https://accounts.google.com",
@@ -159,16 +168,11 @@ fn redeem(g: &Inner, f: &BTreeMap<String, String>) -> Response {
         "access_token": access,
         "expires_in": 3599,
         "refresh_token": refresh,
-        "scope": SCOPES,
+        "scope": grant.to_string(),
         "token_type": "Bearer",
         "id_token": id_token,
     }))
 }
-
-/// Scopes the token endpoint reports as granted: everything Musubi asks for.
-const SCOPES: &str = "openid https://www.googleapis.com/auth/calendar.readonly \
-https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/tasks \
-https://www.googleapis.com/auth/contacts";
 
 pub(super) fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
