@@ -45,6 +45,7 @@ pub mod config;
 pub mod crypto;
 mod dav;
 mod descriptors;
+pub mod env;
 pub mod health;
 mod oauth;
 mod push;

@@ -1,13 +1,14 @@
 //! `musubi-syncd`: the server binary.
 //!
 //! ```text
-//! musubi-syncd serve   --config <file>
-//! musubi-syncd health  --config <file>                (node running)
-//! musubi-syncd backup  --config <file> --to <dir>     (node running)
-//! musubi-syncd restore --config <file> --from <dir> [--discard-log]   (node stopped)
-//! musubi-syncd accept-outbox-loss --config <file> --tenant <id>       (node stopped)
+//! musubi-syncd serve   [--config <file>]
+//! musubi-syncd health  [--config <file>]                (node running)
+//! musubi-syncd backup  [--config <file>] --to <dir>     (node running)
+//! musubi-syncd restore [--config <file>] --from <dir> [--discard-log]   (node stopped)
+//! musubi-syncd accept-outbox-loss [--config <file>] --tenant <id>       (node stopped)
 //! ```
 //!
+//! Without `--config` the settings come from the environment (`env.rs`).
 //! `MUSUBI_LOG` sets the log level (`error` … `trace`, default `info`).
 //! `SENTRY_DSN` turns on error reporting (config section `sentry`).
 
@@ -15,17 +16,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use musubi_syncd::App;
 use musubi_syncd::config::Config;
+use musubi_syncd::{App, env};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-const USAGE: &str = "usage: musubi-syncd serve --config <file>
-       musubi-syncd health --config <file>
-       musubi-syncd backup --config <file> --to <dir>
-       musubi-syncd restore --config <file> --from <dir> [--discard-log]
-       musubi-syncd accept-outbox-loss --config <file> --tenant <id>";
+const USAGE: &str = "usage: musubi-syncd serve [--config <file>]
+       musubi-syncd health [--config <file>]
+       musubi-syncd backup [--config <file>] --to <dir>
+       musubi-syncd restore [--config <file>] --from <dir> [--discard-log]
+       musubi-syncd accept-outbox-loss [--config <file>] --tenant <id>
+without --config the settings come from the environment";
 
 /// How long a stop signal waits for open requests and running work.
 const GRACE: Duration = Duration::from_secs(5);
@@ -59,8 +61,11 @@ fn run() -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let path = config.ok_or(USAGE)?;
-    let config = Config::load(&path)?;
+    let path = config;
+    let config = match &path {
+        Some(p) => Config::load(p)?,
+        None => env::load()?,
+    };
     let rt = || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -82,7 +87,12 @@ fn run() -> Result<(), String> {
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .with(sentry.is_some().then(musubi_syncd::report::layer))
         .init();
-    Config::warn_if_shared(&path);
+    if let Some(p) = &path {
+        Config::warn_if_shared(p);
+        for name in env::unused() {
+            tracing::warn!("{name} is set but not read: with --config only the file counts");
+        }
+    }
     match (cmd.as_str(), dir, tenant) {
         ("serve", None, None) => {
             let rt = rt()?;
