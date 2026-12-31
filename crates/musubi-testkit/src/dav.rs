@@ -199,6 +199,8 @@ pub enum Quirk {
     /// `D:resourcetype` has `CS:shared` (somebody shared it with the user),
     /// as caldav-sharing marks it.
     SharedToUser,
+    /// `A:calendar-color` in Apple's form with the alpha part.
+    Colored,
 }
 
 /// A scripted misbehaviour, for [`FakeDav::fail`].

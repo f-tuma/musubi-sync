@@ -450,6 +450,10 @@ pub struct RemoteCollection {
     /// Graph: the calendar's `owner` is the signed-in user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned: Option<bool>,
+    /// Colour the provider shows the collection in, `#rrggbb` in lower case.
+    /// `None`: it has none, or did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     // contract v0.2: end
 }
 
@@ -474,6 +478,7 @@ impl RemoteCollection {
             scheduling: None,
             // contract v0.2: begin
             owned: None,
+            color: None,
             // contract v0.2: end
         }
     }

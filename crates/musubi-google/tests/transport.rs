@@ -133,7 +133,7 @@ async fn discover_lists_every_calendar() {
     .await;
     let hidden = "hidden@group.calendar.google.com";
     e.g.apply(&Change::AddCalendar {
-        entry: json!({ "id": hidden, "summary": "Hidden", "hidden": true, "accessRole": null }),
+        entry: json!({ "id": hidden, "summary": "Hidden", "hidden": true, "accessRole": null, "backgroundColor": null }),
     });
     let d = e.p.discover(&e.cx).await.unwrap();
     // The fake lists hidden calendars regardless; Google needs the parameter.
@@ -150,7 +150,10 @@ async fn discover_lists_every_calendar() {
     assert_eq!(primary.time_zone.as_deref(), Some("Europe/Prague"));
     assert_eq!(d.collections[2].access, Access::Reader);
     assert_eq!(d.collections[1].name, "Calendar 1");
-    // The hidden entry has no `accessRole`.
+    assert_eq!(primary.color.as_deref(), Some("#9fe1e7"));
+    // The hidden entry has no `accessRole` and no colour.
+    let bare = d.collections.iter().find(|c| c.remote.0 == hidden);
+    assert_eq!(bare.unwrap().color, None);
     let relation = |id: &str| {
         let c = d.collections.iter().find(|c| c.remote.0 == id);
         c.unwrap().relation()

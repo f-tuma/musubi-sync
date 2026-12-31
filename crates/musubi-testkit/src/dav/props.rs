@@ -179,6 +179,13 @@ fn prop(cx: &Cx<'_>, s: &State, res: &Res, ns: &str, name: &str) -> Option<Strin
             _ => return None,
         },
         (NS_DAV, "supported-report-set") if obj.is_none() => report_set(col?)?,
+        ("http://apple.com/ns/ical/", "calendar-color") if obj.is_none() => {
+            if !col?.has(Quirk::Colored) {
+                return None;
+            }
+            "<A:calendar-color xmlns:A=\"http://apple.com/ns/ical/\">#FF2968FF</A:calendar-color>"
+                .into()
+        }
         (NS_CS, "getctag") if obj.is_none() => {
             let c = col.filter(|c| matches!(c.kind, Kind::Calendar(_) | Kind::AddressBook))?;
             if c.has(Quirk::NoCtag) {

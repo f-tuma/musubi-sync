@@ -9,6 +9,7 @@
 
 use jiff::civil::DateTime;
 use jiff::{SignedDuration, Timestamp};
+use musubi_model::event::{Link, by_position};
 use musubi_model::provider::{
     Access, BoxStream, Codec, Decoded, FetchHint, Pass, RemoteCollection,
 };
@@ -361,13 +362,13 @@ impl GoogleProvider {
 /// `id` → `uid`, `title`, `notes` → `description`, `due` (a date; Google
 /// drops the time) → `due` at midnight with `showWithoutTime`, `status` →
 /// `progress`, `completed` → `progressUpdated`, `hidden`, `parent` →
-/// `relatedTo`, `updated`. `position`, `links`, `webViewLink` and
+/// `relatedTo`, `links`, `updated`. `position`, `webViewLink` and
 /// `assignmentInfo` stay in the raw layer only.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TasksCodec;
 
 impl Codec<Task> for TasksCodec {
-    const MAPPING_VERSION: u32 = 1;
+    const MAPPING_VERSION: u32 = 2;
 
     fn decode(raw: &Raw) -> Decoded<CalendarTask> {
         match decode(raw) {
@@ -389,6 +390,13 @@ struct GTask {
     updated: Option<String>,
     parent: Option<String>,
     hidden: Option<bool>,
+    links: Option<Vec<GLink>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GLink {
+    link: Option<String>,
 }
 
 pub(crate) fn decode(raw: &Raw) -> Result<CalendarTask, String> {
@@ -416,6 +424,10 @@ pub(crate) fn decode(raw: &Raw) -> Result<CalendarTask, String> {
     t.progress_updated = instant("completed", g.completed)?;
     t.hidden = g.hidden.unwrap_or(false);
     t.related_to = g.parent;
+    t.links = by_position(
+        g.links.into_iter().flatten().filter_map(|l| l.link),
+        Link::new,
+    );
     t.updated = instant("updated", g.updated)?;
     Ok(t)
 }

@@ -31,6 +31,7 @@ async fn discovers_through_well_known_and_a_direct_url() {
     dav.quirk(&all, Quirk::OwnedByOther);
     dav.quirk(&todo, Quirk::OwnedByUser);
     dav.quirk(&todo, Quirk::SharedToUser);
+    dav.quirk(&ev, Quirk::Colored);
     let p = provider();
 
     let (_, d) = connected(&p, &setup(dav.server_url())).await;
@@ -42,6 +43,8 @@ async fn discovers_through_well_known_and_a_direct_url() {
     assert_eq!(relation(&todo), Relation::Writer);
     // A server without `D:owner` leaves it open, whatever the rights are.
     assert_eq!(relation(&ctag), Relation::Unknown);
+    assert_eq!(col(&d, &ev).color.as_deref(), Some("#ff2968"));
+    assert_eq!(col(&d, &ro).color, None);
     assert_eq!(
         dav.count("PROPFIND"),
         dav.requests()

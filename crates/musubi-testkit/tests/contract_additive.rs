@@ -189,7 +189,7 @@ fn a_v01_adapter_answers_v02_with_its_defaults() {
     );
     let w = fake.writer().expect("the fake writes");
     for op in [
-        CollectionOp::create(EntityKind::Event, "New", RemoteKey("k".into())),
+        CollectionOp::create(EntityKind::Event, "New", None, RemoteKey("k".into())),
         CollectionOp::rename(col(), "New"),
         CollectionOp::delete(col()),
     ] {

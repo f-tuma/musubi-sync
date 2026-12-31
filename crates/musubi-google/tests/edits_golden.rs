@@ -3,6 +3,7 @@
 
 use musubi_google::{GoogleCodec, PeopleCodec};
 use musubi_model::Raw;
+use musubi_model::provider::{Codec, Decoded};
 use musubi_model::remote::MediaType;
 use musubi_model::write::{CodecWrite, ContactPatch, EventPatch};
 use serde_json::{Value, json};
@@ -133,4 +134,55 @@ fn an_all_day_exception_keeps_the_occurrence_it_is_of() {
     let out = event(&base, day);
     assert_eq!(out["start"]["date"], "2026-12-14");
     assert_eq!(out["originalStartTime"], base["originalStartTime"]);
+}
+
+#[test]
+fn join_link_and_source_are_read_and_never_written() {
+    let event = |extra: Value| {
+        let mut e = json!({ "id": "a", "iCalUID": "a@google.com", "status": "confirmed",
+            "start": { "dateTime": "2026-11-20T10:00:00Z", "timeZone": "UTC" },
+            "end": { "dateTime": "2026-11-20T11:00:00Z", "timeZone": "UTC" } });
+        e.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        raw(&e)
+    };
+    let view = |raw: &Raw| match GoogleCodec::decode(raw) {
+        Decoded::Canonical(e) => serde_json::to_value(e).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let points = json!({ "entryPoints": [
+        { "entryPointType": "phone", "uri": "tel:+420-000" },
+        { "entryPointType": "video", "uri": "https://zoom.example/j/1" }] });
+    let zoom = event(json!({ "conferenceData": points.clone(),
+        "source": { "url": "https://crm.example/7", "title": "CRM" } }));
+    let v = view(&zoom);
+    assert_eq!(
+        v["virtualLocations"],
+        json!({ "1": { "uri": "https://zoom.example/j/1" } })
+    );
+    assert_eq!(
+        v["links"],
+        json!({ "1": { "href": "https://crm.example/7" } })
+    );
+    let meet = event(
+        json!({ "hangoutLink": "https://meet.example/abc", "conferenceData": points.clone() }),
+    );
+    assert_eq!(
+        view(&meet)["virtualLocations"]["1"]["uri"],
+        "https://meet.example/abc"
+    );
+
+    for member in ["virtualLocations", "links"] {
+        let patch = EventPatch(json!({ member: null }).as_object().unwrap().clone());
+        let e = GoogleCodec::encode(Some(&zoom), &patch).unwrap_err();
+        assert_eq!(e.fields, [member]);
+    }
+    let title = EventPatch(json!({ "title": "B" }).as_object().unwrap().clone());
+    let out = GoogleCodec::encode(Some(&zoom), &title).unwrap();
+    let out = read(out);
+    assert_eq!(
+        (&out["summary"], &out["conferenceData"]),
+        (&json!("B"), &points)
+    );
 }

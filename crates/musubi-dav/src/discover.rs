@@ -11,11 +11,11 @@ use reqwest::Url;
 
 use crate::net::{Mode, NetError, Reply, Session, origin, scrub};
 use crate::state::{Col, Level, Principals, State, normalise};
-use crate::xml::{self, CALDAV, CARDDAV, CS, DAV, Multistatus, pct_decode};
+use crate::xml::{self, APPLE, CALDAV, CARDDAV, CS, DAV, Multistatus, pct_decode};
 use crate::{ConnectError, DavProvider};
 
 /// Properties of a collection (step 5).
-const COLLECTION_PROPS: [&str; 9] = [
+const COLLECTION_PROPS: [&str; 10] = [
     "D:resourcetype",
     "D:displayname",
     "D:owner",
@@ -25,6 +25,7 @@ const COLLECTION_PROPS: [&str; 9] = [
     "D:sync-token",
     "D:current-user-privilege-set",
     "C:calendar-timezone",
+    "A:calendar-color",
 ];
 
 pub(crate) async fn run(p: &DavProvider, cx: &AccountCx) -> Result<Discovery, ConnectError> {
@@ -313,6 +314,7 @@ async fn collections(
         rc.delta = Some(level.into());
         rc.push = Some(PushSupport::None);
         rc.owned = owned(s, &r.url, resp, me);
+        rc.color = resp.text(APPLE, "calendar-color").and_then(color);
         let col = Col {
             origin: origin(&url),
             kind,
@@ -321,6 +323,14 @@ async fn collections(
         out.push((key, col, rc));
     }
     Ok(out)
+}
+
+/// `calendar-color` (`#RRGGBB` or `#RRGGBBAA`, Apple's extension that other
+/// servers took over) as [`RemoteCollection::color`]; a name of a colour is none.
+fn color(value: &str) -> Option<String> {
+    let hex = value.trim().strip_prefix('#')?;
+    let known = matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    known.then(|| format!("#{}", hex[..6].to_ascii_lowercase()))
 }
 
 /// The `TZID` of a `calendar-timezone` VTIMEZONE, when it is an IANA name.

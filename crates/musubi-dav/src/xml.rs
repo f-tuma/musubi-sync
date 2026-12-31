@@ -15,6 +15,7 @@ pub(crate) const DAV: &str = "DAV:";
 pub(crate) const CALDAV: &str = "urn:ietf:params:xml:ns:caldav";
 pub(crate) const CARDDAV: &str = "urn:ietf:params:xml:ns:carddav";
 pub(crate) const CS: &str = "http://calendarserver.org/ns/";
+pub(crate) const APPLE: &str = "http://apple.com/ns/ical/";
 
 /// One element: namespace, local name, text and child elements.
 #[derive(Debug, Default, Clone)]
@@ -244,7 +245,7 @@ pub(crate) fn pct_encode(path: &str) -> String {
     out
 }
 
-const NS_DECL: &str = r#"xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CR="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/""#;
+const NS_DECL: &str = r#"xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CR="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/" xmlns:A="http://apple.com/ns/ical/""#;
 
 /// `PROPFIND` body for the given properties (`"D:getetag"`, …).
 pub(crate) fn propfind(props: &[&str]) -> String {

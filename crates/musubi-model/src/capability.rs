@@ -138,6 +138,9 @@ pub struct CollectionSupport {
     /// [`crate::write::CollectionOp::Rename`].
     #[serde(default)]
     pub rename: bool,
+    /// [`crate::write::CollectionOp::Recolor`], and a colour on a create.
+    #[serde(default)]
+    pub color: bool,
     /// [`crate::write::CollectionOp::Delete`].
     #[serde(default)]
     pub delete: bool,

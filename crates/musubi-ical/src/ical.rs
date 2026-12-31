@@ -30,8 +30,9 @@ use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Span, Timestamp, Unit};
 use musubi_model::event::{
-    Alert, AlertAction, AlertTrigger, Duration, EventStatus, FreeBusyStatus, Location, Participant,
-    ParticipantRole, ParticipationStatus, PatchObject, Privacy, RecurrenceRule, RelativeTo,
+    Alert, AlertAction, AlertTrigger, Duration, EventStatus, FreeBusyStatus, Link, Location,
+    Participant, ParticipantRole, ParticipationStatus, PatchObject, Privacy, RecurrenceRule,
+    RelativeTo, VirtualLocation, by_position,
 };
 use musubi_model::provider::{Codec, Decoded};
 use musubi_model::remote::MediaType;
@@ -50,7 +51,7 @@ mod write;
 pub struct IcalCodec;
 
 impl Codec<Event> for IcalCodec {
-    const MAPPING_VERSION: u32 = 1;
+    const MAPPING_VERSION: u32 = 2;
 
     fn decode(raw: &Raw) -> Decoded<CalendarEvent> {
         decoded(decode::<CalendarEvent>(raw))
@@ -58,7 +59,7 @@ impl Codec<Event> for IcalCodec {
 }
 
 impl Codec<Task> for IcalCodec {
-    const MAPPING_VERSION: u32 = 2;
+    const MAPPING_VERSION: u32 = 3;
 
     fn decode(raw: &Raw) -> Decoded<CalendarTask> {
         decoded(decode::<CalendarTask>(raw))
@@ -457,6 +458,40 @@ fn locations(c: &ICalendarComponent) -> BTreeMap<String, Location> {
         .collect()
 }
 
+/// The address of a `CONFERENCE` (RFC 7986, 5.11) or of Google's
+/// `X-GOOGLE-CONFERENCE`.
+fn conference(e: &ICalendarEntry) -> Option<&str> {
+    let named = match &e.name {
+        ICalendarProperty::Conference => true,
+        ICalendarProperty::Other(n) => n.eq_ignore_ascii_case("X-GOOGLE-CONFERENCE"),
+        _ => false,
+    };
+    e.values.first().filter(|_| named)?.as_text()
+}
+
+/// Addresses to join online, each once.
+fn conferences(c: &ICalendarComponent) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for uri in c.entries.iter().filter_map(conference) {
+        if !out.iter().any(|o| o == uri) {
+            out.push(uri.to_owned());
+        }
+    }
+    out
+}
+
+/// An absolute address that fits one content line as it is.
+fn uri(v: &str) -> bool {
+    let scheme = v.split_once(':').map_or("", |(s, _)| s);
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !v.contains(|c: char| c.is_control() || c.is_whitespace())
+}
+
+/// `URL`.
+fn url(c: &ICalendarComponent) -> Option<String> {
+    text(c, &ICalendarProperty::Url).map(str::to_owned)
+}
+
 /// `RRULE` / `EXRULE` values as RFC 5545 text.
 fn rules(c: &ICalendarComponent, prop: &ICalendarProperty) -> Vec<RecurrenceRule> {
     c.properties(prop)
@@ -720,6 +755,8 @@ impl Item for CalendarEvent {
             .unwrap_or_default()
             .to_owned();
         ev.locations = locations(c);
+        ev.virtual_locations = by_position(conferences(c), VirtualLocation::new);
+        ev.links = by_position(url(c), Link::new);
         ev.time_zone = start.zone_id();
         let rid_zone = rid.as_ref().and_then(Moment::item_zone);
         ev.time_zones = time_zones([zone.as_ref(), rid_zone.as_ref()]);
@@ -861,6 +898,7 @@ impl Item for CalendarTask {
         t.recurrence_overrides = dates(cx, c, series_start, zone.as_ref(), None)?;
         t.alerts = alerts(cx, c)?;
         t.locations = locations(c);
+        t.links = by_position(url(c), Link::new);
         t.keywords = c
             .properties(&ICalendarProperty::Categories)
             .flat_map(|e| &e.values)

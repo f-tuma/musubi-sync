@@ -99,7 +99,7 @@ pub trait ProviderWrite: Provider {
     async fn locate(&self, cx: &AccountCx, req: &WriteRequest) -> Result<Located, SyncError>;
 
     // contract v0.2: begin
-    /// Creates, renames or deletes a whole collection. An adapter answers
+    /// Creates, renames, recolours or deletes a whole collection. An adapter answers
     /// [`CollectionOutcome::Unsupported`] (the default) for what its
     /// [`crate::capability::KindCapabilities::collections`] does not list, and
     /// then sent nothing.
@@ -122,8 +122,8 @@ pub trait ProviderWrite: Provider {
 
 // contract v0.2: begin
 /// An operation of [`ProviderWrite::collection`]. Build it with
-/// [`CollectionOp::create`], [`CollectionOp::rename`] or
-/// [`CollectionOp::delete`].
+/// [`CollectionOp::create`], [`CollectionOp::rename`],
+/// [`CollectionOp::recolor`] or [`CollectionOp::delete`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CollectionOp {
@@ -134,6 +134,9 @@ pub enum CollectionOp {
         kind: EntityKind,
         /// Display name.
         name: String,
+        /// Colour, as in [`RemoteCollection::color`]; `None` leaves it to the
+        /// provider.
+        color: Option<String>,
         /// Client key: the name of the new resource where the client chooses
         /// it (DAV), so that discovery after a lost reply finds it by key.
         client_key: RemoteKey,
@@ -146,6 +149,14 @@ pub enum CollectionOp {
         /// Its new display name.
         name: String,
     },
+    /// A new colour of an existing collection.
+    #[non_exhaustive]
+    Recolor {
+        /// The collection.
+        target: CollectionRef,
+        /// Its new colour, as in [`RemoteCollection::color`].
+        color: String,
+    },
     /// Deletion of a collection with everything in it.
     #[non_exhaustive]
     Delete {
@@ -155,11 +166,18 @@ pub enum CollectionOp {
 }
 
 impl CollectionOp {
-    /// Creates a collection of `kind` called `name` under `client_key`.
-    pub fn create(kind: EntityKind, name: impl Into<String>, client_key: RemoteKey) -> Self {
+    /// Creates a collection of `kind` called `name` in `color` under
+    /// `client_key`.
+    pub fn create(
+        kind: EntityKind,
+        name: impl Into<String>,
+        color: Option<String>,
+        client_key: RemoteKey,
+    ) -> Self {
         CollectionOp::Create {
             kind,
             name: name.into(),
+            color,
             client_key,
         }
     }
@@ -169,6 +187,14 @@ impl CollectionOp {
         CollectionOp::Rename {
             target,
             name: name.into(),
+        }
+    }
+
+    /// Shows `target` in `color`.
+    pub fn recolor(target: CollectionRef, color: impl Into<String>) -> Self {
+        CollectionOp::Recolor {
+            target,
+            color: color.into(),
         }
     }
 

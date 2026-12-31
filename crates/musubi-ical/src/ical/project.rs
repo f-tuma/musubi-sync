@@ -21,15 +21,15 @@ use jiff::civil::{DateTime, Time};
 use jiff::tz::TimeZone;
 use jiff::{Span, Unit};
 use musubi_model::event::{
-    Alert, AlertAction, Duration, EventStatus, Location, Participant, ParticipantRole,
-    ParticipationStatus, PatchObject, RecurrenceRule,
+    Alert, AlertAction, Duration, EventStatus, Link, Location, Participant, ParticipantRole,
+    ParticipationStatus, PatchObject, RecurrenceRule, VirtualLocation, by_position,
 };
 use musubi_model::patch::{self, Lost, Map};
 use musubi_model::task::TaskProgress;
 use musubi_model::{CalendarEvent, CalendarTask};
 use serde_json::Value;
 
-use super::NOT_PATCHED;
+use super::{NOT_PATCHED, uri};
 use crate::patch::{parameter_text, stored_text};
 
 /// One step of a JSON pointer.
@@ -84,6 +84,34 @@ fn locations(l: &mut BTreeMap<String, Location>, lost: &mut Lost) {
     if named.next().is_some() {
         lost.change("locations".to_owned());
     }
+}
+
+/// `CONFERENCE` lines in the order of the ids, each address once.
+fn conferences(l: &mut BTreeMap<String, VirtualLocation>, lost: &mut Lost) {
+    let mut all: Vec<_> = std::mem::take(l).into_iter().collect();
+    all.sort_by(|a, b| alert_order(&a.0).cmp(&alert_order(&b.0)));
+    let given = all.len();
+    let mut seen = Vec::new();
+    for (_, v) in all {
+        if uri(&v.uri) && !seen.contains(&v.uri) {
+            seen.push(v.uri);
+        }
+    }
+    if seen.len() != given {
+        lost.change("virtualLocations");
+    }
+    *l = by_position(seen, VirtualLocation::new);
+}
+
+/// The one `URL`: the first link by id that is an address.
+fn link(l: &mut BTreeMap<String, Link>, lost: &mut Lost) {
+    let mut all: Vec<_> = std::mem::take(l).into_iter().collect();
+    all.sort_by(|a, b| alert_order(&a.0).cmp(&alert_order(&b.0)));
+    if all.len() > 1 || all.iter().any(|(_, v)| !uri(&v.href)) {
+        lost.change("links");
+    }
+    let first = all.into_iter().map(|(_, v)| v.href).find(|h| uri(h));
+    *l = by_position(first, Link::new);
 }
 
 /// The order of alert keys: numbers by value (the decoder's keys are
@@ -352,6 +380,8 @@ fn event_part(c: &CalendarEvent, lost: &mut Lost) -> CalendarEvent {
     // Google only.
     c.use_default_alerts = false;
     locations(&mut c.locations, lost);
+    conferences(&mut c.virtual_locations, lost);
+    link(&mut c.links, lost);
     alerts(&mut c.alerts, lost);
     participants(&mut c, lost);
     if c.show_without_time {
@@ -386,6 +416,7 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
     // Google only.
     c.hidden = false;
     locations(&mut c.locations, &mut lost);
+    link(&mut c.links, &mut lost);
     alerts(&mut c.alerts, &mut lost);
     if c.start.or(c.due).is_none() {
         // The zone and the date form are those of the task's times.
