@@ -271,8 +271,10 @@ pub(crate) fn permanent(msg: impl Into<String>) -> SyncError {
 /// something specific to them (404/410 "gone", 410 "sync token expired").
 ///
 /// `scope`: the kind a `403` for a missing OAuth scope (plan 6.1) is
-/// [`SyncError::MissingScope`] for. `None` (Calendar, whose scope every
-/// account has, and push) keeps such a `403` `Permanent`.
+/// [`SyncError::MissingScope`] for. `None` (reads of a calendar's events,
+/// and push) keeps such a `403` `Permanent`: discovery sees only whether the
+/// calendars may be listed, so it could not tell when the events may be read
+/// again.
 pub(crate) async fn error_for(
     resp: Response,
     now: Timestamp,
@@ -766,6 +768,7 @@ impl Provider for GoogleProvider {
     async fn discover(&self, cx: &AccountCx) -> Result<Discovery, SyncError> {
         let mut found: Vec<RemoteCollection> = Vec::new();
         let mut page: Option<String> = None;
+        let mut d = Discovery::new(Vec::new());
         loop {
             let mut url = self.url(&["users", "me", "calendarList"]);
             // Calendars hidden in Google's UI are still synced; Ok means the
@@ -777,7 +780,7 @@ impl Provider for GoogleProvider {
                 url.query_pairs_mut().append_pair("pageToken", p);
             }
             let result = self
-                .call(cx, self.http.get(url), None)
+                .call(cx, self.http.get(url), Some(EntityKind::Event))
                 .await
                 .and_then(|body| {
                     serde_json::from_slice::<CalendarList>(&body)
@@ -785,6 +788,10 @@ impl Provider for GoogleProvider {
                 });
             let list = match result {
                 Ok(list) => list,
+                Err(SyncError::MissingScope { kind }) if page.is_none() => {
+                    d.unauthorized.push(kind);
+                    break;
+                }
                 Err(e) if found.is_empty() && page.is_none() => return Err(e),
                 Err(e) => {
                     return Err(SyncError::PartialDiscovery {
@@ -800,10 +807,11 @@ impl Provider for GoogleProvider {
             }
         }
         if !self.config.discover_tasks_people {
-            return Ok(Discovery::new(found));
+            d.collections = found;
+            return Ok(d);
         }
-        // Tasks and People: a scope the user did not grant, or an API the
-        // Cloud project has not enabled, is an unauthorised kind, not an error
+        // Tasks and People, as the calendars above: a scope the user did not
+        // grant, or an API the Cloud project has not enabled, is an unauthorised kind, not an error
         // (plan 6.1). Any other probe failure (throttling, server error,
         // refused token, other 403) makes that kind incomplete for this round:
         // the calendars and the other kind stay complete, so a deleted
@@ -811,7 +819,6 @@ impl Provider for GoogleProvider {
         // and the kind is not unauthorised, so its collections keep their state.
         let tasks = self.task_lists(cx, &mut found).await;
         let people = self.people_probe(cx, &mut found).await;
-        let mut d = Discovery::new(Vec::new());
         for (kind, r) in [(EntityKind::Task, tasks), (EntityKind::Contact, people)] {
             match r {
                 Ok(()) => {}

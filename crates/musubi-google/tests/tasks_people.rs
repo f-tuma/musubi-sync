@@ -180,6 +180,19 @@ async fn missing_scope_at_discovery_is_unauthorized() {
     assert_eq!(d.collections.len(), 1);
 }
 
+/// Also the calendars: an operator may ask for tasks and contacts only.
+#[tokio::test]
+async fn a_missing_calendar_scope_leaves_the_other_kinds_complete() {
+    let e = env().await;
+    e.g.put_task_list("Inbox");
+    let fault = Fault::insufficient_permissions();
+    e.g.fail(Endpoint::CalendarList, fault, 1);
+    let d = e.p.discover(&e.cx).await.unwrap();
+    assert_eq!(d.unauthorized, [EntityKind::Event]);
+    let kinds: Vec<_> = d.collections.iter().map(|c| c.kind).collect();
+    assert_eq!(kinds, [EntityKind::Task, EntityKind::Contact]);
+}
+
 #[tokio::test]
 async fn disabled_api_at_discovery_is_unauthorized_and_missing_scope_in_changes() {
     // The shapes T10 recorded: Tasks adds `accessNotConfigured`.
