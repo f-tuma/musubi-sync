@@ -3,9 +3,11 @@
 //!
 //! An [`App`] exists only with its stores open and its accept log recovered.
 //! So the node is ready when its workers were started, none of them has ended,
-//! and the accept log still takes records. The answer comes from memory: a
-//! flood of requests, which need no credential, costs no store call, and a
-//! long one never makes a working node look dead.
+//! the accept log still takes records, and the last writes of its databases
+//! did not fail. The answer comes from memory: a flood of requests, which need
+//! no credential, costs no store call, and a long one never makes a working
+//! node look dead. So a full disk shows once a write of the node met it, and
+//! goes with the next good one.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,11 +53,17 @@ impl App {
         if !w.delivery.alive() {
             return Some("the delivery worker ended");
         }
-        // The reason is in the node's log: it can name paths.
-        match self.acceptor.log() {
-            Ok(log) if log.failure().is_none() => None,
-            _ => Some("the accept log failed"),
+        // The reasons are in the node's log: they can name paths.
+        if self.acceptor.failure().is_some() {
+            return Some("the accept log stopped; restart the node");
         }
+        if self.control.writes_fail() {
+            return Some("writes to the control database fail");
+        }
+        if self.storage.writes_fail() {
+            return Some("writes to the tenants' data fail");
+        }
+        None
     }
 }
 

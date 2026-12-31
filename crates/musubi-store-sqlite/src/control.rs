@@ -33,6 +33,7 @@ use rusqlite::{
 };
 use secrecy::{ExposeSecret, SecretString};
 
+use crate::faults::FileFault;
 use crate::wakers::Wakers;
 use crate::{Result, connect, connect_new, enum_text, opt_ts, parse_enum, ts, us};
 
@@ -41,6 +42,8 @@ pub struct SqliteControl {
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
     wakers: Arc<Wakers>,
+    /// What the last write found.
+    fault: FileFault,
 }
 
 fn lock(m: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
@@ -99,6 +102,7 @@ impl SqliteControl {
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
             wakers: Wakers::of(path).map_err(crate::Error::from)?,
+            fault: FileFault::default(),
         })
     }
 
@@ -285,7 +289,7 @@ impl SqliteControl {
     }
 
     fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T, StoreError> {
-        commit(&mut lock(&self.writer), f)
+        self.commit(&mut lock(&self.writer), f)
     }
 
     /// [`Self::write`] committed with `synchronous=NORMAL`: it survives a crash
@@ -296,7 +300,25 @@ impl SqliteControl {
         f: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T, StoreError> {
         let mut c = Normal::new(lock(&self.writer))?;
-        commit(&mut c, f)
+        self.commit(&mut c, f)
+    }
+
+    /// `c` is the locked writer.
+    fn commit<T>(
+        &self,
+        c: &mut Connection,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T, StoreError> {
+        let before = c.total_changes();
+        let r = commit(c, f);
+        self.fault.note(r.as_ref(), c.total_changes() != before);
+        r
+    }
+
+    /// Whether writes of `control.db` fail: the last one did, for a lock or
+    /// the file system, and none was good since. From memory.
+    pub fn writes_fail(&self) -> bool {
+        self.fault.is_set()
     }
 }
 

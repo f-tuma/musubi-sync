@@ -26,6 +26,7 @@ mod control;
 pub mod crash;
 pub mod datadir;
 mod exceptions;
+mod faults;
 mod lockfile;
 mod lost;
 pub mod outbox;

@@ -1269,9 +1269,12 @@ export interface paths {
         /**
          * Whether the node is ready
          * @description `200` while the node serves: its stores are open, its scheduler and
-         *     its delivery worker run, and its accept log takes changes. `503`
-         *     otherwise, `message` says which of them does not. It says nothing
-         *     about one tenant or a provider, and needs no credential.
+         *     its delivery worker run, its accept log takes changes, and its last
+         *     writes to its databases did not fail. `503` otherwise, `message` says
+         *     which of them is not so. Nothing is written to find out: a full disk or
+         *     a locked database shows once the node met it in its own work, and until
+         *     the next write there is good. It says nothing about a provider, and
+         *     needs no credential.
          */
         get: {
             parameters: {

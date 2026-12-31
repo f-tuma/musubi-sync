@@ -26,6 +26,7 @@ use musubi_model::time::TimeWindow;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde_json::value::RawValue;
 
+use crate::faults::Place;
 use crate::outbox::{Confirmed, OutboxStep, pos_sql};
 use crate::schema::LONG_SPAN;
 use crate::storage::SqliteTenant;
@@ -1127,7 +1128,10 @@ impl SqliteTenant {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or_else(|| StoreError::Backend("an outbox step without its writer".into()))?;
-        w(self.tenant, step)
+        let r = w(self.tenant, step);
+        self.shared
+            .note(Place::Outbox(self.tenant), r.as_ref(), true);
+        r
     }
 }
 

@@ -370,6 +370,22 @@ impl Acceptor {
             .ok_or_else(|| AcceptLogError::Failed("closed".into()))
     }
 
+    /// Why no more records are taken or applied. It does not end: the log is
+    /// recovered, and what it holds applied, by the next [`Acceptor::open`].
+    pub fn failure(&self) -> Option<String> {
+        let log = match self.log() {
+            Ok(log) => log.failure(),
+            Err(e) => Some(e.to_string()),
+        };
+        // The writer finds a stopped applier only with its next batch.
+        log.or_else(|| {
+            // A panic leaves no error.
+            let ended = lock(&self.shared.applier_error).is_some()
+                || self.applier.as_ref().is_none_or(|a| a.is_finished());
+            ended.then(|| self.shared.applier_stopped().to_string())
+        })
+    }
+
     /// Prunes settled mutations past the window in every live tenant's outbox now
     /// (rotation does it too). Returns the mutations pruned.
     pub fn prune(&self) -> Result<usize, AcceptLogError> {

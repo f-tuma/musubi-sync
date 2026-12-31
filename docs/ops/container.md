@@ -151,10 +151,24 @@ dot. What a setting means and its default are in `config.rs`.
 ## Health
 
 `GET /v1/health` needs no credential and answers `200 {"status":"ready"}` when
-the stores are open, the scheduler and the delivery worker run, and the accept
-log takes changes; otherwise `503` with the reason in `message`. Before the node
-listens there is no answer. It does not say whether a provider or one account
-works (`GET /v1/accounts`).
+the stores are open, the scheduler and the delivery worker run, the accept log
+takes changes, and the last writes to the databases did not fail; otherwise `503`
+with the reason in `message`. Before the node listens there is no answer. It does
+not say whether a provider or one account works (`GET /v1/accounts`).
+
+The check writes nothing itself, so a full disk or a locked database shows only
+once the node met it in its own work. What `message` then says decides what
+helps; the cause is in the log:
+
+- `writes to the control database fail`, `writes to the tenants' data fail`: make
+  room or end what holds the lock. The node tries its work again, and the next good
+  write to the same place ends the state. A tenant that could not be created is not
+  tried again: that state ends when one is created, or with a restart.
+- `the accept log stopped; restart the node`: a change could not be stored, and no
+  more are taken until a restart, also once there is room again. Changes that were
+  accepted are kept. An ended scheduler or delivery worker needs a restart too.
+  Docker does not restart an unhealthy container by itself:
+  `docker restart musubi-syncd`.
 
 `musubi-syncd health` asks the node in the same container and exits 0 or 1. It
 takes the settings the same way as `serve`: give it the same `--config`, or none.
