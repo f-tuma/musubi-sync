@@ -107,6 +107,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct SentrySettings {
     /// Project DSN, a secret; `SENTRY_DSN` overrides it.
+    #[serde(default, deserialize_with = "optional_secret")]
     pub dsn: Option<String>,
     /// Environment name; default `SENTRY_ENVIRONMENT`, else Sentry's.
     pub environment: Option<String>,
@@ -341,15 +342,11 @@ impl Config {
     /// Warns when the file at `path` is readable by group or others. Separate
     /// from `load`: logging starts only once the configuration is read.
     pub fn warn_if_shared(path: &Path) {
-        #[cfg(unix)]
-        if let Ok(m) = std::fs::metadata(path) {
-            use std::os::unix::fs::PermissionsExt as _;
-            if m.permissions().mode() & 0o077 != 0 {
-                tracing::warn!(
-                    path = %path.display(),
-                    "the configuration holds secrets but is readable by group or others; chmod 600 it"
-                );
-            }
+        if shared(path) {
+            tracing::warn!(
+                path = %path.display(),
+                "the configuration holds secrets but is readable by group or others; chmod 600 it"
+            );
         }
     }
 
@@ -365,14 +362,35 @@ impl Config {
     }
 }
 
+/// Whether group or others may use the file at `path`.
+#[cfg(unix)]
+pub(crate) fn shared(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+}
+
+/// Not known here.
+#[cfg(not(unix))]
+pub(crate) fn shared(_: &Path) -> bool {
+    false
+}
+
 /// A secret in the file. The error for another type does not quote the value,
 /// as serde's own does.
 fn secret<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    optional_secret(d)?.ok_or_else(|| de::Error::custom(NOT_A_STRING))
+}
+
+/// As [`secret`]; `null` is a secret not given.
+fn optional_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match serde_json::Value::deserialize(d)? {
-        serde_json::Value::String(s) => Ok(s),
-        _ => Err(de::Error::custom("a secret must be a string")),
+        serde_json::Value::String(s) => Ok(Some(s)),
+        serde_json::Value::Null => Ok(None),
+        _ => Err(de::Error::custom(NOT_A_STRING)),
     }
 }
+
+const NOT_A_STRING: &str = "a secret must be a string";
 
 /// An interval of the engine, from seconds.
 pub(crate) fn interval(name: &str, s: f64) -> Result<Duration, String> {
@@ -484,6 +502,11 @@ mod tests {
             e.contains("must be a string") && !e.contains("90210"),
             "{e}"
         );
+        let e = serde_json::from_str::<SentrySettings>(r#"{"dsn":["https://key@h/1"]}"#);
+        let e = e.map(|_| ()).expect_err("a list").to_string();
+        assert!(e.contains("must be a string") && !e.contains("key"), "{e}");
+        let off = serde_json::from_str::<SentrySettings>(r#"{"dsn":null}"#);
+        assert!(off.expect("null").dsn.is_none());
     }
 
     #[test]

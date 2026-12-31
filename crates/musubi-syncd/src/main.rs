@@ -14,6 +14,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use musubi_syncd::config::Config;
@@ -61,16 +62,25 @@ fn run() -> Result<(), String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let path = config;
-    let config = match &path {
-        Some(p) => Config::load(p)?,
-        None => env::load()?,
-    };
     let rt = || {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())
+    };
+    // First of all: reading the settings, or a migration, can take long.
+    let node = match cmd.as_str() {
+        "serve" => {
+            let rt = rt()?;
+            let stop = Stop::listen(&rt)?;
+            Some((rt, stop))
+        }
+        _ => None,
+    };
+    let path = config;
+    let config = match &path {
+        Some(p) => Config::load(p)?,
+        None => env::load()?,
     };
     // Runs every few seconds next to the node: no log of its own, no reports.
     if (cmd.as_str(), &dir, &tenant) == ("health", &None, &None) {
@@ -87,20 +97,22 @@ fn run() -> Result<(), String> {
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .with(sentry.is_some().then(musubi_syncd::report::layer))
         .init();
-    if let Some(p) = &path {
-        Config::warn_if_shared(p);
-        for name in env::unused() {
-            tracing::warn!("{name} is set but not read: with --config only the file counts");
+    match &path {
+        None => env::warn_if_shared(),
+        Some(p) => {
+            Config::warn_if_shared(p);
+            for name in env::unused() {
+                tracing::warn!("{name} is set but not read: with --config only the file counts");
+            }
         }
     }
+    if let Some((rt, stop)) = node {
+        let r = rt.block_on(serve(config, stop));
+        // Work still running (a blocking store call) does not hold the exit.
+        rt.shutdown_timeout(GRACE);
+        return r;
+    }
     match (cmd.as_str(), dir, tenant) {
-        ("serve", None, None) => {
-            let rt = rt()?;
-            let r = rt.block_on(serve(config));
-            // Work still running (a blocking store call) does not hold the exit.
-            rt.shutdown_timeout(GRACE);
-            r
-        }
         ("backup", Some(to), None) => rt()?.block_on(musubi_syncd::backup(&config, &to)),
         ("restore", Some(from), None) => musubi_syncd::restore(&config, &from, discard_log),
         ("accept-outbox-loss", None, Some(t)) => musubi_syncd::accept_outbox_loss(&config, t),
@@ -108,7 +120,7 @@ fn run() -> Result<(), String> {
     }
 }
 
-async fn serve(c: Config) -> Result<(), String> {
+async fn serve(c: Config, stop: Stop) -> Result<(), String> {
     let app = App::open(&c)?;
     app.lock_until_exit();
     app.engine().catch_up().await.map_err(|e| e.to_string())?;
@@ -135,7 +147,6 @@ async fn serve(c: Config) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(c.listen)
         .await
         .map_err(|e| format!("{}: {e}", c.listen))?;
-    let stop = stop_signal()?;
     // The bench takes the zeros of the WAL out of W1–W3 (docs/plan/phase1.md 6.5).
     // The accept log may lie on another file system.
     for (what, dir) in [
@@ -149,6 +160,7 @@ async fn serve(c: Config) -> Result<(), String> {
             dir.display()
         );
     }
+    let stop = stop.serving();
     eprintln!("musubi-syncd: listening on {}", c.listen);
     let (stopping, mut stopped) = tokio::sync::watch::channel(false);
     let server = axum::serve(listener, app.router()).with_graceful_shutdown(async move {
@@ -171,10 +183,58 @@ async fn serve(c: Config) -> Result<(), String> {
     }
 }
 
-/// SIGINT or SIGTERM. The handlers are installed here, so a signal that
-/// arrives while the server starts is not missed.
+/// The stop signal of `serve`. As the first process of a container the node
+/// gets only the signals it handles, so it handles them from the start: until
+/// it serves, a signal ends the process where it is. Nothing is lost by that,
+/// because the stores are made for a kill at any moment.
+struct Stop {
+    phase: Arc<Mutex<Phase>>,
+    signalled: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Starting,
+    Serving,
+}
+
+impl Stop {
+    /// Installs the handlers.
+    fn listen(rt: &tokio::runtime::Runtime) -> Result<Self, String> {
+        let signal = {
+            let _in = rt.enter();
+            stop_signal()?
+        };
+        let phase = Arc::new(Mutex::new(Phase::Starting));
+        let (send, signalled) = tokio::sync::oneshot::channel();
+        let seen = phase.clone();
+        rt.spawn(async move {
+            signal.await;
+            // Held to the exit, so that a node about to serve does not begin to.
+            let phase = seen.lock().unwrap_or_else(|p| p.into_inner());
+            if *phase == Phase::Starting {
+                eprintln!("musubi-syncd: stopped before it listened");
+                std::process::exit(0);
+            }
+            // The server may have ended by itself.
+            let _ = send.send(());
+        });
+        Ok(Self { phase, signalled })
+    }
+
+    /// From now on a signal ends this instead of the process.
+    fn serving(self) -> impl Future<Output = ()> {
+        *self.phase.lock().unwrap_or_else(|p| p.into_inner()) = Phase::Serving;
+        async move {
+            // The task sends before it ends, unless the runtime is going down.
+            let _ = self.signalled.await;
+        }
+    }
+}
+
+/// SIGINT or SIGTERM.
 #[cfg(unix)]
-fn stop_signal() -> Result<impl Future<Output = ()>, String> {
+fn stop_signal() -> Result<impl Future<Output = ()> + Send + 'static, String> {
     use tokio::signal::unix::{SignalKind, signal};
     let listen = |k| signal(k).map_err(|e| format!("signal handler: {e}"));
     let mut int = listen(SignalKind::interrupt())?;
@@ -189,7 +249,7 @@ fn stop_signal() -> Result<impl Future<Output = ()>, String> {
 
 /// Ctrl-C.
 #[cfg(not(unix))]
-fn stop_signal() -> Result<impl Future<Output = ()>, String> {
+fn stop_signal() -> Result<impl Future<Output = ()> + Send + 'static, String> {
     Ok(async {
         let _ = tokio::signal::ctrl_c().await;
     })

@@ -53,6 +53,22 @@ pub fn unused() -> Vec<String> {
         .collect()
 }
 
+/// Warns about each file of a secret that group or others may read, by the
+/// variable that names it. Separate from [`load`], as
+/// [`Config::warn_if_shared`] is.
+pub fn warn_if_shared() {
+    let mut r = Reader::default();
+    let _ = settings(&mut r);
+    for name in r.asked.iter().filter(|n| n.ends_with("_FILE")) {
+        if std::env::var_os(name).is_some_and(|p| config::shared(p.as_ref())) {
+            tracing::warn!(
+                "{name}: the file it names holds a secret but is readable by group or others; \
+                 chmod 600 it"
+            );
+        }
+    }
+}
+
 fn from(vars: impl Iterator<Item = (OsString, OsString)>) -> Result<Config, String> {
     let mut r = Reader {
         vars: vars

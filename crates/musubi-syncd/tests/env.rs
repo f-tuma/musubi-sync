@@ -65,6 +65,54 @@ fn a_wrong_setting_stops_the_start_before_the_data_directory_is_touched() {
     assert!(!dir.path().join("data").exists());
 }
 
+/// As the first process of a container the node gets only the signals it
+/// handles. Exit 0 says that it did; unhandled, the signal would be the status.
+#[test]
+fn a_stop_while_the_settings_are_read_ends_the_process() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut c = node("serve", "127.0.0.1:0", dir.path());
+    let key = dir.path().join("held");
+    let made = Command::new("mkfifo").arg(&key).status();
+    assert!(made.expect("mkfifo").success());
+    let mut d = {
+        c.env("MUSUBI_ADMIN_KEY_FILE", &key);
+        Daemon::spawn(c).expect("spawn")
+    };
+    // Opens once the node has it open, and waits in the read.
+    let _held = std::fs::File::create(&key).expect("the node reads its key");
+    let kill = Command::new("kill").arg(d.pid().to_string()).status();
+    assert!(kill.expect("kill").success());
+    let end = d.wait().expect("wait");
+    assert_eq!(end.code(), Some(0), "{end:?} {}", d.tail(20));
+    assert!(!dir.path().join("data").exists());
+}
+
+#[test]
+fn a_secret_file_others_can_read_is_named() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut c = node("serve", &free_addr().to_string(), dir.path());
+    let closed = dir.path().join("token_key");
+    std::fs::write(&closed, SEED).expect("key file");
+    for (file, mode) in [
+        (dir.path().join("admin_key"), 0o644),
+        (closed.clone(), 0o600),
+    ] {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(file, mode).expect("mode");
+    }
+    c.env_remove("MUSUBI_TOKEN_KEY")
+        .env("MUSUBI_TOKEN_KEY_FILE", closed);
+    let d = Daemon::spawn(c).expect("spawn");
+    let up = d.wait_line("listening on", Duration::from_secs(30));
+    assert!(up.is_some(), "{}", d.tail(20));
+    let log = d.into_log();
+    let said: Vec<_> = log.lines().filter(|l| l.contains("readable by")).collect();
+    assert_eq!(said.len(), 1, "{log}");
+    assert!(said[0].contains("MUSUBI_ADMIN_KEY_FILE"), "{log}");
+    assert!(!said[0].contains(&*dir.path().to_string_lossy()), "{log}");
+}
+
 /// The file alone counts, and a variable that is not read is named.
 #[tokio::test(flavor = "multi_thread")]
 async fn with_a_file_the_environment_changes_nothing() {

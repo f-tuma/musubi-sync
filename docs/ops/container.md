@@ -108,7 +108,8 @@ docker run -d --name musubi-syncd \
 ```
 
 `docker stop` sends SIGTERM; the node stops taking requests, waits up to 5 s
-for open ones and up to 5 s more for running work, and exits 0.
+for open ones and up to 5 s more for running work, and exits 0. Before the node
+listens it exits 0 at once; the next start goes on from there.
 
 ## Settings from the environment
 
@@ -141,7 +142,8 @@ dot. What a setting means and its default are in `config.rs`.
 
 - A secret can come from a file instead: `MUSUBI_ADMIN_KEY_FILE` holds the path,
   and so on for the five marked secret. Prefer it: `docker inspect` shows the
-  environment to everyone who may use Docker. Setting both is refused.
+  environment to everyone who may use Docker. Setting both is refused, and a file
+  that group or others may read is named in a warning at the start.
 - An empty variable counts as unset.
 - The node refuses to start with a missing or wrong setting, and with a
   `MUSUBI_` variable it does not know. It lists all of them at once, one line
