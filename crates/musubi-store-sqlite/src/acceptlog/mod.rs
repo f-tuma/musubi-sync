@@ -714,7 +714,12 @@ impl AcceptLog {
 
     /// The writer's fatal error, once it stopped on one.
     pub fn failure(&self) -> Option<String> {
-        self.shared.front().failed.clone()
+        let failed = self.shared.front().failed.clone();
+        // A panic leaves no error.
+        failed.or_else(|| {
+            let ended = self.writer.as_ref().is_none_or(|w| w.is_finished());
+            ended.then(|| "writer stopped".into())
+        })
     }
 
     /// Everything the log did since open, in order (feature `crash-points`).

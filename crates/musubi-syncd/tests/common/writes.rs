@@ -108,6 +108,11 @@ impl Writes {
     /// discovered; `env` for every (re)start until [`World::serve`] is
     /// called again.
     pub async fn start(env: &[(&str, String)]) -> Self {
+        Self::start_with(env, |_| {}).await
+    }
+
+    /// As [`Writes::start`], with `edit` applied to the configuration.
+    pub async fn start_with(env: &[(&str, String)], edit: impl FnOnce(&mut Value)) -> Self {
         let dav = FakeDav::start(DavConfig::default())
             .await
             .expect("fake dav");
@@ -120,6 +125,7 @@ impl Writes {
         // DAV has no push: the polls bring the echoes in.
         let fast = json!({ "min": 0.3, "max": 1 });
         c["sync"] = json!({ "active": fast, "normal": fast, "sleeping": fast });
+        edit(&mut c);
         std::fs::write(&w.config, c.to_string()).expect("config");
         w.serve(env);
         let connect = json!({

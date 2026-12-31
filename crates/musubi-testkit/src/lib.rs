@@ -312,6 +312,17 @@ impl FakeProvider {
         c.note(&key);
     }
 
+    /// [`FakeProvider::put`] that no delta lists: a change only a full read
+    /// finds.
+    pub fn put_unlogged(&self, col: &CollectionRef, obj: FakeObject) {
+        let mut s = self.lock();
+        s.version += 1;
+        let c = s.collections.entry(col.clone()).or_default();
+        let key = obj.object.key.clone();
+        c.objects.insert(key.clone(), obj);
+        c.note(&key);
+    }
+
     /// The object at `key`, as the provider has it now.
     pub fn object(&self, col: &CollectionRef, key: &RemoteKey) -> Option<RemoteObject> {
         let s = self.lock();

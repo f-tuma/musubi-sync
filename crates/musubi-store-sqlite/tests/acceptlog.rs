@@ -734,6 +734,7 @@ fn acceptlog_applier_stop_names_its_cause() {
     let d = TempDir::new().unwrap();
     let n = Node::new(d.path(), &[A]);
     let a = n.open().unwrap();
+    assert_eq!(a.failure(), None);
     // Damaged where only the applier writes: the accept does not see it.
     rusqlite::Connection::open(n.outbox(A))
         .unwrap()
@@ -745,5 +746,7 @@ fn acceptlog_applier_stop_names_its_cause() {
         e.contains("the applier stopped: ") && e.contains("no such table"),
         "{e}"
     );
+    assert_eq!(a.log().unwrap().failure(), None, "nothing was fed since");
+    assert!(a.failure().unwrap().contains("no such table"));
     assert!(a.close().is_err());
 }

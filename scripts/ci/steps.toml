@@ -129,6 +129,32 @@ group = "test"
 modes = ["full"]
 run = "cargo test -p musubi-syncd --features crash-points --release --locked --no-fail-fast --test backup_lock --test one_writer --test crash_write --test crash_replay --test crash_conflict --test crash_exceptions -- --nocapture"
 
+# The TypeScript client (clients/typescript): its types are what openapi.yaml generates,
+# and they check.
+[[step]]
+name = "client-typescript"
+modes = ["fast", "full"]
+requires = ["node", "npm"]
+run = """
+cd clients/typescript
+npm ci --no-audit --no-fund
+npm run verify
+npm run build
+"""
+
+# The TypeScript client against the binary with the fake DAV server.
+[[step]]
+name = "client-typescript-test"
+group = "test"
+modes = ["full"]
+requires = ["node", "npm"]
+run = """
+cargo build --locked -p musubi-syncd -p musubi-testkit --bin musubi-syncd --bin client_fixture
+cd clients/typescript
+npm ci --no-audit --no-fund
+npm test
+"""
+
 # K0: the accept log's probed unit tests and 200 SIGKILLs of a log writer
 # (`accept_crash`), with named crash points; the accept path with a
 # held applier (`acceptlog`); every other `*_crash` target, like a killed restore and its
@@ -175,10 +201,10 @@ MUSUBI_RADICALE=$("$CI_DIR/tools.sh" radicale); export MUSUBI_RADICALE
 cargo test -p musubi-syncd --test radicale --locked -- --nocapture
 '''
 
-# The container image (docs/ops/container.md): built only, never pushed. Its own builder,
-# because the build runs in the Docker daemon, outside the CPU affinity of the run. The
-# builder's volume is the build cache, cut to 10 GB after the build; the builder and the
-# image go after the step.
+# The container image (docs/ops/container.md), for this machine and cross-compiled for arm64:
+# built only, never pushed. Its own builder, because the build runs in the Docker daemon,
+# outside the CPU affinity of the run. The builder's volume is the build cache, cut to 10 GB
+# after the build; the builder and the image go after the step.
 [[step]]
 name = "image"
 modes = ["full"]
@@ -194,6 +220,8 @@ docker buildx build --builder musubi-ci --progress plain --load \
 label=$(docker inspect "musubi-ci/musubi-syncd:$CI_SHA" \
   -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')
 test "$label" = "$CI_SHA"
+docker buildx build --builder musubi-ci --progress plain --platform linux/arm64 \
+  --output type=cacheonly --build-arg REVISION="$CI_SHA" .
 docker buildx prune --builder musubi-ci --force --max-used-space 10GB
 '''
 cleanup = '''

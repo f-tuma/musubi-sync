@@ -197,8 +197,8 @@ stop grace period.
 
 ## 6. Routes
 
-`syncd` has one listener. Every `/v1` route except the OAuth callback and the Google webhook needs
-a bearer credential (`crates/musubi-syncd/src/lib.rs` module docs); the proxy additionally keeps
+`syncd` has one listener. Every `/v1` route except the OAuth callback, the Google webhook and
+`/v1/health` needs a bearer credential (`crates/musubi-syncd/src/lib.rs` module docs); the proxy additionally keeps
 all of them off the internet.
 
 ### 6.1 Public: two paths on `sync.example.com`

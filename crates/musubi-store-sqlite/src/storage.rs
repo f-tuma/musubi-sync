@@ -35,6 +35,7 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
+use crate::faults::{Place, TenantFaults};
 use crate::lost::{LostOutboxes, never_had_outbox, projected};
 use crate::outbox::{Outbox, OutboxWriter};
 use crate::schema::{MAIN_MIGRATIONS, MAIN_VERSION, migrate, probe_version};
@@ -82,6 +83,7 @@ struct Inner {
     /// The tenants found with a `main.db` of a newer binary since the start:
     /// the schema version found.
     too_new: Mutex<HashMap<TenantId, u32>>,
+    faults: Arc<TenantFaults>,
 }
 
 /// Open tenants. `lru` holds the cached ones with the time of their last open;
@@ -168,6 +170,7 @@ impl SqliteStorage {
             outbox_writer: Arc::default(),
             lost: LostOutboxes::default(),
             too_new: Mutex::default(),
+            faults: Arc::default(),
         });
         let bg = inner.clone();
         let checkpointer = std::thread::Builder::new()
@@ -212,6 +215,13 @@ impl SqliteStorage {
             .outbox_writer
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(w);
+    }
+
+    /// Whether writes of tenant data fail: the last one of some tenant's file,
+    /// or the last creation of a tenant, did, for a lock or the file system.
+    /// From memory.
+    pub fn writes_fail(&self) -> bool {
+        self.inner.faults.any()
     }
 
     /// Tenants opened from now on write their WAL ahead on every file system,
@@ -289,13 +299,21 @@ impl Inner {
                 let dir = self.dir(t);
                 // Before any pragma or write touches a newer file.
                 self.supported(t, probe_version(&dir.join("main.db"))?)?;
-                let opened = Arc::new(Shared::open(
+                let opened = Shared::open(
                     &dir,
+                    (t, self.faults.clone()),
                     self.bell.clone(),
                     since.unwrap_or_else(Instant::now),
                     self.checkpoint_after,
                     self.ahead_everywhere.load(Ordering::Relaxed),
-                )?);
+                );
+                self.faults.note(
+                    Place::Open(t),
+                    opened.as_ref().map_err(|e| &e.0),
+                    true,
+                    || dir.exists(),
+                );
+                let opened = Arc::new(opened?);
                 o = self.open_mut();
                 // A concurrent open of the same tenant may have won; keep one writer.
                 match o.live.get(&t).and_then(Weak::upgrade) {
@@ -421,6 +439,12 @@ impl Storage for SqliteStorage {
         if built.is_err() {
             let _ = fs::remove_dir_all(&tmp);
         }
+        self.inner.faults.note(
+            Place::Creation,
+            built.as_ref().map_err(|e| &e.0),
+            true,
+            || true,
+        );
         Ok(built?)
     }
 
@@ -443,6 +467,7 @@ impl Storage for SqliteStorage {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(StoreError::Io(e)),
         }
+        self.inner.faults.forget(t);
         // Also what an earlier call renamed and failed to remove.
         let mut found = false;
         for e in fs::read_dir(tenants).map_err(StoreError::Io)? {
@@ -579,6 +604,8 @@ impl SqliteTenant {
 
 pub(crate) struct Shared {
     dir: PathBuf,
+    tenant: TenantId,
+    faults: Arc<TenantFaults>,
     main: PathBuf,
     wal_path: PathBuf,
     wal: Arc<Mutex<Wal>>,
@@ -709,6 +736,7 @@ impl Shared {
     /// for a checkpoint since `since`.
     fn open(
         dir: &Path,
+        (tenant, faults): (TenantId, Arc<TenantFaults>),
         bell: Arc<Bell>,
         since: Instant,
         checkpoint_after: Duration,
@@ -728,6 +756,8 @@ impl Shared {
         let ahead = ahead_everywhere || gains_from_ahead(dir)?;
         Ok(Self {
             dir: dir.to_owned(),
+            tenant,
+            faults,
             main,
             wal_path,
             wal: Arc::new(Mutex::new(Wal::found(since, size, checkpoint_after))),
@@ -804,6 +834,7 @@ impl Shared {
     /// returns), then resets the WAL if it grew past the hard limit.
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut w = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let before = w.conn.total_changes();
         let r = (|| -> Result<T> {
             let tx = w
                 .conn
@@ -811,7 +842,14 @@ impl Shared {
             let r = f(&tx)?;
             tx.commit()?;
             Ok(r)
-        })()?;
+        })();
+        let wrote = w.conn.total_changes() != before;
+        self.note(
+            Place::Main(self.tenant),
+            r.as_ref().map_err(|e| &e.0),
+            wrote,
+        );
+        let r = r?;
         let len = self.wal_size();
         // The page is committed, so nothing below fails it.
         let size = wal_end(&w.conn).unwrap_or_else(|e| {
@@ -837,6 +875,11 @@ impl Shared {
             tracing::warn!(error = %e, dir = %self.dir.display(), "WAL not written ahead");
         }
         Ok(r)
+    }
+
+    /// Keeps what a write of one of the tenant's files found.
+    pub(crate) fn note<T>(&self, place: Place, r: Result<T, &StoreError>, wrote: bool) {
+        self.faults.note(place, r, wrote, || self.main.exists());
     }
 
     fn truncate(&self, w: &mut Writer, size: u64) -> Result<()> {

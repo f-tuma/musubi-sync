@@ -1,0 +1,51 @@
+# Example: musubi-syncd beside the Musubi app on one small server. What each setting
+# means and how to make the secrets: docs/ops/container.md, "Compose".
+services:
+  musubi-syncd:
+    image: ${MUSUBI_SYNCD_IMAGE:?the image to run, by tag or digest}
+    # The image's own command reads a config file; without --config the environment counts.
+    command: ["serve"]
+    restart: unless-stopped
+    environment:
+      MUSUBI_LISTEN: 0.0.0.0:8080
+      MUSUBI_DATA_DIR: /data
+      MUSUBI_PUBLIC_URL: ${SYNC_PUBLIC_URL:?the https address of this node}
+      MUSUBI_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?the OAuth client id}
+      MUSUBI_ADMIN_KEY_FILE: /run/secrets/admin_key
+      MUSUBI_SIGNING_KEY_FILE: /run/secrets/signing_key
+      MUSUBI_TOKEN_KEY_FILE: /run/secrets/token_key
+      MUSUBI_GOOGLE_CLIENT_SECRET_FILE: /run/secrets/google_client_secret
+    secrets: [admin_key, signing_key, token_key, google_client_secret]
+    volumes:
+      - data:/data
+    # Only this host; the reverse proxy adds TLS.
+    ports:
+      - 127.0.0.1:8080:8080
+    healthcheck:
+      test: ["CMD", "musubi-syncd", "health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+    # A clean stop takes up to 10 s; Docker's default would kill the node at 10 s.
+    stop_grace_period: 30s
+    deploy:
+      # Never more: one node owns the volume, a second one refuses to start.
+      replicas: 1
+      resources:
+        limits:
+          memory: 512M
+
+volumes:
+  data:
+
+secrets:
+  admin_key:
+    file: ./secrets/admin_key
+  signing_key:
+    file: ./secrets/signing_key
+  token_key:
+    file: ./secrets/token_key
+  google_client_secret:
+    file: ./secrets/google_client_secret

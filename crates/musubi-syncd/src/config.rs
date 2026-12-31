@@ -1,4 +1,5 @@
-//! The configuration file (JSON), read by every command.
+//! The configuration, read by every command: a file (JSON, `--config`), or
+//! without one the environment (`env.rs`).
 //!
 //! ```json
 //! {
@@ -49,6 +50,7 @@
 //!   cookie or authorization. Other words of that text are sent as they are.
 
 use std::fmt;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -56,7 +58,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 
 /// The whole file.
 #[derive(Clone, Deserialize)]
@@ -79,10 +81,13 @@ pub struct Config {
     /// `<public_url>/v1/oauth/google/callback`.
     pub public_url: String,
     /// Instance administrator credential (admin routes only).
+    #[serde(deserialize_with = "secret")]
     pub admin_key: String,
     /// Ed25519 seed for short-lived tokens, standard base64 of 32 bytes.
+    #[serde(deserialize_with = "secret")]
     pub signing_key: String,
     /// AES-256-GCM key sealing account tokens, standard base64 of 32 bytes.
+    #[serde(deserialize_with = "secret")]
     pub token_key: String,
     /// Google OAuth client and endpoints.
     pub google: GoogleSettings,
@@ -102,6 +107,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct SentrySettings {
     /// Project DSN, a secret; `SENTRY_DSN` overrides it.
+    #[serde(default, deserialize_with = "optional_secret")]
     pub dsn: Option<String>,
     /// Environment name; default `SENTRY_ENVIRONMENT`, else Sentry's.
     pub environment: Option<String>,
@@ -124,6 +130,9 @@ pub struct SyncSettings {
     pub sleeping: Option<Bounds>,
     /// Rediscovery of an account's collections.
     pub rediscover_every: Option<f64>,
+    /// Seconds after a full read before `POST /v1/reread` begins another;
+    /// default 60.
+    pub reread_every: Option<f64>,
     /// Items per page of a read (below the provider's own cap).
     pub page_size: Option<NonZeroU32>,
     /// Days deleted items and the change journal are kept, 1 to 3650;
@@ -148,13 +157,7 @@ impl SyncSettings {
         &self,
         mut base: musubi_engine::Config,
     ) -> Result<musubi_engine::Config, String> {
-        // 30 days keeps `Duration::from_secs_f64` and `now + interval` far from overflow.
-        const MAX_SECS: f64 = 30.0 * 24.0 * 3600.0;
-        let secs = |name: &str, s: f64| {
-            (s > 0.0 && s <= MAX_SECS)
-                .then(|| Duration::from_secs_f64(s))
-                .ok_or_else(|| format!("sync.{name} must be seconds above 0, at most 30 days"))
-        };
+        let secs = |name: &str, s: f64| interval(&format!("sync.{name}"), s);
         for (name, bounds, slot) in [
             ("active", self.active, &mut base.poll_active),
             ("normal", self.normal, &mut base.poll_normal),
@@ -171,11 +174,11 @@ impl SyncSettings {
         if let Some(s) = self.rediscover_every {
             base.rediscover_every = secs("rediscover_every", s)?;
         }
+        if let Some(s) = self.reread_every {
+            base.reread_every = secs("reread_every", s)?;
+        }
         if let Some(d) = self.retention_days {
-            if !(1..=3650).contains(&d) {
-                return Err("sync.retention_days must be 1 to 3650 days".into());
-            }
-            base.retention = Duration::from_secs(u64::from(d) * 86_400);
+            base.retention = retention("sync.retention_days", d)?;
         }
         base.page_size = self.page_size.or(base.page_size);
         Ok(base)
@@ -222,6 +225,7 @@ pub struct GoogleSettings {
     /// OAuth client id.
     pub client_id: String,
     /// OAuth client secret.
+    #[serde(deserialize_with = "secret")]
     pub client_secret: String,
     /// Consent page.
     #[serde(default = "default_auth_url")]
@@ -229,6 +233,9 @@ pub struct GoogleSettings {
     /// Token endpoint.
     #[serde(default = "default_token_url")]
     pub token_url: String,
+    /// Revocation endpoint (`DELETE /v1/accounts/{id}?revoke=true`).
+    #[serde(default = "default_revoke_url")]
+    pub revoke_url: String,
     /// Calendar API root.
     #[serde(default = "default_api_base")]
     pub api_base: String,
@@ -244,22 +251,25 @@ pub struct GoogleSettings {
     pub requests_per_minute: u32,
 }
 
-fn default_auth_url() -> String {
+pub(crate) fn default_auth_url() -> String {
     "https://accounts.google.com/o/oauth2/v2/auth".into()
 }
-fn default_token_url() -> String {
+pub(crate) fn default_token_url() -> String {
     "https://oauth2.googleapis.com/token".into()
 }
-fn default_api_base() -> String {
+pub(crate) fn default_revoke_url() -> String {
+    "https://oauth2.googleapis.com/revoke".into()
+}
+pub(crate) fn default_api_base() -> String {
     "https://www.googleapis.com/calendar/v3".into()
 }
-fn default_tasks_api_base() -> String {
+pub(crate) fn default_tasks_api_base() -> String {
     "https://tasks.googleapis.com/tasks/v1".into()
 }
-fn default_people_api_base() -> String {
+pub(crate) fn default_people_api_base() -> String {
     "https://people.googleapis.com/v1".into()
 }
-fn default_requests_per_minute() -> u32 {
+pub(crate) fn default_requests_per_minute() -> u32 {
     600
 }
 
@@ -300,6 +310,7 @@ impl fmt::Debug for GoogleSettings {
             .field("client_secret", &REDACTED)
             .field("auth_url", &self.auth_url)
             .field("token_url", &self.token_url)
+            .field("revoke_url", &self.revoke_url)
             .field("api_base", &self.api_base)
             .field("tasks_api_base", &self.tasks_api_base)
             .field("people_api_base", &self.people_api_base)
@@ -318,35 +329,30 @@ impl Config {
 
     /// Reads and parses `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = std::fs::read(path).map_err(|e| {
+            let env = match e.kind() {
+                ErrorKind::NotFound => "; without --config the settings come from the environment",
+                _ => "",
+            };
+            format!("{}: {e}{env}", path.display())
+        })?;
         serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Warns when the file at `path` is readable by group or others. Separate
     /// from `load`: logging starts only once the configuration is read.
     pub fn warn_if_shared(path: &Path) {
-        #[cfg(unix)]
-        if let Ok(m) = std::fs::metadata(path) {
-            use std::os::unix::fs::PermissionsExt as _;
-            if m.permissions().mode() & 0o077 != 0 {
-                tracing::warn!(
-                    path = %path.display(),
-                    "the configuration holds secrets but is readable by group or others; chmod 600 it"
-                );
-            }
+        if shared(path) {
+            tracing::warn!(
+                path = %path.display(),
+                "the configuration holds secrets but is readable by group or others; chmod 600 it"
+            );
         }
     }
 
     /// Rejects values that would weaken the node.
     pub(crate) fn check(&self) -> Result<(), String> {
-        let k = &self.admin_key;
-        if k.chars().count() < 32 {
-            return Err("admin_key must have at least 32 characters".into());
-        }
-        // Such a key would be taken for a tenant key or a token.
-        if k.starts_with("mk_") || k.starts_with("mt1.") {
-            return Err("admin_key must not start with mk_ or mt1.".into());
-        }
+        strong("admin_key", &self.admin_key)?;
         if self.dav.icloud_test_entries.is_some() && !self.dav.allow_private {
             return Err(
                 "dav.icloud_test_entries is test-only and needs dav.allow_private = true".into(),
@@ -354,6 +360,65 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Whether group or others may use the file at `path`.
+#[cfg(unix)]
+pub(crate) fn shared(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+}
+
+/// Not known here.
+#[cfg(not(unix))]
+pub(crate) fn shared(_: &Path) -> bool {
+    false
+}
+
+/// A secret in the file. The error for another type does not quote the value,
+/// as serde's own does.
+fn secret<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    optional_secret(d)?.ok_or_else(|| de::Error::custom(NOT_A_STRING))
+}
+
+/// As [`secret`]; `null` is a secret not given.
+fn optional_secret<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Ok(Some(s)),
+        serde_json::Value::Null => Ok(None),
+        _ => Err(de::Error::custom(NOT_A_STRING)),
+    }
+}
+
+const NOT_A_STRING: &str = "a secret must be a string";
+
+/// An interval of the engine, from seconds.
+pub(crate) fn interval(name: &str, s: f64) -> Result<Duration, String> {
+    // 30 days keeps `Duration::from_secs_f64` and `now + interval` far from overflow.
+    const MAX_SECS: f64 = 30.0 * 24.0 * 3600.0;
+    (s > 0.0 && s <= MAX_SECS)
+        .then(|| Duration::from_secs_f64(s))
+        .ok_or_else(|| format!("{name} must be seconds above 0, at most 30 days"))
+}
+
+/// How long deleted items and the journal are kept, from days.
+pub(crate) fn retention(name: &str, days: u32) -> Result<Duration, String> {
+    (1..=3650)
+        .contains(&days)
+        .then(|| Duration::from_secs(u64::from(days) * 86_400))
+        .ok_or_else(|| format!("{name} must be 1 to 3650 days"))
+}
+
+/// Refuses an admin key that can be guessed or taken for another credential.
+pub(crate) fn strong(name: &str, key: &str) -> Result<(), String> {
+    if key.chars().count() < 32 {
+        return Err(format!("{name} must have at least 32 characters"));
+    }
+    // Such a key would be taken for a tenant key or a token.
+    if key.starts_with("mk_") || key.starts_with("mt1.") {
+        return Err(format!("{name} must not start with mk_ or mt1."));
+    }
+    Ok(())
 }
 
 /// Decodes a 32-byte key given as standard base64.
@@ -385,6 +450,7 @@ mod tests {
                 client_secret: "client-secret".into(),
                 auth_url: default_auth_url(),
                 token_url: default_token_url(),
+                revoke_url: default_revoke_url(),
                 api_base: default_api_base(),
                 tasks_api_base: default_tasks_api_base(),
                 people_api_base: default_people_api_base(),
@@ -422,6 +488,25 @@ mod tests {
         ] {
             assert!(!debug.contains(secret), "{debug}");
         }
+    }
+
+    #[test]
+    fn a_secret_of_another_type_is_not_quoted() {
+        let google = |secret: &str| {
+            let text = format!(r#"{{"client_id":"id","client_secret":{secret}}}"#);
+            serde_json::from_str::<GoogleSettings>(&text)
+        };
+        assert_eq!(google(r#""s""#).expect("a string").client_secret, "s");
+        let e = google("90210").expect_err("a number").to_string();
+        assert!(
+            e.contains("must be a string") && !e.contains("90210"),
+            "{e}"
+        );
+        let e = serde_json::from_str::<SentrySettings>(r#"{"dsn":["https://key@h/1"]}"#);
+        let e = e.map(|_| ()).expect_err("a list").to_string();
+        assert!(e.contains("must be a string") && !e.contains("key"), "{e}");
+        let off = serde_json::from_str::<SentrySettings>(r#"{"dsn":null}"#);
+        assert!(off.expect("null").dsn.is_none());
     }
 
     #[test]
