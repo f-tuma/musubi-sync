@@ -291,8 +291,11 @@ ALTER TABLE accounts ADD COLUMN err_permanent INTEGER;
 
 /// Version 5 (contract v0.2): the caller's own reference of a tenant
 /// (`ControlStore::insert_referenced_tenant`), NULL without one and once the
-/// tenant is deleted.
+/// tenant is deleted; and the first use of an API key. Whether an older key was
+/// used is not known, so it counts as used.
 const CONTROL_V5: &str = r#"
+ALTER TABLE api_keys ADD COLUMN used INTEGER;
+UPDATE api_keys SET used = created;
 ALTER TABLE tenants ADD COLUMN reference TEXT;
 CREATE UNIQUE INDEX tenants_reference ON tenants(reference) WHERE reference IS NOT NULL;
 "#;

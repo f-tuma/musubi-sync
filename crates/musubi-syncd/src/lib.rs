@@ -771,7 +771,7 @@ impl FromRequestParts<Arc<App>> for Caller {
         }
         let key = app
             .run(move |a| {
-                let k = a.control.find_api_key(&ApiKeyHash(hash))?;
+                let k = a.control.use_api_key(&ApiKeyHash(hash), Timestamp::now())?;
                 if let Some(k) = k.as_ref().filter(|k| k.revoked.is_none()) {
                     a.usable(k.tenant)?;
                 }

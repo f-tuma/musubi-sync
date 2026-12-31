@@ -68,9 +68,9 @@ struct TenantRequest {
 /// timeout, and one that waited would create the tenant after its `503`.
 ///
 /// With a `reference` a repeat finds the tenant of the first call and answers
-/// `200`. A `scope` issues a new key each time: the key of a lost answer
-/// cannot be read from its hash. It stays valid, as the node cannot tell a
-/// lost answer from one a concurrent caller got.
+/// `200`. A `scope` issues a new key each time, as the key of a lost answer
+/// cannot be read from its hash; a repeat ends the tenant's keys that were
+/// never presented, the lost one among them.
 pub(crate) async fn create_tenant(
     State(app): State<Arc<App>>,
     caller: Caller,
@@ -96,7 +96,8 @@ pub(crate) async fn create_tenant(
                 body["reference"] = json!(r);
             }
             if let Some(scope) = req.scope {
-                body["key"] = issue_key(a, id, scope)?;
+                let repeat = status == StatusCode::OK;
+                body["key"] = issue_key(a, id, scope, repeat)?;
             }
             Ok((status, body))
         })
@@ -259,24 +260,32 @@ pub(crate) async fn create_key(
     Json(req): Json<KeyRequest>,
 ) -> Created {
     caller.admin()?;
-    let key = app.run(move |a| issue_key(a, tenant, req.scope)).await?;
+    let key = app
+        .run(move |a| issue_key(a, tenant, req.scope, false))
+        .await?;
     Ok((StatusCode::CREATED, Json(key)))
 }
 
-/// A new key of `tenant`, as the API shows it once.
-fn issue_key(a: &App, tenant: TenantId, scope: Scope) -> Result<Value, ApiError> {
+/// A new key of `tenant`, as the API shows it once. With `replace` the keys of
+/// the tenant nobody presented yet end with it.
+fn issue_key(a: &App, tenant: TenantId, scope: Scope, replace: bool) -> Result<Value, ApiError> {
     let key = format!("mk_{}", random_token());
     let hash = sha256(key.as_bytes());
     // The control schema has no foreign keys: check the tenant here.
     a.usable(tenant)?;
     a.storage.open(tenant)?;
-    a.control.insert_api_key(&ApiKeyRecord {
+    let record = ApiKeyRecord {
         hash: ApiKeyHash(hash),
         tenant,
         scope,
         created: Timestamp::now(),
         revoked: None,
-    })?;
+        used: None,
+    };
+    match replace {
+        true => a.control.replace_unused_api_keys(&record)?,
+        false => a.control.insert_api_key(&record)?,
+    }
     Ok(json!({ "key": key, "id": hex(&hash), "scope": scope }))
 }
 

@@ -80,6 +80,19 @@ pub trait ControlStore: Send + Sync {
     /// the user once and never reaches the store. `AlreadyExists` on a hash collision.
     fn insert_api_key(&self, key: &ApiKeyRecord) -> Result<(), StoreError>;
 
+    /// Stores a new API key in place of the tenant's keys nobody has presented
+    /// yet ([`ControlStore::use_api_key`]): those are revoked at `key.created`,
+    /// in one transaction with the insert.
+    fn replace_unused_api_keys(&self, key: &ApiKeyRecord) -> Result<(), StoreError>;
+
+    /// [`ControlStore::find_api_key`] for a presented key, whose first use it
+    /// records: one write per key.
+    fn use_api_key(
+        &self,
+        hash: &ApiKeyHash,
+        at: Timestamp,
+    ) -> Result<Option<ApiKeyRecord>, StoreError>;
+
     /// Finds a live (not revoked) API key by the hash of the presented key.
     /// `None` means "reject"; the caller does not distinguish unknown from revoked.
     fn find_api_key(&self, hash: &ApiKeyHash) -> Result<Option<ApiKeyRecord>, StoreError>;
@@ -404,6 +417,9 @@ pub struct ApiKeyRecord {
     pub created: Timestamp,
     /// Revocation time; `None` while live.
     pub revoked: Option<Timestamp>,
+    /// First time it was presented; `None` if never. A key from before this
+    /// was recorded counts as used at its creation.
+    pub used: Option<Timestamp>,
 }
 
 /// Permissions of an API key.

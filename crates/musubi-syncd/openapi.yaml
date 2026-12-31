@@ -864,8 +864,13 @@ paths:
         call may be repeated after a lost answer: `200` with the tenant that
         already has the reference instead of a second one. With `scope` every
         answer has a new `key` of the tenant; the node stores only its hash, so
-        the key of a lost answer cannot be shown again. It stays valid until
-        the tenant is deleted. A deleted tenant's reference is free again.
+        the key of a lost answer cannot be shown again. A repeat with `scope`
+        ends every key of the tenant that was never used, as the lost one is
+        among them; a key that authenticated at least one request stays valid.
+        A caller that holds an ended key, because its own answer arrived after
+        a repeat by another, gets `401` with it and repeats this call. So use a
+        new key at once, for example with `GET /v1/collections`. A deleted
+        tenant's reference is free again.
       requestBody:
         required: false
         content:

@@ -365,8 +365,9 @@ fn account(r: &Row<'_>) -> rusqlite::Result<Result<AccountRecord>> {
 const ACCOUNT: &str = "SELECT id, tenant, provider, subject, state FROM accounts";
 
 fn api_key(r: &Row<'_>) -> rusqlite::Result<Result<ApiKeyRecord>> {
-    let (hash, tenant, scope, created, revoked): ([u8; 32], [u8; 16], String, i64, Option<i64>) =
-        (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+    let (hash, tenant): ([u8; 32], [u8; 16]) = (r.get(0)?, r.get(1)?);
+    let (scope, created): (String, i64) = (r.get(2)?, r.get(3)?);
+    let (revoked, used): (Option<i64>, Option<i64>) = (r.get(4)?, r.get(5)?);
     Ok((|| {
         Ok(ApiKeyRecord {
             hash: ApiKeyHash(hash),
@@ -374,6 +375,7 @@ fn api_key(r: &Row<'_>) -> rusqlite::Result<Result<ApiKeyRecord>> {
             scope: parse_enum(scope)?,
             created: ts(created)?,
             revoked: opt_ts(revoked)?,
+            used: opt_ts(used)?,
         })
     })())
 }
@@ -516,6 +518,34 @@ fn enqueue(c: &Connection, job: &JobSpec) -> Result<(JobId, Lane)> {
     Ok((JobId(c.last_insert_rowid() as u64), job.lane))
 }
 
+fn insert_api_key(c: &Connection, k: &ApiKeyRecord) -> Result<()> {
+    c.execute(
+        "INSERT INTO api_keys(hash, tenant, scope, created, revoked, used)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            k.hash.0,
+            k.tenant.to_bytes(),
+            enum_text(&k.scope)?,
+            us(k.created),
+            k.revoked.map(us),
+            k.used.map(us)
+        ],
+    )
+    .map_err(unique)?;
+    Ok(())
+}
+
+fn live_api_key(c: &Connection, hash: &ApiKeyHash) -> Result<Option<ApiKeyRecord>> {
+    Ok(collect(
+        c,
+        "SELECT hash, tenant, scope, created, revoked, used FROM api_keys
+         WHERE hash = ?1 AND revoked IS NULL",
+        [hash.0],
+        api_key,
+    )?
+    .pop())
+}
+
 impl ControlStore for SqliteControl {
     fn insert_tenant(&self, t: TenantId) -> Result<(), StoreError> {
         self.write(|c| {
@@ -599,33 +629,40 @@ impl ControlStore for SqliteControl {
     }
 
     fn insert_api_key(&self, k: &ApiKeyRecord) -> Result<(), StoreError> {
+        self.write(|c| insert_api_key(c, k))
+    }
+
+    fn replace_unused_api_keys(&self, k: &ApiKeyRecord) -> Result<(), StoreError> {
         self.write(|c| {
             c.execute(
-                "INSERT INTO api_keys(hash, tenant, scope, created, revoked) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    k.hash.0,
-                    k.tenant.to_bytes(),
-                    enum_text(&k.scope)?,
-                    us(k.created),
-                    k.revoked.map(us)
-                ],
-            )
-            .map_err(unique)?;
-            Ok(())
+                "UPDATE api_keys SET revoked = ?2
+                 WHERE tenant = ?1 AND used IS NULL AND revoked IS NULL",
+                params![k.tenant.to_bytes(), us(k.created)],
+            )?;
+            insert_api_key(c, k)
         })
     }
 
+    fn use_api_key(
+        &self,
+        hash: &ApiKeyHash,
+        at: Timestamp,
+    ) -> Result<Option<ApiKeyRecord>, StoreError> {
+        match self.find_api_key(hash)? {
+            Some(k) if k.used.is_none() => self.write(|c| {
+                c.execute(
+                    "UPDATE api_keys SET used = ?2 WHERE hash = ?1 AND used IS NULL AND revoked IS NULL",
+                    params![hash.0, us(at)],
+                )?;
+                // Read again: it may have been revoked meanwhile.
+                live_api_key(c, hash)
+            }),
+            k => Ok(k),
+        }
+    }
+
     fn find_api_key(&self, hash: &ApiKeyHash) -> Result<Option<ApiKeyRecord>, StoreError> {
-        self.read(|c| {
-            Ok(collect(
-                c,
-                "SELECT hash, tenant, scope, created, revoked FROM api_keys
-                 WHERE hash = ?1 AND revoked IS NULL",
-                [hash.0],
-                api_key,
-            )?
-            .pop())
-        })
+        self.read(|c| live_api_key(c, hash))
     }
 
     fn revoke_api_key(&self, hash: &ApiKeyHash, at: Timestamp) -> Result<(), StoreError> {

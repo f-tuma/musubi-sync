@@ -88,6 +88,7 @@ fn tenants_and_api_keys() {
         scope: Scope::Admin,
         created: t(0),
         revoked: None,
+        used: None,
     };
     c.insert_api_key(&key).unwrap();
     assert!(matches!(
@@ -695,6 +696,11 @@ fn version_2_control_db_migrates_to_the_current_version() {
             (A1.to_bytes(), T1.to_bytes()),
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO api_keys(hash, tenant, scope, created) VALUES (?1, ?2, 'admin', 0)",
+            ([7u8; 32], T1.to_bytes()),
+        )
+        .unwrap();
     }
     let c = SqliteControl::open(&path).unwrap();
     assert_eq!(schema_version(&path), 5);
@@ -702,6 +708,9 @@ fn version_2_control_db_migrates_to_the_current_version() {
     assert_eq!(c.accounts(T1).unwrap().len(), 1);
     assert_eq!(c.account_error(A1).unwrap(), None);
     assert_eq!(c.accept_log().unwrap(), (None, 0));
+    // Nobody knows whether the old key was used: it counts as used.
+    let old = c.find_api_key(&ApiKeyHash([7; 32])).unwrap().unwrap();
+    assert_eq!(old.used, Some(old.created));
     c.delete_tenant(T1).unwrap();
     assert_eq!(c.tombstones().unwrap(), [T1]);
 }
@@ -729,6 +738,7 @@ fn musubi_store_sqlite_v2_schema(c: &mut rusqlite::Connection) {
         for added in [
             ", deleted_at INTEGER",
             ", reference TEXT",
+            ", used INTEGER",
             ", err_message TEXT",
             ", err_at INTEGER",
             ", err_permanent INTEGER",
@@ -1021,4 +1031,31 @@ fn a_reference_names_one_tenant_until_it_is_deleted() {
     assert_eq!(c.tenant_by_reference(&a).unwrap(), None);
     assert!(of(None, 10).iter().all(|r| r.id != id(2)));
     c.insert_referenced_tenant(id(4), &a).unwrap();
+}
+
+#[test]
+fn a_replacement_ends_only_keys_nobody_presented() {
+    let (_d, c) = open();
+    c.insert_tenant(T2).unwrap();
+    let key = |n: u8, tenant| ApiKeyRecord {
+        hash: ApiKeyHash([n; 32]),
+        tenant,
+        scope: Scope::Admin,
+        created: t(i64::from(n)),
+        revoked: None,
+        used: None,
+    };
+    for (n, tenant) in [(1, T1), (2, T1), (3, T2)] {
+        c.insert_api_key(&key(n, tenant)).unwrap();
+    }
+    let live = |n: u8| c.find_api_key(&ApiKeyHash([n; 32])).unwrap();
+    let first = c.use_api_key(&ApiKeyHash([1; 32]), t(5)).unwrap().unwrap();
+    assert_eq!(first.used, Some(t(5)));
+    let later = c.use_api_key(&ApiKeyHash([1; 32]), t(6)).unwrap().unwrap();
+    assert_eq!(later.used, Some(t(5)), "only the first use is written");
+
+    c.replace_unused_api_keys(&key(4, T1)).unwrap();
+    assert!(live(1).is_some() && live(3).is_some() && live(4).is_some());
+    assert_eq!(live(2), None);
+    assert_eq!(c.use_api_key(&ApiKeyHash([2; 32]), t(7)).unwrap(), None);
 }

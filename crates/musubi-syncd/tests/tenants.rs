@@ -25,14 +25,14 @@ async fn a_repeat_gives_the_same_tenant_and_a_key_that_works() {
     let body = json!({ "reference": REF, "scope": "admin" });
     let (s, first) = create(&n, body.clone()).await;
     assert_eq!((s, &first["reference"]), (201, &json!(REF)), "{first}");
+    // The first answer was lost, then another one arrived and was used.
+    let (_, used) = create(&n, body.clone()).await;
+    let key = |v: &Value| v["key"]["key"].as_str().expect("a key").to_owned();
+    let status = async |v: &Value| n.get("/v1/collections", &key(v)).await.0;
+    assert_eq!((status(&first).await, status(&used).await), (401, 200));
     let (s, again) = create(&n, body).await;
     assert_eq!((s, &again["id"]), (200, &first["id"]), "{again}");
-    assert_ne!(first["key"]["key"], again["key"]["key"]);
-    // A caller that got the first answer after all keeps its key.
-    for v in [&first, &again] {
-        let key = v["key"]["key"].as_str().expect("a key");
-        assert_eq!(n.get("/v1/collections", key).await.0, 200);
-    }
+    assert_eq!((status(&used).await, status(&again).await), (200, 200));
 
     // Without `scope` no key is made, without a body the answer is that of v0.1.
     let (s, v) = create(&n, json!({ "reference": REF })).await;
