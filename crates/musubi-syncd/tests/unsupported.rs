@@ -322,8 +322,9 @@ async fn carddav_name_parts_past_vcard_3() {
 /// client writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn caldav_task_effort_beside_a_due_day() {
-    let [start, due] = task_effort::TASKS;
-    let (w, d) = World::dav_with(&[], &[start, due, task_effort::PAIR]).await;
+    let [start, due, series] = task_effort::TASKS;
+    let tasks = [start, due, series, task_effort::PAIR];
+    let (w, d) = World::dav_with(&[], &tasks).await;
     let keys = keys::Keys {
         api: &w.api,
         admin: &w.admin,
@@ -349,6 +350,28 @@ async fn a_waiting_update_that_would_make_the_pair_fails_visibly() {
     let start = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//effort//EN\r\nBEGIN:VTODO\r\n\
                  UID:waiting\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261102T090000Z\r\n\
                  SUMMARY:Plan\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    waits_then_fails(start, json!({ "due": "2026-11-05T17:00:00" })).await;
+}
+
+/// [`a_waiting_update_that_would_make_the_pair_fails_visibly`] on one
+/// occurrence: its due day beside the effort another client gave the series.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_occurrence_update_that_would_make_the_pair_fails_visibly() {
+    let start = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//effort//EN\r\nBEGIN:VTODO\r\n\
+                 UID:waiting\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261102T090000Z\r\n\
+                 RRULE:FREQ=DAILY;COUNT=5\r\nSUMMARY:Plan\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let due = json!({ "due": "2026-11-03T17:00:00" });
+    waits_then_fails(
+        start,
+        json!({ "recurrenceOverrides": { "2026-11-03T09:00:00": due } }),
+    )
+    .await;
+}
+
+/// `patch` of the task `start` (UID `waiting`) is accepted while `PUT`
+/// answers 503; another client then adds `DURATION:PT1H` to it, and the
+/// update ends failed as unsupported with the server's body kept.
+async fn waits_then_fails(start: &str, patch: Value) {
     let (w, d) = World::dav_with(&[], &[("waiting.ics", start)]).await;
     let keys = keys::Keys {
         api: &w.api,
@@ -363,7 +386,7 @@ async fn a_waiting_update_that_would_make_the_pair_fails_visibly() {
     };
     d.fail(Req::Method("PUT"), unavailable, 1);
     let update = json!({ "op": "update", "kind": "task", "entity": id, "base_rev": e["rev"],
-                         "patch": { "due": "2026-11-05T17:00:00" } });
+                         "patch": patch });
     let (s, v) = keys.post_now("waiting-due", &update).await;
     assert!((200..300).contains(&s), "{v}");
     let mutation = v["mutation"].as_str().expect("mutation").to_owned();

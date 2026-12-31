@@ -124,3 +124,41 @@ fn a_pair_another_client_wrote_stays_through_other_edits() {
     let out = written(&base, json!({ "start": "2026-11-03T09:00:00" }));
     assert!(out.contains(DUE) && out.contains(EFFORT), "{out}");
 }
+
+/// A daily series from 2 November.
+const DAILY: &str = "RRULE:FREQ=DAILY;COUNT=5\r\n";
+/// Its occurrence on 3 November.
+const THIRD: &str = "2026-11-03T09:00:00";
+
+#[test]
+fn an_occurrence_given_due_beside_a_duration_is_refused_naming_both() {
+    let at = |k: &str| format!("recurrenceOverrides/{THIRD}/{k}");
+    let both = vec![at("due"), at("estimatedDuration")];
+    for (lines, p) in [
+        // A due day on one occurrence of a series with an effort: the pair
+        // comes of the series' effort and the override's due day.
+        (
+            format!("{START}{EFFORT}{DAILY}"),
+            json!({ "recurrenceOverrides": { THIRD: { "due": "2026-11-03T17:00:00" } } }),
+        ),
+        // An effort on one occurrence of a series with a due day.
+        (
+            format!("{START}{DUE}{DAILY}"),
+            json!({ "recurrenceOverrides": { THIRD: { "estimatedDuration": "PT2H" } } }),
+        ),
+    ] {
+        let e = encode(&task(&lines), &patch(p.clone())).expect_err(&format!("{lines}{p}"));
+        assert_eq!(e.fields, both, "{lines}{p}");
+    }
+    // The occurrence without the series' effort may take a due day.
+    let base = task(&format!("{START}{EFFORT}{DAILY}"));
+    let p = json!({ "recurrenceOverrides": { THIRD: {
+        "due": "2026-11-03T17:00:00", "estimatedDuration": null } } });
+    let out = encode(&base, &patch(p.clone())).unwrap_or_else(|e| panic!("{p}: {e:?}"));
+    let out = String::from_utf8(out.body).expect("utf-8");
+    let exception = &out[out.find("RECURRENCE-ID").expect(&out)..];
+    assert!(
+        exception.contains("DUE") && !exception.contains("DURATION"),
+        "{out}"
+    );
+}

@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 
 use super::keys::Keys;
 
-/// The tasks, as `(file name, body)`: a start with an effort, and a due day.
-pub const TASKS: [(&str, &str); 2] = [
+/// The tasks, as `(file name, body)`: a start with an effort, a due day,
+/// and a daily series from a start with an effort.
+pub const TASKS: [(&str, &str); 3] = [
     (
         "effort-start.ics",
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//effort//EN\r\nBEGIN:VTODO\r\n\
@@ -23,6 +24,13 @@ pub const TASKS: [(&str, &str); 2] = [
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//effort//EN\r\nBEGIN:VTODO\r\n\
          UID:effort-due\r\nDTSTAMP:20261101T000000Z\r\nDUE:20261105T170000Z\r\n\
          SUMMARY:Plan\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+    ),
+    (
+        "effort-series.ics",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//effort//EN\r\nBEGIN:VTODO\r\n\
+         UID:effort-series\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261102T090000Z\r\n\
+         DURATION:PT1H\r\nRRULE:FREQ=DAILY;COUNT=5\r\nSUMMARY:Plan\r\n\
+         END:VTODO\r\nEND:VCALENDAR\r\n",
     ),
 ];
 
@@ -65,6 +73,13 @@ pub async fn check(k: &Keys<'_>, kind: &str, stored: impl AsyncFn(&str) -> Strin
             "effort-due.ics",
             json!({ "estimatedDuration": "PT2H" }),
             "estimatedDuration",
+        ),
+        // One occurrence: the series' effort beside its own due day.
+        (
+            "effort-series.ics",
+            json!({ "recurrenceOverrides": { "2026-11-03T09:00:00": {
+                "due": "2026-11-03T17:00:00" } } }),
+            "recurrenceOverrides",
         ),
     ] {
         let uid = file.trim_end_matches(".ics");
