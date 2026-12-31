@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::answer::{error, oauth_error, rpc_error};
 use super::faults::Endpoint;
 use super::push::notice;
+use super::scopes::{self, Grant};
 use super::{Calendar, Change, Ev, InFlight, Inner, State, Waiting, jittered, write};
 
 impl Inner {
@@ -186,9 +187,10 @@ impl Inner {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "));
-        match bearer {
-            Some(t) if s.access_tokens.contains(t) => Ok(()),
-            _ => Err(error(
+        match bearer.and_then(|t| s.access_tokens.get(t)) {
+            Some(grant) if grant.covers(endpoint) => Ok(()),
+            Some(_) => Err(rpc_error(&scopes::refusal(endpoint))),
+            None => Err(error(
                 StatusCode::UNAUTHORIZED,
                 "global",
                 "authError",
@@ -234,10 +236,10 @@ impl State {
         self.calendars.get(&self.resolve(cal))
     }
 
-    pub(super) fn issue_access(&mut self) -> String {
+    pub(super) fn issue_access(&mut self, grant: Grant) -> String {
         self.issued += 1;
         let t = format!("ya29.fake-access-{}", self.issued);
-        self.access_tokens.insert(t.clone());
+        self.access_tokens.insert(t.clone(), grant);
         t
     }
 

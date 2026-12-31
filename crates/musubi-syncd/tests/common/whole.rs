@@ -15,6 +15,7 @@ use musubi_store_sqlite::SqliteControl;
 use musubi_testkit::google::{self, FakeGoogle};
 use musubi_testkit::harness::{Api, Daemon, config, free_addr};
 use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_musubi-syncd");
 
@@ -50,10 +51,22 @@ impl World {
         fake: google::Config,
         env: &[(&str, String)],
     ) -> Self {
+        Self::start_prepared(dir, fake, env, |_, _| {}).await
+    }
+
+    /// [`World::start_in`] after `prepare`, which may add data to the fake and
+    /// change the configuration file.
+    pub async fn start_prepared(
+        dir: tempfile::TempDir,
+        fake: google::Config,
+        env: &[(&str, String)],
+        prepare: impl FnOnce(&FakeGoogle, &mut Value),
+    ) -> Self {
         let fake = FakeGoogle::start(fake).await.expect("fake google");
         let addr = free_addr();
         let config = dir.path().join("config.json");
-        let c = self::config(addr, &dir.path().join("data"), &fake);
+        let mut c = self::config(addr, &dir.path().join("data"), &fake);
+        prepare(&fake, &mut c);
         std::fs::write(&config, c.to_string()).expect("config");
         let mut w = Self {
             fake,
@@ -78,6 +91,14 @@ impl World {
 
     pub fn data(&self) -> PathBuf {
         self.dir.path().join("data")
+    }
+
+    /// Edits the configuration file, which the next [`World::serve`] reads.
+    pub fn configure(&self, edit: impl FnOnce(&mut Value)) {
+        let text = std::fs::read(&self.config).expect("config");
+        let mut c = serde_json::from_slice(&text).expect("json");
+        edit(&mut c);
+        std::fs::write(&self.config, c.to_string()).expect("config");
     }
 
     /// (Re)starts the node; a running one is killed first.

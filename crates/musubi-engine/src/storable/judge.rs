@@ -8,8 +8,9 @@ use musubi_model::patch::Map;
 use musubi_model::write::Unsupported;
 use serde_json::Value;
 
-use super::{OVERRIDES, keeping};
+use super::keeping;
 use crate::edits::{Beside, LEFT, Tree, join, pairs};
+use crate::series::OVERRIDES;
 use crate::{WriteFn, merge};
 
 /// The `edits` that a write of `doc` would leave out without a word: what

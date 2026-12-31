@@ -10,7 +10,11 @@ use musubi_model::write::Unsupported;
 use serde_json::Value;
 
 use super::value::{changed, member, moment};
+
+mod found;
 use crate::patch::{Doc, Map, Res, escape, head, head_parts, raw_value, refuse_fields, str_of};
+pub(super) use found::written;
+use found::{stale, vtimezone_of};
 
 /// Years the VTIMEZONE of an open series (no COUNT or UNTIL, or one
 /// reaching further) covers, from its start or its last modification
@@ -74,13 +78,24 @@ fn reach(
     let end = |at: DateTime| at.checked_add(length).unwrap_or(at);
     span.push(end(from));
     if let Some(Value::Object(o)) = item.get("recurrenceOverrides") {
-        // An id is an occurrence (an RDATE ones may lie outside the rules).
-        let ids = o.keys().filter_map(|k| k.parse().ok());
-        let starts = o
-            .values()
-            .filter_map(|v| v.get("start")?.as_str()?.parse().ok());
-        for at in ids.chain(starts).collect::<Vec<DateTime>>() {
-            span.extend([at, end(at)]);
+        for (k, v) in o {
+            // An id is an occurrence (an RDATE ones may lie outside the
+            // rules); an override may have a length of its own.
+            let Value::Object(v) = v else { continue };
+            let mut own = length;
+            for k in ["estimatedDuration", "duration"] {
+                if let Some(d) = member::<Duration>(v, k)? {
+                    own = d.0;
+                }
+            }
+            let start = v.get("start").and_then(Value::as_str);
+            for at in [k.parse().ok(), start.and_then(|s| s.parse().ok())]
+                .into_iter()
+                .flatten()
+            {
+                let at: DateTime = at;
+                span.extend([at, at.checked_add(own).unwrap_or(at)]);
+            }
         }
     }
     let rules: Vec<String> = item
@@ -121,11 +136,13 @@ fn reach(
 /// A wall time no occurrence of the series starts after, before `horizon`;
 /// `None` when the series may reach the horizon.
 ///
-/// shortcut: without the recurrence core (the dependency rules keep this
-/// crate on `musubi-model`), the end is read from the rule: UNTIL, or COUNT
-/// times INTERVAL periods where every period has an occurrence (no `BY`
-/// part but `BYDAY` of a weekly rule; monthly and yearly rules on days
-/// 1–28). Other bounded rules count as open, which only checks more years.
+/// The end is read from the rule text (this crate depends on
+/// `musubi-model` only): UNTIL, or COUNT times INTERVAL periods where every
+/// period has an occurrence (no `BY` part but `BYDAY` of a weekly rule;
+/// monthly and yearly rules on days 1–28). It is never before the last
+/// occurrence, which `tests/zone_reach.rs` checks against the expansion of
+/// `musubi-recurrence`. Other bounded rules count as open, which only
+/// covers more years.
 fn series_end(
     from: DateTime,
     tz: &TimeZone,
@@ -216,12 +233,18 @@ pub(super) fn zone_lines(
 /// its TZID is the item's IANA zone, and the edit is refused when not (a
 /// Windows or custom TZID). Edits that leave the span alone touch no
 /// VTIMEZONE: its zone is resolved by name.
+///
+/// The VTIMEZONE of every other TZID in the time lines the edit writes
+/// (`written`, an exception's own) must match tzdb the same way, or the
+/// edit is refused: it is never rewritten. So must every copy of a TZID's
+/// VTIMEZONE.
 pub(super) fn regenerated(
     doc: &Doc<ICalendar>,
     master: usize,
     times: &[(&str, &str)],
     old: &Map,
     new: &Map,
+    written: &[String],
 ) -> Res<Option<(usize, usize, Vec<String>)>> {
     let fields: Vec<String> = REACH
         .iter()
@@ -267,22 +290,24 @@ pub(super) fn regenerated(
     let Some(tzid) = tzid else {
         return Ok(None);
     };
-    let Some(c) = doc.comps.iter().find(|c| {
-        c.name == "VTIMEZONE"
-            && doc.lines[c.begin..=c.end]
-                .iter()
-                .any(|l| head(&l.text).eq_ignore_ascii_case("TZID") && raw_value(&l.text) == tzid)
-    }) else {
-        return Ok(None);
-    };
-    let body: Vec<&str> = doc.lines[c.begin..=c.end]
-        .iter()
-        .map(|l| l.text.as_str())
-        .collect();
     let refused = |mut e: Unsupported| {
         e.fields = fields.clone();
         e.fields.push("timeZone".into());
         e
+    };
+    for other in written.iter().filter(|t| **t != tzid) {
+        let z = crate::tz::resolve(&doc.ast, other);
+        let Some(otz) = z.tz.filter(|_| z.id == zone) else {
+            continue;
+        };
+        if let Some((_, body)) = vtimezone_of(doc, other).map_err(refused)?
+            && let Some(e) = stale(&body, &otz, times, old, new, stamp)?
+        {
+            return Err(refused(e));
+        }
+    }
+    let Some((c, body)) = vtimezone_of(doc, &tzid).map_err(refused)? else {
+        return Ok(None);
     };
     let ours = tzid == zone
         && zone_lines(zone, old, times, stamp)
@@ -290,39 +315,7 @@ pub(super) fn regenerated(
             .flatten()
             .is_some_and(|o| o.iter().map(String::as_str).eq(body.iter().copied()));
     if !ours {
-        let Some(r) = reach(new, times, &tz, stamp)? else {
-            return Ok(None);
-        };
-        let at = |d: DateTime| {
-            tz.to_timestamp(d)
-                .map_err(|e| Unsupported::new(format!("time zone: {e}")))
-        };
-        let (t0, t1) = (at(r.from)?, at(r.to)?);
-        // Before the base's last modification, only what the edit newly
-        // covers: those occurrences are past, and a VTIMEZONE wrong for
-        // them already stays so. From it on, the whole new span: the edit
-        // may move occurrences to dates the VTIMEZONE gets wrong. The
-        // modification is the earliest of the base's stamps, so that a
-        // future one cannot shrink that check.
-        let mut ranges = vec![(t0, t1)];
-        if let Some(b) = reach(old, times, &tz, stamp).ok().flatten() {
-            let (b0, b1) = (at(b.from)?, at(b.to)?);
-            let mut stamps = vec![member::<Timestamp>(old, "updated")?, stamp];
-            stamps.push(member(old, "created")?);
-            let modified = stamps.into_iter().flatten().min();
-            ranges = [(t0, t1.min(b0)), (t0.max(b1), t1)].into();
-            ranges.extend(modified.map(|m| (t0.max(m), t1)));
-            ranges.retain(|(a, b)| a < b);
-        }
-        let stale = match parsed(&body, t1) {
-            None => Some(Unsupported::new(
-                "the VTIMEZONE is not read for a check against tzdb",
-            )),
-            Some(onsets) => ranges
-                .into_iter()
-                .find_map(|(a, b)| check(&tz, onsets.clone(), a, b).err()),
-        };
-        match stale {
+        match stale(&body, &tz, times, old, new, stamp)? {
             None => return Ok(None),
             Some(e) if tzid != zone => return Err(refused(e)),
             Some(_) => {}
@@ -330,7 +323,7 @@ pub(super) fn regenerated(
     }
     match zone_lines(zone, new, times, stamp).map_err(refused)? {
         Some(l) if !l.iter().map(String::as_str).eq(body.iter().copied()) => {
-            Ok(Some((c.begin, c.end, l)))
+            Ok(Some((c.0, c.1, l)))
         }
         _ => Ok(None),
     }

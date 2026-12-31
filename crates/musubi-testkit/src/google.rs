@@ -31,7 +31,8 @@
 //! | `POST /token` | `https://oauth2.googleapis.com/token` (`refresh_token` and `authorization_code` grants) |
 //!
 //! Every API route needs `Authorization: Bearer <token>` with a token issued by
-//! `/token` or [`FakeGoogle::access_token`]. Must run inside a tokio runtime.
+//! `/token` or [`FakeGoogle::access_token`], and the permission of the route
+//! when the token came from a consent. Must run inside a tokio runtime.
 
 #![allow(
     clippy::result_large_err,
@@ -45,6 +46,7 @@ mod instance;
 mod oauth;
 mod people;
 mod push;
+mod scopes;
 mod seed;
 mod state;
 mod tasks;
@@ -72,6 +74,7 @@ use self::answer::fallback;
 use self::calendar::{calendar_list, events_get, events_list};
 use self::oauth::{authorize, token};
 use self::push::{deliver, stop, watch};
+use self::scopes::Grant;
 use self::seed::seed;
 use self::state::hold_answer;
 
@@ -304,8 +307,8 @@ struct State {
     primary: String,
     calendars: BTreeMap<String, Calendar>,
     channels: BTreeMap<String, Channel>,
-    refresh_tokens: BTreeSet<String>,
-    access_tokens: BTreeSet<String>,
+    refresh_tokens: BTreeMap<String, Grant>,
+    access_tokens: BTreeMap<String, Grant>,
     /// Unredeemed authorization codes.
     codes: BTreeMap<String, AuthCode>,
     issued: u64,
@@ -336,6 +339,9 @@ struct AuthCode {
     client_id: String,
     redirect_uri: String,
     challenge: String,
+    scopes: BTreeSet<String>,
+    /// `include_granted_scopes=true`: earlier consents count too.
+    incremental: bool,
 }
 
 struct Calendar {
@@ -382,7 +388,7 @@ impl FakeGoogle {
         let mut state = State {
             latency: config.latency,
             jitter: config.jitter,
-            refresh_tokens: BTreeSet::from([config.refresh_token.clone()]),
+            refresh_tokens: BTreeMap::from([(config.refresh_token.clone(), Grant::All)]),
             ..State::default()
         };
         seed(&mut state, &config);
@@ -488,12 +494,13 @@ impl FakeGoogle {
     /// The currently valid refresh token (changes when rotation is on).
     pub fn refresh_token(&self) -> String {
         let s = self.inner.lock();
-        s.refresh_tokens.iter().next().cloned().unwrap_or_default()
+        s.refresh_tokens.keys().next().cloned().unwrap_or_default()
     }
 
-    /// Issues a valid access token without going through `/token`.
+    /// Issues a valid access token without going through `/token`; it covers
+    /// every route.
     pub fn access_token(&self) -> String {
-        self.inner.lock().issue_access()
+        self.inner.lock().issue_access(Grant::All)
     }
 
     /// Id of the primary calendar (also reachable as `primary`).
@@ -689,8 +696,12 @@ impl FakeGoogle {
 
     /// Makes `token` a valid refresh token, the one the next sign-in hands
     /// out when no other is valid (the user consents again after a revoke).
+    /// It covers every route until that sign-in.
     pub fn grant_refresh_token(&self, token: &str) {
-        self.inner.lock().refresh_tokens.insert(token.to_owned());
+        self.inner
+            .lock()
+            .refresh_tokens
+            .insert(token.to_owned(), Grant::All);
     }
 
     /// Moves the logical clock forward: later writes get an `updated` that

@@ -99,6 +99,8 @@ async fn serve(c: Config) -> Result<(), String> {
     let tenants = app.tenants()?;
     let queued = app.engine().queue_maintain(tenants.clone()).await;
     queued.map_err(|e| e.to_string())?;
+    let resumed = app.engine().resume_removals(tenants.clone()).await;
+    resumed.map_err(|e| e.to_string())?;
     // The scheduler runs until this handle drops at shutdown.
     let _engine = app.engine().start();
     // Stored items decoded by an older codec or schema; runs once, in the background.

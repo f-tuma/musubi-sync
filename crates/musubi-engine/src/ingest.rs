@@ -9,6 +9,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Span, Timestamp};
 use musubi_model::error::BoxError;
 use musubi_model::event::{CalendarEvent, EventStatus, PatchObject, RecurrenceRule};
+use musubi_model::series::{Occurrences as Shape, occurrences_of};
 use musubi_model::store::{
     CanonicalJson, Correlation, ItemState, ItemView, ItemWrite, OccurrenceRow, Occurrences,
     SeriesSpan,
@@ -393,8 +394,7 @@ fn event_occurrences(
     if ev.status == EventStatus::Cancelled {
         return Occurrences::default();
     }
-    let recurring =
-        rid.is_none() && !(ev.recurrence_rules.is_empty() && ev.recurrence_overrides.is_empty());
+    let recurring = rid.is_none() && event_shape(ev) != Shape::One;
     let zone = match event_zone(ev) {
         Ok(z) => z,
         Err(e) => {
@@ -538,6 +538,16 @@ pub(crate) fn single(
 /// The values of recurrence rules.
 pub(crate) fn rule_values(rules: &[RecurrenceRule]) -> Vec<String> {
     rules.iter().map(|r| r.0.clone()).collect()
+}
+
+/// How the occurrences of `ev` are given.
+pub(crate) fn event_shape(ev: &CalendarEvent) -> Shape {
+    let rules = !(ev.recurrence_rules.is_empty() && ev.excluded_recurrence_rules.is_empty());
+    occurrences_of(
+        ev.recurrence_id.is_some(),
+        rules,
+        !ev.recurrence_overrides.is_empty(),
+    )
 }
 
 /// The series starting at the wall time `start`: `recurrence_overrides`

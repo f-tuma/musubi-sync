@@ -193,7 +193,8 @@ async fn authorization_code_grant_checks_pkce_and_is_single_use() {
     let authorize = async || {
         let r = get_anon(&format!(
             "{}?response_type=code&client_id=c&redirect_uri={cb}&state=s%201\
-             &code_challenge={challenge}&code_challenge_method=S256&scope=x",
+             &code_challenge={challenge}&code_challenge_method=S256\
+             &scope=https://www.googleapis.com/auth/calendar.events",
             g.auth_url()
         ))
         .await;
@@ -252,4 +253,108 @@ async fn authorization_code_grant_checks_pkce_and_is_single_use() {
         "invalid_grant",
         "single use"
     );
+}
+
+/// A token covers only the calls its consent granted, as Google's API
+/// discovery documents list them; the refusals have the recorded shapes.
+#[tokio::test]
+async fn a_token_covers_only_what_its_consent_granted() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let g = start(Seed::default()).await;
+    let list = g.put_task_list("Inbox");
+    let verifier = "a-verifier-of-at-least-forty-three-characters-xyz";
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let consent = async |scopes: &[&str], incremental: bool| {
+        let scope: Vec<String> = scopes
+            .iter()
+            .map(|s| format!("https://www.googleapis.com/auth/{s}"))
+            .collect();
+        let r = get_anon(&format!(
+            "{}?response_type=code&client_id=c&redirect_uri=http://127.0.0.1:1/cb\
+             &code_challenge={challenge}&code_challenge_method=S256&scope={}\
+             &include_granted_scopes={incremental}",
+            g.auth_url(),
+            scope.join("%20"),
+        ))
+        .await;
+        assert_eq!(r.status, 302);
+        let to = r.headers["location"].to_str().expect("ascii").to_owned();
+        let code = to.split_once("code=").expect("code").1;
+        let r = post_form(
+            &g.token_url(),
+            &format!(
+                "grant_type=authorization_code&code={code}&client_id=c&client_secret=s\
+                 &redirect_uri=http://127.0.0.1:1/cb&code_verifier={verifier}"
+            ),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.json);
+        r.json["access_token"].as_str().expect("token").to_owned()
+    };
+    let calendars = format!("{}/users/me/calendarList", g.calendar_api());
+    let events = events_url(&g, "primary", "");
+    let tasks = format!("{}/lists/{list}/tasks", g.tasks_api());
+    let people = format!(
+        "{}/people/me/connections?personFields=names",
+        g.people_api()
+    );
+    let reads = async |t: &str| {
+        let mut out = Vec::new();
+        for url in [&calendars, &events, &tasks, &people] {
+            out.push(get(url, t).await.status.as_u16());
+        }
+        out
+    };
+
+    let read = consent(&["calendar.readonly", "tasks.readonly"], false).await;
+    assert_eq!(reads(&read).await, [200, 200, 200, 403]);
+    let insert = format!("{}/calendars/primary/events", g.calendar_api());
+    let day = |d: &str| json!({ "date": d });
+    let event = json!({ "start": day("2026-12-01"), "end": day("2026-12-02") });
+    for (r, fixture) in [
+        (
+            post_json(&insert, &read, &event).await,
+            "calendar.403.readonly_write",
+        ),
+        (
+            post_json(&tasks, &read, &json!({ "title": "T" })).await,
+            "tasks.403.readonly_write",
+        ),
+        (get(&people, &read).await, "people.403.readonly_write"),
+    ] {
+        let path = format!(
+            "{}/../musubi-google/tests/fixtures/live/t13/{fixture}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let live = std::fs::read_to_string(&path).expect(&path);
+        let live: Value = serde_json::from_str(&live).expect(&path);
+        assert_eq!(r.status, 403, "{fixture}");
+        for at in [
+            "/error/status",
+            "/error/errors/0/reason",
+            "/error/details/0/reason",
+        ] {
+            let want = live["body"].pointer(at);
+            assert_eq!(r.json.pointer(at), want, "{fixture} {at}");
+        }
+    }
+
+    let write = consent(&["calendar.events", "contacts"], false).await;
+    assert_eq!(reads(&write).await, [403, 200, 403, 200]);
+    assert_eq!(post_json(&insert, &write, &event).await.status, 200);
+    // A refresh keeps the permissions of the consent behind it.
+    let refresh = g.refresh_token();
+    let r = post_form(
+        &g.token_url(),
+        &format!("grant_type=refresh_token&refresh_token={refresh}"),
+    )
+    .await;
+    let refreshed = r.json["access_token"].as_str().expect("token");
+    assert_eq!(reads(refreshed).await, [403, 200, 403, 200]);
+    // An incremental consent adds to them; a token issued before stays.
+    let more = consent(&["tasks"], true).await;
+    assert_eq!(reads(&more).await, [403, 200, 200, 200]);
+    assert_eq!(reads(&write).await, [403, 200, 403, 200]);
 }

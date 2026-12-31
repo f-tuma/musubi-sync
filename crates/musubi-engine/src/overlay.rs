@@ -105,6 +105,11 @@ impl State {
         self.len
     }
 
+    /// The position of the newest mutation, durable or not.
+    pub(crate) fn newest(&self) -> Option<Pos> {
+        self.entities.values().flatten().map(|x| x.pos).max()
+    }
+
     /// The last mutation of `e`, durable or not.
     pub(crate) fn last(&self, e: EntityId) -> Option<&Entry> {
         self.entities.get(&e).and_then(|v| v.last())
