@@ -19,7 +19,8 @@ use jiff::Timestamp;
 use musubi_model::capability::ProviderId;
 use musubi_model::control::{
     AccountRecord, AccountState, ApiKeyHash, ApiKeyRecord, ControlStore, Job, JobId, JobKind,
-    JobSpec, JobWaker, Lane, LeaseId, OAuthPending, OAuthStateHash, SealedTokens,
+    JobSpec, JobWaker, Lane, LeaseId, OAuthPending, OAuthStateHash, SealedTokens, TenantRecord,
+    TenantReference,
 };
 use musubi_model::control::{ChannelRecord, ChannelState};
 use musubi_model::error::StoreError;
@@ -524,12 +525,70 @@ impl ControlStore for SqliteControl {
         })
     }
 
+    fn insert_referenced_tenant(
+        &self,
+        t: TenantId,
+        reference: &TenantReference,
+    ) -> Result<(), StoreError> {
+        self.write(|c| {
+            c.execute(
+                "INSERT INTO tenants(id, reference) VALUES (?1, ?2)",
+                params![t.to_bytes(), reference.as_str()],
+            )
+            .map_err(unique)?;
+            Ok(())
+        })
+    }
+
+    fn tenant_by_reference(
+        &self,
+        reference: &TenantReference,
+    ) -> Result<Option<TenantId>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT id FROM tenants WHERE reference = ?1")?;
+            let id: Option<[u8; 16]> = st
+                .query_row([reference.as_str()], |r| r.get(0))
+                .optional()?;
+            Ok(id.map(TenantId::from_bytes))
+        })
+    }
+
+    fn tenant_records(
+        &self,
+        after: Option<TenantId>,
+        limit: u32,
+    ) -> Result<Vec<TenantRecord>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, reference FROM tenants
+                 WHERE deleted_at IS NULL AND (?1 IS NULL OR id > ?1) ORDER BY id LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![after.map(|t| t.to_bytes()), limit], |r| {
+                Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            rows.map(|row| {
+                let (id, reference) = row?;
+                let reference = reference
+                    .map(|r| {
+                        TenantReference::new(r)
+                            .ok_or_else(|| crate::corrupt("a tenant's reference"))
+                    })
+                    .transpose()?;
+                Ok(TenantRecord {
+                    id: TenantId::from_bytes(id),
+                    reference,
+                })
+            })
+            .collect()
+        })
+    }
+
     fn delete_tenant(&self, t: TenantId) -> Result<(), StoreError> {
         self.write(|c| {
             let id = t.to_bytes();
             // A tombstone, not a delete: the accept log may still hold the tenant's records (plan 3.4).
             found(c.execute(
-                "UPDATE tenants SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+                "UPDATE tenants SET deleted_at = ?2, reference = NULL WHERE id = ?1 AND deleted_at IS NULL",
                 params![id, us(jiff::Timestamp::now())],
             )?)?;
             for table in ["api_keys", "accounts", "oauth_states", "jobs", "channels"] {

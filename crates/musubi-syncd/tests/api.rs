@@ -396,6 +396,13 @@ async fn every_route_checks_credential_scope_and_tenant() {
             Need::Key,
         ),
         r(
+            "GET",
+            "/v1/admin/tenants",
+            "/v1/admin/tenants".into(),
+            None,
+            Need::Instance,
+        ),
+        r(
             "POST",
             "/v1/admin/tenants",
             "/v1/admin/tenants".into(),

@@ -8,7 +8,7 @@ use common::{TempDir, t};
 use musubi_model::capability::ProviderId;
 use musubi_model::control::{
     AccountRecord, AccountState, ApiKeyHash, ApiKeyRecord, ChannelRecord, ChannelState, JobKind,
-    JobSpec, Lane, OAuthPending, OAuthStateHash, Scope, SealedTokens,
+    JobSpec, Lane, OAuthPending, OAuthStateHash, Scope, SealedTokens, TenantReference,
 };
 use musubi_model::provider::{ChannelId, Endpoint, Subscription};
 use musubi_model::store::CollectionError;
@@ -664,7 +664,7 @@ fn phase1_control_db_migrates_to_the_last_version() {
         assert_eq!(c.endpoint(A1).unwrap(), None);
         assert!(c.missing(A1).unwrap().is_empty());
         drop(c);
-        assert_eq!(schema_version(&path), 4);
+        assert_eq!(schema_version(&path), 5);
     }
     let lease: i64 = rusqlite::Connection::open(&path)
         .unwrap()
@@ -674,7 +674,7 @@ fn phase1_control_db_migrates_to_the_last_version() {
 
     let fresh = d.path().join("fresh.db");
     drop(SqliteControl::open(&fresh).unwrap());
-    assert_eq!(schema_version(&fresh), 4);
+    assert_eq!(schema_version(&fresh), 5);
 }
 
 /// docs/plan/phase3.md 3.4: a version-2 file (phase 2) gets the tombstone
@@ -697,7 +697,7 @@ fn version_2_control_db_migrates_to_the_current_version() {
         .unwrap();
     }
     let c = SqliteControl::open(&path).unwrap();
-    assert_eq!(schema_version(&path), 4);
+    assert_eq!(schema_version(&path), 5);
     assert!(c.tombstones().unwrap().is_empty());
     assert_eq!(c.accounts(T1).unwrap().len(), 1);
     assert_eq!(c.account_error(A1).unwrap(), None);
@@ -714,7 +714,10 @@ fn musubi_store_sqlite_v2_schema(c: &mut rusqlite::Connection) {
     // Everything of today but the columns added since.
     let v3: Vec<String> = rusqlite::Connection::open(&p)
         .unwrap()
-        .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+                  AND name <> 'tenants_reference'",
+        )
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -725,6 +728,7 @@ fn musubi_store_sqlite_v2_schema(c: &mut rusqlite::Connection) {
         let mut sql = sql;
         for added in [
             ", deleted_at INTEGER",
+            ", reference TEXT",
             ", err_message TEXT",
             ", err_at INTEGER",
             ", err_permanent INTEGER",
@@ -745,7 +749,7 @@ fn newer_control_db_is_refused_untouched() {
     drop(SqliteControl::open(&path).unwrap());
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 6 WHERE k = 'schema'", [])
             .unwrap();
         c.pragma_update(None, "journal_mode", "DELETE").unwrap();
     }
@@ -753,8 +757,8 @@ fn newer_control_db_is_refused_untouched() {
     assert!(matches!(
         SqliteControl::open(&path),
         Err(StoreError::SchemaTooNew {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -772,25 +776,25 @@ fn newer_wal_control_db_is_refused_untouched() {
     // A newer binary that closed cleanly: WAL mode, no -wal or -shm left.
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 6 WHERE k = 'schema'", [])
             .unwrap();
     }
     assert!(!wal.exists() && !shm.exists());
     let before = std::fs::read(&path).unwrap();
     assert!(matches!(
         SqliteControl::open(&path),
-        Err(StoreError::SchemaTooNew { found: 5, .. })
+        Err(StoreError::SchemaTooNew { found: 6, .. })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
     assert!(!wal.exists() && !shm.exists(), "no -wal or -shm left");
 
-    // A newer binary killed mid-run: version 6 lives only in the -wal frames.
+    // A newer binary killed mid-run: version 7 lives only in the -wal frames.
     let crashed = d.path().join("crashed.db");
     let crashed_wal = crashed.with_extension("db-wal");
     {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        c.execute("UPDATE meta SET v = 6 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 7 WHERE k = 'schema'", [])
             .unwrap();
         std::fs::copy(&path, &crashed).unwrap();
         std::fs::copy(&wal, &crashed_wal).unwrap();
@@ -799,7 +803,7 @@ fn newer_wal_control_db_is_refused_untouched() {
     let before_wal = std::fs::read(&crashed_wal).unwrap();
     assert!(matches!(
         SqliteControl::open(&crashed),
-        Err(StoreError::SchemaTooNew { found: 6, .. })
+        Err(StoreError::SchemaTooNew { found: 7, .. })
     ));
     assert_eq!(std::fs::read(&crashed).unwrap(), before, "no checkpoint");
     assert_eq!(std::fs::read(&crashed_wal).unwrap(), before_wal);
@@ -991,4 +995,30 @@ fn a_sign_in_stores_nothing_while_the_account_is_removed() {
             .unwrap()
     );
     assert_eq!(c.account(A1).unwrap(), Some(account(A1, "s1")));
+}
+
+#[test]
+fn a_reference_names_one_tenant_until_it_is_deleted() {
+    let (_d, c) = open();
+    let reference = |s: &str| TenantReference::new(s).unwrap();
+    let (a, b) = (reference("0123456789abcdef"), reference("fedcba9876543210"));
+    let id = TenantId::from_u128;
+    c.insert_referenced_tenant(id(2), &a).unwrap();
+    assert!(matches!(
+        c.insert_referenced_tenant(id(3), &a),
+        Err(StoreError::AlreadyExists)
+    ));
+    c.insert_referenced_tenant(id(3), &b).unwrap();
+    assert_eq!(c.tenant_by_reference(&a).unwrap(), Some(id(2)));
+
+    let of = |after, limit| c.tenant_records(after, limit).unwrap();
+    let all = of(None, 10);
+    let mine: Vec<_> = all.iter().filter(|r| r.reference.is_some()).collect();
+    assert_eq!(mine.len(), 2);
+    assert_eq!(of(Some(id(2)), 1)[0].id, id(3));
+
+    c.delete_tenant(id(2)).unwrap();
+    assert_eq!(c.tenant_by_reference(&a).unwrap(), None);
+    assert!(of(None, 10).iter().all(|r| r.id != id(2)));
+    c.insert_referenced_tenant(id(4), &a).unwrap();
 }

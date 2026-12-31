@@ -1360,11 +1360,57 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * List the tenants with their references (instance admin)
+         * @description Since 0.2. By id; a deleted tenant is not listed.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    limit?: number;
+                    /** @description `next` of the previous page */
+                    after?: components["schemas"]["Id"];
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description One page. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            tenants: {
+                                id: components["schemas"]["Id"];
+                                /** @description `null` for a tenant created without one */
+                                reference: string | null;
+                            }[];
+                            /** @description `null` on the last page */
+                            next: components["schemas"]["Id"] | null;
+                        };
+                    };
+                };
+                400: components["responses"]["Error"];
+                401: components["responses"]["Error"];
+                403: components["responses"]["Error"];
+                default: components["responses"]["Error"];
+            };
+        };
         put?: never;
         /**
          * Create a tenant (instance admin)
          * @description While a backup runs the answer is `409 backup_running`: nothing was created, retry after it.
+         *
+         *     Since 0.2 the body, with both members optional. With `reference` the
+         *     call may be repeated after a lost answer: `200` with the tenant that
+         *     already has the reference instead of a second one. With `scope` every
+         *     answer has a new `key` of the tenant; the node stores only its hash, so
+         *     the key of a lost answer cannot be shown again. It stays valid until
+         *     the tenant is deleted. A deleted tenant's reference is free again.
          */
         post: {
             parameters: {
@@ -1373,19 +1419,36 @@ export interface paths {
                 path?: never;
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        /** @description The caller's own stable name of the tenant. Random; it must say nothing about a person. */
+                        reference?: string;
+                        /** @description Issue a key with this scope. */
+                        scope?: components["schemas"]["Scope"];
+                    };
+                };
+            };
             responses: {
-                /** @description The tenant. */
+                /** @description The tenant that has `reference` already (since 0.2). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CreatedTenant"];
+                    };
+                };
+                /** @description The new tenant. */
                 201: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": {
-                            id?: components["schemas"]["Id"];
-                        };
+                        "application/json": components["schemas"]["CreatedTenant"];
                     };
                 };
+                400: components["responses"]["Error"];
                 401: components["responses"]["Error"];
                 403: components["responses"]["Error"];
                 409: components["responses"]["Error"];
@@ -1676,6 +1739,18 @@ export interface components {
         Id: string;
         /** @enum {string} */
         Scope: "read" | "admin";
+        CreatedTenant: {
+            id?: components["schemas"]["Id"];
+            /** @description As in the request */
+            reference?: string;
+            /** @description Only with `scope` in the request, and shown only here. */
+            key?: {
+                key: string;
+                /** @description SHA-256 hex; revokes the key */
+                id: string;
+                scope: components["schemas"]["Scope"];
+            };
+        };
         /** @enum {string} */
         AccountState: "connecting" | "active" | "reauth_required" | "paused" | "removing";
         Account: {

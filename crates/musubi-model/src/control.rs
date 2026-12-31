@@ -50,9 +50,30 @@ pub trait ControlStore: Send + Sync {
     /// its files with [`crate::store::Storage::create_tenant`].
     fn insert_tenant(&self, t: TenantId) -> Result<(), StoreError>;
 
+    /// [`ControlStore::insert_tenant`] with the caller's own `reference`, which
+    /// at most one tenant has: `AlreadyExists` if a tenant has it.
+    fn insert_referenced_tenant(
+        &self,
+        t: TenantId,
+        reference: &TenantReference,
+    ) -> Result<(), StoreError>;
+
+    /// The tenant with this reference; `None` once it is deleted.
+    fn tenant_by_reference(
+        &self,
+        reference: &TenantReference,
+    ) -> Result<Option<TenantId>, StoreError>;
+
+    /// At most `limit` tenants with an id above `after`, by id.
+    fn tenant_records(
+        &self,
+        after: Option<TenantId>,
+        limit: u32,
+    ) -> Result<Vec<TenantRecord>, StoreError>;
+
     /// Removes a tenant with its keys, accounts, tokens, jobs and channels.
-    /// `NotFound` if absent. The caller first unsubscribes its channels and
-    /// afterwards deletes its files.
+    /// `NotFound` if absent. Its reference is free again. The caller first
+    /// unsubscribes its channels and afterwards deletes its files.
     fn delete_tenant(&self, t: TenantId) -> Result<(), StoreError>;
 
     /// Stores a new API key. Only the hash is stored; the plain key is shown to
@@ -338,6 +359,36 @@ impl std::fmt::Debug for ApiKeyHash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ApiKeyHash(..)")
     }
+}
+
+/// What the caller that created a tenant calls it: 16 to 128 characters of
+/// `A-Z`, `a-z`, `0-9`, `-` and `_`. It should be random; the characters leave
+/// no room for an address or a name with spaces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct TenantReference(String);
+
+impl TenantReference {
+    /// `None` for anything outside the allowed characters and lengths.
+    pub fn new(s: impl Into<String>) -> Option<Self> {
+        let s = s.into();
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        ((16..=128).contains(&s.len()) && s.bytes().all(allowed)).then_some(Self(s))
+    }
+
+    /// The reference as given.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A tenant as the instance admin lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TenantRecord {
+    /// Id of the tenant.
+    pub id: TenantId,
+    /// Given at its creation; `None` for a tenant created without one.
+    pub reference: Option<TenantReference>,
 }
 
 /// A stored API key.

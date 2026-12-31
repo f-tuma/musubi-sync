@@ -310,7 +310,10 @@ impl App {
             .route("/v1/tokens", post(tokens))
             .route("/v1/oauth/google/callback", get(oauth::callback))
             .route("/v1/webhooks/google", post(push::google))
-            .route("/v1/admin/tenants", post(admin::create_tenant))
+            .route(
+                "/v1/admin/tenants",
+                post(admin::create_tenant).get(admin::tenants),
+            )
             .route("/v1/admin/tenants/{id}/keys", post(admin::create_key))
             .route("/v1/admin/tenants/{id}/stats", get(admin::stats))
             .route("/v1/admin/keys/{id}", delete(admin::revoke_key))

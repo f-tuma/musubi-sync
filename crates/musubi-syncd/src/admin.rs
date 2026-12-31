@@ -13,10 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LockResult, PoisonError, TryLockError, TryLockResult};
 
 use axum::Json;
-use axum::extract::{Path as UrlPath, State};
+use axum::body::Bytes;
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use jiff::Timestamp;
-use musubi_model::control::{ApiKeyHash, ApiKeyRecord, Scope};
+use musubi_model::control::{ApiKeyHash, ApiKeyRecord, Scope, TenantReference};
 use musubi_model::{Chain, ControlStore, Storage, StoreError, TenantId, TenantStore};
 use musubi_store_sqlite::SqliteControl;
 use musubi_store_sqlite::backup::{self, BackupError};
@@ -49,38 +50,132 @@ fn wait_for<G>(
     }
 }
 
+/// Most tenants one page lists.
+const TENANTS_LIMIT: u32 = 1000;
+
 type Created = Result<(StatusCode, Json<Value>), ApiError>;
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantRequest {
+    /// Makes the creation repeatable: at most one tenant has it.
+    reference: Option<String>,
+    /// Issues a key of the tenant with this scope.
+    scope: Option<Scope>,
+}
 
 /// `POST /v1/admin/tenants`. Refused while a backup runs: this request has a
 /// timeout, and one that waited would create the tenant after its `503`.
-pub(crate) async fn create_tenant(State(app): State<Arc<App>>, caller: Caller) -> Created {
+///
+/// With a `reference` a repeat finds the tenant of the first call and answers
+/// `200`. A `scope` issues a new key each time: the key of a lost answer
+/// cannot be read from its hash. It stays valid, as the node cannot tell a
+/// lost answer from one a concurrent caller got.
+pub(crate) async fn create_tenant(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    body: Bytes,
+) -> Created {
     caller.admin()?;
-    let id = TenantId::from_bytes(random());
-    app.run(move |a| {
-        let _tenants = match a.tenant_set.try_read() {
-            Ok(g) => g,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    Code::BackupRunning,
-                    "a backup is running; no tenant was created, retry after it",
-                ));
+    // v0.1 has no body here.
+    let req: TenantRequest = match body.is_empty() {
+        true => TenantRequest::default(),
+        false => serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(e.to_string()))?,
+    };
+    let reference = match req.reference {
+        Some(r) => Some(TenantReference::new(r).ok_or_else(|| {
+            ApiError::bad_request("`reference` is 16 to 128 characters of A-Z, a-z, 0-9, - and _")
+        })?),
+        None => None,
+    };
+    let (status, body) = app
+        .run(move |a| {
+            let (id, status) = tenant_of(a, reference.as_ref())?;
+            let mut body = json!({ "id": id });
+            if let Some(r) = reference {
+                body["reference"] = json!(r);
             }
-        };
-        // The data first: a crash in between leaves a directory no tenant
-        // names, never a tenant without data.
-        a.storage.create_tenant(id)?;
-        if let Err(e) = a.control.insert_tenant(id) {
-            if let Err(left) = a.storage.delete_tenant(id) {
-                tracing::error!(tenant = %id, error = %Chain(&left), "data of a tenant not created");
+            if let Some(scope) = req.scope {
+                body["key"] = issue_key(a, id, scope)?;
             }
-            return Err(e.into());
+            Ok((status, body))
+        })
+        .await?;
+    Ok((status, Json(body)))
+}
+
+/// The tenant with `reference` (`200`), or a new one (`201`).
+fn tenant_of(
+    a: &App,
+    reference: Option<&TenantReference>,
+) -> Result<(TenantId, StatusCode), ApiError> {
+    let existing = || match reference {
+        Some(r) => a.control.tenant_by_reference(r),
+        None => Ok(None),
+    };
+    if let Some(id) = existing()? {
+        return Ok((id, StatusCode::OK));
+    }
+    let _tenants = match a.tenant_set.try_read() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                Code::BackupRunning,
+                "a backup is running; no tenant was created, retry after it",
+            ));
         }
-        Ok(())
-    })
-    .await?;
-    Ok((StatusCode::CREATED, Json(json!({ "id": id }))))
+    };
+    let id = TenantId::from_bytes(random());
+    // The data first: a crash in between leaves a directory no tenant
+    // names, never a tenant without data.
+    a.storage.create_tenant(id)?;
+    let inserted = match reference {
+        Some(r) => a.control.insert_referenced_tenant(id, r),
+        None => a.control.insert_tenant(id),
+    };
+    let Err(e) = inserted else {
+        return Ok((id, StatusCode::CREATED));
+    };
+    if let Err(left) = a.storage.delete_tenant(id) {
+        tracing::error!(tenant = %id, error = %Chain(&left), "data of a tenant not created");
+    }
+    // A concurrent call with the same reference was first.
+    match (e, existing()?) {
+        (StoreError::AlreadyExists, Some(first)) => Ok((first, StatusCode::OK)),
+        (e, _) => Err(e.into()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TenantsQuery {
+    after: Option<TenantId>,
+    limit: Option<u32>,
+}
+
+/// `GET /v1/admin/tenants`.
+pub(crate) async fn tenants(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Query(q): Query<TenantsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    caller.admin()?;
+    let limit = q.limit.unwrap_or(TENANTS_LIMIT);
+    if !(1..=TENANTS_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(format!(
+            "`limit` is 1 to {TENANTS_LIMIT}"
+        )));
+    }
+    let tenants = app
+        .run(move |a| Ok(a.control.tenant_records(q.after, limit)?))
+        .await?;
+    let next = tenants
+        .last()
+        .filter(|_| tenants.len() == limit as usize)
+        .map(|t| t.id);
+    Ok(Json(json!({ "tenants": tenants, "next": next })))
 }
 
 /// `DELETE /v1/admin/tenants/{id}`: accounts, data, keys and jobs.
@@ -164,25 +259,25 @@ pub(crate) async fn create_key(
     Json(req): Json<KeyRequest>,
 ) -> Created {
     caller.admin()?;
+    let key = app.run(move |a| issue_key(a, tenant, req.scope)).await?;
+    Ok((StatusCode::CREATED, Json(key)))
+}
+
+/// A new key of `tenant`, as the API shows it once.
+fn issue_key(a: &App, tenant: TenantId, scope: Scope) -> Result<Value, ApiError> {
     let key = format!("mk_{}", random_token());
     let hash = sha256(key.as_bytes());
-    app.run(move |a| {
-        // The control schema has no foreign keys: check the tenant here.
-        a.usable(tenant)?;
-        a.storage.open(tenant)?;
-        Ok(a.control.insert_api_key(&ApiKeyRecord {
-            hash: ApiKeyHash(hash),
-            tenant,
-            scope: req.scope,
-            created: Timestamp::now(),
-            revoked: None,
-        })?)
-    })
-    .await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "key": key, "id": hex(&hash), "scope": req.scope })),
-    ))
+    // The control schema has no foreign keys: check the tenant here.
+    a.usable(tenant)?;
+    a.storage.open(tenant)?;
+    a.control.insert_api_key(&ApiKeyRecord {
+        hash: ApiKeyHash(hash),
+        tenant,
+        scope,
+        created: Timestamp::now(),
+        revoked: None,
+    })?;
+    Ok(json!({ "key": key, "id": hex(&hash), "scope": scope }))
 }
 
 /// `DELETE /v1/admin/keys/{id}`.

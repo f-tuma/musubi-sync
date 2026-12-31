@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: musubi-sync
-  version: 0.1.0
+  version: 0.2.0
   description: |
     API of musubi-syncd (docs/plan/phase1.md K6, phase2.md K8). Read-only
     access to a tenant's synchronised calendars, tasks and contacts, its
@@ -827,19 +827,72 @@ paths:
         "410": { $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
   /v1/admin/tenants:
-    post:
-      summary: Create a tenant (instance admin)
-      description: |
-        While a backup runs the answer is `409 backup_running`: nothing was created, retry after it.
+    get:
+      summary: List the tenants with their references (instance admin)
+      description: Since 0.2. By id; a deleted tenant is not listed.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 1000 } }
+        - { name: after, in: query, description: "`next` of the previous page", schema: { $ref: "#/components/schemas/Id" } }
       responses:
-        "201":
-          description: The tenant.
+        "200":
+          description: One page.
           content:
             application/json:
               schema:
                 type: object
+                required: [tenants, next]
                 properties:
-                  id: { $ref: "#/components/schemas/Id" }
+                  tenants:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, reference]
+                      properties:
+                        id: { $ref: "#/components/schemas/Id" }
+                        reference: { type: [string, "null"], description: "`null` for a tenant created without one" }
+                  next: { oneOf: [{ $ref: "#/components/schemas/Id" }, { type: "null" }], description: "`null` on the last page" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      summary: Create a tenant (instance admin)
+      description: |
+        While a backup runs the answer is `409 backup_running`: nothing was created, retry after it.
+
+        Since 0.2 the body, with both members optional. With `reference` the
+        call may be repeated after a lost answer: `200` with the tenant that
+        already has the reference instead of a second one. With `scope` every
+        answer has a new `key` of the tenant; the node stores only its hash, so
+        the key of a lost answer cannot be shown again. It stays valid until
+        the tenant is deleted. A deleted tenant's reference is free again.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reference:
+                  type: string
+                  pattern: "^[A-Za-z0-9_-]{16,128}$"
+                  description: The caller's own stable name of the tenant. Random; it must say nothing about a person.
+                scope:
+                  description: Issue a key with this scope.
+                  allOf: [{ $ref: "#/components/schemas/Scope" }]
+      responses:
+        "200":
+          description: The tenant that has `reference` already (since 0.2).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreatedTenant" }
+        "201":
+          description: The new tenant.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreatedTenant" }
+        "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "409": { $ref: "#/components/responses/Error" }
@@ -1000,6 +1053,19 @@ components:
     Scope:
       type: string
       enum: [read, admin]
+    CreatedTenant:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Id" }
+        reference: { type: string, description: As in the request }
+        key:
+          type: object
+          description: Only with `scope` in the request, and shown only here.
+          required: [key, id, scope]
+          properties:
+            key: { type: string }
+            id: { type: string, description: "SHA-256 hex; revokes the key" }
+            scope: { $ref: "#/components/schemas/Scope" }
     AccountState:
       type: string
       enum: [connecting, active, reauth_required, paused, removing]
