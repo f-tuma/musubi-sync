@@ -646,6 +646,23 @@ pub struct Running {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+impl Running {
+    /// Tells later whether the work goes on; does not keep it running.
+    pub fn watch(&self) -> Watch {
+        Watch(self.tasks.iter().map(|t| t.abort_handle()).collect())
+    }
+}
+
+/// Watches the tasks of a [`Running`].
+pub struct Watch(Vec<tokio::task::AbortHandle>);
+
+impl Watch {
+    /// Whether every task still runs: none returned, panicked or was stopped.
+    pub fn alive(&self) -> bool {
+        self.0.iter().all(|t| !t.is_finished())
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         for t in &self.tasks {

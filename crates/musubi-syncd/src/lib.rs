@@ -15,8 +15,8 @@
 //! `icloud`). Only `POST /v1/interest` raises a tenant's polling
 //! ([`SyncEngine::touch`]); SSE and reads do not.
 //!
-//! **Callers.** Every `/v1` route except the OAuth callback and the webhook
-//! needs `Authorization: Bearer <credential>`:
+//! **Callers.** Every `/v1` route except the OAuth callback, the webhook and
+//! `/v1/health` needs `Authorization: Bearer <credential>`:
 //!
 //! - the instance admin key from the configuration: `/v1/admin/*` only;
 //! - a tenant API key (`mk_…`, stored only as SHA-256): the tenant's routes up
@@ -32,7 +32,7 @@
 //! answer `404`.
 //!
 //! Stores are synchronous: handlers call them through [`App::run`]
-//! (`spawn_blocking`). Every route except `/v1/stream`, `/v1/admin/backup`
+//! (`spawn_blocking`). Every route except `/v1/stream`, `/v1/health`, `/v1/admin/backup`
 //! and `DELETE /v1/admin/tenants/{id}` runs under one shared concurrency limit and a request timeout, so a flood
 //! of unknown credentials or webhook calls queues instead of filling the
 //! blocking pool; request bodies are capped. Errors, including rejected
@@ -45,6 +45,7 @@ pub mod config;
 pub mod crypto;
 mod dav;
 mod descriptors;
+pub mod health;
 mod oauth;
 mod push;
 mod read;
@@ -59,7 +60,7 @@ use musubi_recurrence as _;
 use std::collections::{HashMap, HashSet};
 use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -139,6 +140,8 @@ pub struct App {
     tenant_set: RwLock<()>,
     data_dir: PathBuf,
     lock: Arc<LockFile>,
+    /// Set by [`App::serving`], for the health check.
+    workers: OnceLock<health::Workers>,
 }
 
 impl App {
@@ -283,6 +286,7 @@ impl App {
             tenant_set: RwLock::default(),
             data_dir: c.data_dir.clone(),
             lock,
+            workers: OnceLock::new(),
         }))
     }
 
@@ -328,8 +332,10 @@ impl App {
                 write::WAIT_MAX + REQUEST_TIMEOUT,
             ));
         // Long-lived: the stream has its own per-tenant cap (`read::stream`),
-        // a backup and a tenant deletion take as long as the data needs.
+        // a backup and a tenant deletion take as long as the data needs. The
+        // health check does not wait behind the requests of a busy node.
         Router::new()
+            .route("/v1/health", get(health::health))
             .route("/v1/stream", get(read::stream))
             .route("/v1/admin/backup", post(admin::backup_route))
             .route("/v1/admin/tenants/{id}", delete(admin::delete_tenant))

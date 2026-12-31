@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! musubi-syncd serve   --config <file>
+//! musubi-syncd health  --config <file>                (node running)
 //! musubi-syncd backup  --config <file> --to <dir>     (node running)
 //! musubi-syncd restore --config <file> --from <dir> [--discard-log]   (node stopped)
 //! musubi-syncd accept-outbox-loss --config <file> --tenant <id>       (node stopped)
@@ -21,6 +22,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 const USAGE: &str = "usage: musubi-syncd serve --config <file>
+       musubi-syncd health --config <file>
        musubi-syncd backup --config <file> --to <dir>
        musubi-syncd restore --config <file> --from <dir> [--discard-log]
        musubi-syncd accept-outbox-loss --config <file> --tenant <id>";
@@ -59,6 +61,16 @@ fn run() -> Result<(), String> {
     }
     let path = config.ok_or(USAGE)?;
     let config = Config::load(&path)?;
+    let rt = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    };
+    // Runs every few seconds next to the node: no log of its own, no reports.
+    if (cmd.as_str(), &dir, &tenant) == ("health", &None, &None) {
+        return rt()?.block_on(musubi_syncd::health::check(&config));
+    }
     // Lives until `run` returns, so queued events are flushed then.
     let sentry = musubi_syncd::report::init(&config.sentry)?;
     let level = std::env::var("MUSUBI_LOG")
@@ -71,12 +83,6 @@ fn run() -> Result<(), String> {
         .with(sentry.is_some().then(musubi_syncd::report::layer))
         .init();
     Config::warn_if_shared(&path);
-    let rt = || {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())
-    };
     match (cmd.as_str(), dir, tenant) {
         ("serve", None, None) => {
             let rt = rt()?;
@@ -102,11 +108,12 @@ async fn serve(c: Config) -> Result<(), String> {
     let resumed = app.engine().resume_removals(tenants.clone()).await;
     resumed.map_err(|e| e.to_string())?;
     // The scheduler runs until this handle drops at shutdown.
-    let _engine = app.engine().start();
+    let engine = app.engine().start();
     // Stored items decoded by an older codec or schema; runs once, in the background.
     let _redecode = app.engine().start_redecode(tenants.clone());
     // Deliveries of accepted mutations; each tenant's replay resumes its own.
-    let _delivery = app.engine().start_delivery();
+    let delivery = app.engine().start_delivery();
+    app.serving(&engine, &delivery);
     let replay = app.clone();
     tokio::spawn(async move {
         for t in tenants {

@@ -439,7 +439,9 @@ async fn every_route_checks_credential_scope_and_tenant() {
         ),
     ];
     // Authenticated by the OAuth state and the channel token; tested below.
+    // The health check needs nothing (tests/health.rs).
     let public = [
+        ("GET", "/v1/health"),
         ("GET", "/v1/oauth/google/callback"),
         ("POST", "/v1/webhooks/google"),
     ];

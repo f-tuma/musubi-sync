@@ -285,9 +285,10 @@ impl From<BackupError> for ApiError {
     }
 }
 
-/// `musubi-syncd backup`: asks the running node for a backup into `to`.
-pub async fn backup(c: &Config, to: &Path) -> Result<(), String> {
-    let to = std::path::absolute(to).map_err(|e| format!("{}: {e}", to.display()))?;
+/// A client for the node running on this machine with configuration `c`, and
+/// the node's base URL. Never through a proxy, whatever the environment names:
+/// the node is here, and a request may carry the admin key.
+pub(crate) fn local_node(c: &Config) -> Result<(reqwest::Client, String), String> {
     let mut addr = c.listen;
     if addr.ip().is_unspecified() {
         addr.set_ip(if addr.is_ipv4() {
@@ -297,18 +298,34 @@ pub async fn backup(c: &Config, to: &Path) -> Result<(), String> {
         });
     }
     crate::install_tls_provider();
-    let resp = reqwest::Client::new()
-        .post(format!("http://{addr}/v1/admin/backup"))
-        .bearer_auth(&c.admin_key)
-        .json(&json!({ "to": to }))
-        .send()
-        .await
-        .map_err(|e| format!("node at {addr}: {e}"))?;
+    let http = reqwest::Client::builder().no_proxy().build();
+    Ok((http.map_err(|e| e.to_string())?, format!("http://{addr}")))
+}
+
+/// The body of the node's answer to `request`; an error unless it succeeded.
+pub(crate) async fn sent(request: reqwest::RequestBuilder, node: &str) -> Result<String, String> {
+    let at = |e: reqwest::Error| format!("node at {node}: {}", Chain(&e.without_url()));
+    let resp = request.send().await.map_err(at)?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("backup failed ({status}): {body}"));
+    let body = resp.text().await.map_err(at)?;
+    if status.is_success() {
+        Ok(body)
+    } else {
+        Err(format!("node at {node} answered {status}: {body}"))
     }
+}
+
+/// `musubi-syncd backup`: asks the running node for a backup into `to`.
+pub async fn backup(c: &Config, to: &Path) -> Result<(), String> {
+    let to = std::path::absolute(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let (http, base) = local_node(c)?;
+    let request = http
+        .post(format!("{base}/v1/admin/backup"))
+        .bearer_auth(&c.admin_key)
+        .json(&json!({ "to": to }));
+    let body = sent(request, &base)
+        .await
+        .map_err(|e| format!("backup failed: {e}"))?;
     println!("{body}");
     Ok(())
 }

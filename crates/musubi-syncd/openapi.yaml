@@ -18,11 +18,13 @@ info:
       most 15 minutes.
     - Instance admin key from the node configuration: `/v1/admin/*` only.
 
+    `/v1/health` needs none.
+
     `401` means a missing or unknown credential, a revoked key, or an expired
     or forged token; `403` a valid one outside its scope. Ids of another tenant's objects answer `404`.
     Errors, including malformed requests and unknown routes, are
     `{"error": <code>, "message": <text>}`, with the codes of `ErrorCode`. Request bodies are limited to
-    64 KiB. Requests other than `/v1/stream` and `/v1/admin/backup` share a
+    64 KiB. Requests other than `/v1/stream`, `/v1/health` and `/v1/admin/backup` share a
     concurrency limit and time out after 30 s with `503`.
 
     Every operation lists the errors of its own; `default` stands for those
@@ -785,6 +787,27 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+        default: { $ref: "#/components/responses/Error" }
+  /v1/health:
+    get:
+      summary: Whether the node is ready
+      description: |
+        `200` while the node serves: its stores are open, its scheduler and
+        its delivery worker run, and its accept log takes changes. `503`
+        otherwise, `message` says which of them does not. It says nothing
+        about one tenant or a provider, and needs no credential.
+      security: []
+      responses:
+        "200":
+          description: The node is ready.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [ready] }
+        "503": { $ref: "#/components/responses/Error" }
         default: { $ref: "#/components/responses/Error" }
   /v1/oauth/google/callback:
     get:
