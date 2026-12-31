@@ -51,6 +51,41 @@ Minimal config for the container (see `config.rs` for the rest):
 }
 ```
 
+## Google permissions
+
+A sign-in asks Google for the permissions in `google.scopes`. Set it when the Google Cloud project
+behind the client id allows fewer or other ones than the default. The names are Google's full ones;
+the node refuses to start with one it does not know, with an empty list, and with a list whose
+calendar permissions allow only half of what the node does:
+
+```json
+"google": {
+  "client_id": "...",
+  "client_secret": "...",
+  "scopes": [
+    "https://www.googleapis.com/auth/calendar.events",
+    "https://www.googleapis.com/auth/calendar.calendarlist",
+    "https://www.googleapis.com/auth/tasks"
+  ]
+}
+```
+
+| Kind | Permissions under `https://www.googleapis.com/auth/` | Default |
+| --- | --- | --- |
+| Calendars | `calendar.events`, and one of `calendar.readonly`, `calendar.calendarlist`, `calendar.calendarlist.readonly` to list them | `calendar.events`, `calendar.readonly` |
+| Tasks | `tasks` | `tasks` |
+| Contacts | `contacts` | `contacts` |
+
+- `openid` is always asked too and is not listed: it tells which Google account signed in.
+- `calendar.calendars` is accepted, but the node uses nothing it allows.
+- A kind without its permission, left out here or unticked by the user, is not an error: the account
+  works and names the kind in `missing` (`GET /v1/accounts/{id}`).
+- A change needs a restart and reaches an account at its next consent. To add a permission to a
+  connected account, send the request its `reconsent` names and let the user consent; the account,
+  its collections and its items keep their ids. Until then it works as before.
+- A permission removed from the list is no longer asked for, but Google keeps what a user granted
+  the same client before (`include_granted_scopes`). Only removing the access takes it back.
+
 ## Retention
 
 Once a day, the first time when it starts, the node removes for each tenant what

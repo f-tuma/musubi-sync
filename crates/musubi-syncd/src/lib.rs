@@ -51,6 +51,7 @@ mod read;
 mod remove;
 pub mod report;
 mod reread;
+mod scopes;
 mod write;
 
 // Linked so that the dependency graph matches docs/plan/phase1.md chapter 2.
@@ -272,6 +273,7 @@ impl App {
                     .join("v1/oauth/google/callback")
                     .map_err(err)?
                     .to_string(),
+                scope: g.scope()?,
             },
             http,
             signer: Signer::new(&key32("signing_key", &c.signing_key)?)?,

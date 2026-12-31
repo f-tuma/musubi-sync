@@ -102,7 +102,7 @@ project used only for musubi-sync:
 2. **Google Auth Platform → Branding**: app name (e.g. "musubi-sync pilot"), support and developer
    contact address of the owner.
 3. **Google Auth Platform → Data access**: add the scopes the node asks for. They are defined in
-   `crates/musubi-syncd/src/oauth.rs` (`SCOPES`): `openid`,
+   `crates/musubi-syncd/src/scopes.rs` (`google.scopes` in the config changes them): `openid`,
    `https://www.googleapis.com/auth/calendar.readonly`,
    `https://www.googleapis.com/auth/calendar.events`, `https://www.googleapis.com/auth/tasks`,
    `https://www.googleapis.com/auth/contacts`. The node asks for `access_type=offline` and

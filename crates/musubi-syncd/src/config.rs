@@ -8,7 +8,8 @@
 //!   "admin_key": "<long random string>",
 //!   "signing_key": "<base64 of 32 random bytes>",
 //!   "token_key": "<base64 of 32 random bytes>",
-//!   "google": { "client_id": "...", "client_secret": "..." },
+//!   "google": { "client_id": "...", "client_secret": "...",
+//!               "scopes": ["https://www.googleapis.com/auth/calendar.readonly", "..."] },
 //!   "dav": { "allow_private": false },
 //!   "sync": { "active": { "min": 15, "max": 60 }, "rediscover_every": 21600,
 //!             "retention_days": 30 },
@@ -57,6 +58,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
+
+use crate::scopes;
 
 /// The whole file.
 #[derive(Clone, Deserialize)]
@@ -220,8 +223,8 @@ pub struct IcloudTestEntries {
 /// Google OAuth client. Endpoints default to Google's production ones.
 ///
 /// Deployment: enable Google Calendar API, Tasks API and People API in the
-/// client's Cloud project. A disabled Tasks or People API leaves that kind
-/// unauthorised, not an error.
+/// client's Cloud project. A disabled API or a permission not granted leaves
+/// that kind unauthorised, not an error.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoogleSettings {
@@ -229,6 +232,12 @@ pub struct GoogleSettings {
     pub client_id: String,
     /// OAuth client secret.
     pub client_secret: String,
+    /// Permissions asked at the sign-in, by Google's full names; optional,
+    /// default calendars, tasks and contacts (`scopes.rs`). `openid` is always
+    /// asked too and not listed here. A change reaches an account at its next
+    /// consent.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
     /// Consent page.
     #[serde(default = "default_auth_url")]
     pub auth_url: String,
@@ -310,6 +319,7 @@ impl fmt::Debug for GoogleSettings {
         f.debug_struct("GoogleSettings")
             .field("client_id", &self.client_id)
             .field("client_secret", &REDACTED)
+            .field("scopes", &self.scopes)
             .field("auth_url", &self.auth_url)
             .field("token_url", &self.token_url)
             .field("revoke_url", &self.revoke_url)
@@ -318,6 +328,14 @@ impl fmt::Debug for GoogleSettings {
             .field("people_api_base", &self.people_api_base)
             .field("requests_per_minute", &self.requests_per_minute)
             .finish()
+    }
+}
+
+impl GoogleSettings {
+    /// The `scope` parameter of the sign-in; an error for a list the node
+    /// cannot work with.
+    pub(crate) fn scope(&self) -> Result<String, String> {
+        scopes::GOOGLE.request(self.scopes.as_deref())
     }
 }
 
@@ -360,6 +378,7 @@ impl Config {
         if k.starts_with("mk_") || k.starts_with("mt1.") {
             return Err("admin_key must not start with mk_ or mt1.".into());
         }
+        self.google.scope()?;
         if self.dav.icloud_test_entries.is_some() && !self.dav.allow_private {
             return Err(
                 "dav.icloud_test_entries is test-only and needs dav.allow_private = true".into(),
@@ -396,6 +415,7 @@ mod tests {
             google: GoogleSettings {
                 client_id: "id".into(),
                 client_secret: "client-secret".into(),
+                scopes: None,
                 auth_url: default_auth_url(),
                 token_url: default_token_url(),
                 revoke_url: default_revoke_url(),
@@ -426,6 +446,10 @@ mod tests {
         assert!(e.contains("dav.allow_private"), "{e}");
         fake_icloud.dav.allow_private = true;
         assert!(fake_icloud.check().is_ok());
+        let mut unknown = c(&long);
+        unknown.google.scopes = Some(vec!["https://mail.google.com/".into()]);
+        let e = unknown.check().unwrap_err();
+        assert!(e.contains("google.scopes"), "{e}");
         let debug = format!("{:?}", c(&long));
         for secret in [
             long.as_str(),
