@@ -9,7 +9,10 @@
 //! - no `@type` members;
 //! - recurrence rules are RFC 5545 `RRULE` values, not JSCalendar objects
 //!   ([`RecurrenceRule`]);
-//! - no `virtualLocations`, `links`, `relatedTo`, `categories`, `color`;
+//! - `virtualLocations` and `links` hold the address only ([`VirtualLocation`],
+//!   [`Link`]), since contract v0.2;
+//! - no `relatedTo`, `categories`, `color`, nor attachments (JSCalendar: a link
+//!   with `rel: enclosure`): the raw layer keeps them;
 //! - `timeZones` maps a custom zone id to a POSIX TZ string instead of a
 //!   JSCalendar `TimeZone` object ([`CalendarEvent::time_zones`], schema
 //!   version 2, docs/plan/phase2.md chapter 3.7).
@@ -24,8 +27,10 @@
 //! `recurrence_id`, never by `uid`: imported series keep a foreign iCalendar UID
 //! on the master that their exceptions need not share (plan ch. 9, question 3).
 //!
-//! Every change of these types that changes the JSON is a new
-//! [`crate::kind::Kind::SCHEMA_VERSION`].
+//! Every change of these types that changes the JSON of what an adapter already
+//! reads is a new [`crate::kind::Kind::SCHEMA_VERSION`]. A new optional member is
+//! absent until an adapter reads it, and that adapter raises its
+//! [`crate::provider::Codec::MAPPING_VERSION`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -61,6 +66,19 @@ pub struct CalendarEvent {
     /// Physical locations by id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub locations: BTreeMap<String, Location>,
+    // contract v0.2: begin
+    /// Where to join the event online, by id: `"1"`, `"2"`, … in the
+    /// provider's order. Google makes these addresses itself and takes no
+    /// change of them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub virtual_locations: BTreeMap<String, VirtualLocation>,
+    /// Links the event carries, by id like `virtual_locations`. iCalendar has
+    /// one (`URL`); Google's (`source`) belongs to the application that made
+    /// the event and is not written. Never the address of the event in the
+    /// provider's own application.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, Link>,
+    // contract v0.2: end
     /// Local start time in `time_zone`.
     pub start: DateTime,
     /// Zone of `start`: an IANA name, or `/<TZID>` naming an entry of
@@ -131,6 +149,10 @@ impl CalendarEvent {
             title: String::new(),
             description: String::new(),
             locations: BTreeMap::new(),
+            // contract v0.2: begin
+            virtual_locations: BTreeMap::new(),
+            links: BTreeMap::new(),
+            // contract v0.2: end
             start,
             time_zone: None,
             time_zones: BTreeMap::new(),
@@ -199,6 +221,54 @@ impl Location {
         Location { name: name.into() }
     }
 }
+
+// contract v0.2: begin
+/// Where to join an event online (JSCalendar `VirtualLocation`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct VirtualLocation {
+    /// The address as the provider gave it. Any scheme: an application checks
+    /// it before it opens the address.
+    pub uri: String,
+}
+
+impl VirtualLocation {
+    /// A virtual location at this address.
+    pub fn new(uri: impl Into<String>) -> Self {
+        VirtualLocation { uri: uri.into() }
+    }
+}
+
+/// A link of an event or a task (JSCalendar `Link`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct Link {
+    /// The address as the provider gave it; see [`VirtualLocation::uri`].
+    pub href: String,
+}
+
+impl Link {
+    /// A link to this address.
+    pub fn new(href: impl Into<String>) -> Self {
+        Link { href: href.into() }
+    }
+}
+
+/// Addresses by id: `"1"`, `"2"`, … in the order given, without empty ones.
+pub fn by_position<T>(
+    addresses: impl IntoIterator<Item = String>,
+    make: impl Fn(String) -> T,
+) -> BTreeMap<String, T> {
+    addresses
+        .into_iter()
+        .filter(|a| !a.is_empty())
+        .enumerate()
+        .map(|(i, a)| ((i + 1).to_string(), make(a)))
+        .collect()
+}
+// contract v0.2: end
 
 /// JSCalendar `status`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

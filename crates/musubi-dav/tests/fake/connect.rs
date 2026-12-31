@@ -2,7 +2,7 @@
 
 use musubi_dav::{ConnectError, DavConfig, DavProvider, DavSetup, Principals};
 use musubi_model::capability::DeltaSupport;
-use musubi_model::provider::{Access, Discovery};
+use musubi_model::provider::{Access, Discovery, Relation};
 use musubi_model::{CollectionRef, EntityKind, Provider, ReauthReason, RemoteKey, SyncError};
 use musubi_testkit::dav::{Config, FakeDav, Fault, Host, Kind, Quirk, Req};
 
@@ -26,9 +26,25 @@ async fn discovers_through_well_known_and_a_direct_url() {
     dav.quirk(&ctag, Quirk::NoSync);
     dav.quirk(&none, Quirk::NoSync);
     dav.quirk(&none, Quirk::NoCtag);
+    dav.quirk(&ev, Quirk::OwnedByUser);
+    dav.quirk(&ro, Quirk::OwnedByOther);
+    dav.quirk(&all, Quirk::OwnedByOther);
+    dav.quirk(&todo, Quirk::OwnedByUser);
+    dav.quirk(&todo, Quirk::SharedToUser);
+    dav.quirk(&ev, Quirk::Colored);
     let p = provider();
 
     let (_, d) = connected(&p, &setup(dav.server_url())).await;
+    let relation = |key: &str| col(&d, key).relation();
+    assert_eq!(relation(&ev), Relation::Owner);
+    assert_eq!(relation(&ro), Relation::Reader);
+    assert_eq!(relation(&all), Relation::Writer);
+    // The mark of a shared collection wins over its owner.
+    assert_eq!(relation(&todo), Relation::Writer);
+    // A server without `D:owner` leaves it open, whatever the rights are.
+    assert_eq!(relation(&ctag), Relation::Unknown);
+    assert_eq!(col(&d, &ev).color.as_deref(), Some("#ff2968"));
+    assert_eq!(col(&d, &ro).color, None);
     assert_eq!(
         dav.count("PROPFIND"),
         dav.requests()

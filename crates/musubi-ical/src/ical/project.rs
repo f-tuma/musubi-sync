@@ -13,6 +13,7 @@
 //!
 //! [`CodecWrite::project`]: musubi_model::write::CodecWrite::project
 
+use musubi_model::series::{Occurrences, occurrences_of};
 use std::collections::BTreeMap;
 
 use calcard::icalendar::{ICalendar, ICalendarComponentType, ICalendarProperty};
@@ -20,15 +21,15 @@ use jiff::civil::{DateTime, Time};
 use jiff::tz::TimeZone;
 use jiff::{Span, Unit};
 use musubi_model::event::{
-    Alert, AlertAction, Duration, EventStatus, Location, Participant, ParticipantRole,
-    ParticipationStatus, PatchObject, RecurrenceRule,
+    Alert, AlertAction, Duration, EventStatus, Link, Location, Participant, ParticipantRole,
+    ParticipationStatus, PatchObject, RecurrenceRule, VirtualLocation, by_position,
 };
 use musubi_model::patch::{self, Lost, Map};
 use musubi_model::task::TaskProgress;
 use musubi_model::{CalendarEvent, CalendarTask};
 use serde_json::Value;
 
-use super::NOT_PATCHED;
+use super::{NOT_PATCHED, uri};
 use crate::patch::{parameter_text, stored_text};
 
 /// One step of a JSON pointer.
@@ -83,6 +84,34 @@ fn locations(l: &mut BTreeMap<String, Location>, lost: &mut Lost) {
     if named.next().is_some() {
         lost.change("locations".to_owned());
     }
+}
+
+/// `CONFERENCE` lines in the order of the ids, each address once.
+fn conferences(l: &mut BTreeMap<String, VirtualLocation>, lost: &mut Lost) {
+    let mut all: Vec<_> = std::mem::take(l).into_iter().collect();
+    all.sort_by(|a, b| alert_order(&a.0).cmp(&alert_order(&b.0)));
+    let given = all.len();
+    let mut seen = Vec::new();
+    for (_, v) in all {
+        if uri(&v.uri) && !seen.contains(&v.uri) {
+            seen.push(v.uri);
+        }
+    }
+    if seen.len() != given {
+        lost.change("virtualLocations");
+    }
+    *l = by_position(seen, VirtualLocation::new);
+}
+
+/// The one `URL`: the first link by id that is an address.
+fn link(l: &mut BTreeMap<String, Link>, lost: &mut Lost) {
+    let mut all: Vec<_> = std::mem::take(l).into_iter().collect();
+    all.sort_by(|a, b| alert_order(&a.0).cmp(&alert_order(&b.0)));
+    if all.len() > 1 || all.iter().any(|(_, v)| !uri(&v.href)) {
+        lost.change("links");
+    }
+    let first = all.into_iter().map(|(_, v)| v.href).find(|h| uri(h));
+    *l = by_position(first, Link::new);
 }
 
 /// The order of alert keys: numbers by value (the decoder's keys are
@@ -248,6 +277,8 @@ pub(super) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
         date: c.show_without_time,
         cancelled: super::Item::cancelled(&base),
     };
+    let rules = !(c.recurrence_rules.is_empty() && c.excluded_recurrence_rules.is_empty());
+    let own = own_key(c.recurrence_id, rules, &c.recurrence_overrides);
     c.recurrence_overrides = overrides(&mut c.recurrence_overrides, form, &mut lost, |at, o| {
         let mut plain = base.clone();
         plain.recurrence_rules.clear();
@@ -260,12 +291,24 @@ pub(super) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
         let changed: CalendarEvent = serde_json::from_value(doc).ok()?;
         let mut dropped = Lost::default();
         let after = event_part(&changed, &mut dropped);
-        if after.status == EventStatus::Cancelled {
+        if after.status == EventStatus::Cancelled && Some(at) != own {
             return Some((excluded(), true));
         }
         Some((super::diff(&before, &object(&after)), dropped.is_empty()))
     });
-    (c, lost)
+    (some_occurrences(c), lost)
+}
+
+/// The key of the item's own occurrence where it is one of some occurrences:
+/// an override there that cancels it cancels its component in place, which
+/// keeps its members.
+fn own_key(
+    rid: Option<DateTime>,
+    rules: bool,
+    overrides: &BTreeMap<DateTime, PatchObject>,
+) -> Option<DateTime> {
+    let shape = occurrences_of(rid.is_some(), rules, !overrides.is_empty());
+    rid.filter(|_| shape == Occurrences::Some)
 }
 
 fn excluded() -> PatchObject {
@@ -337,6 +380,8 @@ fn event_part(c: &CalendarEvent, lost: &mut Lost) -> CalendarEvent {
     // Google only.
     c.use_default_alerts = false;
     locations(&mut c.locations, lost);
+    conferences(&mut c.virtual_locations, lost);
+    link(&mut c.links, lost);
     alerts(&mut c.alerts, lost);
     participants(&mut c, lost);
     if c.show_without_time {
@@ -371,6 +416,7 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
     // Google only.
     c.hidden = false;
     locations(&mut c.locations, &mut lost);
+    link(&mut c.links, &mut lost);
     alerts(&mut c.alerts, &mut lost);
     if c.start.or(c.due).is_none() {
         // The zone and the date form are those of the task's times.
@@ -411,6 +457,11 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
         date: c.show_without_time,
         cancelled: super::Item::cancelled(&base),
     };
+    let own = own_key(
+        c.recurrence_id,
+        !c.recurrence_rules.is_empty(),
+        &c.recurrence_overrides,
+    );
     c.recurrence_overrides = overrides(&mut c.recurrence_overrides, form, &mut lost, |at, o| {
         let mut plain = base.clone();
         plain.recurrence_rules.clear();
@@ -421,10 +472,131 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
         let mut doc = Value::Object(before.clone());
         patch::apply(&mut doc, o).ok()?;
         let changed: CalendarTask = serde_json::from_value(doc).ok()?;
-        if changed.progress == TaskProgress::Cancelled {
+        if changed.progress == TaskProgress::Cancelled && Some(at) != own {
             return Some((excluded(), true));
         }
         Some((super::diff(&before, &object(&changed)), true))
     });
-    (c, lost)
+    (some_occurrences(c), lost)
+}
+
+/// An item of some occurrences only (a recurrence id in the item's zone, no
+/// rule) in the form its body decodes to: the earliest live occurrence is
+/// the base and every other one an override of it. An override at the
+/// base's own key patches the first occurrence alone and is folded into
+/// the base; a cancelled occurrence beside the base becomes an excluded
+/// one. Nothing is lost: the occurrences stay as they are. With every
+/// occurrence cancelled the earliest is the base, and the base excluded at
+/// its own key is the base cancelled. Where the earliest is one the item
+/// holds as excluded its members are not known and the item stays: a write
+/// of it is refused, as its body would not read back as it.
+fn some_occurrences<T>(c: T) -> T
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + super::Item,
+{
+    let m = object(&c);
+    let rid = m.get("recurrenceId").and_then(Value::as_str);
+    let Some(first) = rid.and_then(|r| r.parse::<DateTime>().ok()) else {
+        return c;
+    };
+    let rules = m.get("recurrenceRules").and_then(Value::as_array);
+    if rules.is_some_and(|r| !r.is_empty()) || m.get("recurrenceIdTimeZone") != m.get("timeZone") {
+        return c;
+    }
+    let all: BTreeMap<DateTime, Map> = m
+        .get("recurrenceOverrides")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.parse().ok()?, v.as_object()?.clone())))
+        .collect();
+    let gone = |o: &Map| {
+        let mut full = o.clone();
+        for k in ["uid", "recurrenceId", "recurrenceIdTimeZone"] {
+            if let Some(v) = m.get(k) {
+                full.insert(k.to_owned(), v.clone());
+            }
+        }
+        serde_json::from_value::<T>(Value::Object(full)).is_ok_and(|t| t.cancelled())
+    };
+    let dropped = |o: &Map| o.get("excluded") == Some(&Value::Bool(true));
+    let plain: Map = m
+        .iter()
+        .filter(|(k, _)| !NOT_PATCHED.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let at_key = |base: &Map, at: DateTime| {
+        let mut m = base.clone();
+        if m.contains_key("start") {
+            m.insert("start".into(), stamp(at));
+        }
+        Value::Object(m)
+    };
+    // Each occurrence: its members, unless excluded, and whether it is live.
+    let mut occurrences: BTreeMap<DateTime, (Option<Map>, bool)> = BTreeMap::new();
+    for (&at, o) in all
+        .iter()
+        .chain((!all.contains_key(&first)).then_some((&first, &Map::new())))
+    {
+        // The base cancelled in place keeps its members.
+        if dropped(o) && at != first {
+            occurrences.insert(at, (None, false));
+            continue;
+        }
+        let mut v = match at == first {
+            true => Value::Object(plain.clone()),
+            false => at_key(&plain, at),
+        };
+        let (member, value) = T::CANCELLED;
+        match dropped(o) {
+            true => drop(
+                v.as_object_mut()
+                    .map(|v| v.insert(member.into(), value.into())),
+            ),
+            false if patch::apply(&mut v, o).is_err() => return c,
+            false => {}
+        }
+        let Value::Object(v) = v else {
+            return c;
+        };
+        let live = !gone(&v);
+        occurrences.insert(at, (Some(v), live));
+    }
+    let live = occurrences.iter().find(|(_, (_, live))| *live);
+    let Some((&base_at, (Some(base), _))) = live.or(occurrences.iter().next()) else {
+        return c;
+    };
+    if base_at == first && !all.contains_key(&first) {
+        return c;
+    }
+    let mut out: Map = m
+        .iter()
+        .filter(|(k, _)| NOT_PATCHED.contains(&k.as_str()) && *k != "recurrenceOverrides")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    out.insert("recurrenceId".into(), stamp(base_at));
+    out.extend(base.clone());
+    let mut overrides = Map::new();
+    for (at, o) in occurrences.iter().filter(|(at, _)| **at != base_at) {
+        let p = match o {
+            (_, false) | (None, _) => excluded(),
+            (Some(o), true) => match at_key(base, *at) {
+                Value::Object(b) => super::diff(&b, o),
+                _ => return c,
+            },
+        };
+        let Value::String(k) = stamp(*at) else {
+            return c;
+        };
+        overrides.insert(k, serde_json::to_value(p).unwrap_or_default());
+    }
+    if !overrides.is_empty() {
+        out.insert("recurrenceOverrides".into(), Value::Object(overrides));
+    }
+    serde_json::from_value(Value::Object(out)).unwrap_or(c)
+}
+
+/// A wall time as JSON.
+fn stamp(at: DateTime) -> Value {
+    serde_json::to_value(at).unwrap_or_default()
 }

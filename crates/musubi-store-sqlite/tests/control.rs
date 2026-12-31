@@ -8,7 +8,7 @@ use common::{TempDir, t};
 use musubi_model::capability::ProviderId;
 use musubi_model::control::{
     AccountRecord, AccountState, ApiKeyHash, ApiKeyRecord, ChannelRecord, ChannelState, JobKind,
-    JobSpec, Lane, OAuthPending, OAuthStateHash, Scope, SealedTokens,
+    JobSpec, Lane, OAuthPending, OAuthStateHash, Scope, SealedTokens, TenantReference,
 };
 use musubi_model::provider::{ChannelId, Endpoint, Subscription};
 use musubi_model::store::CollectionError;
@@ -88,6 +88,7 @@ fn tenants_and_api_keys() {
         scope: Scope::Admin,
         created: t(0),
         revoked: None,
+        used: None,
     };
     c.insert_api_key(&key).unwrap();
     assert!(matches!(
@@ -206,6 +207,7 @@ fn enqueue_coalesces_unleased_jobs_per_tenant() {
     let sync = JobKind::Sync {
         account: A1,
         collection: CollectionId::from_u128(5),
+        whole: false,
     };
     let a = c
         .enqueue(&job(sync.clone(), 0, 10, Some("sync:5")))
@@ -258,6 +260,7 @@ fn enqueue_commits_only_a_change() {
     let sync = JobKind::Sync {
         account: A1,
         collection: CollectionId::from_u128(5),
+        whole: false,
     };
     let enqueue = |due| c.enqueue(&job(sync.clone(), 0, due, Some("k"))).unwrap();
     let wrote = |due| {
@@ -303,6 +306,7 @@ fn expired_lease_absorbs_and_reschedule_merges_duplicates() {
     let sync = JobKind::Sync {
         account: A1,
         collection: CollectionId::from_u128(5),
+        whole: false,
     };
     let a = c.enqueue(&job(sync.clone(), 0, 0, Some("k"))).unwrap();
     // Leased long ago: the lease has expired by the wall clock.
@@ -332,6 +336,7 @@ fn release_leases_frees_jobs_and_merges_duplicates() {
     let sync = JobKind::Sync {
         account: A1,
         collection: CollectionId::from_u128(5),
+        whole: false,
     };
     let now = jiff::Timestamp::now();
     let a = c.enqueue(&job(sync.clone(), 0, 5, Some("k"))).unwrap();
@@ -420,6 +425,7 @@ fn delete_account_removes_its_jobs_and_channels() {
             JobKind::Sync {
                 account: A1,
                 collection: col,
+                whole: false,
             },
             (),
         ),
@@ -433,6 +439,7 @@ fn delete_account_removes_its_jobs_and_channels() {
             JobKind::Sync {
                 account: A2,
                 collection: col,
+                whole: false,
             },
             (),
         ),
@@ -454,7 +461,8 @@ fn delete_account_removes_its_jobs_and_channels() {
         [
             JobKind::Sync {
                 account: A2,
-                collection: col
+                collection: col,
+                whole: false,
             },
             JobKind::Maintain,
             JobKind::ExtendIndex
@@ -657,7 +665,7 @@ fn phase1_control_db_migrates_to_the_last_version() {
         assert_eq!(c.endpoint(A1).unwrap(), None);
         assert!(c.missing(A1).unwrap().is_empty());
         drop(c);
-        assert_eq!(schema_version(&path), 4);
+        assert_eq!(schema_version(&path), 5);
     }
     let lease: i64 = rusqlite::Connection::open(&path)
         .unwrap()
@@ -667,7 +675,7 @@ fn phase1_control_db_migrates_to_the_last_version() {
 
     let fresh = d.path().join("fresh.db");
     drop(SqliteControl::open(&fresh).unwrap());
-    assert_eq!(schema_version(&fresh), 4);
+    assert_eq!(schema_version(&fresh), 5);
 }
 
 /// docs/plan/phase3.md 3.4: a version-2 file (phase 2) gets the tombstone
@@ -688,13 +696,21 @@ fn version_2_control_db_migrates_to_the_current_version() {
             (A1.to_bytes(), T1.to_bytes()),
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO api_keys(hash, tenant, scope, created) VALUES (?1, ?2, 'admin', 0)",
+            ([7u8; 32], T1.to_bytes()),
+        )
+        .unwrap();
     }
     let c = SqliteControl::open(&path).unwrap();
-    assert_eq!(schema_version(&path), 4);
+    assert_eq!(schema_version(&path), 5);
     assert!(c.tombstones().unwrap().is_empty());
     assert_eq!(c.accounts(T1).unwrap().len(), 1);
     assert_eq!(c.account_error(A1).unwrap(), None);
     assert_eq!(c.accept_log().unwrap(), (None, 0));
+    // Nobody knows whether the old key was used: it counts as used.
+    let old = c.find_api_key(&ApiKeyHash([7; 32])).unwrap().unwrap();
+    assert_eq!(old.used, Some(old.created));
     c.delete_tenant(T1).unwrap();
     assert_eq!(c.tombstones().unwrap(), [T1]);
 }
@@ -707,7 +723,10 @@ fn musubi_store_sqlite_v2_schema(c: &mut rusqlite::Connection) {
     // Everything of today but the columns added since.
     let v3: Vec<String> = rusqlite::Connection::open(&p)
         .unwrap()
-        .prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")
+        .prepare(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+                  AND name <> 'tenants_reference'",
+        )
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -718,6 +737,8 @@ fn musubi_store_sqlite_v2_schema(c: &mut rusqlite::Connection) {
         let mut sql = sql;
         for added in [
             ", deleted_at INTEGER",
+            ", reference TEXT",
+            ", used INTEGER",
             ", err_message TEXT",
             ", err_at INTEGER",
             ", err_permanent INTEGER",
@@ -738,7 +759,7 @@ fn newer_control_db_is_refused_untouched() {
     drop(SqliteControl::open(&path).unwrap());
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 6 WHERE k = 'schema'", [])
             .unwrap();
         c.pragma_update(None, "journal_mode", "DELETE").unwrap();
     }
@@ -746,8 +767,8 @@ fn newer_control_db_is_refused_untouched() {
     assert!(matches!(
         SqliteControl::open(&path),
         Err(StoreError::SchemaTooNew {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
@@ -765,25 +786,25 @@ fn newer_wal_control_db_is_refused_untouched() {
     // A newer binary that closed cleanly: WAL mode, no -wal or -shm left.
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute("UPDATE meta SET v = 5 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 6 WHERE k = 'schema'", [])
             .unwrap();
     }
     assert!(!wal.exists() && !shm.exists());
     let before = std::fs::read(&path).unwrap();
     assert!(matches!(
         SqliteControl::open(&path),
-        Err(StoreError::SchemaTooNew { found: 5, .. })
+        Err(StoreError::SchemaTooNew { found: 6, .. })
     ));
     assert_eq!(std::fs::read(&path).unwrap(), before, "file untouched");
     assert!(!wal.exists() && !shm.exists(), "no -wal or -shm left");
 
-    // A newer binary killed mid-run: version 6 lives only in the -wal frames.
+    // A newer binary killed mid-run: version 7 lives only in the -wal frames.
     let crashed = d.path().join("crashed.db");
     let crashed_wal = crashed.with_extension("db-wal");
     {
         let c = rusqlite::Connection::open(&path).unwrap();
         c.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        c.execute("UPDATE meta SET v = 6 WHERE k = 'schema'", [])
+        c.execute("UPDATE meta SET v = 7 WHERE k = 'schema'", [])
             .unwrap();
         std::fs::copy(&path, &crashed).unwrap();
         std::fs::copy(&wal, &crashed_wal).unwrap();
@@ -792,7 +813,7 @@ fn newer_wal_control_db_is_refused_untouched() {
     let before_wal = std::fs::read(&crashed_wal).unwrap();
     assert!(matches!(
         SqliteControl::open(&crashed),
-        Err(StoreError::SchemaTooNew { found: 6, .. })
+        Err(StoreError::SchemaTooNew { found: 7, .. })
     ));
     assert_eq!(std::fs::read(&crashed).unwrap(), before, "no checkpoint");
     assert_eq!(std::fs::read(&crashed_wal).unwrap(), before_wal);
@@ -901,4 +922,140 @@ fn a_sign_in_is_stored_whole_with_its_discovery() {
     let jobs = c.lease_due(Lane::Sync, t(5), 10, LEASE).unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].spec, discovery);
+}
+
+#[test]
+fn a_deleted_account_leaves_no_trace_of_its_tokens_in_the_file() {
+    let (d, c) = open();
+    let discovery = job(JobKind::Discover { account: A1 }, 0, 5, Some("discover"));
+    let secret = b"sealed-app-password-of-the-removed-account".repeat(4);
+    assert!(
+        c.sign_in(
+            &account(A1, "s1"),
+            &SealedTokens(secret.clone()),
+            None,
+            &discovery
+        )
+        .unwrap()
+    );
+    c.upsert_account(&account(A2, "s2")).unwrap();
+    let in_files = || {
+        ["control.db", "control.db-wal"]
+            .iter()
+            .filter_map(|f| std::fs::read(d.path().join(f)).ok())
+            .filter(|b| b.windows(secret.len()).any(|w| w == secret))
+            .count()
+    };
+    assert!(in_files() > 0, "the sealed tokens are written before");
+    c.delete_account(A1).unwrap();
+    // As the store leaves them, with no checkpoint of the test's own.
+    assert_eq!(in_files(), 0, "the tokens are still in the file or its WAL");
+}
+
+#[test]
+fn a_sign_in_stores_nothing_while_the_account_is_removed() {
+    let (_d, c) = open();
+    let discovery = job(JobKind::Discover { account: A1 }, 0, 5, Some("discover"));
+    let first = SealedTokens(vec![1]);
+    assert!(
+        c.sign_in(&account(A1, "s1"), &first, None, &discovery)
+            .unwrap()
+    );
+    c.set_account_state(A1, AccountState::Removing).unwrap();
+
+    let mut again = account(A1, "s1");
+    again.state = AccountState::Active;
+    let e = Endpoint::new("https://dav.example/", serde_json::Value::Null);
+    let other = JobSpec {
+        dedup: Some("other".into()),
+        ..discovery.clone()
+    };
+    assert!(
+        !c.sign_in(&again, &SealedTokens(vec![2]), Some(&e), &other)
+            .unwrap()
+    );
+    let mut removing = account(A1, "s1");
+    removing.state = AccountState::Removing;
+    assert_eq!(c.account(A1).unwrap(), Some(removing));
+    assert_eq!(c.read_tokens(A1).unwrap(), Some(first));
+    assert_eq!(c.endpoint(A1).unwrap(), None);
+    let jobs = c.lease_due(Lane::Sync, t(5), 10, LEASE).unwrap();
+    assert_eq!(
+        jobs.iter().map(|j| &j.spec).collect::<Vec<_>>(),
+        [&discovery]
+    );
+
+    // A sign-in that read the account before its removal ended stores
+    // nothing once it is gone: read as `Removing`, or as existing.
+    c.delete_account(A1).unwrap();
+    let mut read = account(A1, "s1");
+    for state in [AccountState::Removing, AccountState::Active] {
+        read.state = state;
+        assert!(
+            !c.sign_in(&read, &SealedTokens(vec![2]), None, &discovery)
+                .unwrap(),
+            "{state:?}"
+        );
+        assert_eq!(c.account(A1).unwrap(), None, "{state:?}");
+    }
+    assert!(c.lease_due(Lane::Sync, t(5), 10, LEASE).unwrap().is_empty());
+    // A new connect with the same id makes it anew.
+    assert!(
+        c.sign_in(&account(A1, "s1"), &SealedTokens(vec![2]), None, &discovery)
+            .unwrap()
+    );
+    assert_eq!(c.account(A1).unwrap(), Some(account(A1, "s1")));
+}
+
+#[test]
+fn a_reference_names_one_tenant_until_it_is_deleted() {
+    let (_d, c) = open();
+    let reference = |s: &str| TenantReference::new(s).unwrap();
+    let (a, b) = (reference("0123456789abcdef"), reference("fedcba9876543210"));
+    let id = TenantId::from_u128;
+    c.insert_referenced_tenant(id(2), &a).unwrap();
+    assert!(matches!(
+        c.insert_referenced_tenant(id(3), &a),
+        Err(StoreError::AlreadyExists)
+    ));
+    c.insert_referenced_tenant(id(3), &b).unwrap();
+    assert_eq!(c.tenant_by_reference(&a).unwrap(), Some(id(2)));
+
+    let of = |after, limit| c.tenant_records(after, limit).unwrap();
+    let all = of(None, 10);
+    let mine: Vec<_> = all.iter().filter(|r| r.reference.is_some()).collect();
+    assert_eq!(mine.len(), 2);
+    assert_eq!(of(Some(id(2)), 1)[0].id, id(3));
+
+    c.delete_tenant(id(2)).unwrap();
+    assert_eq!(c.tenant_by_reference(&a).unwrap(), None);
+    assert!(of(None, 10).iter().all(|r| r.id != id(2)));
+    c.insert_referenced_tenant(id(4), &a).unwrap();
+}
+
+#[test]
+fn a_replacement_ends_only_keys_nobody_presented() {
+    let (_d, c) = open();
+    c.insert_tenant(T2).unwrap();
+    let key = |n: u8, tenant| ApiKeyRecord {
+        hash: ApiKeyHash([n; 32]),
+        tenant,
+        scope: Scope::Admin,
+        created: t(i64::from(n)),
+        revoked: None,
+        used: None,
+    };
+    for (n, tenant) in [(1, T1), (2, T1), (3, T2)] {
+        c.insert_api_key(&key(n, tenant)).unwrap();
+    }
+    let live = |n: u8| c.find_api_key(&ApiKeyHash([n; 32])).unwrap();
+    let first = c.use_api_key(&ApiKeyHash([1; 32]), t(5)).unwrap().unwrap();
+    assert_eq!(first.used, Some(t(5)));
+    let later = c.use_api_key(&ApiKeyHash([1; 32]), t(6)).unwrap().unwrap();
+    assert_eq!(later.used, Some(t(5)), "only the first use is written");
+
+    c.replace_unused_api_keys(&key(4, T1)).unwrap();
+    assert!(live(1).is_some() && live(3).is_some() && live(4).is_some());
+    assert_eq!(live(2), None);
+    assert_eq!(c.use_api_key(&ApiKeyHash([2; 32]), t(7)).unwrap(), None);
 }

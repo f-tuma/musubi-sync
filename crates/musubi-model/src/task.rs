@@ -9,9 +9,10 @@
 //! - `related_to` is the parent's UID, not a JSCalendar `Relation` map;
 //! - `keywords` is a JSON array, not a map to `true`.
 //!
-//! Google's `position`, `links` and `assignmentInfo` stay in the raw layer only.
+//! Google's `position` and `assignmentInfo` stay in the raw layer only.
 //! Every change of these types that changes the JSON is a new
-//! [`crate::kind::Kind::SCHEMA_VERSION`] of [`crate::kind::Task`].
+//! [`crate::kind::Kind::SCHEMA_VERSION`] of [`crate::kind::Task`], except a new
+//! optional member ([`crate::event`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +21,9 @@ use jiff::civil::DateTime;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{Alert, Duration, Location, PatchObject, RecurrenceRule};
+// contract v0.2: begin
+use crate::event::Link;
+// contract v0.2: end
 
 /// A task (JSCalendar `Task`).
 ///
@@ -94,6 +98,12 @@ pub struct CalendarTask {
     /// Physical locations by id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub locations: BTreeMap<String, Location>,
+    // contract v0.2: begin
+    /// Links by id: `"1"`, `"2"`, … in the provider's order. iCalendar has one
+    /// (`URL`); Google Tasks sets its own (`links`) and takes none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, Link>,
+    // contract v0.2: end
     /// `CATEGORIES`. Deviation: an array, not a map to `true`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub keywords: BTreeSet<String>,
@@ -133,6 +143,9 @@ impl CalendarTask {
             recurrence_overrides: BTreeMap::new(),
             alerts: BTreeMap::new(),
             locations: BTreeMap::new(),
+            // contract v0.2: begin
+            links: BTreeMap::new(),
+            // contract v0.2: end
             keywords: BTreeSet::new(),
             created: None,
             updated: None,

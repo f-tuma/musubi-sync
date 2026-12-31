@@ -10,7 +10,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Uri};
 use jiff::{SignedDuration, Timestamp};
 use musubi_google::{GoogleConfig, GoogleProvider};
 use musubi_model::provider::{
-    Access, ChannelId, Clock, Credential, FetchHint, Pass, PushHint, PushSource, Start,
+    Access, ChannelId, Clock, Credential, FetchHint, Pass, PushHint, PushSource, Relation, Start,
     Subscription, TokenRefresh,
 };
 use musubi_model::remote::RemoteRef;
@@ -133,7 +133,7 @@ async fn discover_lists_every_calendar() {
     .await;
     let hidden = "hidden@group.calendar.google.com";
     e.g.apply(&Change::AddCalendar {
-        entry: json!({ "id": hidden, "summary": "Hidden", "hidden": true }),
+        entry: json!({ "id": hidden, "summary": "Hidden", "hidden": true, "accessRole": null, "backgroundColor": null }),
     });
     let d = e.p.discover(&e.cx).await.unwrap();
     // The fake lists hidden calendars regardless; Google needs the parameter.
@@ -150,6 +150,17 @@ async fn discover_lists_every_calendar() {
     assert_eq!(primary.time_zone.as_deref(), Some("Europe/Prague"));
     assert_eq!(d.collections[2].access, Access::Reader);
     assert_eq!(d.collections[1].name, "Calendar 1");
+    assert_eq!(primary.color.as_deref(), Some("#9fe1e7"));
+    // The hidden entry has no `accessRole` and no colour.
+    let bare = d.collections.iter().find(|c| c.remote.0 == hidden);
+    assert_eq!(bare.unwrap().color, None);
+    let relation = |id: &str| {
+        let c = d.collections.iter().find(|c| c.remote.0 == id);
+        c.unwrap().relation()
+    };
+    assert_eq!(primary.relation(), Relation::Owner);
+    assert_eq!(d.collections[2].relation(), Relation::Reader);
+    assert_eq!(relation(hidden), Relation::Unknown);
 }
 
 #[tokio::test]

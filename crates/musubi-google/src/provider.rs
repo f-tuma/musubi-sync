@@ -642,6 +642,7 @@ struct CalendarListEntry {
     summary_override: Option<String>,
     time_zone: Option<String>,
     access_role: Option<String>,
+    background_color: Option<String>,
     #[serde(default)]
     primary: bool,
 }
@@ -658,6 +659,9 @@ impl From<CalendarListEntry> for RemoteCollection {
         let mut col = RemoteCollection::new(CollectionRef(c.id), EntityKind::Event, name, access);
         col.time_zone = c.time_zone;
         col.primary = c.primary;
+        // Without a role the list entry says nothing about the owner.
+        col.owned = c.access_role.map(|r| r == "owner");
+        col.color = c.background_color.map(|c| c.to_ascii_lowercase());
         col
     }
 }

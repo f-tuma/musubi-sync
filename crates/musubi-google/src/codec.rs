@@ -24,8 +24,9 @@ use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Span, Timestamp, Unit, Zoned};
 use musubi_model::event::{
-    Alert, AlertAction, AlertTrigger, Duration, EventStatus, FreeBusyStatus, Location, Participant,
-    ParticipantRole, ParticipationStatus, PatchObject, Privacy, RecurrenceRule, RelativeTo,
+    Alert, AlertAction, AlertTrigger, Duration, EventStatus, FreeBusyStatus, Link, Location,
+    Participant, ParticipantRole, ParticipationStatus, PatchObject, Privacy, RecurrenceRule,
+    RelativeTo, VirtualLocation, by_position,
 };
 use musubi_model::provider::{Codec, Decoded};
 use musubi_model::remote::MediaType;
@@ -38,7 +39,7 @@ use serde_json::{Map, Value};
 pub struct GoogleCodec;
 
 impl Codec<Event> for GoogleCodec {
-    const MAPPING_VERSION: u32 = 2;
+    const MAPPING_VERSION: u32 = 3;
 
     fn decode(raw: &Raw) -> Decoded<CalendarEvent> {
         match decode(raw) {
@@ -77,6 +78,28 @@ struct GEvent {
     updated: Option<String>,
     sequence: Option<u32>,
     extended_properties: Option<GExtended>,
+    hangout_link: Option<String>,
+    conference_data: Option<GConference>,
+    source: Option<GSource>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GConference {
+    entry_points: Option<Vec<GEntryPoint>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct GEntryPoint {
+    entry_point_type: Option<String>,
+    uri: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GSource {
+    url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -164,6 +187,8 @@ pub(crate) fn decode(raw: &Raw) -> Res<CalendarEvent> {
         .filter(|l| !l.is_empty())
         .map(|l| ("location".to_owned(), Location::new(l.clone())))
         .collect();
+    event.virtual_locations = by_position(join_link(&ev), VirtualLocation::new);
+    event.links = by_position(ev.source.as_ref().and_then(|s| s.url.clone()), Link::new);
     event.time_zone = time_zone;
     event.duration = Duration(duration);
     event.show_without_time = show_without_time;
@@ -233,6 +258,17 @@ fn uid(ev: &GEvent) -> Res<String> {
         .filter(|id| !id.is_empty())
         .map(|id| format!("{id}@google.com"))
         .ok_or_else(|| "event has no iCalUID and no id".to_owned())
+}
+
+/// The address to join online: Meet's, or the first video entry point of
+/// another conference. Phone and SIP entry points stay in the raw layer.
+fn join_link(ev: &GEvent) -> Option<String> {
+    let points = ev.conference_data.iter().flat_map(|c| &c.entry_points);
+    let mut video = points
+        .flatten()
+        .filter(|p| p.entry_point_type.as_deref() == Some("video"));
+    let meet = ev.hangout_link.clone().filter(|l| !l.is_empty());
+    meet.or_else(|| video.find_map(|p| p.uri.clone()))
 }
 
 /// Start (local), zone (name, resolved), duration, all-day flag.

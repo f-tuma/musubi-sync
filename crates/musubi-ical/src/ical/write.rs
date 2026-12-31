@@ -11,6 +11,7 @@
 //! | member | property |
 //! | --- | --- |
 //! | `title`, `description`, `locations` (one) | `SUMMARY`, `DESCRIPTION`, `LOCATION` |
+//! | `links` (one), `virtualLocations` (events) | `URL`, `CONFERENCE` (`X-GOOGLE-CONFERENCE`) |
 //! | `start`, `duration` (events) | `DTSTART` and `DTEND` (moved along; `DURATION` for an end in a repeated hour) or `DURATION` |
 //! | `start`, `due`, `estimatedDuration` (tasks) | `DTSTART`, `DUE`, `DURATION` |
 //! | `status`, `freeBusyStatus`, `privacy` | `STATUS`, `TRANSP`, `CLASS` |
@@ -29,6 +30,11 @@
 //! back is edited in place: its `STATUS` goes, its other lines and its
 //! `SEQUENCE` stay.
 //!
+//! An item of exceptions only (an invitation to some occurrences) is edited
+//! the same way, each occurrence in its own component: one that becomes
+//! `excluded` is cancelled in place, and an occurrence it does not hold, a
+//! rule or another zone is refused.
+//!
 //! Another zone or date form, a task's first time and a series that moves
 //! with its exceptions are not edits of single lines: the times are written
 //! first ([`reframe::reframed`]), the exceptions keeping their components
@@ -41,7 +47,7 @@
 use std::collections::BTreeMap;
 
 use calcard::icalendar::{ICalendar, ICalendarEntry};
-use musubi_model::series::RULES;
+use musubi_model::series::{Occurrences, RULES, occurrences};
 use musubi_model::write::{CodecWrite, EventPatch, TaskPatch, Unsupported};
 use serde::de::DeserializeOwned;
 
@@ -60,6 +66,7 @@ mod in_place;
 mod members;
 mod occurrences;
 mod reframe;
+mod some;
 mod value;
 mod zone;
 
@@ -185,7 +192,12 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     }
     let old_json = obj(&old)?;
     let new_json = obj(&expected)?;
-    if new_json == old_json && !zone_left {
+    // An item of some occurrences keys them by their own recurrence ids.
+    let some =
+        old_json.contains_key("recurrenceId") && occurrences(&old_json) != Occurrences::Series;
+    // Its projection keeps no members of a cancelled occurrence beside its
+    // base: the edit checks them against what the patch sets.
+    if new_json == old_json && !zone_left && !some {
         return Ok(Raw {
             media_type: MediaType::Calendar,
             body,
@@ -219,7 +231,8 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let timeless = !old_json.contains_key("start") && !old_json.contains_key("due");
     let anew =
         zone_left || differs("timeZone") || differs("showWithoutTime") || two_forms || timeless;
-    let moved = differs("start") || differs("due");
+    // A start that changes with its base moves no occurrence of it.
+    let moved = (differs("start") || differs("due")) && !some;
     let excepted = !overrides(&read)?.is_empty();
     if let Some(e) = refused.clone()
         && (base.is_none() || !(anew || (moved && excepted)))
@@ -264,11 +277,13 @@ fn written<T: Writable>(doc: &Doc<ICalendar>, old: &Map, new: &Map, named: Named
     }
     let out = Raw {
         media_type: MediaType::Calendar,
-        body: out.into_bytes(),
+        body: out.as_bytes().to_vec(),
     };
     let got: T =
         super::decode(&out).map_err(|e| naming(Unsupported::new(e), || differing(old, &new)))?;
-    let wrong = differing(&obj(&got.project().0)?, &new);
+    let got = obj(&got.project().0)?;
+    let wrong = differing(&got, &new);
+    // Anything else would read back as a change by someone else.
     if !wrong.is_empty() {
         return refuse_fields(
             wrong,

@@ -1,10 +1,11 @@
-//! The adapter contract v0.1 is additive (docs/plan/phase3.md, chapter 6).
+//! The adapter contract v0.2 is additive (docs/plan/phase3.md, chapter 6;
+//! docs/plan/phase4.md, chapter 7).
 //!
 //! `V0Provider` and `V0Codec` are written exactly as an adapter is written
-//! against v0: no `writer`, no `CodecWrite`. They compile and read, and so do
+//! against v0: no `writer`; the codec's `CodecWrite` is one of v0.1. They compile and read, and so do
 //! the unchanged read-only adapters `musubi-google` and `musubi-dav`, which is
 //! the proof that the write side requires nothing of a v0 adapter.
-//! `FakeProvider` shows the v0.1 side.
+//! `FakeProvider` shows the v0.1 side: it writes and knows nothing of v0.2.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -12,14 +13,17 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use futures_core::Stream;
 use jiff::Timestamp;
-use musubi_model::capability::ConditionalWrite;
+use musubi_model::capability::{CollectionSupport, ConditionalWrite};
 use musubi_model::capability::{DeltaSupport, KindCapabilities, Limits, ProviderId, PushSupport};
 use musubi_model::provider::{
-    Access, BoxStream, Decoded, Discovery, FetchHint, Pass, RemoteCollection, Start,
+    Access, BoxStream, Decoded, Discovery, FetchHint, Pass, Relation, RemoteCollection, Start,
 };
 use musubi_model::remote::{MediaType, RemoteRef};
 use musubi_model::time::TimeWindow;
-use musubi_model::write::{ApplyOutcome, Located, WriteBase, WriteOp, WriteRequest};
+use musubi_model::write::{
+    ApplyOutcome, CodecWrite, CollectionOp, CollectionOutcome, EventPatch, Located, Unsupported,
+    WriteBase, WriteOp, WriteRequest,
+};
 use musubi_model::{
     AccountCx, AccountId, CalendarEvent, ChangePage, Codec, CollectionRef, Cursor, EntityKind,
     Event, Provider, ProviderDescriptor, Raw, RemoteKey, RemoteObject, SyncError, Validator,
@@ -119,6 +123,28 @@ impl Codec<Event> for V0Codec {
     }
 }
 
+/// A write codec as written against contract v0.1.
+impl CodecWrite<Event> for V0Codec {
+    fn encode(base: Option<&Raw>, _patch: &EventPatch) -> Result<Raw, Unsupported> {
+        base.cloned().ok_or(Unsupported::new("creates"))
+    }
+
+    fn project(canonical: &CalendarEvent) -> CalendarEvent {
+        canonical.clone()
+    }
+
+    fn lift(base: &CalendarEvent, current: &Raw) -> Result<EventPatch, Unsupported> {
+        let Decoded::Canonical(now) = Self::decode(current) else {
+            return Err(Unsupported::new("unreadable"));
+        };
+        let mut patch = EventPatch::default();
+        if now.title != base.title {
+            patch.0.insert("title".into(), now.title.into());
+        }
+        Ok(patch)
+    }
+}
+
 fn cx() -> AccountCx {
     account_cx(AccountId::from_u128(1), Timestamp::UNIX_EPOCH)
 }
@@ -137,6 +163,81 @@ fn v0_adapter_compiles_reads_and_does_not_write() {
         panic!("decodes");
     };
     assert_eq!(ev.title, "Lunch");
+}
+
+/// A v0.1 adapter, codec and stored row mean under v0.2 what they meant before:
+/// whose collection it is stays unknown, no operation on collections, no
+/// marker, and a lift that looks at the entity is the old lift.
+#[test]
+fn a_v01_adapter_answers_v02_with_its_defaults() {
+    let d = block_on(V0Provider.discover(&cx())).unwrap();
+    let c = &d.collections[0];
+    assert_eq!((c.owned, c.relation()), (None, Relation::Unknown));
+    let row = serde_json::to_value(c).unwrap();
+    assert!(row.get("owned").is_none(), "{row}");
+    let read: RemoteCollection = serde_json::from_value(row).unwrap();
+    assert_eq!(&read, c);
+
+    let fake = FakeProvider::new();
+    let caps = fake.descriptor().kinds[0].clone();
+    assert_eq!(caps.collections, CollectionSupport::default());
+    let mut row = serde_json::to_value(&caps).unwrap();
+    row.as_object_mut().unwrap().remove("collections").unwrap();
+    assert_eq!(
+        serde_json::from_value::<KindCapabilities>(row).unwrap(),
+        caps
+    );
+    let w = fake.writer().expect("the fake writes");
+    for op in [
+        CollectionOp::create(EntityKind::Event, "New", None, RemoteKey("k".into())),
+        CollectionOp::rename(col(), "New"),
+        CollectionOp::delete(col()),
+    ] {
+        assert_eq!(
+            block_on(w.collection(&cx(), &op)).unwrap(),
+            CollectionOutcome::Unsupported
+        );
+    }
+
+    let raw = object().raw;
+    assert_eq!(V0Codec::marker(&raw), None);
+    assert!(V0Codec::mark(&raw, Some("m")).is_err());
+    let Decoded::Canonical(base) = V0Codec::decode(&raw) else {
+        panic!("decodes");
+    };
+    let mut entity = base.clone();
+    entity.title = "Dinner".into();
+    assert_eq!(
+        V0Codec::lift_onto(&entity, &base, &raw).unwrap(),
+        V0Codec::lift(&base, &raw).unwrap()
+    );
+}
+
+/// The relation is an answer only when the provider gave one.
+#[test]
+fn relation_needs_the_owner_and_the_rights() {
+    let relation = |owned, access| {
+        let mut c = RemoteCollection::new(col(), EntityKind::Event, "Calendar", access);
+        c.owned = owned;
+        c.relation()
+    };
+    for access in [
+        Access::Owner,
+        Access::Writer,
+        Access::Reader,
+        Access::FreeBusyReader,
+    ] {
+        assert_eq!(relation(None, access), Relation::Unknown);
+        assert_eq!(relation(Some(true), access), Relation::Owner);
+    }
+    assert_eq!(relation(Some(false), Access::Writer), Relation::Writer);
+    assert_eq!(relation(Some(false), Access::Reader), Relation::Reader);
+    assert_eq!(
+        relation(Some(false), Access::FreeBusyReader),
+        Relation::Reader
+    );
+    // "Owner" there is a default for rights the server did not list.
+    assert_eq!(relation(Some(false), Access::Owner), Relation::Unknown);
 }
 
 /// The fake writes conditionally, finds a create whose reply was lost, and

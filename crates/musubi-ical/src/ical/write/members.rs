@@ -5,10 +5,69 @@ use musubi_model::write::Unsupported;
 
 use super::value::{changed, flag, ical_duration, is_utc, member, moment, plus, utc_stamp};
 use super::{CalendarEvent, CalendarTask, Form, Writable, create};
-use crate::ical::{DateTime, Duration, EventStatus, TaskProgress, Timestamp, Value, person};
+use crate::ical::project::alert_order;
+use crate::ical::{
+    DateTime, Duration, EventStatus, TaskProgress, Timestamp, Value, conference, person, uri,
+};
 use crate::patch::{
     Block, Map, Res, escape, param_value, params, property_name, raw_value, refuse_fields, str_of,
 };
+
+/// The addresses in member `k`, a map of `{ <address>: … }`, in the order of
+/// their ids.
+fn addresses<'a>(m: &'a Map, k: &str, address: &str) -> Res<Vec<&'a str>> {
+    let mut all: Vec<_> = m
+        .get(k)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .collect();
+    all.sort_by(|a, b| alert_order(a.0).cmp(&alert_order(b.0)));
+    let all: Vec<&str> = all.iter().map(|(_, v)| str_of(v.get(address))).collect();
+    if all.iter().all(|a| uri(a)) {
+        Ok(all)
+    } else {
+        refuse_fields(vec![k.to_owned()], "not an address")
+    }
+}
+
+/// The one `URL` of either kind.
+fn url(b: &mut Block<ICalendarEntry>, new: &Map) -> Res<()> {
+    match addresses(new, "links", "href")?.as_slice() {
+        [] => b.put("URL", None),
+        [l] => b.put("URL", Some(l)),
+        _ => refuse_fields(vec!["links".into()], "iCalendar has one URL"),
+    }
+}
+
+/// The conference lines: one whose address stays keeps its parameters, one
+/// whose address is gone goes, a new address gets a `CONFERENCE` after them.
+/// Another order of the addresses writes them all anew.
+fn conferences(b: &mut Block<ICalendarEntry>, new: &Map) -> Res<()> {
+    let want = addresses(new, "virtualLocations", "uri")?;
+    let lines: Vec<(usize, String)> = (0..b.lines.len())
+        .filter(|&i| b.lines[i].own && !b.text(i).is_empty())
+        .filter_map(|i| Some((i, conference(b.lines[i].entry.as_ref()?)?.to_owned())))
+        .collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for (_, l) in &lines {
+        if want.contains(&l.as_str()) && !kept.contains(&l.as_str()) {
+            kept.push(l);
+        }
+    }
+    if !want.starts_with(&kept) {
+        kept.clear();
+    }
+    for (i, l) in &lines {
+        if !kept.contains(&l.as_str()) {
+            b.remove(*i);
+        }
+    }
+    for l in &want[kept.len()..] {
+        b.insert(format!("CONFERENCE;VALUE=URI:{l}"));
+    }
+    Ok(())
+}
 
 /// Text member `k` as property `prop`; empty removes it.
 fn text_prop(b: &mut Block<ICalendarEntry>, new: &Map, k: &str, prop: &str) -> Res<()> {
@@ -25,6 +84,9 @@ fn edit_common(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) ->
         text_prop(b, new, "description", "DESCRIPTION")?;
         // The HTML twin (Outlook) would keep showing the old text.
         b.put("X-ALT-DESC", None)?;
+    }
+    if changed(old, new, "links") {
+        url(b, new)?;
     }
     if changed(old, new, "locations") {
         let names: Vec<&str> = new
@@ -192,6 +254,8 @@ impl Writable for CalendarEvent {
         "title",
         "description",
         "locations",
+        "virtualLocations",
+        "links",
         "start",
         "duration",
         "status",
@@ -222,6 +286,9 @@ impl Writable for CalendarEvent {
 
     fn edit(b: &mut Block<ICalendarEntry>, f: &Form, old: &Map, new: &Map) -> Res<()> {
         edit_common(b, f, old, new)?;
+        if changed(old, new, "virtualLocations") {
+            conferences(b, new)?;
+        }
         if changed(old, new, "timeZone") || changed(old, new, "showWithoutTime") {
             return time_fields(&[("timeZone", true), ("showWithoutTime", true)]);
         }
@@ -442,6 +509,7 @@ impl Writable for CalendarTask {
         "percentComplete",
         "priority",
         "relatedTo",
+        "links",
         "keywords",
         "alerts",
         "recurrenceRules",

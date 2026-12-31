@@ -50,14 +50,48 @@ pub trait ControlStore: Send + Sync {
     /// its files with [`crate::store::Storage::create_tenant`].
     fn insert_tenant(&self, t: TenantId) -> Result<(), StoreError>;
 
+    /// [`ControlStore::insert_tenant`] with the caller's own `reference`, which
+    /// at most one tenant has: `AlreadyExists` if a tenant has it.
+    fn insert_referenced_tenant(
+        &self,
+        t: TenantId,
+        reference: &TenantReference,
+    ) -> Result<(), StoreError>;
+
+    /// The tenant with this reference; `None` once it is deleted.
+    fn tenant_by_reference(
+        &self,
+        reference: &TenantReference,
+    ) -> Result<Option<TenantId>, StoreError>;
+
+    /// At most `limit` tenants with an id above `after`, by id.
+    fn tenant_records(
+        &self,
+        after: Option<TenantId>,
+        limit: u32,
+    ) -> Result<Vec<TenantRecord>, StoreError>;
+
     /// Removes a tenant with its keys, accounts, tokens, jobs and channels.
-    /// `NotFound` if absent. The caller first unsubscribes its channels and
-    /// afterwards deletes its files.
+    /// `NotFound` if absent. Its reference is free again. The caller first
+    /// unsubscribes its channels and afterwards deletes its files.
     fn delete_tenant(&self, t: TenantId) -> Result<(), StoreError>;
 
     /// Stores a new API key. Only the hash is stored; the plain key is shown to
     /// the user once and never reaches the store. `AlreadyExists` on a hash collision.
     fn insert_api_key(&self, key: &ApiKeyRecord) -> Result<(), StoreError>;
+
+    /// Stores a new API key in place of the tenant's keys nobody has presented
+    /// yet ([`ControlStore::use_api_key`]): those are revoked at `key.created`,
+    /// in one transaction with the insert.
+    fn replace_unused_api_keys(&self, key: &ApiKeyRecord) -> Result<(), StoreError>;
+
+    /// [`ControlStore::find_api_key`] for a presented key, whose first use it
+    /// records: one write per key.
+    fn use_api_key(
+        &self,
+        hash: &ApiKeyHash,
+        at: Timestamp,
+    ) -> Result<Option<ApiKeyRecord>, StoreError>;
 
     /// Finds a live (not revoked) API key by the hash of the presented key.
     /// `None` means "reject"; the caller does not distinguish unknown from revoked.
@@ -86,10 +120,20 @@ pub trait ControlStore: Send + Sync {
     /// All accounts of a tenant.
     fn accounts(&self, tenant: TenantId) -> Result<Vec<AccountRecord>, StoreError>;
 
+    /// The accounts of every tenant of the node for this provider identity.
+    fn accounts_by_subject(
+        &self,
+        provider: &ProviderId,
+        subject: &str,
+    ) -> Result<Vec<AccountRecord>, StoreError>;
+
     /// Removes an account with its tokens, jobs and channels; the last step of
     /// [`AccountState::Removing`]. Before it, the engine unsubscribes the
     /// account's channels and purges its collections
-    /// ([`crate::store::TenantStore::purge_collection`]). `NotFound` if absent.
+    /// ([`crate::store::TenantStore::purge_collection`]). The account is gone
+    /// only once its tokens are gone from every file of the store: until
+    /// then it stays `Removing` without tokens, and `Busy` (a reader in the
+    /// way) leaves it so for the removal to run again. `NotFound` if absent.
     fn delete_account(&self, id: AccountId) -> Result<(), StoreError>;
 
     /// Sets an account's state (proposal 3.1 account state machine). `NotFound` if absent.
@@ -330,6 +374,36 @@ impl std::fmt::Debug for ApiKeyHash {
     }
 }
 
+/// What the caller that created a tenant calls it: 16 to 128 characters of
+/// `A-Z`, `a-z`, `0-9`, `-` and `_`. It should be random; the characters leave
+/// no room for an address or a name with spaces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct TenantReference(String);
+
+impl TenantReference {
+    /// `None` for anything outside the allowed characters and lengths.
+    pub fn new(s: impl Into<String>) -> Option<Self> {
+        let s = s.into();
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        ((16..=128).contains(&s.len()) && s.bytes().all(allowed)).then_some(Self(s))
+    }
+
+    /// The reference as given.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A tenant as the instance admin lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TenantRecord {
+    /// Id of the tenant.
+    pub id: TenantId,
+    /// Given at its creation; `None` for a tenant created without one.
+    pub reference: Option<TenantReference>,
+}
+
 /// A stored API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiKeyRecord {
@@ -343,6 +417,9 @@ pub struct ApiKeyRecord {
     pub created: Timestamp,
     /// Revocation time; `None` while live.
     pub revoked: Option<Timestamp>,
+    /// First time it was presented; `None` if never. A key from before this
+    /// was recorded counts as used at its creation.
+    pub used: Option<Timestamp>,
 }
 
 /// Permissions of an API key.
@@ -431,6 +508,13 @@ pub enum JobKind {
         account: AccountId,
         /// Collection.
         collection: CollectionId,
+        /// A full read asked for by a client: once no full read of the
+        /// collection runs, the window after the last has passed and a
+        /// failed sync's retry is due, forget its delta cursor and queue the
+        /// read. Stored only when set, so that a node without this field
+        /// runs the row as an ordinary sync instead of failing its lane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole: bool,
     },
     /// Renew a watch channel.
     RenewChannel {

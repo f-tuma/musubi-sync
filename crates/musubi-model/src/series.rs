@@ -25,6 +25,48 @@ pub fn anchor(item: &Map) -> Option<DateTime> {
 /// The members with the rules of a series.
 pub const RULES: [&str; 2] = ["recurrenceRules", "excludedRecurrenceRules"];
 
+/// How the occurrences of an item are given. The engine and the codecs ask
+/// this one question wherever an item is told from a series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Occurrences {
+    /// One occurrence: no rules and no `recurrenceOverrides`.
+    One,
+    /// A series: its occurrences follow from its `start` by its rules, and
+    /// `recurrenceOverrides` is keyed by them. A move of `start` moves them.
+    Series,
+    /// Some occurrences of a series whose rules are not there (an invitation
+    /// to some of them): the item is the one of its `recurrenceId`, and
+    /// `recurrenceOverrides` holds the others under their own ids. Nothing
+    /// follows from its `start`.
+    Some,
+}
+
+/// How the occurrences of `item` are given. One occurrence of a series alone
+/// (a `recurrenceId`, no rules, no overrides) is [`Occurrences::One`].
+pub fn occurrences(item: &Map) -> Occurrences {
+    let full = |k: &str| match item.get(k) {
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        _ => false,
+    };
+    let own = item.get("recurrenceId").is_some_and(|v| !v.is_null());
+    occurrences_of(
+        own,
+        RULES.iter().any(|k| full(k)),
+        full("recurrenceOverrides"),
+    )
+}
+
+/// [`occurrences`] of an item that has a `recurrenceId` (`own`), rules and
+/// overrides, for one that is not a document.
+pub fn occurrences_of(own: bool, rules: bool, overrides: bool) -> Occurrences {
+    match (own, rules, overrides) {
+        (_, false, false) => Occurrences::One,
+        (true, false, true) => Occurrences::Some,
+        _ => Occurrences::Series,
+    }
+}
+
 /// The iCalendar date `value` (of a `RECURRENCE-ID`, `EXDATE` or `RDATE`) may
 /// be one of the occurrences `at`, which are in the zone of their series: two
 /// zones are less than two days apart. What is no date may be any.
@@ -289,6 +331,26 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Rules make a series; a recurrence id without them some occurrences,
+    /// once there are others; empty rules and overrides are none.
+    #[test]
+    fn the_occurrences_of_an_item_are_told_by_one_rule() {
+        let of = |v: Value| occurrences(v.as_object().expect("object"));
+        let rid = "2026-12-03T15:00:00";
+        let one = json!({"2026-12-10T15:00:00": {"excluded": true}});
+        assert_eq!(of(json!({})), Occurrences::One);
+        assert_eq!(of(json!({"recurrenceId": rid})), Occurrences::One);
+        let empty = json!({"recurrenceRules": [], "recurrenceOverrides": {}});
+        assert_eq!(of(empty), Occurrences::One);
+        let some = json!({"recurrenceId": rid, "recurrenceOverrides": one});
+        assert_eq!(of(some), Occurrences::Some);
+        let ruled = json!({"recurrenceId": rid, "recurrenceRules": ["FREQ=DAILY"]});
+        assert_eq!(of(ruled), Occurrences::Series);
+        let exrule = json!({"excludedRecurrenceRules": ["FREQ=DAILY"]});
+        assert_eq!(of(exrule), Occurrences::Series);
+        assert_eq!(of(json!({"recurrenceOverrides": one})), Occurrences::Series);
+    }
 
     fn moved(old: Value, new: Value, at: &str) -> String {
         let map = |v: Value| v.as_object().cloned().expect("object");

@@ -17,6 +17,9 @@
 //!   item is read directly first; the direct answer decides. Not so for an
 //!   occurrence deleted here that a listing shows cancelled: that is what the
 //!   deletion made of it.
+//! - A direct read that shows a cancelled occurrence of a series the provider
+//!   no longer has shows that it was deleted with the series
+//!   ([`Engine::read_direct`]).
 //! - A listing that began [`LAG_WITHIN`] after the direct answer, with the
 //!   stored version confirmed, is taken as it is, unless it shows a version
 //!   known to be replaced: that is still read directly, however late, since
@@ -40,7 +43,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use musubi_model::control::Lane;
 use musubi_model::provider::Pass;
-use musubi_model::remote::RemoteRef;
+use musubi_model::remote::{RemoteObject, RemoteRef};
 use musubi_model::store::{CollectionState, ItemState, ItemWrite, PageWrite, Pos, Versions};
 use musubi_model::{
     CollectionId, ReadId, RemoteKey, Seq, Storage, StoreError, SyncError, TenantId, TenantStore,
@@ -82,7 +85,8 @@ pub(crate) struct AsOf {
     /// When that listing began, if known.
     began: Option<Timestamp>,
     direct: HashSet<RemoteKey>,
-    /// The items the listing says were deleted: the provider had them.
+    /// The items the listing says were deleted, or a direct read shows deleted
+    /// with their series: the provider had them.
     removed: HashSet<RemoteKey>,
     /// The answer to our write: [`written`]'s `replaced` and `was`.
     wrote: Option<(Option<Validator>, Validator)>,
@@ -458,11 +462,12 @@ impl<S: Storage + 'static> Engine<S> {
             tracing::debug!(collection = %col.id, items = ask.len(), "changed beside a direct answer; read directly");
             asof.ask(&ask);
             let keys: HashSet<RemoteKey> = ask.iter().map(|s| s.key.clone()).collect();
-            let found = self.fetch(cx, refs(col, keys.iter().cloned())).await?;
+            let (found, orphans) = self.read_direct(cx, col, keys.iter().cloned()).await?;
             let mut gone = keys.clone();
             for o in &found {
                 gone.remove(&o.key);
             }
+            asof.removed.extend(orphans);
             let (upserts, unchanged) =
                 blocking(move || Ok(ingest::prepare(found, ask, &codecs, index))).await?;
             w.upserts.retain(|u| !keys.contains(&u.key));
@@ -491,6 +496,30 @@ impl<S: Storage + 'static> Engine<S> {
             .await
     }
 
+    /// The items `keys` of `col` as the provider answers for each alone, and
+    /// those left out as deleted with their series: Google goes on answering
+    /// for a changed occurrence of a deleted series, as a cancelled event,
+    /// while no full listing shows it (`ingest::orphans`).
+    async fn read_direct(
+        &self,
+        cx: &Cx,
+        col: &CollectionState,
+        keys: impl IntoIterator<Item = RemoteKey>,
+    ) -> Result<(Vec<RemoteObject>, Vec<RemoteKey>), EngineError> {
+        let mut found = self.fetch(cx, refs(col, keys)).await?;
+        let mut cancelled = ingest::exceptions(&found, &cx.codecs);
+        cancelled.retain(|e| e.seen == ingest::Seen::Cancelled);
+        if cancelled.is_empty() {
+            return Ok((found, Vec::new()));
+        }
+        let masters: HashSet<RemoteKey> = cancelled.iter().map(|e| e.master.clone()).collect();
+        let there = self.fetch(cx, refs(col, masters)).await?;
+        let live = there.into_iter().map(|o| (o.key, true)).collect();
+        let orphans = ingest::orphans(&cancelled, &live);
+        found.retain(|o| !orphans.contains(&o.key));
+        Ok((found, orphans))
+    }
+
     /// Reads the items `known` of `col` directly and writes what they are
     /// now, as part of the full read `read` if any.
     pub(crate) async fn verify(
@@ -505,7 +534,7 @@ impl<S: Storage + 'static> Engine<S> {
             return Ok(());
         }
         let keys = known.iter().map(|s| s.key.clone());
-        let found = self.fetch(cx, refs(col, keys)).await?;
+        let (found, orphans) = self.read_direct(cx, col, keys).await?;
         let there: HashSet<&RemoteKey> = found.iter().map(|o| &o.key).collect();
         let gone = known.iter().filter(|s| !there.contains(&s.key));
         let live = gone.clone().any(|s| !s.tombstone);
@@ -520,7 +549,8 @@ impl<S: Storage + 'static> Engine<S> {
             let more = more.into_iter().map(|(key, _)| key);
             removals.extend(more.filter(|k| !asked.contains(k)));
         }
-        let asof = AsOf::known(&known);
+        let mut asof = AsOf::known(&known);
+        asof.removed.extend(orphans);
         let (codecs, index) = (cx.codecs, self.index());
         let (upserts, unchanged) =
             blocking(move || Ok(ingest::prepare(found, known, &codecs, index))).await?;

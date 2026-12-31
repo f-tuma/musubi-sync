@@ -66,7 +66,8 @@ fn object<T: serde::Serialize>(t: &T) -> Map {
 
 /// What Google stores of an event, and the pointers of what it does not:
 ///
-/// - one location (the first);
+/// - one location (the first); no address to join online nor a link, which
+///   Google makes itself;
 /// - an all-day event on whole days from midnight, at least one, without a
 ///   zone; a timed one in an IANA zone (a custom zone's times are moved to
 ///   `Etc/UTC`, a time in a daylight-saving gap to the time it stands for);
@@ -163,6 +164,12 @@ fn single(c: &CalendarEvent, lost: &mut Lost) -> CalendarEvent {
     let mut c = c.clone();
     // Set by the server.
     (c.created, c.updated, c.sequence) = (None, None, 0);
+    if !std::mem::take(&mut c.virtual_locations).is_empty() {
+        lost.drop("virtualLocations");
+    }
+    if !std::mem::take(&mut c.links).is_empty() {
+        lost.drop("links");
+    }
     if c.locations.len() > 1 {
         lost.change("locations".to_owned());
     }
@@ -420,7 +427,7 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
 /// not with the time it was done. Everything else is dropped: a start, the
 /// time of day and zone of `due`, a length, other states of progress, a
 /// priority, the parent (Google moves a task under its parent by a call of
-/// its own), rules, alerts, locations and keywords.
+/// its own), rules, alerts, locations, links and keywords.
 pub(crate) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
     let mut lost = Lost::default();
     let mut c = c.clone();
@@ -457,6 +464,7 @@ pub(crate) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
     );
     drop(!std::mem::take(&mut c.alerts).is_empty(), "alerts");
     drop(!std::mem::take(&mut c.locations).is_empty(), "locations");
+    drop(!std::mem::take(&mut c.links).is_empty(), "links");
     drop(!std::mem::take(&mut c.keywords).is_empty(), "keywords");
     // Google keeps the time a task was done, not of other progress.
     let done = c.progress == TaskProgress::Completed;

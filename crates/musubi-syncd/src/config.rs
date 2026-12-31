@@ -124,6 +124,9 @@ pub struct SyncSettings {
     pub sleeping: Option<Bounds>,
     /// Rediscovery of an account's collections.
     pub rediscover_every: Option<f64>,
+    /// Seconds after a full read before `POST /v1/reread` begins another;
+    /// default 60.
+    pub reread_every: Option<f64>,
     /// Items per page of a read (below the provider's own cap).
     pub page_size: Option<NonZeroU32>,
     /// Days deleted items and the change journal are kept, 1 to 3650;
@@ -170,6 +173,9 @@ impl SyncSettings {
         }
         if let Some(s) = self.rediscover_every {
             base.rediscover_every = secs("rediscover_every", s)?;
+        }
+        if let Some(s) = self.reread_every {
+            base.reread_every = secs("reread_every", s)?;
         }
         if let Some(d) = self.retention_days {
             if !(1..=3650).contains(&d) {
@@ -229,6 +235,9 @@ pub struct GoogleSettings {
     /// Token endpoint.
     #[serde(default = "default_token_url")]
     pub token_url: String,
+    /// Revocation endpoint (`DELETE /v1/accounts/{id}?revoke=true`).
+    #[serde(default = "default_revoke_url")]
+    pub revoke_url: String,
     /// Calendar API root.
     #[serde(default = "default_api_base")]
     pub api_base: String,
@@ -249,6 +258,9 @@ fn default_auth_url() -> String {
 }
 fn default_token_url() -> String {
     "https://oauth2.googleapis.com/token".into()
+}
+fn default_revoke_url() -> String {
+    "https://oauth2.googleapis.com/revoke".into()
 }
 fn default_api_base() -> String {
     "https://www.googleapis.com/calendar/v3".into()
@@ -300,6 +312,7 @@ impl fmt::Debug for GoogleSettings {
             .field("client_secret", &REDACTED)
             .field("auth_url", &self.auth_url)
             .field("token_url", &self.token_url)
+            .field("revoke_url", &self.revoke_url)
             .field("api_base", &self.api_base)
             .field("tasks_api_base", &self.tasks_api_base)
             .field("people_api_base", &self.people_api_base)
@@ -385,6 +398,7 @@ mod tests {
                 client_secret: "client-secret".into(),
                 auth_url: default_auth_url(),
                 token_url: default_token_url(),
+                revoke_url: default_revoke_url(),
                 api_base: default_api_base(),
                 tasks_api_base: default_tasks_api_base(),
                 people_api_base: default_people_api_base(),

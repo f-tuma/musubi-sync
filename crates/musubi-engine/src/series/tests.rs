@@ -56,6 +56,27 @@ fn exceptions_keep_their_content_when_the_series_moves() {
     );
 }
 
+/// An item of some occurrences has no rules for them to follow: an edit of
+/// its start is its own, and no cancelled occurrence goes.
+#[test]
+fn some_occurrences_follow_nothing() {
+    let doc = json!({
+        "uid": "u1",
+        "title": "Sync",
+        "start": "2026-12-03T15:00:00",
+        "duration": "PT30M",
+        "timeZone": "Etc/UTC",
+        "recurrenceId": "2026-12-03T15:00:00",
+        "recurrenceIdTimeZone": "Etc/UTC",
+        "recurrenceOverrides": { "2026-12-10T15:00:00": { "excluded": true } },
+    });
+    let doc = merge::apply_patch(E, None, &patch(doc)).expect("event");
+    for start in ["2026-12-03T17:00:00", "2026-12-10T17:00:00"] {
+        let edit = patch(json!({ "start": start }));
+        assert_eq!(follow(E, &doc, &edit), Ok(edit));
+    }
+}
+
 /// The exceptions of the series `rule` from Monday 5 October 2026 at 9:00
 /// after `edit`.
 fn placed(rule: &str, exceptions: Value, edit: Value) -> Result<Value, MutationError> {

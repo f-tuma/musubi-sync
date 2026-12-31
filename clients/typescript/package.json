@@ -1,0 +1,28 @@
+{
+  "name": "@musubi/syncd-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TypeScript client for the musubi-syncd HTTP API, generated from crates/musubi-syncd/openapi.yaml",
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "type": "module",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "openapi": "openapi-typescript ../../crates/musubi-syncd/openapi.yaml --empty-objects-unknown",
+    "generate": "npm run -s openapi -- --output src/schema.ts",
+    "verify": "npm run -s openapi -- --output dist/schema.ts && diff -u src/schema.ts dist/schema.ts",
+    "build": "tsc -p .",
+    "test": "npm run -s build && node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "openapi-fetch": "0.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}

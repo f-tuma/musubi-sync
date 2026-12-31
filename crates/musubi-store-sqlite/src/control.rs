@@ -19,7 +19,8 @@ use jiff::Timestamp;
 use musubi_model::capability::ProviderId;
 use musubi_model::control::{
     AccountRecord, AccountState, ApiKeyHash, ApiKeyRecord, ControlStore, Job, JobId, JobKind,
-    JobSpec, JobWaker, Lane, LeaseId, OAuthPending, OAuthStateHash, SealedTokens,
+    JobSpec, JobWaker, Lane, LeaseId, OAuthPending, OAuthStateHash, SealedTokens, TenantRecord,
+    TenantReference,
 };
 use musubi_model::control::{ChannelRecord, ChannelState};
 use musubi_model::error::StoreError;
@@ -88,6 +89,11 @@ impl SqliteControl {
             return Err(StoreError::SchemaTooNew { found, supported });
         }
         let mut writer = connect_new(path, "FULL", 1000)?;
+        // A removed account's sealed credentials are overwritten, not left
+        // in free pages of the file.
+        writer
+            .pragma_update(None, "secure_delete", "ON")
+            .map_err(crate::Error::from)?;
         crate::schema::migrate_control(&mut writer)?;
         let reader = connect(path, "FULL", 1000)?;
         Ok(Self {
@@ -213,19 +219,40 @@ impl SqliteControl {
     /// Stores a sign-in in one transaction: the account, its `tokens`, its
     /// `endpoint` (`None` keeps the stored one) and `discovery`, the job that
     /// starts or resumes the account's reads. The account's error
-    /// goes.
+    /// goes. `false`, with nothing written, while the stored account is
+    /// `Removing` (its removal would delete what the sign-in stored), when
+    /// `a` was read as `Removing`, and when `a` was read as an existing
+    /// account (any state but `Connecting`) whose row is gone.
+    #[must_use = "false means the account is being removed and nothing was stored"]
     pub fn sign_in(
         &self,
         a: &AccountRecord,
         tokens: &SealedTokens,
         endpoint: Option<&Endpoint>,
         discovery: &JobSpec,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let endpoint = endpoint
             .map(serde_json::to_string)
             .transpose()
             .map_err(crate::Error::from)?;
-        let (_, lane) = self.write(|c| {
+        let removing = enum_text(&AccountState::Removing)?;
+        let lane = self.write(|c| {
+            let state: Option<String> = c
+                .query_row(
+                    "SELECT state FROM accounts WHERE id = ?1",
+                    [a.id.to_bytes()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            // Read while being removed, or read before a removal that has
+            // deleted it since: storing it would bring the old account back.
+            let gone = state.is_none() && a.state != AccountState::Connecting;
+            if state.as_deref() == Some(removing.as_str())
+                || a.state == AccountState::Removing
+                || gone
+            {
+                return Ok(None);
+            }
             upsert_account(c, a)?;
             found(c.execute(
                 "UPDATE accounts SET tokens = ?2, endpoint = coalesce(?3, endpoint),
@@ -233,12 +260,13 @@ impl SqliteControl {
                  WHERE id = ?1",
                 params![a.id.to_bytes(), tokens.0, endpoint],
             )?)?;
-            enqueue(c, discovery)
+            Ok(Some(enqueue(c, discovery)?.1))
         })?;
+        let Some(lane) = lane else { return Ok(false) };
         #[cfg(feature = "crash-points")]
         crate::crash::point("sign-in-committed", true);
         self.wakers.wake(lane);
-        Ok(())
+        Ok(true)
     }
 
     fn set_meta(&self, k: &str, v: i64) -> Result<(), StoreError> {
@@ -337,8 +365,9 @@ fn account(r: &Row<'_>) -> rusqlite::Result<Result<AccountRecord>> {
 const ACCOUNT: &str = "SELECT id, tenant, provider, subject, state FROM accounts";
 
 fn api_key(r: &Row<'_>) -> rusqlite::Result<Result<ApiKeyRecord>> {
-    let (hash, tenant, scope, created, revoked): ([u8; 32], [u8; 16], String, i64, Option<i64>) =
-        (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+    let (hash, tenant): ([u8; 32], [u8; 16]) = (r.get(0)?, r.get(1)?);
+    let (scope, created): (String, i64) = (r.get(2)?, r.get(3)?);
+    let (revoked, used): (Option<i64>, Option<i64>) = (r.get(4)?, r.get(5)?);
     Ok((|| {
         Ok(ApiKeyRecord {
             hash: ApiKeyHash(hash),
@@ -346,6 +375,7 @@ fn api_key(r: &Row<'_>) -> rusqlite::Result<Result<ApiKeyRecord>> {
             scope: parse_enum(scope)?,
             created: ts(created)?,
             revoked: opt_ts(revoked)?,
+            used: opt_ts(used)?,
         })
     })())
 }
@@ -488,6 +518,34 @@ fn enqueue(c: &Connection, job: &JobSpec) -> Result<(JobId, Lane)> {
     Ok((JobId(c.last_insert_rowid() as u64), job.lane))
 }
 
+fn insert_api_key(c: &Connection, k: &ApiKeyRecord) -> Result<()> {
+    c.execute(
+        "INSERT INTO api_keys(hash, tenant, scope, created, revoked, used)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            k.hash.0,
+            k.tenant.to_bytes(),
+            enum_text(&k.scope)?,
+            us(k.created),
+            k.revoked.map(us),
+            k.used.map(us)
+        ],
+    )
+    .map_err(unique)?;
+    Ok(())
+}
+
+fn live_api_key(c: &Connection, hash: &ApiKeyHash) -> Result<Option<ApiKeyRecord>> {
+    Ok(collect(
+        c,
+        "SELECT hash, tenant, scope, created, revoked, used FROM api_keys
+         WHERE hash = ?1 AND revoked IS NULL",
+        [hash.0],
+        api_key,
+    )?
+    .pop())
+}
+
 impl ControlStore for SqliteControl {
     fn insert_tenant(&self, t: TenantId) -> Result<(), StoreError> {
         self.write(|c| {
@@ -497,12 +555,70 @@ impl ControlStore for SqliteControl {
         })
     }
 
+    fn insert_referenced_tenant(
+        &self,
+        t: TenantId,
+        reference: &TenantReference,
+    ) -> Result<(), StoreError> {
+        self.write(|c| {
+            c.execute(
+                "INSERT INTO tenants(id, reference) VALUES (?1, ?2)",
+                params![t.to_bytes(), reference.as_str()],
+            )
+            .map_err(unique)?;
+            Ok(())
+        })
+    }
+
+    fn tenant_by_reference(
+        &self,
+        reference: &TenantReference,
+    ) -> Result<Option<TenantId>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare_cached("SELECT id FROM tenants WHERE reference = ?1")?;
+            let id: Option<[u8; 16]> = st
+                .query_row([reference.as_str()], |r| r.get(0))
+                .optional()?;
+            Ok(id.map(TenantId::from_bytes))
+        })
+    }
+
+    fn tenant_records(
+        &self,
+        after: Option<TenantId>,
+        limit: u32,
+    ) -> Result<Vec<TenantRecord>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, reference FROM tenants
+                 WHERE deleted_at IS NULL AND (?1 IS NULL OR id > ?1) ORDER BY id LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![after.map(|t| t.to_bytes()), limit], |r| {
+                Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            rows.map(|row| {
+                let (id, reference) = row?;
+                let reference = reference
+                    .map(|r| {
+                        TenantReference::new(r)
+                            .ok_or_else(|| crate::corrupt("a tenant's reference"))
+                    })
+                    .transpose()?;
+                Ok(TenantRecord {
+                    id: TenantId::from_bytes(id),
+                    reference,
+                })
+            })
+            .collect()
+        })
+    }
+
     fn delete_tenant(&self, t: TenantId) -> Result<(), StoreError> {
         self.write(|c| {
             let id = t.to_bytes();
             // A tombstone, not a delete: the accept log may still hold the tenant's records (plan 3.4).
             found(c.execute(
-                "UPDATE tenants SET deleted_at = ?2 WHERE id = ?1 AND deleted_at IS NULL",
+                "UPDATE tenants SET deleted_at = ?2, reference = NULL WHERE id = ?1 AND deleted_at IS NULL",
                 params![id, us(jiff::Timestamp::now())],
             )?)?;
             for table in ["api_keys", "accounts", "oauth_states", "jobs", "channels"] {
@@ -513,33 +629,40 @@ impl ControlStore for SqliteControl {
     }
 
     fn insert_api_key(&self, k: &ApiKeyRecord) -> Result<(), StoreError> {
+        self.write(|c| insert_api_key(c, k))
+    }
+
+    fn replace_unused_api_keys(&self, k: &ApiKeyRecord) -> Result<(), StoreError> {
         self.write(|c| {
             c.execute(
-                "INSERT INTO api_keys(hash, tenant, scope, created, revoked) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    k.hash.0,
-                    k.tenant.to_bytes(),
-                    enum_text(&k.scope)?,
-                    us(k.created),
-                    k.revoked.map(us)
-                ],
-            )
-            .map_err(unique)?;
-            Ok(())
+                "UPDATE api_keys SET revoked = ?2
+                 WHERE tenant = ?1 AND used IS NULL AND revoked IS NULL",
+                params![k.tenant.to_bytes(), us(k.created)],
+            )?;
+            insert_api_key(c, k)
         })
     }
 
+    fn use_api_key(
+        &self,
+        hash: &ApiKeyHash,
+        at: Timestamp,
+    ) -> Result<Option<ApiKeyRecord>, StoreError> {
+        match self.find_api_key(hash)? {
+            Some(k) if k.used.is_none() => self.write(|c| {
+                c.execute(
+                    "UPDATE api_keys SET used = ?2 WHERE hash = ?1 AND used IS NULL AND revoked IS NULL",
+                    params![hash.0, us(at)],
+                )?;
+                // Read again: it may have been revoked meanwhile.
+                live_api_key(c, hash)
+            }),
+            k => Ok(k),
+        }
+    }
+
     fn find_api_key(&self, hash: &ApiKeyHash) -> Result<Option<ApiKeyRecord>, StoreError> {
-        self.read(|c| {
-            Ok(collect(
-                c,
-                "SELECT hash, tenant, scope, created, revoked FROM api_keys
-                 WHERE hash = ?1 AND revoked IS NULL",
-                [hash.0],
-                api_key,
-            )?
-            .pop())
-        })
+        self.read(|c| live_api_key(c, hash))
     }
 
     fn revoke_api_key(&self, hash: &ApiKeyHash, at: Timestamp) -> Result<(), StoreError> {
@@ -584,6 +707,21 @@ impl ControlStore for SqliteControl {
         })
     }
 
+    fn accounts_by_subject(
+        &self,
+        provider: &ProviderId,
+        subject: &str,
+    ) -> Result<Vec<AccountRecord>, StoreError> {
+        self.read(|c| {
+            collect(
+                c,
+                &format!("{ACCOUNT} WHERE provider = ?1 AND subject = ?2"),
+                params![provider.0, subject],
+                account,
+            )
+        })
+    }
+
     fn accounts(&self, tenant: TenantId) -> Result<Vec<AccountRecord>, StoreError> {
         self.read(|c| {
             collect(
@@ -596,13 +734,33 @@ impl ControlStore for SqliteControl {
     }
 
     fn delete_account(&self, id: AccountId) -> Result<(), StoreError> {
-        self.write(|c| {
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("account-delete", true);
+        // First the secrets: the row stays, still `Removing`, so a removal
+        // stopped before the checkpoint below is resumed by its job or the
+        // next start and checkpoints then; nothing reports it gone before.
+        let cleared = self.write(|c| {
             let id = id.to_bytes();
-            found(c.execute("DELETE FROM accounts WHERE id = ?1", [id])?)?;
-            c.execute("DELETE FROM jobs WHERE account = ?1", [id])?;
+            let n = c.execute("UPDATE accounts SET tokens = NULL WHERE id = ?1", [id])?;
             c.execute("DELETE FROM channels WHERE account = ?1", [id])?;
             c.execute("DELETE FROM oauth_states WHERE account = ?1", [id])?;
-            Ok(())
+            Ok(n)
+        })?;
+        found(cleared).map_err(StoreError::from)?;
+        #[cfg(feature = "crash-points")]
+        crate::crash::point("account-tokens-cleared", true);
+        // The WAL still holds pages with the sealed tokens: they go into the
+        // file, where `secure_delete` has zeroed them, and the WAL is emptied.
+        let busy: i64 = lock(&self.writer)
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .map_err(crate::Error::from)?;
+        if busy != 0 {
+            return Err(StoreError::Busy);
+        }
+        self.write(|c| {
+            let id = id.to_bytes();
+            c.execute("DELETE FROM jobs WHERE account = ?1", [id])?;
+            found(c.execute("DELETE FROM accounts WHERE id = ?1", [id])?)
         })
     }
 
@@ -617,6 +775,10 @@ impl ControlStore for SqliteControl {
         })?;
         #[cfg(feature = "crash-points")]
         crate::crash::point("account-state-committed", true);
+        #[cfg(feature = "crash-points")]
+        if s == AccountState::Removing {
+            crate::crash::point("removing-committed", true);
+        }
         Ok(())
     }
 
