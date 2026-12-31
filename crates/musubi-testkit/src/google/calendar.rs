@@ -15,7 +15,7 @@ use super::answer::{
 };
 use super::faults::{Endpoint, Quirk};
 use super::instance::event_or_instance;
-use super::state::{etag, is_cancelled};
+use super::state::{etag, is_cancelled, listed};
 use super::{Calendar, DEFAULT_EVENTS_PAGE, Ev, Inner, MAX_EVENTS_PAGE};
 
 #[derive(Serialize, Deserialize)]
@@ -268,7 +268,7 @@ fn events_list_inner(g: &Inner, cal: &str, q: Vec<(String, String)>) -> Result<R
         });
     let page: Vec<(&String, &Ev)> = rest.by_ref().take(size).collect();
     let more = rest.next().is_some();
-    body["items"] = page.iter().map(|(_, e)| e.body.clone()).collect();
+    body["items"] = page.iter().map(|(_, e)| listed(&e.body)).collect();
     if more {
         let next = PageToken {
             after: page.last().map(|(id, _)| (*id).clone()),

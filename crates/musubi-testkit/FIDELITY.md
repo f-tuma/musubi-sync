@@ -116,7 +116,8 @@ efficiently" and "Push notifications" guides, and the OAuth 2.0
 - Server-filled defaults: `status`, `htmlLink`, `iCalUID`, `sequence`,
   `creator`, `organizer` (both the account's primary address with
   `self:true` on every calendar), `reminders`, `eventType`. `sequence` never
-  increments. Live Google sends the same `creator`/`organizer` shape and
+  increments; Google raises it when a series moves (M1), and musubi does not
+  read it. Live Google sends the same `creator`/`organizer` shape and
   `eventType:"default"` for an event without attendees (*verified (K8)*).
 - **`visibility` is never filled in**, as live Google leaves it out for the
   default visibility (*verified (K8)*). The adapter maps a missing
@@ -134,9 +135,8 @@ efficiently" and "Push notifications" guides, and the OAuth 2.0
 - `events.get` returns `200` with `status:"cancelled"` for a deleted event
   and `404 notFound` for an unknown one. Google may also answer `410` for an
   event deleted long ago.
-- **Deleting a recurring master leaves its exceptions (moved or changed
-  instances) `confirmed`.** Only the master becomes a tombstone. Whether
-  Google also cancels the exceptions in a delta is *undocumented*.
+- **Deleting a recurring master cancels its exceptions**, and a delta lists
+  them as cancelled instances.
 - The events list `description` is always `""` and `updated` is the time of
   the calendar's last change.
 - Seeded timed events alternate between `UTC`, `Europe/Prague` and
@@ -360,9 +360,20 @@ People `people:createContact`, `people/{id}:updateContact` and
   invitations. *Deliberate difference:* `none` on an event with attendees
   (insert, patch or delete) answers `400`, which Google does not: musubi
   never writes such an event silently (plan 5.5).
-- **Instances** of a series are answered for a plain `FREQ=DAILY` rule with
-  `INTERVAL`, `COUNT` and `UNTIL` only. Any other rule panics in the handler,
-  and the test fails at its next use of the fake.
+- **Instances** of a series are answered for a plain `FREQ=DAILY` or
+  `FREQ=WEEKLY` rule with `INTERVAL`, `COUNT` and `UNTIL` only, with `RDATE`
+  and `EXDATE` lines beside it. Any other rule panics in the handler, and the
+  test fails at its next use of the fake.
+- **A series and its occurrences share one etag**, and a write of either
+  changes it for all; a delta then lists the series and the written
+  occurrence (*verified*, E1 to E4 of `docs/research/google-series-move.md`).
+- **A change of `start`, `end` or `recurrence` keeps an exception** while its
+  original start is still an occurrence of the series, and drops it
+  otherwise: its id answers `events.get` as `cancelled` with its last content,
+  without `recurringEventId` and `originalStartTime` (*verified*, M1 to M10
+  there). *Undocumented and not measured:* what a delta lists. The fake lists
+  the dropped ones as deleted events, or with
+  `Quirk::DroppedExceptionsUnlisted` not at all.
 - **Calendar patch** is a JSON Merge Patch (RFC 7386): objects merge, `null`
   removes, arrays replace. The response is the stored event with its new
   `etag`. A missing event is `404`. A patch that moves `start` or `end` sets

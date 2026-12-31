@@ -134,8 +134,7 @@ fn concurrent(s: &mut State, epoch: jiff::Timestamp, endpoint: Endpoint, r: Reso
     };
     match r {
         Resource::Event(cal, id) => {
-            if let Some(ev) = s.calendar(cal).and_then(|c| c.events.get(id)) {
-                let mut body = ev.body.clone();
+            if let Some(mut body) = s.calendar(cal).and_then(|c| event_or_instance(c, id)) {
                 merge(&mut body, &change);
                 s.put(epoch, cal, body);
             }
@@ -395,10 +394,10 @@ pub(super) async fn events_delete(
     };
     let mut s = g.lock();
     concurrent(&mut s, g.config.epoch, e, Resource::Event(&cal, &id));
-    let Some(ev) = s.calendar(&cal).and_then(|c| c.events.get(&id)) else {
+    let Some(mut event) = s.calendar(&cal).and_then(|c| event_or_instance(c, &id)) else {
         return not_found();
     };
-    if is_cancelled(&ev.body) {
+    if is_cancelled(&event) {
         return error(
             StatusCode::GONE,
             "global",
@@ -406,15 +405,14 @@ pub(super) async fn events_delete(
             "Resource has been deleted",
         );
     }
-    if !matches(&h, &ev.body["etag"]) {
+    if !matches(&h, &event["etag"]) {
         return stale_delete();
     }
-    if let Err(r) = not_silent(none, &ev.body) {
+    if let Err(r) = not_silent(none, &event) {
         return r;
     }
-    let mut tombstone = ev.body.clone();
-    tombstone["status"] = json!("cancelled");
-    s.put(g.config.epoch, &cal, tombstone);
+    event["status"] = json!("cancelled");
+    s.put(g.config.epoch, &cal, event);
     let cal = s.resolve(&cal);
     g.notify(&mut s, &cal);
     finish(s, e, StatusCode::NO_CONTENT.into_response())
