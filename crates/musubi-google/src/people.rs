@@ -252,12 +252,15 @@ impl GoogleProvider {
             .append_pair("personFields", "metadata");
         self.call(cx, self.http.get(url), Some(EntityKind::Contact))
             .await?;
-        found.push(RemoteCollection::new(
+        let mut contacts = RemoteCollection::new(
             CollectionRef(COLLECTION.to_owned()),
             EntityKind::Contact,
             "Kontakty",
             Access::Owner,
-        ));
+        );
+        // The API reads the signed-in person's own contacts only.
+        contacts.owned = Some(true);
+        found.push(contacts);
         Ok(())
     }
 

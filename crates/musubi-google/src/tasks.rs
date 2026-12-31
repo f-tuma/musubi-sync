@@ -258,12 +258,15 @@ impl GoogleProvider {
             let lists: TaskLists = serde_json::from_slice(&body)
                 .map_err(|e| permanent(format!("tasklists.list: {e}")))?;
             found.extend(lists.items.into_iter().map(|l| {
-                RemoteCollection::new(
+                let mut list = RemoteCollection::new(
                     CollectionRef(format!("{PREFIX}{}", l.id)),
                     EntityKind::Task,
                     l.title.unwrap_or_default(),
                     Access::Owner,
-                )
+                );
+                // Google Tasks has no shared lists.
+                list.owned = Some(true);
+                list
             }));
             match lists.next_page_token {
                 Some(next) => page = Some(next),

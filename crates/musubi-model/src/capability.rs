@@ -98,6 +98,12 @@ pub struct KindCapabilities {
     pub conditional_delete: ConditionalWrite,
     /// Create with a client-chosen remote id; `None` if not supported.
     pub client_id: Option<ClientIdRule>,
+    // contract v0.2: begin
+    /// Which operations on whole collections of this kind the adapter carries
+    /// out ([`crate::write::ProviderWrite::collection`]).
+    #[serde(default)]
+    pub collections: CollectionSupport,
+    // contract v0.2: end
 }
 
 impl KindCapabilities {
@@ -113,9 +119,30 @@ impl KindCapabilities {
             conditional_update: ConditionalWrite::None,
             conditional_delete: ConditionalWrite::None,
             client_id: None,
+            // contract v0.2: begin
+            collections: CollectionSupport::default(),
+            // contract v0.2: end
         }
     }
 }
+
+// contract v0.2: begin
+/// Operations on whole collections of one kind; none by default.
+/// Non-exhaustive: start from [`CollectionSupport::default`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CollectionSupport {
+    /// [`crate::write::CollectionOp::Create`].
+    #[serde(default)]
+    pub create: bool,
+    /// [`crate::write::CollectionOp::Rename`].
+    #[serde(default)]
+    pub rename: bool,
+    /// [`crate::write::CollectionOp::Delete`].
+    #[serde(default)]
+    pub delete: bool,
+}
+// contract v0.2: end
 
 /// Strength of conditional writes (`If-Match`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

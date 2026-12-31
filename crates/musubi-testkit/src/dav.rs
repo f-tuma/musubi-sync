@@ -192,6 +192,13 @@ pub enum Quirk {
     NoEtag,
     /// `D:current-user-privilege-set` has only `D:read`.
     ReadOnly,
+    /// `D:owner` is the user's own principal.
+    OwnedByUser,
+    /// `D:owner` is somebody else's principal.
+    OwnedByOther,
+    /// `D:resourcetype` has `CS:shared` (somebody shared it with the user),
+    /// as caldav-sharing marks it.
+    SharedToUser,
 }
 
 /// A scripted misbehaviour, for [`FakeDav::fail`].

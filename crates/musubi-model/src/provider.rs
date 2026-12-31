@@ -1,4 +1,4 @@
-//! The adapter contract v0.1, read side (docs/plan/phase1.md, chapter 4;
+//! The adapter contract v0.2, read side (docs/plan/phase1.md, chapter 4;
 //! docs/plan/phase2.md, chapter 3; docs/plan/phase3.md, chapter 6).
 //!
 //! Reading and writing are separate traits. Everything here reads; the write
@@ -441,6 +441,16 @@ pub struct RemoteCollection {
     /// default ([`crate::capability::ProviderDescriptor::scheduling`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduling: Option<SchedulingMode>,
+    // contract v0.2: begin
+    /// Whether the collection belongs to the connected account. `None`: the
+    /// provider did not say, or the row is older than this field; never a
+    /// guess from [`RemoteCollection::access`], which an adapter may fill with
+    /// a default. Google: `accessRole` is `owner` (it may name several owners
+    /// of one calendar); DAV: `DAV:owner` is the account's own principal;
+    /// Graph: the calendar's `owner` is the signed-in user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned: Option<bool>,
+    // contract v0.2: end
 }
 
 impl RemoteCollection {
@@ -462,9 +472,46 @@ impl RemoteCollection {
             delta: None,
             push: None,
             scheduling: None,
+            // contract v0.2: begin
+            owned: None,
+            // contract v0.2: end
         }
     }
+
+    // contract v0.2: begin
+    /// What the account is to this collection. [`Relation::Unknown`] unless
+    /// the provider said whose it is ([`RemoteCollection::owned`]).
+    pub fn relation(&self) -> Relation {
+        match (self.owned, self.access) {
+            (Some(true), _) => Relation::Owner,
+            (Some(false), Access::Writer) => Relation::Writer,
+            (Some(false), Access::Reader | Access::FreeBusyReader) => Relation::Reader,
+            // `Access::Owner` of a collection of somebody else is an adapter's
+            // default for "no privileges listed", not an answer.
+            (Some(false), Access::Owner) | (None, _) => Relation::Unknown,
+        }
+    }
+    // contract v0.2: end
 }
+
+// contract v0.2: begin
+/// What the connected account is to a collection
+/// ([`RemoteCollection::relation`]). An application reads whose time a
+/// calendar takes from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Relation {
+    /// The collection is the account's own.
+    Owner,
+    /// Somebody else's; the account may write to it.
+    Writer,
+    /// Somebody else's; the account may only read it, or see free and busy.
+    Reader,
+    /// The provider does not say whose it is.
+    Unknown,
+}
+// contract v0.2: end
 
 /// Access level of the account to a collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -658,6 +658,8 @@ impl From<CalendarListEntry> for RemoteCollection {
         let mut col = RemoteCollection::new(CollectionRef(c.id), EntityKind::Event, name, access);
         col.time_zone = c.time_zone;
         col.primary = c.primary;
+        // Without a role the list entry says nothing about the owner.
+        col.owned = c.access_role.map(|r| r == "owner");
         col
     }
 }

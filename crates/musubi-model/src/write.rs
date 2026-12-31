@@ -1,4 +1,4 @@
-//! The adapter contract v0.1: writing (docs/plan/phase3.md, chapter 6).
+//! The adapter contract v0.2: writing (docs/plan/phase3.md, chapter 6).
 //!
 //! Writing is additive to the read contract of [`crate::provider`]: an adapter
 //! that writes implements [`ProviderWrite`] and returns it from
@@ -36,6 +36,9 @@ use crate::error::SyncError;
 use crate::event::PatchObject;
 use crate::kind::{Contact, EntityKind, Event, Kind, Task};
 use crate::provider::{AccountCx, Codec, Provider};
+// contract v0.2: begin
+use crate::provider::RemoteCollection;
+// contract v0.2: end
 use crate::remote::{CollectionRef, Raw, RemoteKey, RemoteObject, RemoteRef, Validator};
 
 /// Write side of a provider adapter, reached through
@@ -94,7 +97,129 @@ pub trait ProviderWrite: Provider {
     /// `Unauthorized`, and after the user signs in again or consents for
     /// `ReauthRequired` and `MissingScope`.
     async fn locate(&self, cx: &AccountCx, req: &WriteRequest) -> Result<Located, SyncError>;
+
+    // contract v0.2: begin
+    /// Creates, renames or deletes a whole collection. An adapter answers
+    /// [`CollectionOutcome::Unsupported`] (the default) for what its
+    /// [`crate::capability::KindCapabilities::collections`] does not list, and
+    /// then sent nothing.
+    ///
+    /// Errors mean what they mean for [`ProviderWrite::apply`]: the provider
+    /// certainly did not carry the operation out. A lost reply is
+    /// `Ok(CollectionOutcome::Uncertain)`. After it the engine reads the list of
+    /// collections ([`Provider::discover`]) and never sends a create again:
+    /// discovery is the `locate` of collections.
+    async fn collection(
+        &self,
+        cx: &AccountCx,
+        op: &CollectionOp,
+    ) -> Result<CollectionOutcome, SyncError> {
+        let _ = (cx, op);
+        Ok(CollectionOutcome::Unsupported)
+    }
+    // contract v0.2: end
 }
+
+// contract v0.2: begin
+/// An operation of [`ProviderWrite::collection`]. Build it with
+/// [`CollectionOp::create`], [`CollectionOp::rename`] or
+/// [`CollectionOp::delete`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CollectionOp {
+    /// A new, empty collection.
+    #[non_exhaustive]
+    Create {
+        /// Its main kind, as in [`crate::provider::RemoteCollection::kind`].
+        kind: EntityKind,
+        /// Display name.
+        name: String,
+        /// Client key: the name of the new resource where the client chooses
+        /// it (DAV), so that discovery after a lost reply finds it by key.
+        client_key: RemoteKey,
+    },
+    /// A new display name of an existing collection.
+    #[non_exhaustive]
+    Rename {
+        /// The collection.
+        target: CollectionRef,
+        /// Its new display name.
+        name: String,
+    },
+    /// Deletion of a collection with everything in it.
+    #[non_exhaustive]
+    Delete {
+        /// The collection.
+        target: CollectionRef,
+    },
+}
+
+impl CollectionOp {
+    /// Creates a collection of `kind` called `name` under `client_key`.
+    pub fn create(kind: EntityKind, name: impl Into<String>, client_key: RemoteKey) -> Self {
+        CollectionOp::Create {
+            kind,
+            name: name.into(),
+            client_key,
+        }
+    }
+
+    /// Calls `target` `name`.
+    pub fn rename(target: CollectionRef, name: impl Into<String>) -> Self {
+        CollectionOp::Rename {
+            target,
+            name: name.into(),
+        }
+    }
+
+    /// Deletes `target` and everything in it.
+    pub fn delete(target: CollectionRef) -> Self {
+        CollectionOp::Delete { target }
+    }
+}
+
+/// Result of [`ProviderWrite::collection`]. Build the variants with data
+/// through the constructors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CollectionOutcome {
+    /// The provider carried the operation out.
+    #[non_exhaustive]
+    Applied {
+        /// The collection as the provider now lists it; `None` after a delete.
+        collection: Option<RemoteCollection>,
+    },
+    /// The provider refused the operation for good.
+    #[non_exhaustive]
+    Rejected {
+        /// Why.
+        rejection: Rejection,
+    },
+    /// The request may have reached the provider and its reply is lost.
+    Uncertain,
+    /// The adapter does not carry this operation out; nothing was sent.
+    Unsupported,
+}
+
+impl CollectionOutcome {
+    /// Carried out; the collection is now `collection`.
+    pub fn applied(collection: RemoteCollection) -> Self {
+        CollectionOutcome::Applied {
+            collection: Some(collection),
+        }
+    }
+
+    /// Carried out delete.
+    pub fn deleted() -> Self {
+        CollectionOutcome::Applied { collection: None }
+    }
+
+    /// Refused for good.
+    pub fn rejected(rejection: Rejection) -> Self {
+        CollectionOutcome::Rejected { rejection }
+    }
+}
+// contract v0.2: end
 
 /// One write to one placement. Non-exhaustive: build it with [`WriteRequest::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,6 +573,54 @@ pub trait CodecWrite<K: KindWrite>: Codec<K> {
     /// as a patch: empty when only the validator changed (iCloud rewrites a
     /// body after `PUT`). `Unsupported` when `current` has no canonical view.
     fn lift(base: &K::Canonical, current: &Raw) -> Result<K::Patch, Unsupported>;
+
+    // contract v0.2: begin
+    /// [`CodecWrite::lift`] for an entity that is richer than this provider
+    /// can store: the remote change from `base`, the canonical view of the
+    /// object's previous state here, to `current` as a patch for `entity`. The
+    /// patch keeps, in every member it sets, the part this provider cannot
+    /// store: a task due on 12 November at 15:00 whose date Google Tasks moves
+    /// to the 14th is due on the 14th at 15:00.
+    ///
+    /// For every input:
+    ///
+    /// 1. when `lift(base, current)` is empty, so is the result;
+    /// 2. after the patch, `project(entity)` equals `project` of the decoded
+    ///    `current` in every member the patch names;
+    /// 3. a member that `project(entity)` drops is not in the patch;
+    /// 4. when `project(entity) == entity`, the result equals `lift`;
+    /// 5. in every member the patch names, the part `project` drops is after
+    ///    the patch what it was in `entity`.
+    ///
+    /// The default is `lift`. It keeps the first four laws; a codec whose
+    /// `project` drops a part of a member overrides it for the fifth.
+    fn lift_onto(
+        entity: &K::Canonical,
+        base: &K::Canonical,
+        current: &Raw,
+    ) -> Result<K::Patch, Unsupported> {
+        let _ = entity;
+        Self::lift(base, current)
+    }
+
+    /// The entity marker `raw` carries, if any: an opaque string of at most 64
+    /// characters of `[A-Za-z0-9_-]` that the engine puts into a hidden field
+    /// of every placement of an entity that lives in several places.
+    /// [`Codec::decode`] never shows it.
+    fn marker(raw: &Raw) -> Option<String> {
+        let _ = raw;
+        None
+    }
+
+    /// `raw` with the marker set (`Some`) or removed (`None`) and nothing else
+    /// changed: what [`Codec::decode`] returns stays, and so does every other
+    /// byte of an iCalendar or vCard body. `Unsupported` (the default) when
+    /// this kind has no hidden field; the link then lives only in the store.
+    fn mark(raw: &Raw, marker: Option<&str>) -> Result<Raw, Unsupported> {
+        let _ = (raw, marker);
+        Err(Unsupported::new("no marker field"))
+    }
+    // contract v0.2: end
 }
 
 /// A patch the target cannot carry without losing a field. The API refuses

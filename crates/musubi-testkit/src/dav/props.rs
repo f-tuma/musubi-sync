@@ -132,6 +132,20 @@ fn prop(cx: &Cx<'_>, s: &State, res: &Res, ns: &str, name: &str) -> Option<Strin
             Res::Principal => format!("<D:displayname>{}</D:displayname>", esc(&inner.config.user)),
             _ => return None,
         },
+        (NS_DAV, "owner") if obj.is_none() => {
+            let c = col?;
+            let href = if c.has(Quirk::OwnedByUser) {
+                inner.principal()
+            } else if c.has(Quirk::OwnedByOther) {
+                format!(
+                    "{}-of-somebody-else/",
+                    inner.principal().trim_end_matches('/')
+                )
+            } else {
+                return None;
+            };
+            format!("<D:owner><D:href>{href}</D:href></D:owner>")
+        }
         (NS_DAV, "current-user-principal") => {
             format!(
                 "<D:current-user-principal><D:href>{}</D:href></D:current-user-principal>",
@@ -225,6 +239,9 @@ fn resource_type(res: &Res, col: Option<&Collection>) -> Option<&'static str> {
         Res::Principal => "<D:collection/><D:principal/>",
         Res::Object(..) => "",
         Res::Collection(_) => match col?.kind {
+            Kind::Calendar(_) if col?.has(Quirk::SharedToUser) => {
+                "<D:collection/><C:calendar/><CS:shared/>"
+            }
             Kind::Calendar(_) => "<D:collection/><C:calendar/>",
             Kind::AddressBook => "<D:collection/><CR:addressbook/>",
             Kind::ScheduleInbox => "<D:collection/><C:schedule-inbox/>",

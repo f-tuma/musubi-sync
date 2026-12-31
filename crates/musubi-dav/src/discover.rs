@@ -15,9 +15,10 @@ use crate::xml::{self, CALDAV, CARDDAV, CS, DAV, Multistatus, pct_decode};
 use crate::{ConnectError, DavProvider};
 
 /// Properties of a collection (step 5).
-const COLLECTION_PROPS: [&str; 8] = [
+const COLLECTION_PROPS: [&str; 9] = [
     "D:resourcetype",
     "D:displayname",
+    "D:owner",
     "C:supported-calendar-component-set",
     "D:supported-report-set",
     "CS:getctag",
@@ -47,7 +48,7 @@ pub(crate) async fn run(p: &DavProvider, cx: &AccountCx) -> Result<Discovery, Co
     for (cal, entry) in [(true, &st.caldav_url), (false, &st.carddav_url)] {
         let Some(entry) = entry else { continue };
         let entry = Url::parse(entry).map_err(|e| ConnectError::InvalidConfig(e.to_string()))?;
-        let principal = principal(&s, &entry, cal).await?;
+        let (principal, named) = principal(&s, &entry, cal).await?;
         let normalised = Some(normalise(&principal));
         if cal {
             principals.caldav = normalised;
@@ -55,7 +56,8 @@ pub(crate) async fn run(p: &DavProvider, cx: &AccountCx) -> Result<Discovery, Co
             principals.carddav = normalised;
         }
         for home in home_sets(&s, &principal, cal).await? {
-            for (key, col, rc) in collections(&s, &home, cal, &mut st.delta_override).await? {
+            let me = named.then_some(&principal);
+            for (key, col, rc) in collections(&s, &home, cal, me, &mut st.delta_override).await? {
                 cols.insert(key, col);
                 found.push(rc);
             }
@@ -127,8 +129,9 @@ fn inside(s: &Session<'_>, base: &Url, href: &str) -> Result<Url, ConnectError> 
     }
 }
 
-/// Steps 2 and 3: well-known on an empty path, then the principal.
-async fn principal(s: &Session<'_>, entry: &Url, cal: bool) -> Result<Url, ConnectError> {
+/// Steps 2 and 3: well-known on an empty path, then the principal, and whether
+/// the server named it (`false`: the address that answered stands in for it).
+async fn principal(s: &Session<'_>, entry: &Url, cal: bool) -> Result<(Url, bool), ConnectError> {
     const PROPS: [&str; 2] = ["D:current-user-principal", "D:principal-URL"];
     let mut answer = None;
     if entry.path() == "/" {
@@ -168,8 +171,8 @@ async fn principal(s: &Session<'_>, entry: &Url, cal: bool) -> Result<Url, Conne
         })
         .filter(|h| !h.is_empty());
     match href {
-        Some(h) => inside(s, &at, h),
-        None => Ok(at),
+        Some(h) => Ok((inside(s, &at, h)?, true)),
+        None => Ok((at, false)),
     }
 }
 
@@ -193,11 +196,30 @@ fn same_path(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
+/// [`RemoteCollection::owned`]: `D:owner` (RFC 3744, 5.1) against the account's
+/// own principal `me`. A collection somebody shared with the account is marked
+/// `CS:shared` (caldav-sharing) in its own home set, whatever its owner says.
+/// Paths are compared without the host: iCloud serves one principal from
+/// `caldav.icloud.com` and from the partition host of the home set.
+fn owned(s: &Session<'_>, base: &Url, resp: &xml::Response, me: Option<&Url>) -> Option<bool> {
+    let rt = resp.prop(DAV, "resourcetype");
+    if rt.is_some_and(|r| r.kid(CS, "shared").is_some()) {
+        return Some(false);
+    }
+    let href = resp.prop(DAV, "owner")?.href().filter(|h| !h.is_empty())?;
+    let owner = base.join(href).ok().filter(|u| s.allowed(u))?;
+    Some(same_path(
+        &pct_decode(owner.path()),
+        &pct_decode(me?.path()),
+    ))
+}
+
 /// Step 5 and the rules below it.
 async fn collections(
     s: &Session<'_>,
     home: &Url,
     cal: bool,
+    me: Option<&Url>,
     overrides: &mut BTreeMap<String, Level>,
 ) -> Result<Vec<(String, Col, RemoteCollection)>, ConnectError> {
     let (r, ms) = propfind(s, home, "1", &COLLECTION_PROPS).await?;
@@ -290,6 +312,7 @@ async fn collections(
         rc.time_zone = resp.text(CALDAV, "calendar-timezone").and_then(tzid);
         rc.delta = Some(level.into());
         rc.push = Some(PushSupport::None);
+        rc.owned = owned(s, &r.url, resp, me);
         let col = Col {
             origin: origin(&url),
             kind,
