@@ -159,6 +159,9 @@ impl H {
         let mut config = Config {
             guard_threshold: 0,
             callback: Some("https://musubi.example.test/push".parse().unwrap()),
+            // Comes at an hour given by the collection's random id: only the
+            // tests of it (`whole.rs`) turn it on.
+            full_read_every: Duration::MAX,
             // A lost wake-up must fail the test, not end within its wait.
             max_sleep: None,
             ..Config::default()
