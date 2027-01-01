@@ -4,14 +4,26 @@
 //! from its holiday calendars without a word in the delta, and a deleted task
 //! or a server's sync token may be forgotten the same way, so what a
 //! collection no longer has shows only in a full read.
+//!
+//! Deltas go on while such a read is unfinished, however long it fails:
+//!
+//! - The stored cursor of a collection read whole before is the one of its
+//!   deltas until the last page of the read replaces it. The position inside
+//!   the read is kept in memory, so a restart begins the read again.
+//! - The read goes on from its position only while no delta brought a change.
+//!   Else it begins again: the rest of an older listing could undo the change.
+//! - The cursor the read ends with is of its own listing, so the next delta
+//!   brings what changed meanwhile once more.
 
 use std::time::Duration;
 
 use jiff::Timestamp;
-use musubi_model::CollectionId;
-use musubi_model::store::CollectionState;
-use musubi_model::{Storage, TenantId};
+use musubi_model::provider::Start;
+use musubi_model::remote::Cursor;
+use musubi_model::store::{CollectionState, Coverage};
+use musubi_model::{CollectionId, ReadId, Storage, SyncError, TenantId};
 
+use crate::jobs::Cx;
 use crate::{Engine, EngineError, after};
 
 /// How long after a full read was asked for the next delta may ask again. Until
@@ -44,7 +56,54 @@ fn due(
     slot > read.max(started.as_nanosecond()) && now - read >= every / 2
 }
 
+/// Whether the stored cursor of `col` stays the one of its deltas during a
+/// full read. The first read of a collection has no delta to keep: its position
+/// is stored, so it goes on after a restart.
+pub(crate) fn keeps_delta(col: &CollectionState) -> bool {
+    col.status.coverage == Coverage::Full
+}
+
+/// Where the read `read` of `col` goes on after a page with `cursor`, if that
+/// is kept in memory instead of stored with the page.
+pub(crate) fn position(
+    col: &CollectionState,
+    read: Option<ReadId>,
+    last: bool,
+    cursor: &Option<Cursor>,
+) -> Option<(ReadId, Cursor)> {
+    let read = read.filter(|_| !last && keeps_delta(col))?;
+    Some((read, cursor.clone()?))
+}
+
 impl<S: Storage + 'static> Engine<S> {
+    /// Goes on with the unfinished full read `r` of `col`, or begins it again
+    /// under a new id where its position is not known or no longer valid.
+    /// Returns the id of the read that got to its end.
+    pub(crate) async fn resume_full(
+        &self,
+        tenant: TenantId,
+        cx: &Cx,
+        col: &CollectionState,
+        r: ReadId,
+    ) -> Result<ReadId, EngineError> {
+        let at = match keeps_delta(col) {
+            false => col.cursor.clone(),
+            true => match self.with_col(col.id, |rt| rt.reading.clone()) {
+                Some((read, at)) if read == r => Some(at),
+                _ => return self.full_read(tenant, cx, col).await,
+            },
+        };
+        match self
+            .read_pass(tenant, cx, col, at, Start::Full, Some(r))
+            .await
+        {
+            Err(EngineError::Sync(SyncError::CursorExpired)) => {
+                self.full_read(tenant, cx, col).await
+            }
+            res => res.map(|_| r),
+        }
+    }
+
     /// Whether `col` is to be read whole although its delta works.
     pub(crate) fn whole_due(&self, col: &CollectionState) -> bool {
         let every = self.inner.config.full_read_every;
@@ -57,8 +116,9 @@ impl<S: Storage + 'static> Engine<S> {
         )
     }
 
-    /// Queues the full read of `col` in the background lane if it is due.
-    /// Called after a delta that worked.
+    /// Queues the full read of `col` in the background lane if it is due or
+    /// unfinished (a restart, a read given up). Called after a delta that
+    /// worked.
     pub(crate) async fn whole_again(
         &self,
         tenant: TenantId,
@@ -66,7 +126,8 @@ impl<S: Storage + 'static> Engine<S> {
     ) -> Result<(), EngineError> {
         let now = self.now();
         let asked = self.with_col(col.id, |rt| rt.whole_asked);
-        if !self.whole_due(col) || asked.is_some_and(|at| after(at, ASK_AGAIN) > now) {
+        let wanted = col.active_read.is_some() || self.whole_due(col);
+        if !wanted || asked.is_some_and(|at| after(at, ASK_AGAIN) > now) {
             return Ok(());
         }
         tracing::info!(collection = %col.id, last = ?col.status.full_read_at, "reading the whole collection again");

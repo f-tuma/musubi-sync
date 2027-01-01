@@ -1079,23 +1079,37 @@ impl<S: Storage + 'static> Engine<S> {
         }
         let background = lane == Lane::Background;
         self.run_checks(tenant, cx, &col).await?;
+        // A full-read-only collection skips the delta its provider would
+        // refuse, until `DELTA_RETRY` has passed and a delta is tried again.
+        let now = self.now();
+        let no_delta = delta_support(&*cx.provider, &col) == Some(DeltaSupport::None);
+        let full_only = |rt: &CollectionRt| no_delta || rt.full_only_until.is_some_and(|t| t > now);
         if let Some(r) = col.active_read {
             if col.read_complete {
+                // The stored cursor is the end of that read: what changed
+                // since does not wait for the direct reads of `finish`.
+                let delta = !background && !self.with_col(id, |rt| full_only(rt));
+                let newer = match delta {
+                    true => match self
+                        .read_pass(tenant, cx, &col, col.cursor.clone(), Start::Full, None)
+                        .await
+                    {
+                        Err(EngineError::Sync(SyncError::CursorExpired)) => None,
+                        res => res?,
+                    },
+                    false => None,
+                };
+                let r = newer.unwrap_or(r);
                 return self.finish(rec, cx, &col, r, Ended::Full).await;
             }
-            if !background {
+            if background {
+                let r = self.resume_full(tenant, cx, &col, r).await?;
+                return self.finish(rec, cx, &col, r, Ended::Full).await;
+            }
+            if !crate::whole::keeps_delta(&col) || col.cursor.is_none() {
                 return self.ensure_full(tenant, rec.id, id).await;
             }
-            let r = match self
-                .read_pass(tenant, cx, &col, col.cursor.clone(), Start::Full, Some(r))
-                .await
-            {
-                Err(EngineError::Sync(SyncError::CursorExpired)) => {
-                    self.full_read(tenant, cx, &col).await?
-                }
-                res => res.map(|_| r)?,
-            };
-            return self.finish(rec, cx, &col, r, Ended::Full).await;
+            // Deltas go on beside the unfinished read.
         }
         let wants_full = col.cursor.is_none() || col.status.coverage != Coverage::Full;
         if background && (wants_full || self.whole_due(&col)) {
@@ -1111,11 +1125,6 @@ impl<S: Storage + 'static> Engine<S> {
             }
             return self.ensure_full(tenant, rec.id, id).await;
         }
-        // A full-read-only collection skips the delta its provider would
-        // refuse, until `DELTA_RETRY` has passed and a delta is tried again.
-        let now = self.now();
-        let no_delta = delta_support(&*cx.provider, &col) == Some(DeltaSupport::None);
-        let full_only = |rt: &CollectionRt| no_delta || rt.full_only_until.is_some_and(|t| t > now);
         let res = match self.with_col(id, |rt| full_only(rt)) {
             true => Err(EngineError::Sync(SyncError::CursorExpired)),
             false => {
@@ -1124,6 +1133,10 @@ impl<S: Storage + 'static> Engine<S> {
             }
         };
         match res {
+            // The unfinished full read gives the next cursor.
+            Err(EngineError::Sync(SyncError::CursorExpired)) if col.active_read.is_some() => {
+                self.ensure_full(tenant, rec.id, id).await
+            }
             Err(EngineError::Sync(SyncError::CursorExpired)) => {
                 // Expired right after the full read that issued it, twice in a
                 // row (live: a Google holiday calendar answers every fresh token
@@ -1185,7 +1198,7 @@ impl<S: Storage + 'static> Engine<S> {
     }
 
     /// A full read from scratch under a new read id.
-    async fn full_read(
+    pub(crate) async fn full_read(
         &self,
         tenant: TenantId,
         cx: &Cx,
@@ -1200,12 +1213,15 @@ impl<S: Storage + 'static> Engine<S> {
 
     /// Reads pages until the provider's last one; one transaction per page.
     /// Returns the read the pages were part of: `read`, or a new one started
-    /// by a delta whose pages turned out a full listing (`Pass::Full`).
+    /// by a delta whose pages turned out a full listing (`Pass::Full`). Beside
+    /// an unfinished full read such a delta is `CursorExpired`: the stored
+    /// cursor may be a position inside that read (an older version stored it
+    /// there), and what follows it is not the whole collection.
     ///
     /// shortcut: no pipelining, the next page is requested only after the
     /// previous one committed; overlap fetch and commit once full reads of
     /// large calendars are measured too slow.
-    async fn read_pass(
+    pub(crate) async fn read_pass(
         &self,
         tenant: TenantId,
         cx: &Cx,
@@ -1217,9 +1233,10 @@ impl<S: Storage + 'static> Engine<S> {
         // Whether the stored cursor is one inside a listing is known only of
         // what this process read.
         let ended = self.with_col(col.id, |rt| std::mem::take(&mut rt.listed));
+        let resumed = read.is_some() && cursor.is_some();
         let mut listing = Listing {
             read,
-            began: (cursor.is_none() || ended).then(|| self.now()),
+            began: (cursor.is_none() || (ended && !resumed)).then(|| self.now()),
         };
         let mut hint = FetchHint::new(start);
         hint.page_size = self.inner.config.page_size;
@@ -1228,6 +1245,9 @@ impl<S: Storage + 'static> Engine<S> {
         while let Some(page) = pages.next().await {
             let page = page?;
             if listing.read.is_none() && page.pass == Pass::Full {
+                if col.active_read.is_some() && !col.read_complete {
+                    return Err(SyncError::CursorExpired.into());
+                }
                 let last = col.active_read.max(col.last_read).map_or(0, |r| r.0);
                 listing.read = Some(ReadId(last + 1));
             }
@@ -1350,6 +1370,12 @@ impl<S: Storage + 'static> Engine<S> {
             let now = self.now();
             now - SignedDuration::from_nanos(i64::from(now.subsec_nanosecond() % 1000))
         });
+        let at = crate::whole::position(col, listing.read, last, &cursor);
+        let cursor = if at.is_some() { None } else { cursor };
+        if changed && listing.read.is_none() {
+            // What is left of an unfinished listing may be older than this.
+            self.with_col(id, |rt| rt.reading = None);
+        }
         let w = PageWrite {
             collection: id,
             pass,
@@ -1366,6 +1392,9 @@ impl<S: Storage + 'static> Engine<S> {
             exceptions: Vec::new(),
         };
         let seq = self.commit_page(tenant, cx, col, w, asof).await?.0;
+        if listing.read.is_some() {
+            self.with_col(id, |rt| rt.reading = at);
+        }
         if synced_at.is_some() {
             self.with_col(id, |rt| rt.synced_at = synced_at);
         }

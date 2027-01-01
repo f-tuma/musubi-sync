@@ -214,6 +214,8 @@ struct State {
     incomplete: Vec<EntityKind>,
     /// Endpoint update `discover` returns.
     endpoint: Option<Endpoint>,
+    /// Full reads fail after their first page.
+    full_breaks: bool,
     /// The next delta request is answered with a full listing.
     full_on_delta: bool,
     /// Every `unsubscribe` call: channel and resource id.
@@ -470,6 +472,19 @@ impl FakeProvider {
         }
     }
 
+    /// While `on`, every page of a full read after the first one fails
+    /// ([`SyncError::Transient`]); deltas work.
+    pub fn break_full_reads(&self, on: bool) {
+        self.lock().full_breaks = on;
+    }
+
+    /// The cursor of a full read that got past `after`.
+    pub fn full_position(&self, after: &RemoteKey) -> Cursor {
+        let snapshot = self.lock().version;
+        let after = Some(after.clone());
+        Pos::Full { snapshot, after }.encode()
+    }
+
     /// Calls of `op` from now on are counted, then wait until
     /// [`FakeProvider::release`]. A held `Page`, `Fetch` or `Locate` has its
     /// answer already: what changes meanwhile is not in it. A held `Discover`
@@ -692,6 +707,9 @@ impl FakeProvider {
                 let pass = if full { Pass::Full } else { Pass::Window };
                 let page = ChangePage::new(pass, full.then(|| pos.encode()), false);
                 Ok((page, pos))
+            }
+            Pos::Full { after: Some(_), .. } if s.full_breaks => {
+                Err(SyncError::Transient("the full read broke off".into()))
             }
             Pos::Full { snapshot, after } => {
                 // Keyset paging: keys inserted behind `after` during the read are
