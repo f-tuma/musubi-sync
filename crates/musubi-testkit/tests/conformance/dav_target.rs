@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use musubi_model::capability::Fidelity;
 use musubi_testkit::conformance::{Fault, Kind, Object, Skip, Target};
 use musubi_testkit::dav::{self, FakeDav, Host, Req};
 use musubi_testkit::google::{self, FakeGoogle};
@@ -232,6 +233,14 @@ impl Target for DavTarget {
     async fn release(&mut self) -> Result<(), Skip> {
         self.d.release();
         Ok(())
+    }
+
+    fn fidelity(&self, kind: Kind) -> Result<BTreeMap<String, Fidelity>, Skip> {
+        super::fidelity::table(kind, musubi_ical::fidelity)
+    }
+
+    fn decode(&self, kind: Kind, body: &str) -> Result<Result<Value, String>, Skip> {
+        super::fidelity::dav_decode(kind, body)
     }
 
     fn home(&self, kind: Kind) -> Result<String, Skip> {

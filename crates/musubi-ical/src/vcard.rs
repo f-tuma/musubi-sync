@@ -31,7 +31,7 @@ use musubi_model::provider::{Codec, Decoded};
 use musubi_model::remote::MediaType;
 use musubi_model::{Contact, ContactCard, ContactGroup, ContactGroupCard, Raw};
 
-mod project;
+pub(crate) mod project;
 mod write;
 
 /// `Codec<Contact>` and `Codec<ContactGroup>` for CardDAV resources.

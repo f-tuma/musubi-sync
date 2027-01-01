@@ -1,0 +1,10 @@
+{
+  "name": "fidelity",
+  "description": "Each field the provider's descriptor declares exact comes back as written, and each field it declares approximate or missing does not: the probes of every kind are written through the node and read back from the provider.",
+  "kinds": ["event", "task", "contact"],
+  "steps": [
+    {"op": "connect"},
+    {"op": "expect", "converged": true},
+    {"op": "fidelity"}
+  ]
+}

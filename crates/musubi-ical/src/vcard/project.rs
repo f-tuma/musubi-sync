@@ -10,7 +10,7 @@
 //! [`CodecWrite::project`]: musubi_model::write::CodecWrite::project
 
 use musubi_model::ContactCard;
-use musubi_model::contact::{AnniversaryKind, Photo};
+use musubi_model::contact::{AnniversaryKind, NameComponentKind, Photo};
 use musubi_model::patch::Lost;
 
 use super::{FEATURES, N_ORDER};
@@ -60,11 +60,22 @@ fn label(l: &mut Option<String>) {
     text(l);
 }
 
+/// The `N` components of RFC 9554 past the five of vCard 3.0.
+const BEYOND_3: [NameComponentKind; 2] =
+    [NameComponentKind::Surname2, NameComponentKind::Generation];
+
 /// What a vCard stores of a contact, and what it does not.
-pub(super) fn contact(c: &ContactCard) -> (ContactCard, Lost) {
+pub(crate) fn contact(c: &ContactCard) -> (ContactCard, Lost) {
     let mut lost = Lost::default();
     let mut c = c.clone();
     if let Some(n) = &mut c.name {
+        // Kept as read, never set: `N` of vCard 3.0 (RFC 2426), which a
+        // write composes, has five components, and servers keep no more.
+        for (i, p) in n.components.iter().enumerate() {
+            if BEYOND_3.contains(&p.kind) && !p.value.trim().is_empty() {
+                lost.change(format!("name/components/{i}"));
+            }
+        }
         // `N` keeps components by kind, not in order: they are put in the
         // order they decode in (stable, so repeated kinds keep theirs).
         n.components

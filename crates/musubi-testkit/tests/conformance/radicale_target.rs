@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::response::IntoResponse;
+use musubi_model::capability::Fidelity;
 use musubi_testkit::conformance::{Fault, Kind, Object, Skip, Target};
 use musubi_testkit::dav::{self};
 use musubi_testkit::google::{self, FakeGoogle};
@@ -309,6 +310,14 @@ impl Target for RadicaleTarget {
     async fn release(&mut self) -> Result<(), Skip> {
         self.held.send_replace(false);
         Ok(())
+    }
+
+    fn fidelity(&self, kind: Kind) -> Result<BTreeMap<String, Fidelity>, Skip> {
+        super::fidelity::table(kind, musubi_ical::fidelity)
+    }
+
+    fn decode(&self, kind: Kind, body: &str) -> Result<Result<Value, String>, Skip> {
+        super::fidelity::dav_decode(kind, body)
     }
 
     fn home(&self, kind: Kind) -> Result<String, Skip> {

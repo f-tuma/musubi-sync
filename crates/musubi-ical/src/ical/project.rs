@@ -234,7 +234,7 @@ fn participants(c: &mut CalendarEvent, lost: &mut Lost) {
 }
 
 /// What a VEVENT stores of an event, and the pointers of what it does not.
-pub(super) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
+pub(crate) fn event(c: &CalendarEvent) -> (CalendarEvent, Lost) {
     let mut lost = Lost::default();
     let mut c = event_part(c, &mut lost);
     rules(&mut c.recurrence_rules, "recurrenceRules", &mut lost);
@@ -365,7 +365,7 @@ fn event_part(c: &CalendarEvent, lost: &mut Lost) -> CalendarEvent {
 }
 
 /// What a VTODO stores of a task, and the pointers of what it does not.
-pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
+pub(crate) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
     let mut lost = Lost::default();
     let mut c = c.clone();
     // Google only.
@@ -391,6 +391,11 @@ pub(super) fn task(c: &CalendarTask) -> (CalendarTask, Lost) {
         }
     }
     zones(&mut c.time_zone, &mut c.time_zones, &mut lost);
+    // A VTODO has DUE or DURATION, not both (RFC 5545 3.6.2). A task with
+    // both stays as the server holds it; `write::encode` refuses making one.
+    if c.estimated_duration.is_some() && c.due.is_some() {
+        lost.change("estimatedDuration".to_owned());
+    }
     if c.percent_complete.is_some_and(|p| p > 100) {
         c.percent_complete = Some(100);
         lost.change("percentComplete".to_owned());

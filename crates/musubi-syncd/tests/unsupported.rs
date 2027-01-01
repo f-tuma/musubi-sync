@@ -6,8 +6,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::Node;
-use musubi_testkit::dav::{Config as DavConfig, FakeDav, Kind};
+use common::{Node, keys, name_parts, task_effort};
+use musubi_testkit::dav::{Config as DavConfig, FakeDav, Fault, Kind, Req};
 use musubi_testkit::harness::Api;
 use serde_json::{Value, json};
 
@@ -44,12 +44,24 @@ impl World {
     }
 
     async fn dav() -> (Self, FakeDav) {
+        Self::dav_with(&[], &[]).await
+    }
+
+    /// [`World::dav`] with `cards` in its address book and `tasks` in its
+    /// task calendar from the start.
+    async fn dav_with(cards: &[(&str, &str)], tasks: &[(&str, &str)]) -> (Self, FakeDav) {
         let d = FakeDav::start(DavConfig::default())
             .await
             .expect("fake dav");
         d.add_collection(Kind::Calendar(&["VEVENT"]), "work", "Work");
-        d.add_collection(Kind::Calendar(&["VTODO"]), "todo", "Todo");
-        d.add_collection(Kind::AddressBook, "contacts", "Contacts");
+        let todo = d.add_collection(Kind::Calendar(&["VTODO"]), "todo", "Todo");
+        for (file, body) in tasks {
+            d.put(&todo, file, body);
+        }
+        let book = d.add_collection(Kind::AddressBook, "contacts", "Contacts");
+        for (file, body) in cards {
+            d.put(&book, file, body);
+        }
         let w = Self::start().await;
         let connect = json!({ "profile": "generic", "server_url": d.server_url(),
                               "username": "alice", "password": "secret" });
@@ -267,6 +279,127 @@ async fn carddav_contacts() {
                 "anniversaries": [{ "kind": "wedding", "date": { "year": 1835, "month": 7, "day": 8 } }] }),
     )
     .await;
+}
+
+/// [`name_parts`]: what the fake DAV server stores of an `N` with seven
+/// components is kept, and setting a part past vCard 3.0 refused; a create
+/// that sets one is refused naming its member, and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn carddav_name_parts_past_vcard_3() {
+    let (w, d) = World::dav_with(&name_parts::CARDS, &[]).await;
+    let keys = keys::Keys {
+        api: &w.api,
+        admin: &w.admin,
+        read: &w.read,
+    };
+    let book = d.addressbook_home() + "contacts/";
+    name_parts::check(&keys, async |file: &str| {
+        let all = d.bodies(&book);
+        all.get(file)
+            .cloned()
+            .unwrap_or_else(|| panic!("{file}: {all:?}"))
+    })
+    .await;
+    let held = d.bodies(&book);
+    let col = w.collection("contact").await;
+    let name = json!({ "full": "Ada Lovelace", "components": [
+        { "kind": "given", "value": "Ada" },
+        { "kind": "generation", "value": "III" },
+    ] });
+    let create = json!({ "op": "create", "kind": "contact", "collection": col,
+                         "patch": { "uid": "parts-new", "name": name } });
+    let (s, v) = w.post("parts-new", &create).await;
+    let refused = (s, &v["error"], &v["fields"]);
+    assert_eq!(
+        refused,
+        (422, &json!("unsupported_field"), &json!(["name"])),
+        "{v}"
+    );
+    assert_eq!(d.bodies(&book), held);
+}
+
+/// [`task_effort`] on the fake DAV server, which takes a pair another
+/// client writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn caldav_task_effort_beside_a_due_day() {
+    let [start, due, series] = task_effort::TASKS;
+    let tasks = [start, due, series, task_effort::PAIR];
+    let (w, d) = World::dav_with(&[], &tasks).await;
+    let keys = keys::Keys {
+        api: &w.api,
+        admin: &w.admin,
+        read: &w.read,
+    };
+    let todo = d.calendar_home() + "todo/";
+    let stored = async |file: &str| {
+        let all = d.bodies(&todo);
+        all.get(file)
+            .cloned()
+            .unwrap_or_else(|| panic!("{file}: {all:?}"))
+    };
+    task_effort::check(&keys, "task", stored).await;
+    task_effort::check_pair(&keys, stored).await;
+}
+
+/// An update accepted while the server held a start without an effort, and
+/// delivered after another client added one: the due day it sets would make
+/// the pair, so it fails as unsupported, and the server keeps its effort:
+/// never synced with nothing written or the effort gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_update_that_would_make_the_pair_fails_visibly() {
+    let start = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//effort//EN\r\nBEGIN:VTODO\r\n\
+                 UID:waiting\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261102T090000Z\r\n\
+                 SUMMARY:Plan\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    waits_then_fails(start, json!({ "due": "2026-11-05T17:00:00" })).await;
+}
+
+/// [`a_waiting_update_that_would_make_the_pair_fails_visibly`] on one
+/// occurrence: its due day beside the effort another client gave the series.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_occurrence_update_that_would_make_the_pair_fails_visibly() {
+    let start = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//effort//EN\r\nBEGIN:VTODO\r\n\
+                 UID:waiting\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261102T090000Z\r\n\
+                 RRULE:FREQ=DAILY;COUNT=5\r\nSUMMARY:Plan\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let due = json!({ "due": "2026-11-03T17:00:00" });
+    waits_then_fails(
+        start,
+        json!({ "recurrenceOverrides": { "2026-11-03T09:00:00": due } }),
+    )
+    .await;
+}
+
+/// `patch` of the task `start` (UID `waiting`) is accepted while `PUT`
+/// answers 503; another client then adds `DURATION:PT1H` to it, and the
+/// update ends failed as unsupported with the server's body kept.
+async fn waits_then_fails(start: &str, patch: Value) {
+    let (w, d) = World::dav_with(&[], &[("waiting.ics", start)]).await;
+    let keys = keys::Keys {
+        api: &w.api,
+        admin: &w.admin,
+        read: &w.read,
+    };
+    let (id, e) = keys.entity("task", "waiting").await;
+    let todo = d.calendar_home() + "todo/";
+    let unavailable = Fault::Status {
+        status: 503,
+        retry_after: None,
+    };
+    d.fail(Req::Method("PUT"), unavailable, 1);
+    let update = json!({ "op": "update", "kind": "task", "entity": id, "base_rev": e["rev"],
+                         "patch": patch });
+    let (s, v) = keys.post_now("waiting-due", &update).await;
+    assert!((200..300).contains(&s), "{v}");
+    let mutation = v["mutation"].as_str().expect("mutation").to_owned();
+    let effort = start.replace("SUMMARY", "DURATION:PT1H\r\nSUMMARY");
+    d.put(&todo, "waiting.ics", &effort);
+    let v = common::until("the end of the update", async || {
+        let v = keys.get(&format!("/v1/mutations/{mutation}")).await;
+        (!matches!(v["state"].as_str(), Some("pending" | "sent"))).then_some(v)
+    })
+    .await;
+    let end = (&v["state"], &v["deliveries"][0]["reason"]);
+    assert_eq!(end, (&json!("failed"), &json!("unsupported")), "{v}");
+    assert_eq!(d.bodies(&todo)["waiting.ics"], effort, "{v}");
 }
 
 /// What the patch leaves as it was is no change to refuse; a server-set value

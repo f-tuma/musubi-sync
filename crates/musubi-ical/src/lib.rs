@@ -18,11 +18,13 @@
 //!
 //! The raw body is never re-serialized (`tests/no_reserialize.rs`).
 
+mod fidelity;
 mod ical;
 mod patch;
 mod tz;
 mod vcard;
 
+pub use fidelity::fidelity;
 pub use ical::IcalCodec;
 pub use patch::diff;
 pub use vcard::VCardCodec;

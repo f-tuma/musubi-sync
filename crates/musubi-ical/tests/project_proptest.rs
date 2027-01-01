@@ -9,6 +9,8 @@ use musubi_testkit::canonical;
 use musubi_testkit::laws::Laws;
 use proptest::prelude::*;
 
+mod writable;
+
 fn events() -> Laws<Event, IcalCodec> {
     Laws::new(|raw| raw)
 }
@@ -51,12 +53,15 @@ proptest! {
     }
 
     #[test]
-    fn task_create_is_total(c in canonical::task()) {
+    fn task_create_is_total(c in canonical::task().prop_map(writable::task)) {
         tasks().create(&c)?;
     }
 
     #[test]
-    fn task_update_is_total(a in canonical::task(), mut b in canonical::task()) {
+    fn task_update_is_total(
+        a in canonical::task().prop_map(writable::task),
+        mut b in canonical::task().prop_map(writable::task),
+    ) {
         b.uid = a.uid.clone();
         let overrides = |t: &musubi_model::CalendarTask| {
             <IcalCodec as musubi_model::write::CodecWrite<Task>>::project(t).recurrence_overrides
@@ -72,12 +77,15 @@ proptest! {
     }
 
     #[test]
-    fn contact_create_is_total(c in canonical::contact()) {
+    fn contact_create_is_total(c in canonical::contact().prop_map(writable::contact)) {
         contacts().create(&c)?;
     }
 
     #[test]
-    fn contact_update_is_total(a in canonical::contact(), mut b in canonical::contact()) {
+    fn contact_update_is_total(
+        a in canonical::contact().prop_map(writable::contact),
+        mut b in canonical::contact().prop_map(writable::contact),
+    ) {
         b.uid = a.uid.clone();
         contacts().update(&a, &b)?;
     }

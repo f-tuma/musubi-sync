@@ -198,7 +198,7 @@ impl Run<'_> {
 
     /// The node's collection id whose remote reference ends with `home`,
     /// once discovery has found it (polled like an `expect`, 20 s).
-    async fn collection_of(&self, home: &str) -> Result<String, String> {
+    pub(super) async fn collection_of(&self, home: &str) -> Result<String, String> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let cols = self.get("/v1/collections").await?;

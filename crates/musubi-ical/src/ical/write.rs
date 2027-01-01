@@ -157,6 +157,43 @@ fn lift<T: Writable>(base: &T, current: &Raw) -> Res<PatchObject> {
     Ok(patch::diff(&obj(base)?, &obj(&current.project().0)?))
 }
 
+/// The expected effort of a task, `DURATION` of a VTODO.
+const DURATION: &str = "estimatedDuration";
+
+/// The pointers of `due` and the effort where `patched` makes or changes a
+/// pair of them (RFC 5545 3.6.2: a VTODO holds DUE or DURATION, not both):
+/// on the series, or on one occurrence that is not excluded, with its
+/// override's values over the series'. A pair another client wrote may stay.
+fn paired(read: &Map, patched: &Map) -> Option<Vec<String>> {
+    const DUE: &str = "due";
+    const OVERRIDES: &str = "recurrenceOverrides";
+    let own = |m: &Map, at: Option<&str>| m.get(OVERRIDES)?.get(at?)?.as_object().cloned();
+    // `k` of the occurrence at `at`, or of the series: the override's value
+    // when it names `k` (`null` removes it), else the series'.
+    let of = |m: &Map, at: Option<&str>, k: &str| match own(m, at).and_then(|o| o.get(k).cloned()) {
+        Some(v) => (!v.is_null()).then_some(v),
+        None => m.get(k).cloned(),
+    };
+    let excluded =
+        |at| own(patched, at).is_some_and(|o| o.get("excluded") == Some(&Value::Bool(true)));
+    let occurrences = patched.get(OVERRIDES).and_then(Value::as_object);
+    let occurrences = occurrences
+        .into_iter()
+        .flat_map(|o| o.keys().map(|k| Some(k.as_str())));
+    for at in std::iter::once(None).chain(occurrences) {
+        let both = of(patched, at, DUE).is_some() && of(patched, at, DURATION).is_some();
+        let set = |k| of(read, at, k) != of(patched, at, k);
+        if both && (set(DUE) || set(DURATION)) && !excluded(at) {
+            let named = |k: &str| match at {
+                Some(at) => format!("{OVERRIDES}/{at}/{k}"),
+                None => k.to_owned(),
+            };
+            return Some(vec![named(DUE), named(DURATION)]);
+        }
+    }
+    None
+}
+
 fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let body = match base {
         Some(b) if b.media_type == MediaType::Calendar => b.body.clone(),
@@ -171,6 +208,9 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let expected: T = serde_json::from_value(patched)
         .map_err(|e| Unsupported::new(format!("patched item is invalid: {e}")))?;
     let patched = obj(&expected)?;
+    if let Some(fields) = paired(&read, &patched) {
+        return refuse_fields(fields, "a VTODO holds DUE or DURATION, not both");
+    }
     // What the object does not store may stay as it is, never be set or changed.
     let (old, before) = old.project();
     let (expected, lost) = expected.project();
@@ -178,7 +218,8 @@ fn encode<T: Writable>(base: Option<&Raw>, patch: &PatchObject) -> Res<Raw> {
     let left = |f: &String| f == "timeZone" && !lost.changed.contains(f);
     let zone_left = before.changed.iter().any(left) && read.get(ZONE) != patched.get(ZONE);
     let mut before = before;
-    before.changed.retain(|f| !left(f));
+    // A pair of DUE and DURATION is judged above: a patch may undo it.
+    before.changed.retain(|f| !left(f) && f != DURATION);
     let lost = lost.refused(&before, &read, &patched);
     if !lost.is_empty() {
         return refuse_fields(lost, "not stored in iCalendar");

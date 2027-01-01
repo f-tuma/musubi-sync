@@ -23,6 +23,8 @@
 
 #[path = "conformance/dav_target.rs"]
 mod dav_target;
+#[path = "conformance/fidelity.rs"]
+mod fidelity;
 #[path = "conformance/google_target.rs"]
 mod google_target;
 #[path = "conformance/radicale_target.rs"]
@@ -63,6 +65,7 @@ const TABLE: &[(&str, &str)] = &[
     ("contact_group", "-yyy"),
     ("discovery", "yyyy"),
     ("expired_cursor", "yyyy"),
+    ("fidelity", "yyyy"),
     ("increment", "yyyy"),
     ("initial_read", "yyyy"),
     ("kill_mid_page", "yyy-"),
@@ -322,6 +325,8 @@ struct Run<'a> {
     kinds: BTreeMap<String, Kind>,
     /// `WRITE` requests at [`Step::Hold`].
     hold_mark: usize,
+    /// The scenario's kinds this target serves.
+    served: Vec<Kind>,
 }
 
 async fn run(bin: &Path, s: &Scenario, target: &mut dyn Target) -> Result<(), Stop> {
@@ -378,6 +383,7 @@ async fn run(bin: &Path, s: &Scenario, target: &mut dyn Target) -> Result<(), St
         keys: BTreeMap::new(),
         kinds: write::ref_kinds(&s.steps),
         hold_mark: 0,
+        served: s.kinds.clone(),
     };
     for (i, step) in s.steps.iter().enumerate() {
         r.step(step, &counted).await.map_err(|e| match e {
@@ -457,6 +463,7 @@ impl Run<'_> {
                 self.target.hold().await?;
             }
             Step::Release => self.target.release().await?,
+            Step::Fidelity => self.fidelity(&self.served.clone()).await?,
             Step::Expect(e) => {
                 for (r, label) in &e.labels {
                     self.relabel(r, label);

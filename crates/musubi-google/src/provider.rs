@@ -6,7 +6,6 @@
 //! [`AccountCx`]. The adapter never retries, refreshes or sleeps on its own:
 //! it maps each response to a [`SyncError`] and the engine decides.
 
-use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
@@ -16,7 +15,7 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use musubi_model::ProviderWrite;
 use musubi_model::capability::{
-    ClientIdCharset, ClientIdRule, ConditionalWrite, DeltaSupport, Fidelity, InviteSuppression,
+    ClientIdCharset, ClientIdRule, ConditionalWrite, DeltaSupport, InviteSuppression,
     KindCapabilities, Limits, ProviderId, PushSupport, RecurrenceSupport, ReminderCapabilities,
     SchedulingCapabilities, SchedulingMode, TaskCapabilities, ZoneSupport,
 };
@@ -678,28 +677,6 @@ struct TokenError {
 #[async_trait]
 impl Provider for GoogleProvider {
     fn descriptor(&self) -> ProviderDescriptor {
-        let fidelity = [
-            ("title", Fidelity::Exact),
-            ("description", Fidelity::Exact),
-            // One free-text location.
-            ("locations", Fidelity::Approximate),
-            ("start", Fidelity::Exact),
-            // No floating times: a floating timed event gets a zone.
-            ("timeZone", Fidelity::Approximate),
-            ("duration", Fidelity::Exact),
-            ("showWithoutTime", Fidelity::Exact),
-            ("status", Fidelity::Exact),
-            ("freeBusyStatus", Fidelity::Exact),
-            // `private` and `confidential` are both Private; no Secret.
-            ("privacy", Fidelity::Approximate),
-            ("recurrenceRules", Fidelity::Exact),
-            ("excludedRecurrenceRules", Fidelity::Exact),
-            ("recurrenceOverrides", Fidelity::Exact),
-            // Only "optional"; no chair or informational roles.
-            ("participants", Fidelity::Approximate),
-            // Relative popup/e-mail only.
-            ("alerts", Fidelity::Approximate),
-        ];
         let mut events = KindCapabilities::new(
             EntityKind::Event,
             DeltaSupport::SyncToken,
@@ -748,10 +725,8 @@ impl Provider for GoogleProvider {
             InviteSuppression::WholeRequest,
             false,
         );
-        d.field_fidelity = fidelity
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect::<BTreeMap<_, _>>();
+        // The contract holds one table; the events' (per kind: `crate::fidelity`).
+        d.field_fidelity = crate::fidelity(EntityKind::Event);
         // extendedProperties.private
         d.hidden_marker = true;
         d.reminders = ReminderCapabilities::new(
