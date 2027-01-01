@@ -178,6 +178,27 @@ async fn generic_profile_against_radicale() {
     assert!(objs.iter().any(|o| o.kind == EntityKind::Contact));
     let pages = read(&p, &cx, &cal, Some(next), Start::Full).await.unwrap();
     assert_eq!(keys(&pages), [odd2]);
+
+    // An href that is not there has its own answer, a `404`.
+    let gone = format!("{cal}gone.ics");
+    let report = format!(
+        "<C:calendar-multiget xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+         <D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>{gone}</D:href>\
+         </C:calendar-multiget>"
+    );
+    let (status, body) = r.request("REPORT", &cal, None, &report).await;
+    assert_eq!(status, 207);
+    assert!(
+        body.contains(&format!(
+            "<href>{gone}</href><status>HTTP/1.1 404 Not Found</status>"
+        )),
+        "{body}"
+    );
+    let gone = RemoteRef {
+        collection: CollectionRef(cal.clone()),
+        key: RemoteKey(gone),
+    };
+    assert!(p.fetch(&cx, &[gone]).await.unwrap().is_empty());
 }
 
 fn write_req(kind: EntityKind, op: WriteOp) -> WriteRequest {

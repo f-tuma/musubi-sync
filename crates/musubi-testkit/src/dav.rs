@@ -235,6 +235,14 @@ pub enum Fault {
     /// Every object a multiget names is deleted just before the answer
     /// (per-href `404`). Applies only to multiget reports.
     DeleteBeforeMultiget,
+    /// A multiget answers the object `name` with `status` alone, or not at all
+    /// (`None`), though it is there. Applies only to multiget reports.
+    AnswerMember {
+        /// Last segment of the object's path.
+        name: String,
+        /// Status of its `D:response`.
+        status: Option<u16>,
+    },
     /// `207 Multi-Status` with a body that is not well-formed XML.
     Garbage,
     /// The write is done, then the connection closes without an answer, as
