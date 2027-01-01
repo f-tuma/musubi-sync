@@ -367,3 +367,112 @@ async fn a_position_stored_by_an_older_version_deletes_nothing() {
     assert_eq!(h.live("cal1", &["a", "b", "c", "d"]), ["a", "b", "c", "d"]);
     assert_eq!(h.entity_changes(ChangeOp::Deleted), []);
 }
+
+/// M2 of the review of #191: the provider refuses for good to give one missing
+/// item. It stays, what is gone goes, and the collection syncs on.
+#[tokio::test]
+async fn an_item_the_provider_refuses_holds_nothing_but_itself() {
+    let h = read_daily(|c| c.guard_threshold = 20);
+    for k in ["a", "b", "c", "d"] {
+        h.put_at(k, 1);
+    }
+    h.connect_and_sync().await;
+    dropped(&h, "b");
+    dropped(&h, "c");
+    h.fake.refuse_fetch(&cal("cal1"), &RemoteKey("c".into()));
+    let all = ["a", "b", "c", "d", "e"];
+
+    until_whole(&h).await;
+    assert_eq!(h.live("cal1", &all), ["a", "c", "d"]);
+    let col = h.collection("cal1").unwrap();
+    assert!(col.active_read.is_none() && col.status.error.is_none(), "{col:?}");
+
+    // No push asks for it again.
+    let fetches = h.fake.calls().fetch;
+    h.put_at("e", 1);
+    let channel = h.control.channels(TENANT, None).unwrap().remove(0);
+    for _ in 0..5 {
+        h.engine.on_push(&channel).await.unwrap();
+        h.advance(Duration::from_secs(10));
+        h.engine.run_until_idle().await.unwrap();
+    }
+    assert_eq!(h.live("cal1", &all), ["a", "c", "d", "e"]);
+    assert_eq!(h.fake.calls().fetch, fetches);
+    assert_eq!(h.entity_changes(ChangeOp::Deleted).len(), 1);
+
+    // The next daily read asks, and keeps it as long as it is refused.
+    until_whole(&h).await;
+    assert!(h.fake.calls().fetch > fetches);
+    assert_eq!(h.live("cal1", &all), ["a", "c", "d", "e"]);
+}
+
+/// The same for an object a listing shows changed (DAV): the others of its page
+/// come in.
+#[tokio::test]
+async fn a_refused_item_of_a_listing_does_not_hold_its_page() {
+    let h = read_daily(|_| {});
+    let mut m = meta("cal1");
+    m.delta = Some(DeltaSupport::CtagEtag);
+    h.fake.add_collection(m);
+    for k in ["a", "b"] {
+        h.put_at(k, 1);
+    }
+    h.connect_and_sync().await;
+    h.fake.refuse_fetch(&cal("cal1"), &RemoteKey("a".into()));
+    change_remote(&h, "a", "v2", |doc| doc["title"] = json!("refused"));
+    change_remote(&h, "b", "v2", |doc| doc["title"] = json!("theirs"));
+    sync(&h).await;
+    assert_eq!(title(&stored(&h, h.entity_of("cal1", "b"))), "theirs");
+    assert_eq!(h.live("cal1", &["a", "b"]), ["a", "b"]);
+    assert_ne!(title(&stored(&h, h.entity_of("cal1", "a"))), "refused");
+
+    until_whole(&h).await;
+    assert_eq!(h.live("cal1", &["a", "b"]), ["a", "b"]);
+    assert_eq!(h.entity_changes(ChangeOp::Deleted), []);
+}
+
+/// A check of an item we wrote is due and the provider refuses the read: it
+/// waits a day instead of asking with every sync.
+#[tokio::test]
+async fn a_refused_check_is_put_off() {
+    let h = read_daily(|c| c.full_read_every = Duration::MAX);
+    h.put_at("a", 1);
+    h.put_at("b", 1);
+    h.connect_and_sync().await;
+    let log = Log::default();
+    h.engine.record_log(records(&log, &h));
+    // Our write, which no listing confirms.
+    h.fake.hide_from_reads(&cal("cal1"), &RemoteKey("a".into()));
+    edited(&h, &log, h.entity_of("cal1", "a"), "ours").await;
+    h.fake.refuse_fetch(&cal("cal1"), &RemoteKey("a".into()));
+    sync(&h).await;
+    let fetches = h.fake.calls().fetch;
+    h.put_at("c", 1);
+    for _ in 0..5 {
+        sync(&h).await;
+    }
+    assert_eq!(h.fake.calls().fetch, fetches, "not with every sync");
+    assert_eq!(h.live("cal1", &["a", "b", "c"]), ["a", "b", "c"]);
+    assert_eq!(title(&stored(&h, h.entity_of("cal1", "a"))), "ours");
+    assert!(h.collection("cal1").unwrap().status.error.is_none());
+}
+
+/// The provider refuses to give a series of which it shows a cancelled
+/// occurrence: the occurrence is not taken for one of a deleted series.
+#[tokio::test]
+async fn a_refused_series_keeps_its_cancelled_occurrence() {
+    let h = read_daily(|c| c.guard_threshold = 20);
+    h.put("cal1", "a", "v1", &series("a"), None);
+    let cancelled = exception("a", "cancelled", "2027-01-05T09:00:00");
+    h.put("cal1", "a_x", "v1", &cancelled, Some("a"));
+    h.put_at("b", 1);
+    h.connect_and_sync().await;
+    assert_eq!(h.live("cal1", &["a", "a_x"]), ["a", "a_x"]);
+    for k in ["a", "a_x"] {
+        h.fake.hide_from_reads(&cal("cal1"), &RemoteKey(k.into()));
+    }
+    h.fake.refuse_fetch(&cal("cal1"), &RemoteKey("a".into()));
+    until_whole(&h).await;
+    assert_eq!(h.live("cal1", &["a", "a_x"]), ["a", "a_x"]);
+    assert_eq!(h.entity_changes(ChangeOp::Deleted), []);
+}

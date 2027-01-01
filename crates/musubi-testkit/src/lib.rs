@@ -97,6 +97,8 @@ struct FakeCollection {
     log: BTreeMap<RemoteKey, u64>,
     /// Keys left out of every page but still returned by `fetch`.
     hidden: BTreeSet<RemoteKey>,
+    /// Keys a `fetch` that names them fails on for good.
+    refused: BTreeSet<RemoteKey>,
     /// Keys still listed (stubs) but missing from `fetch`.
     unfetchable: BTreeSet<RemoteKey>,
     /// What lagging reads show ([`FakeProvider::lag`]), `fetch` too if set.
@@ -599,6 +601,14 @@ impl FakeProvider {
             .or_default()
             .unfetchable
             .insert(key.clone());
+    }
+
+    /// A `fetch` that names `key` fails with [`SyncError::Permanent`] from now
+    /// on, as Google does where it answers the `get` of one object with `403`.
+    pub fn refuse_fetch(&self, col: &CollectionRef, key: &RemoteKey) {
+        let mut s = self.lock();
+        let c = s.collections.entry(col.clone()).or_default();
+        c.refused.insert(key.clone());
     }
 
     /// `discover` reports these kinds as unauthorised from now on (and leaves
@@ -1110,6 +1120,13 @@ impl Provider for FakeProvider {
         self.enter(Op::Fetch)?;
         let found = {
             let s = self.lock();
+            let refused = |r: &RemoteRef| {
+                let c = s.collections.get(&r.collection);
+                c.is_some_and(|c| c.refused.contains(&r.key))
+            };
+            if refs.iter().any(refused) {
+                return Err(SyncError::Permanent("403 for one object".into()));
+            }
             refs.iter()
                 .filter_map(|r| {
                     let c = s.collections.get(&r.collection)?;

@@ -61,6 +61,12 @@ struct Listing {
     began: Option<Timestamp>,
 }
 
+/// The most refs one [`Provider::fetch`] gets.
+fn fetch_batch(cx: &Cx) -> usize {
+    let max = cx.provider.descriptor().limits.max_batch;
+    max.unwrap_or(FETCH_BATCH).max(1) as usize
+}
+
 /// What becomes of a job after it ran.
 pub(crate) enum Outcome {
     Done,
@@ -1165,9 +1171,16 @@ impl<S: Storage + 'static> Engine<S> {
             }
         }
         // An object `fetch` does not return was deleted since the listing:
-        // absence removes it after a full read, the next delta otherwise.
+        // absence removes it after a full read, the next delta otherwise. One
+        // the provider refuses is left for the next full read; where it
+        // refuses every one of several, it is the request it refuses.
         let refs = asof::refs(col, direct.iter().cloned());
-        upserts.extend(self.fetch(cx, refs).await?);
+        let (found, refused) = self.fetch_each(cx, id, refs).await?;
+        if refused.len() > 1 && refused.len() == direct.len() {
+            let e = format!("the provider refuses all {} changed objects", refused.len());
+            return Err(SyncError::Permanent(e.into()).into());
+        }
+        upserts.extend(found);
         let asof = AsOf::listing(listing.began, &known, direct, &removals);
         // A delta's exceptions, and the stored ones of the masters it removes.
         let delta = pass == Pass::Delta;
@@ -1361,17 +1374,44 @@ impl<S: Storage + 'static> Engine<S> {
         cx: &Cx,
         refs: Vec<RemoteRef>,
     ) -> Result<Vec<RemoteObject>, EngineError> {
-        let batch = cx
-            .provider
-            .descriptor()
-            .limits
-            .max_batch
-            .unwrap_or(FETCH_BATCH);
         let mut out = Vec::new();
-        for chunk in refs.chunks(batch.max(1) as usize) {
+        for chunk in refs.chunks(fetch_batch(cx)) {
             out.extend(cx.provider.fetch(cx, chunk).await?);
         }
         Ok(out)
+    }
+
+    /// [`Engine::fetch`] where one object must not hold the others: a batch
+    /// that ends in a permanent error is read one by one. Returns what was
+    /// found, and the keys the provider refuses, which says nothing about
+    /// whether those objects exist. Any other error is of the whole call.
+    pub(crate) async fn fetch_each(
+        &self,
+        cx: &Cx,
+        id: CollectionId,
+        refs: Vec<RemoteRef>,
+    ) -> Result<(Vec<RemoteObject>, Vec<RemoteKey>), EngineError> {
+        let (mut out, mut refused) = (Vec::new(), Vec::new());
+        for chunk in refs.chunks(fetch_batch(cx)) {
+            match cx.provider.fetch(cx, chunk).await {
+                Err(SyncError::Permanent(_)) => {}
+                found => {
+                    out.extend(found?);
+                    continue;
+                }
+            }
+            for one in chunk {
+                match cx.provider.fetch(cx, std::slice::from_ref(one)).await {
+                    Err(SyncError::Permanent(e)) => {
+                        // No key: a DAV path may name the user.
+                        tracing::warn!(collection = %id, error = %e, "the provider refuses to give one item; it stays as it is stored");
+                        refused.push(one.key.clone());
+                    }
+                    found => out.extend(found?),
+                }
+            }
+        }
+        Ok((out, refused))
     }
 
     /// Records a successful sync, makes sure a push channel exists and

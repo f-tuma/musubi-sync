@@ -64,6 +64,10 @@ const CHECKS: u32 = 4;
 /// "several minutes").
 const LAG_WITHIN: Duration = Duration::from_secs(60 * 60);
 
+/// How long an item the provider refuses to give waits for its next direct
+/// read, if a check of it is open.
+const REFUSED_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How often one page reads an item directly that keeps moving meanwhile.
 const ASKS: u32 = 5;
 
@@ -82,6 +86,9 @@ pub(crate) struct AsOf {
     direct: HashSet<RemoteKey>,
     /// The items the listing says were deleted: the provider had them.
     removed: HashSet<RemoteKey>,
+    /// An item the provider refuses to give stays as it is stored; else the
+    /// refusal is an error of the page.
+    keeps: bool,
     /// The answer to our write: [`written`]'s `replaced` and `was`.
     wrote: Option<(Option<Validator>, Validator)>,
 }
@@ -96,6 +103,7 @@ impl AsOf {
         removed: &[RemoteKey],
     ) -> Self {
         AsOf {
+            keeps: true,
             listed: true,
             began,
             direct: direct.into_iter().collect(),
@@ -377,12 +385,14 @@ impl<S: Storage + 'static> Engine<S> {
             tracing::debug!(collection = %col.id, items = ask.len(), "changed beside a direct answer; read directly");
             asof.ask(&ask);
             let keys: HashSet<RemoteKey> = ask.iter().map(|s| s.key.clone()).collect();
-            let (found, orphans) = self.read_direct(cx, col, keys.iter().cloned()).await?;
+            let want = keys.iter().cloned();
+            let (found, orphans, refused) = self.read_direct(cx, col, want, asof.keeps).await?;
             let mut gone = keys.clone();
-            for o in &found {
-                gone.remove(&o.key);
+            for k in found.iter().map(|o| &o.key).chain(&refused) {
+                gone.remove(k);
             }
             asof.removed.extend(orphans);
+            self.keep(tenant, col, refused, w.read).await?;
             let (upserts, unchanged) =
                 blocking(move || Ok(ingest::prepare(found, ask, &codecs, index))).await?;
             w.upserts.retain(|u| !keys.contains(&u.key));
@@ -408,45 +418,88 @@ impl<S: Storage + 'static> Engine<S> {
             .await
     }
 
-    /// The items `keys` of `col` as the provider answers for each alone, and
-    /// those left out as deleted with their series: Google goes on answering
-    /// for a changed occurrence of a deleted series, as a cancelled event,
-    /// while no full listing shows it (`ingest::orphans`).
+    /// The items `keys` of `col` as the provider answers for each alone, those
+    /// left out as deleted with their series, and with `keeps` those the
+    /// provider refuses to give (else that is an error): Google goes on
+    /// answering for a changed occurrence of a deleted series, as a cancelled
+    /// event, while no full listing shows it (`ingest::orphans`). A series the
+    /// provider refuses to give is not known to be deleted.
     async fn read_direct(
         &self,
         cx: &Cx,
         col: &CollectionState,
         keys: impl IntoIterator<Item = RemoteKey>,
-    ) -> Result<(Vec<RemoteObject>, Vec<RemoteKey>), EngineError> {
-        let mut found = self.fetch(cx, refs(col, keys)).await?;
+        keeps: bool,
+    ) -> Result<(Vec<RemoteObject>, Vec<RemoteKey>, Vec<RemoteKey>), EngineError> {
+        let read = async |refs| match keeps {
+            true => self.fetch_each(cx, col.id, refs).await,
+            false => Ok((self.fetch(cx, refs).await?, Vec::new())),
+        };
+        let (mut found, refused) = read(refs(col, keys)).await?;
         let mut cancelled = ingest::exceptions(&found, &cx.codecs);
         cancelled.retain(|e| e.seen == ingest::Seen::Cancelled);
         if cancelled.is_empty() {
-            return Ok((found, Vec::new()));
+            return Ok((found, Vec::new(), refused));
         }
         let masters: HashSet<RemoteKey> = cancelled.iter().map(|e| e.master.clone()).collect();
-        let there = self.fetch(cx, refs(col, masters)).await?;
-        let live = there.into_iter().map(|o| (o.key, true)).collect();
+        let (there, unknown) = read(refs(col, masters)).await?;
+        let there = there.into_iter().map(|o| o.key).chain(unknown);
+        let live = there.map(|k| (k, true)).collect();
         let orphans = ingest::orphans(&cancelled, &live);
         found.retain(|o| !orphans.contains(&o.key));
-        Ok((found, orphans))
+        Ok((found, orphans, refused))
+    }
+
+    /// Leaves the items `keys` of `col`, which the provider refuses to give, as
+    /// they are stored: the full read `read` or the running one has seen them,
+    /// and an open check of them is put off ([`REFUSED_AGAIN`]).
+    async fn keep(
+        &self,
+        tenant: TenantId,
+        col: &CollectionState,
+        keys: Vec<RemoteKey>,
+        read: Option<ReadId>,
+    ) -> Result<(), EngineError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let (id, again) = (col.id, after(self.now(), REFUSED_AGAIN));
+        self.write(tenant, move |s| {
+            let states = s.items_by_remote(id, &keys)?;
+            let mut w = page(id, Vec::new(), keys, Vec::new());
+            if read.is_some() {
+                (w.pass, w.read) = (Pass::Full, read);
+            }
+            for (key, versions) in states.into_iter().map(|i| (i.key, i.versions)) {
+                if let Some(v) = versions.filter(|v| v.check_at.is_some()) {
+                    let check_at = Some(again);
+                    w.versions.push((key, Versions { check_at, ..v }));
+                }
+            }
+            s.apply_page(&w)
+        })
+        .await?;
+        Ok(())
     }
 
     /// Reads the items `known` of `col` directly and writes what they are
-    /// now, as part of the full read `read` if any.
+    /// now, as part of the full read `read` if any. One the provider refuses
+    /// to give stays ([`Engine::keep`]).
     pub(crate) async fn verify(
         &self,
         tenant: TenantId,
         cx: &Cx,
         col: &CollectionState,
-        known: Vec<ItemState>,
+        mut known: Vec<ItemState>,
         read: Option<ReadId>,
     ) -> Result<(), EngineError> {
+        let keys = known.iter().map(|s| s.key.clone());
+        let (found, orphans, refused) = self.read_direct(cx, col, keys, true).await?;
+        known.retain(|s| !refused.contains(&s.key));
+        self.keep(tenant, col, refused.clone(), read).await?;
         if known.is_empty() {
             return Ok(());
         }
-        let keys = known.iter().map(|s| s.key.clone());
-        let (found, orphans) = self.read_direct(cx, col, keys).await?;
         let there: HashSet<&RemoteKey> = found.iter().map(|o| &o.key).collect();
         let gone = known.iter().filter(|s| !there.contains(&s.key));
         let live = gone.clone().any(|s| !s.tombstone);
@@ -459,9 +512,12 @@ impl<S: Storage + 'static> Engine<S> {
                 .await?;
             let asked: HashSet<&RemoteKey> = known.iter().map(|s| &s.key).collect();
             let more = more.into_iter().map(|(key, _)| key);
-            removals.extend(more.filter(|k| !asked.contains(k)));
+            removals.extend(more.filter(|k| !asked.contains(k) && !refused.contains(k)));
         }
-        let mut asof = AsOf::known(&known);
+        let mut asof = AsOf {
+            keeps: true,
+            ..AsOf::known(&known)
+        };
         asof.removed.extend(orphans);
         let (codecs, index) = (cx.codecs, self.index());
         let (upserts, unchanged) =
