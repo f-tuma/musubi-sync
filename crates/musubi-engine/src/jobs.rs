@@ -952,7 +952,7 @@ impl<S: Storage + 'static> Engine<S> {
             return self.finish(rec, cx, &col, r, true).await;
         }
         let wants_full = col.cursor.is_none() || col.status.coverage != Coverage::Full;
-        if background && wants_full {
+        if background && (wants_full || self.whole_due(&col)) {
             let r = self.full_read(tenant, cx, &col).await?;
             return self.finish(rec, cx, &col, r, true).await;
         }
@@ -1008,7 +1008,10 @@ impl<S: Storage + 'static> Engine<S> {
             // The delta listed the whole collection (`Pass::Full`, a ctag
             // change): what it did not list is gone, as after a full read.
             Ok(Some(r)) => self.finish(rec, cx, &col, r, false).await,
-            Ok(None) => self.synced(rec, cx, &col, false).await,
+            Ok(None) => {
+                self.synced(rec, cx, &col, false).await?;
+                self.whole_again(tenant, &col).await
+            }
             Err(e) => Err(e),
         }
     }
@@ -1279,9 +1282,12 @@ impl<S: Storage + 'static> Engine<S> {
         Ok(ingest::orphans(exceptions, &live))
     }
 
-    /// Ends a completed full read: deletes what it did not see. Above the
-    /// guard threshold every missing item is read directly first; below it,
-    /// those a listing never overrules (`crate::asof`).
+    /// Ends a completed full read: deletes what it did not see. Every missing
+    /// item is read directly first: a listing may be short without an error,
+    /// and the removal meets the edits still waiting for the item. Where a
+    /// delta turned out a full listing (not `full`), that is so above
+    /// the guard threshold; below it, for the items a listing never overrules
+    /// (`crate::asof`).
     async fn finish(
         &self,
         rec: &AccountRecord,
@@ -1296,8 +1302,8 @@ impl<S: Storage + 'static> Engine<S> {
             self.with_col(id, |rt| rt.changed = true);
         }
         let batch = self.inner.config.guard_batch.max(1);
-        let all = missing > self.inner.config.guard_threshold;
-        if all {
+        let all = full || missing > self.inner.config.guard_threshold;
+        if all && missing > 0 {
             tracing::info!(collection = %id, missing, "verifying missing items before deletion");
         }
         let mut from: Option<RemoteKey> = None;
@@ -1451,7 +1457,7 @@ impl<S: Storage + 'static> Engine<S> {
         base.mul_f64(1.0 + 0.1 * f)
     }
 
-    async fn ensure_full(
+    pub(crate) async fn ensure_full(
         &self,
         tenant: TenantId,
         account: AccountId,

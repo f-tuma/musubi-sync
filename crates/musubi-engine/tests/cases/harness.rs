@@ -159,6 +159,9 @@ impl H {
         let mut config = Config {
             guard_threshold: 0,
             callback: Some("https://musubi.example.test/push".parse().unwrap()),
+            // Comes at an hour given by the collection's random id: only the
+            // tests of it (`whole.rs`) turn it on.
+            full_read_every: Duration::MAX,
             ..Config::default()
         };
         tune(&mut config);

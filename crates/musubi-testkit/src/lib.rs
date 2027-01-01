@@ -338,6 +338,16 @@ impl FakeProvider {
         }
     }
 
+    /// Drops an object without a word in any delta, as Google does with the
+    /// past years of its holiday calendars.
+    pub fn drop_silently(&self, col: &CollectionRef, key: &RemoteKey) {
+        let mut s = self.lock();
+        let c = s.collections.entry(col.clone()).or_default();
+        c.objects.remove(key);
+        c.log.remove(key);
+        c.note(key);
+    }
+
     /// From now on the pages of `col`, with `fetch` its `fetch` too, show the
     /// collection as it is now, as reads of a replica that lags behind the
     /// writes, until [`FakeProvider::catch_up`]. Writes and `locate` meet the

@@ -51,6 +51,7 @@ mod schedule;
 mod series;
 mod storable;
 mod task_index;
+mod whole;
 mod writer;
 
 pub use accept::{Acceptance, Body, Proposal, Submitted};
@@ -394,6 +395,9 @@ pub struct Config {
     pub poll_every_push: Duration,
     /// Rediscovery of an account's collections.
     pub rediscover_every: Duration,
+    /// Full read of a collection that is otherwise read by delta: finds the
+    /// items the provider dropped without reporting it.
+    pub full_read_every: Duration,
     /// Moving the occurrence index horizon.
     pub extend_every: Duration,
     /// Pruning of a tenant's store.
@@ -403,8 +407,9 @@ pub struct Config {
     pub retention: Duration,
     /// Push callback; `None` disables push channels.
     pub callback: Option<Uri>,
-    /// More items missing from a full read than this are verified one by one
-    /// before they are deleted (mass-deletion guard).
+    /// More items missing from a delta that turned out a full listing than
+    /// this are verified one by one before they are deleted (mass-deletion
+    /// guard). After a full read all of them are.
     pub guard_threshold: u64,
     /// Items verified per provider call by the guard.
     pub guard_batch: u32,
@@ -455,6 +460,7 @@ impl Default for Config {
             poll_every: Duration::from_secs(300),
             poll_every_push: Duration::from_secs(3600),
             rediscover_every: Duration::from_secs(6 * 3600),
+            full_read_every: DAY,
             extend_every: DAY,
             maintain_every: DAY,
             retention: 30 * DAY,
@@ -570,6 +576,8 @@ struct CollectionRt {
     /// finished one. The stored cursor may be of the middle of one, which it
     /// only resumes.
     listed_to: Option<Option<Cursor>>,
+    /// When a delta last asked for a full read (`crate::whole`).
+    whole_asked: Option<Timestamp>,
 }
 
 /// The guard of [`Engine::account_writes`].
