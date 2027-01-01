@@ -96,9 +96,9 @@ impl State {
                 Fault::Truncate(_) | Fault::InvalidSyncToken { .. } => {
                     report == Some("sync-collection")
                 }
-                Fault::ChangeBeforeMultiget | Fault::DeleteBeforeMultiget => {
-                    report.is_some_and(|r| r.ends_with("-multiget"))
-                }
+                Fault::ChangeBeforeMultiget
+                | Fault::DeleteBeforeMultiget
+                | Fault::AnswerMember { .. } => report.is_some_and(|r| r.ends_with("-multiget")),
                 Fault::TimeoutAfterCommit => method == "PUT" || method == "DELETE",
                 Fault::StaleValidator { .. } => (method == "PUT" || method == "DELETE") && exists,
                 Fault::Rewrite { .. } => method == "PUT",

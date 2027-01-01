@@ -542,6 +542,71 @@ async fn multiget_goes_in_batches_of_max_batch() {
     );
 }
 
+/// L1 of the review of #191: only `404` and `410` mean that an object is gone.
+#[tokio::test]
+async fn a_multiget_error_for_one_object_does_not_mean_it_is_gone() {
+    let dav = fake().await;
+    let c = dav.add_collection(Kind::Calendar(&["VEVENT"]), "cal", "Cal");
+    let refs: Vec<RemoteRef> = ["a", "b"]
+        .map(|n| {
+            let key = dav.put(&c, &format!("{n}.ics"), &event(n, "20261113"));
+            rref(CollectionRef(c.clone()), RemoteKey(key))
+        })
+        .into();
+    let p = provider();
+    let (cx, _) = connected(&p, &setup(dav.server_url())).await;
+    let answer = |status| {
+        let name = "a.ics".to_owned();
+        let fault = Fault::AnswerMember { name, status };
+        dav.fail(Req::Report("calendar-multiget"), fault, 1);
+    };
+    let found = |objs: Vec<musubi_model::RemoteObject>| -> Vec<String> {
+        objs.into_iter().map(|o| o.key.0).collect()
+    };
+
+    for status in [401, 403, 423] {
+        answer(Some(status));
+        let e = p.fetch(&cx, &refs).await.unwrap_err();
+        assert!(matches!(e, SyncError::Permanent(_)), "{status}: {e:?}");
+    }
+    for status in [500, 503, 507] {
+        answer(Some(status));
+        let e = p.fetch(&cx, &refs).await.unwrap_err();
+        assert!(matches!(e, SyncError::Transient(_)), "{status}: {e:?}");
+    }
+    answer(Some(429));
+    let e = p.fetch(&cx, &refs).await.unwrap_err();
+    assert!(matches!(e, SyncError::RateLimited { .. }), "{e:?}");
+    for status in [404, 410] {
+        answer(Some(status));
+        let objs = p.fetch(&cx, &refs).await.unwrap();
+        assert_eq!(found(objs), [refs[1].key.0.clone()], "{status}");
+    }
+
+    // An href without an answer: a GET tells.
+    answer(None);
+    let mut objs = p.fetch(&cx, &refs).await.unwrap();
+    objs.sort_by(|a, b| a.key.0.cmp(&b.key.0));
+    assert_eq!(objs[0].raw.body, event("a", "20261113").as_bytes());
+    assert_eq!(Some(objs[0].validator.0.clone()), dav.etag(&refs[0].key.0));
+    assert_eq!(found(objs), [refs[0].key.0.clone(), refs[1].key.0.clone()]);
+    dav.delete(&refs[0].key.0);
+    answer(None);
+    let objs = p.fetch(&cx, &refs).await.unwrap();
+    assert_eq!(found(objs), [refs[1].key.0.clone()]);
+    dav.fail(
+        Req::Method("GET"),
+        Fault::Status {
+            status: 403,
+            retry_after: None,
+        },
+        1,
+    );
+    answer(None);
+    let e = p.fetch(&cx, &refs).await.unwrap_err();
+    assert!(matches!(e, SyncError::Permanent(_)), "{e:?}");
+}
+
 #[tokio::test]
 async fn hrefs_are_percent_decoded_keys() {
     let dav = fake().await;

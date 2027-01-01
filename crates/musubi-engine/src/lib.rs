@@ -31,8 +31,8 @@ use musubi_model::store::{CollectionState, Include};
 use musubi_model::write::{CodecWrite, KindWrite, Unsupported};
 use musubi_model::{
     AccountId, Codec, CollectionId, Contact, ContactGroup, ControlStore, Decoded, EntityKind,
-    Event, ItemId, Kind, MutationError, Provider, Raw, Seq, Storage, StoreError, SyncError, Task,
-    TenantId, TenantStore, TokenVault,
+    Event, ItemId, Kind, MutationError, Provider, Raw, ReadId, Seq, Storage, StoreError, SyncError,
+    Task, TenantId, TenantStore, TokenVault,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
@@ -55,6 +55,7 @@ mod series;
 mod storable;
 mod task_index;
 mod whole;
+mod withheld;
 mod writer;
 
 pub use accept::{Acceptance, Body, Proposal, Submitted};
@@ -625,6 +626,11 @@ struct CollectionRt {
     synced_at: Option<Timestamp>,
     /// When a delta last asked for a full read (`crate::whole`).
     whole_asked: Option<Timestamp>,
+    /// Where the unfinished full read of a collection read whole before goes
+    /// on (`crate::whole`).
+    reading: Option<(ReadId, Cursor)>,
+    /// The objects the provider lists but does not give (`crate::withheld`).
+    withheld: withheld::Withheld,
 }
 
 /// The guard of [`Engine::account_writes`].

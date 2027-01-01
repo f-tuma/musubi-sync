@@ -224,7 +224,7 @@ fn multiget(
         if c != col {
             continue;
         }
-        match before {
+        match &before {
             Some(Fault::ChangeBeforeMultiget) => s.touch(col, name),
             Some(Fault::DeleteBeforeMultiget)
                 if s.collections[col]
@@ -240,6 +240,14 @@ fn multiget(
     let mut out = multistatus_open();
     for h in &hrefs {
         let (c, name) = split_object(h);
+        if let Some(Fault::AnswerMember { name: n, status }) = &before
+            && n == name
+        {
+            if let Some(code) = status {
+                status_response(&mut out, h, &format!("{code} Scripted"));
+            }
+            continue;
+        }
         let live = c == col
             && s.collections[col]
                 .objects

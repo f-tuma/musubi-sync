@@ -66,6 +66,10 @@ const CHECKS: u32 = 4;
 /// "several minutes").
 const LAG_WITHIN: Duration = Duration::from_secs(60 * 60);
 
+/// How long an item the provider refuses to give waits for its next direct
+/// read.
+pub(crate) const REFUSED_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How often one page reads an item directly that keeps moving meanwhile.
 const ASKS: u32 = 5;
 
@@ -84,6 +88,9 @@ pub(crate) struct AsOf {
     direct: HashSet<RemoteKey>,
     /// The items the listing says were deleted: the provider had them.
     removed: HashSet<RemoteKey>,
+    /// An item the provider withholds stays as it is stored (`crate::withheld`);
+    /// else that is an error of the page.
+    keeps: bool,
     /// The answer to our write: [`written`]'s `replaced` and `was`.
     wrote: Option<(Option<Validator>, Validator)>,
 }
@@ -98,6 +105,7 @@ impl AsOf {
         removed: &[RemoteKey],
     ) -> Self {
         AsOf {
+            keeps: true,
             listed: true,
             began,
             direct: direct.into_iter().collect(),
@@ -407,6 +415,7 @@ impl<S: Storage + 'static> Engine<S> {
         for _ in 0..=ASKS {
             let now = self.now();
             let (ov, flight) = (self.inner.overlays.of(tenant), self.in_flight(tenant));
+            let given = self.given(&w);
             let refused = self.refused(col.account);
             let (page, over, left) = self
                 .write(tenant, move |s| {
@@ -434,6 +443,9 @@ impl<S: Storage + 'static> Engine<S> {
                     })
                 })
                 .await?;
+            if page.is_ok() {
+                self.with_col(col.id, |rt| rt.withheld.given(&given));
+            }
             (w, asof) = match page {
                 Ok((done, None)) => return Ok(Some(done)),
                 Ok((done, Some(at))) => {
@@ -458,11 +470,16 @@ impl<S: Storage + 'static> Engine<S> {
             tracing::debug!(collection = %col.id, items = ask.len(), "changed beside a direct answer; read directly");
             asof.ask(&ask);
             let keys: HashSet<RemoteKey> = ask.iter().map(|s| s.key.clone()).collect();
-            let found = self.fetch(cx, refs(col, keys.iter().cloned())).await?;
+            let want = refs(col, keys.iter().cloned());
+            let (found, refused) = match asof.keeps {
+                true => self.fetch_each(cx, col, want).await?,
+                false => (self.fetch(cx, want).await?, Vec::new()),
+            };
             let mut gone = keys.clone();
-            for o in &found {
-                gone.remove(&o.key);
+            for k in found.iter().map(|o| &o.key).chain(&refused) {
+                gone.remove(k);
             }
+            self.keep(tenant, col, refused, w.read).await?;
             let (upserts, unchanged) =
                 blocking(move || Ok(ingest::prepare(found, ask, &codecs, index))).await?;
             w.upserts.retain(|u| !keys.contains(&u.key));
@@ -491,25 +508,63 @@ impl<S: Storage + 'static> Engine<S> {
             .await
     }
 
-    /// Reads the items `known` of `col` directly and writes what they are
-    /// now, as part of the full read `read` if any.
+    /// Leaves the items `keys` of `col`, which the provider refuses to give, as
+    /// they are stored: the full read `read` or the running one has seen them,
+    /// and an open check of them is put off ([`REFUSED_AGAIN`]).
+    pub(crate) async fn keep(
+        &self,
+        tenant: TenantId,
+        col: &CollectionState,
+        keys: Vec<RemoteKey>,
+        read: Option<ReadId>,
+    ) -> Result<(), EngineError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let (id, again) = (col.id, after(self.now(), REFUSED_AGAIN));
+        self.write(tenant, move |s| {
+            let states = s.items_by_remote(id, &keys)?;
+            let mut w = page(id, Vec::new(), keys, Vec::new());
+            if read.is_some() {
+                (w.pass, w.read) = (Pass::Full, read);
+            }
+            for (key, versions) in states.into_iter().map(|i| (i.key, i.versions)) {
+                if let Some(v) = versions.filter(|v| v.check_at.is_some()) {
+                    let check_at = Some(again);
+                    w.versions.push((key, Versions { check_at, ..v }));
+                }
+            }
+            s.apply_page(&w)
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// Reads the items `known` of `col`, and `new` ones not stored, directly
+    /// and writes what they are now, as part of the full read `read` if any.
+    /// One the provider withholds stays ([`Engine::keep`]).
     pub(crate) async fn verify(
         &self,
         tenant: TenantId,
         cx: &Cx,
         col: &CollectionState,
-        known: Vec<ItemState>,
+        mut known: Vec<ItemState>,
+        new: Vec<RemoteKey>,
         read: Option<ReadId>,
     ) -> Result<(), EngineError> {
-        if known.is_empty() {
+        let keys = known.iter().map(|s| &s.key).chain(&new).cloned();
+        let (found, refused) = self.fetch_each(cx, col, refs(col, keys)).await?;
+        known.retain(|s| !refused.contains(&s.key));
+        self.keep(tenant, col, refused.clone(), read).await?;
+        if known.is_empty() && new.is_empty() {
             return Ok(());
         }
-        let keys = known.iter().map(|s| s.key.clone());
-        let found = self.fetch(cx, refs(col, keys)).await?;
         let there: HashSet<&RemoteKey> = found.iter().map(|o| &o.key).collect();
         let gone = known.iter().filter(|s| !there.contains(&s.key));
         let live = gone.clone().any(|s| !s.tombstone);
         let mut removals: Vec<RemoteKey> = gone.map(|s| s.key.clone()).collect();
+        let none = |k: &&RemoteKey| !there.contains(*k) && !refused.contains(k);
+        removals.extend(new.iter().filter(none).cloned());
         if live {
             // The exceptions of a series go with it, each read directly.
             let (id, masters) = (col.id, removals.clone());
@@ -518,9 +573,12 @@ impl<S: Storage + 'static> Engine<S> {
                 .await?;
             let asked: HashSet<&RemoteKey> = known.iter().map(|s| &s.key).collect();
             let more = more.into_iter().map(|(key, _)| key);
-            removals.extend(more.filter(|k| !asked.contains(k)));
+            removals.extend(more.filter(|k| !asked.contains(k) && !refused.contains(k)));
         }
-        let asof = AsOf::known(&known);
+        let asof = AsOf {
+            keeps: true,
+            ..AsOf::known(&known)
+        };
         let (codecs, index) = (cx.codecs, self.index());
         let (upserts, unchanged) =
             blocking(move || Ok(ingest::prepare(found, known, &codecs, index))).await?;
@@ -552,7 +610,7 @@ impl<S: Storage + 'static> Engine<S> {
                 })
                 .await?;
             let more = due.len() >= batch as usize;
-            self.verify(tenant, cx, col, due, None).await?;
+            self.verify(tenant, cx, col, due, Vec::new(), None).await?;
             if !more {
                 return Ok(());
             }

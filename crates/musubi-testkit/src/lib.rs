@@ -100,6 +100,8 @@ struct FakeCollection {
     log: BTreeMap<RemoteKey, u64>,
     /// Keys left out of every page but still returned by `fetch`.
     hidden: BTreeSet<RemoteKey>,
+    /// Keys a `fetch` that names them fails on for good.
+    refused: BTreeMap<RemoteKey, u16>,
     /// Keys still listed (stubs) but missing from `fetch`.
     unfetchable: BTreeSet<RemoteKey>,
     /// What lagging reads show ([`FakeProvider::lag`]), `fetch` too if set.
@@ -214,6 +216,8 @@ struct State {
     incomplete: Vec<EntityKind>,
     /// Endpoint update `discover` returns.
     endpoint: Option<Endpoint>,
+    /// Full reads fail after their first page.
+    full_breaks: bool,
     /// The next delta request is answered with a full listing.
     full_on_delta: bool,
     /// Every `unsubscribe` call: channel and resource id.
@@ -470,6 +474,19 @@ impl FakeProvider {
         }
     }
 
+    /// While `on`, every page of a full read after the first one fails
+    /// ([`SyncError::Transient`]); deltas work.
+    pub fn break_full_reads(&self, on: bool) {
+        self.lock().full_breaks = on;
+    }
+
+    /// The cursor of a full read that got past `after`.
+    pub fn full_position(&self, after: &RemoteKey) -> Cursor {
+        let snapshot = self.lock().version;
+        let after = Some(after.clone());
+        Pos::Full { snapshot, after }.encode()
+    }
+
     /// Calls of `op` from now on are counted, then wait until
     /// [`FakeProvider::release`]. A held `Page`, `Fetch` or `Locate` has its
     /// answer already: what changes meanwhile is not in it. A held `Discover`
@@ -590,6 +607,29 @@ impl FakeProvider {
             .insert(key.clone());
     }
 
+    /// A `fetch` that names `key` fails with [`SyncError::Permanent`] from now
+    /// on, as Google does where it answers the `get` of one object with `403`.
+    pub fn refuse_fetch(&self, col: &CollectionRef, key: &RemoteKey) {
+        let mut s = self.lock();
+        let c = s.collections.entry(col.clone()).or_default();
+        c.refused.insert(key.clone(), 403);
+    }
+
+    /// Like [`FakeProvider::refuse_fetch`], with [`SyncError::Transient`]: a
+    /// DAV server that answers `503` for one object.
+    pub fn break_fetch(&self, col: &CollectionRef, key: &RemoteKey) {
+        let mut s = self.lock();
+        let c = s.collections.entry(col.clone()).or_default();
+        c.refused.insert(key.clone(), 503);
+    }
+
+    /// `fetch` gives `key` again.
+    pub fn mend_fetch(&self, col: &CollectionRef, key: &RemoteKey) {
+        let mut s = self.lock();
+        let c = s.collections.entry(col.clone()).or_default();
+        c.refused.remove(key);
+    }
+
     /// `discover` reports these kinds as unauthorised from now on (and leaves
     /// their collections out of the listing).
     pub fn set_unauthorized(&self, kinds: Vec<EntityKind>) {
@@ -692,6 +732,9 @@ impl FakeProvider {
                 let pass = if full { Pass::Full } else { Pass::Window };
                 let page = ChangePage::new(pass, full.then(|| pos.encode()), false);
                 Ok((page, pos))
+            }
+            Pos::Full { after: Some(_), .. } if s.full_breaks => {
+                Err(SyncError::Transient("the full read broke off".into()))
             }
             Pos::Full { snapshot, after } => {
                 // Keyset paging: keys inserted behind `after` during the read are
@@ -1097,6 +1140,15 @@ impl Provider for FakeProvider {
         self.enter(Op::Fetch)?;
         let found = {
             let s = self.lock();
+            let refused = |r: &RemoteRef| {
+                let c = s.collections.get(&r.collection);
+                c.and_then(|c| c.refused.get(&r.key))
+            };
+            match refs.iter().find_map(refused) {
+                Some(403) => return Err(SyncError::Permanent("403 for one object".into())),
+                Some(n) => return Err(SyncError::Transient(format!("{n} for one object").into())),
+                None => {}
+            }
             refs.iter()
                 .filter_map(|r| {
                     let c = s.collections.get(&r.collection)?;

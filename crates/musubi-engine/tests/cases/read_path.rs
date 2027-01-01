@@ -82,6 +82,9 @@ async fn absence_deletes_only_after_a_completed_full_read() {
     h.fake.expire_cursors();
     h.fake
         .fail(Op::Fetch, SyncError::Transient("network down".into()));
+    // After the expired delta and the one page of the listing.
+    h.fake
+        .fail_after(Op::Page, 2, SyncError::Transient("network down".into()));
     h.advance(h.config.poll_every_push + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
 

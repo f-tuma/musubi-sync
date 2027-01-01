@@ -215,3 +215,249 @@ async fn deltas_do_not_hurry_a_full_read_that_fails() {
     h.engine.run_until_idle().await.unwrap();
     assert_eq!(h.fake.calls().full_reads, reads + 1);
 }
+
+/// Starts the daily full read of `cal1` and lets every page after its first
+/// one fail.
+async fn break_off(h: &H) {
+    let run = until_held(h).await;
+    h.fake.break_full_reads(true);
+    h.fake.release_full_reads();
+    run.await.unwrap();
+    let col = h.collection("cal1").unwrap();
+    assert!(col.active_read.is_some() && !col.read_complete, "{col:?}");
+}
+
+/// M1 of the review of #191: the deltas do not wait for a full read that keeps
+/// failing after its first page, and a restart in the middle changes nothing.
+#[tokio::test]
+async fn deltas_go_on_beside_a_full_read_that_keeps_failing() {
+    let mut h = read_daily(|c| c.page_size = Some(1.try_into().unwrap()));
+    for k in ["a", "b", "c", "d"] {
+        h.put_at(k, 1);
+    }
+    h.connect_and_sync().await;
+    dropped(&h, "d");
+    break_off(&h).await;
+    let all = ["a", "b", "c", "d", "e", "f"];
+
+    // Theirs: a create, a change of an item the read has seen, a deletion.
+    h.put_at("e", 1);
+    change_remote(&h, "a", "v2", |doc| doc["title"] = json!("theirs"));
+    h.fake.delete(&cal("cal1"), &RemoteKey("b".into()));
+    sync(&h).await;
+    assert_eq!(h.live("cal1", &all), ["a", "c", "d", "e"]);
+    assert_eq!(title(&stored(&h, h.entity_of("cal1", "a"))), "theirs");
+
+    // The position of the read is gone, the cursor of the deltas is not.
+    h.engine = h.restart();
+    h.put_at("f", 1);
+    let (deltas, reads) = (h.fake.calls().deltas, h.fake.calls().full_reads);
+    for _ in 0..24 {
+        sync(&h).await;
+    }
+    assert_eq!(h.live("cal1", &all), ["a", "c", "d", "e", "f"]);
+    assert!(h.fake.calls().deltas >= deltas + 24);
+    let tried = h.fake.calls().full_reads - reads;
+    assert!((1..=60).contains(&tried), "{tried}");
+    assert!(h.collection("cal1").unwrap().active_read.is_some());
+
+    // It works again: what was dropped goes, nothing else.
+    h.fake.break_full_reads(false);
+    for _ in 0..2 {
+        sync(&h).await;
+    }
+    assert!(h.collection("cal1").unwrap().active_read.is_none());
+    assert_eq!(h.live("cal1", &all), ["a", "c", "e", "f"]);
+    assert_eq!(h.entity_changes(ChangeOp::Deleted).len(), 2);
+    assert_eq!(h.entity_changes(ChangeOp::Created).len(), 6);
+    assert_eq!(h.fake.calls().apply, 0);
+}
+
+/// What is left of a listing may be older than a delta that came between: the
+/// read begins again instead of writing the old state over the new one.
+#[tokio::test]
+async fn a_full_read_does_not_undo_what_a_delta_brought_meanwhile() {
+    let h = read_daily(|c| c.page_size = Some(1.try_into().unwrap()));
+    for k in ["a", "b", "c"] {
+        h.put_at(k, 1);
+    }
+    h.connect_and_sync().await;
+    break_off(&h).await;
+    let (b, c) = (h.entity_of("cal1", "b"), h.entity_of("cal1", "c"));
+    change_remote(&h, "b", "v2", |doc| doc["title"] = json!("theirs"));
+    h.fake.delete(&cal("cal1"), &RemoteKey("c".into()));
+    let reads = h.fake.calls().full_reads;
+    sync(&h).await;
+    assert!(h.collection("cal1").unwrap().active_read.is_some());
+
+    h.fake.break_full_reads(false);
+    sync(&h).await;
+    sync(&h).await;
+    assert!(h.collection("cal1").unwrap().active_read.is_none());
+    assert_eq!(h.fake.calls().full_reads, reads + 1, "from its beginning");
+    assert_eq!(title(&stored(&h, b)), "theirs");
+    assert!(stored(&h, c).tombstone);
+    assert_eq!(h.entity_changes(ChangeOp::Updated), [b]);
+    assert_eq!(h.entity_changes(ChangeOp::Deleted), [c]);
+    assert_eq!(h.entity_changes(ChangeOp::Created).len(), 3);
+}
+
+/// The direct reads at the end of a full read fail: the deltas do not wait for
+/// them either.
+#[tokio::test]
+async fn deltas_go_on_while_the_end_of_a_full_read_fails() {
+    let h = read_daily(|_| {});
+    for k in ["a", "b"] {
+        h.put_at(k, 1);
+    }
+    h.connect_and_sync().await;
+    dropped(&h, "b");
+    // An error of one object would leave that one out and end the read.
+    for _ in 0..200 {
+        let retry_after = Some(Duration::from_secs(60));
+        h.fake.fail(Op::Fetch, SyncError::RateLimited { retry_after });
+    }
+    for _ in 0..48 {
+        sync(&h).await;
+        if h.collection("cal1").unwrap().read_complete {
+            break;
+        }
+    }
+    assert!(h.collection("cal1").unwrap().read_complete);
+    h.put_at("c", 1);
+    sync(&h).await;
+    assert_eq!(h.live("cal1", &["a", "b", "c"]), ["a", "b", "c"]);
+    assert_eq!(h.entity_changes(ChangeOp::Deleted), []);
+}
+
+/// A position inside a full read that an older version stored as the cursor is
+/// not taken for one of a delta: the items before it are not missing.
+#[tokio::test]
+async fn a_position_stored_by_an_older_version_deletes_nothing() {
+    let mut h = read_daily(|c| {
+        c.guard_threshold = 20;
+        c.page_size = Some(1.try_into().unwrap());
+    });
+    for k in ["a", "b", "c"] {
+        h.put_at(k, 1);
+    }
+    h.connect_and_sync().await;
+    let col = h.collection("cal1").unwrap();
+    let read = musubi_model::ReadId(col.last_read.unwrap().0 + 1);
+    // The first page of the older version's read: it has seen `a`.
+    let at = h.fake.full_position(&RemoteKey("a".into()));
+    let page = musubi_model::store::PageWrite {
+        collection: col.id,
+        pass: musubi_model::provider::Pass::Full,
+        read: Some(read),
+        last: false,
+        cursor: Some(at),
+        synced_at: None,
+        upserts: Vec::new(),
+        unchanged: vec![RemoteKey("a".into())],
+        removals: Vec::new(),
+        conflicts: Vec::new(),
+        merged: Vec::new(),
+        versions: Vec::new(),
+        exceptions: Vec::new(),
+    };
+    h.store().apply_page(&page).unwrap();
+    h.engine = h.restart();
+    h.put_at("d", 1);
+    sync(&h).await;
+    sync(&h).await;
+
+    assert!(h.collection("cal1").unwrap().active_read.is_none());
+    assert_eq!(h.live("cal1", &["a", "b", "c", "d"]), ["a", "b", "c", "d"]);
+    assert_eq!(h.entity_changes(ChangeOp::Deleted), []);
+}
+
+/// M2 of the review of #191: the provider refuses for good to give one missing
+/// item. It stays, what is gone goes, and the collection syncs on.
+#[tokio::test]
+async fn an_item_the_provider_refuses_holds_nothing_but_itself() {
+    let h = read_daily(|c| c.guard_threshold = 20);
+    for k in ["a", "b", "c", "d"] {
+        h.put_at(k, 1);
+    }
+    h.connect_and_sync().await;
+    dropped(&h, "b");
+    dropped(&h, "c");
+    h.fake.refuse_fetch(&cal("cal1"), &RemoteKey("c".into()));
+    let all = ["a", "b", "c", "d", "e"];
+
+    until_whole(&h).await;
+    assert_eq!(h.live("cal1", &all), ["a", "c", "d"]);
+    let col = h.collection("cal1").unwrap();
+    assert!(col.active_read.is_none(), "{col:?}");
+    assert!(col_error(&h).is_some_and(|e| e.contains("1 object(s)")));
+
+    // No push asks for it again.
+    let fetches = h.fake.calls().fetch;
+    h.put_at("e", 1);
+    let channel = h.control.channels(TENANT, None).unwrap().remove(0);
+    for _ in 0..5 {
+        h.engine.on_push(&channel).await.unwrap();
+        h.advance(Duration::from_secs(10));
+        h.engine.run_until_idle().await.unwrap();
+    }
+    assert_eq!(h.live("cal1", &all), ["a", "c", "d", "e"]);
+    assert_eq!(h.fake.calls().fetch, fetches);
+    assert_eq!(h.entity_changes(ChangeOp::Deleted).len(), 1);
+
+    // The next daily read asks, and keeps it as long as it is refused.
+    until_whole(&h).await;
+    assert!(h.fake.calls().fetch > fetches);
+    assert_eq!(h.live("cal1", &all), ["a", "c", "d", "e"]);
+}
+
+/// The same for an object a listing shows changed (DAV): the others of its page
+/// come in.
+#[tokio::test]
+async fn a_refused_item_of_a_listing_does_not_hold_its_page() {
+    let h = read_daily(|_| {});
+    let mut m = meta("cal1");
+    m.delta = Some(DeltaSupport::CtagEtag);
+    h.fake.add_collection(m);
+    for k in ["a", "b"] {
+        h.put_at(k, 1);
+    }
+    h.connect_and_sync().await;
+    h.fake.refuse_fetch(&cal("cal1"), &RemoteKey("a".into()));
+    change_remote(&h, "a", "v2", |doc| doc["title"] = json!("refused"));
+    change_remote(&h, "b", "v2", |doc| doc["title"] = json!("theirs"));
+    sync(&h).await;
+    assert_eq!(title(&stored(&h, h.entity_of("cal1", "b"))), "theirs");
+    assert_eq!(h.live("cal1", &["a", "b"]), ["a", "b"]);
+    assert_ne!(title(&stored(&h, h.entity_of("cal1", "a"))), "refused");
+
+    until_whole(&h).await;
+    assert_eq!(h.live("cal1", &["a", "b"]), ["a", "b"]);
+    assert_eq!(h.entity_changes(ChangeOp::Deleted), []);
+}
+
+/// A check of an item we wrote is due and the provider refuses the read: it
+/// waits a day instead of asking with every sync.
+#[tokio::test]
+async fn a_refused_check_is_put_off() {
+    let h = read_daily(|c| c.full_read_every = Duration::MAX);
+    h.put_at("a", 1);
+    h.put_at("b", 1);
+    h.connect_and_sync().await;
+    let log = Log::default();
+    h.engine.record_log(records(&log, &h));
+    // Our write, which no listing confirms.
+    h.fake.hide_from_reads(&cal("cal1"), &RemoteKey("a".into()));
+    edited(&h, &log, h.entity_of("cal1", "a"), "ours").await;
+    h.fake.refuse_fetch(&cal("cal1"), &RemoteKey("a".into()));
+    sync(&h).await;
+    let fetches = h.fake.calls().fetch;
+    h.put_at("c", 1);
+    for _ in 0..5 {
+        sync(&h).await;
+    }
+    assert_eq!(h.fake.calls().fetch, fetches, "not with every sync");
+    assert_eq!(h.live("cal1", &["a", "b", "c"]), ["a", "b", "c"]);
+    assert_eq!(title(&stored(&h, h.entity_of("cal1", "a"))), "ours");
+    assert!(col_error(&h).is_some_and(|e| e.contains("1 object(s)")));
+}

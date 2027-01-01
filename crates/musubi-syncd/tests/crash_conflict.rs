@@ -12,6 +12,7 @@ mod common;
 
 use std::time::Duration;
 
+use common::until;
 use common::writes::{Target, Writes};
 use musubi_model::EntityId;
 use musubi_testkit::google::{Endpoint, Fault};
@@ -33,6 +34,23 @@ async fn a_conflict_row_settles_its_delivery_after_a_crash_between_commits() {
         .into_iter()
         .find(|(_, p)| p.entity == id)
         .expect("placement");
+
+    // A delta brings the deletion below only once the collections are read
+    // whole. A first read still running sees an absence instead, and one of an
+    // item no listing has confirmed is asked about again a minute later.
+    until("the first full reads", async || {
+        let reading: i64 =
+            ws.w.main_db()
+                .query_row(
+                    "SELECT count(*) FROM collections
+                     WHERE gone = 0 AND (coverage <> 2 OR active_read IS NOT NULL)",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("collections");
+        (reading == 0).then_some(())
+    })
+    .await;
 
     // Google refuses the update's patch before applying it (`429`, retry
     // after 1 s): the account's reads go on after the second, the delivery

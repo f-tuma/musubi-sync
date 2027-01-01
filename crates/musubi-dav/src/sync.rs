@@ -12,6 +12,7 @@ use reqwest::Url;
 
 use crate::net::{Mode, Reply, Session, origin};
 use crate::state::{Col, CursorState, Level, State};
+use crate::write;
 use crate::xml::{self, CALDAV, CARDDAV, CS, DAV, Multistatus, pct_decode};
 use crate::{DavProvider, MAX_PAGE};
 
@@ -451,7 +452,25 @@ pub(crate) fn body_validator(raw: &Raw) -> Validator {
     Validator(format!("musubi:sha256:{hex}"))
 }
 
+/// The error for the status a multiget gives one object. `None`: the object
+/// is there, or it is gone (`404`, `410`).
+fn member_error(status: Option<u16>) -> Option<SyncError> {
+    let code = status.filter(|c| !(200..300).contains(c) && ![404, 410].contains(c))?;
+    let what = format!("DAV multiget answered {code} for one object").into();
+    Some(match code {
+        429 => SyncError::RateLimited { retry_after: None },
+        500..=599 => SyncError::Transient(what),
+        _ => SyncError::Permanent(what),
+    })
+}
+
 /// One `multiget` per collection and the profile's batch of references.
+///
+/// An object is left out only if the server says that it is gone: `404` or
+/// `410` for its href. RFC 4791 (7.9) and RFC 6352 (8.7) want an answer for
+/// every href; Radicale 3.9.0 gives `404` for a missing one (measured), iCloud
+/// is not measured. So an href without an answer is read by a `GET`. Any other
+/// status, or an answer without a body, is an error of the call.
 pub(crate) async fn fetch(
     p: &DavProvider,
     cx: &AccountCx,
@@ -485,22 +504,34 @@ pub(crate) async fn fetch(
             let wanted: HashSet<&str> = chunk.iter().copied().collect();
             let r = send(&s, "REPORT", &t.url, None, xml::multiget(card, chunk)).await?;
             let ms = multistatus(&s, &r)?;
+            let mut left = wanted.clone();
             for resp in &ms.responses {
-                // A per-href 404: deleted since the listing.
-                if resp.status.is_some_and(|c| !(200..300).contains(&c)) {
-                    continue;
-                }
                 let Some(okey) =
                     object_key(&t, &r.url, &resp.href).filter(|k| wanted.contains(k.as_str()))
                 else {
                     continue;
                 };
-                if let Some(o) = resp
-                    .prop(ns, data)
-                    .and_then(|d| object(okey, resp.text(DAV, "getetag"), &d.text, media))
-                {
-                    out.push(o);
+                if let Some(e) = member_error(resp.status) {
+                    return Err(e);
                 }
+                left.remove(okey.as_str());
+                if matches!(resp.status, Some(404 | 410)) {
+                    continue;
+                }
+                let body = resp.prop(ns, data).filter(|d| !d.text.trim().is_empty());
+                let Some(d) = body else {
+                    let e = "DAV multiget answered without the body of one object";
+                    return Err(SyncError::Permanent(e.into()));
+                };
+                out.extend(object(okey, resp.text(DAV, "getetag"), &d.text, media));
+            }
+            for key in chunk.iter().filter(|k| left.contains(*k)) {
+                tracing::debug!(collection = %t.key, "DAV multiget left an href out; read by GET");
+                let one = write::Target {
+                    key: (*key).to_owned(),
+                    url: col.url(key)?,
+                };
+                out.extend(write::current(&s, &one, col.kind).await?);
             }
         }
     }
