@@ -132,6 +132,8 @@ async fn failed_fetch_after_listing_repeats_the_page_without_duplicates() {
     }
     h.fake
         .fail(Op::Fetch, SyncError::Transient("connection reset".into()));
+    h.fake
+        .fail_after(Op::Page, 1, SyncError::Transient("connection reset".into()));
     poll_once(&h, "dav").await;
     assert_eq!(h.live("dav", &["a", "b", "c"]), ["a"]);
 

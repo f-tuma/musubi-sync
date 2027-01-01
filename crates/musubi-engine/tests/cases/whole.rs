@@ -312,8 +312,10 @@ async fn deltas_go_on_while_the_end_of_a_full_read_fails() {
     }
     h.connect_and_sync().await;
     dropped(&h, "b");
+    // An error of one object would leave that one out and end the read.
     for _ in 0..200 {
-        h.fake.fail(Op::Fetch, down());
+        let retry_after = Some(Duration::from_secs(60));
+        h.fake.fail(Op::Fetch, SyncError::RateLimited { retry_after });
     }
     for _ in 0..48 {
         sync(&h).await;
@@ -387,7 +389,8 @@ async fn an_item_the_provider_refuses_holds_nothing_but_itself() {
     until_whole(&h).await;
     assert_eq!(h.live("cal1", &all), ["a", "c", "d"]);
     let col = h.collection("cal1").unwrap();
-    assert!(col.active_read.is_none() && col.status.error.is_none(), "{col:?}");
+    assert!(col.active_read.is_none(), "{col:?}");
+    assert!(col_error(&h).is_some_and(|e| e.contains("1 object(s)")));
 
     // No push asks for it again.
     let fetches = h.fake.calls().fetch;
@@ -456,5 +459,5 @@ async fn a_refused_check_is_put_off() {
     assert_eq!(h.fake.calls().fetch, fetches, "not with every sync");
     assert_eq!(h.live("cal1", &["a", "b", "c"]), ["a", "b", "c"]);
     assert_eq!(title(&stored(&h, h.entity_of("cal1", "a"))), "ours");
-    assert!(h.collection("cal1").unwrap().status.error.is_none());
+    assert!(col_error(&h).is_some_and(|e| e.contains("1 object(s)")));
 }

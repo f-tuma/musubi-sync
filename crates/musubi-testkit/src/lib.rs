@@ -101,7 +101,7 @@ struct FakeCollection {
     /// Keys left out of every page but still returned by `fetch`.
     hidden: BTreeSet<RemoteKey>,
     /// Keys a `fetch` that names them fails on for good.
-    refused: BTreeSet<RemoteKey>,
+    refused: BTreeMap<RemoteKey, u16>,
     /// Keys still listed (stubs) but missing from `fetch`.
     unfetchable: BTreeSet<RemoteKey>,
     /// What lagging reads show ([`FakeProvider::lag`]), `fetch` too if set.
@@ -612,7 +612,22 @@ impl FakeProvider {
     pub fn refuse_fetch(&self, col: &CollectionRef, key: &RemoteKey) {
         let mut s = self.lock();
         let c = s.collections.entry(col.clone()).or_default();
-        c.refused.insert(key.clone());
+        c.refused.insert(key.clone(), 403);
+    }
+
+    /// Like [`FakeProvider::refuse_fetch`], with [`SyncError::Transient`]: a
+    /// DAV server that answers `503` for one object.
+    pub fn break_fetch(&self, col: &CollectionRef, key: &RemoteKey) {
+        let mut s = self.lock();
+        let c = s.collections.entry(col.clone()).or_default();
+        c.refused.insert(key.clone(), 503);
+    }
+
+    /// `fetch` gives `key` again.
+    pub fn mend_fetch(&self, col: &CollectionRef, key: &RemoteKey) {
+        let mut s = self.lock();
+        let c = s.collections.entry(col.clone()).or_default();
+        c.refused.remove(key);
     }
 
     /// `discover` reports these kinds as unauthorised from now on (and leaves
@@ -1127,10 +1142,12 @@ impl Provider for FakeProvider {
             let s = self.lock();
             let refused = |r: &RemoteRef| {
                 let c = s.collections.get(&r.collection);
-                c.is_some_and(|c| c.refused.contains(&r.key))
+                c.and_then(|c| c.refused.get(&r.key))
             };
-            if refs.iter().any(refused) {
-                return Err(SyncError::Permanent("403 for one object".into()));
+            match refs.iter().find_map(refused) {
+                Some(403) => return Err(SyncError::Permanent("403 for one object".into())),
+                Some(n) => return Err(SyncError::Transient(format!("{n} for one object").into())),
+                None => {}
             }
             refs.iter()
                 .filter_map(|r| {
