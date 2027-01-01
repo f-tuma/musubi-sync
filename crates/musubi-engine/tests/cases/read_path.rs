@@ -443,6 +443,8 @@ fn exception(uid: &str, status: &str, start: &str) -> CalendarEvent {
     }))
 }
 
+/// What starts in January 2027. Other events of these tests are 60 days ahead:
+/// outside it, and within the window read.
 fn starts(h: &H) -> Vec<String> {
     h.range(ts("2027-01-01T00:00:00Z"), ts("2027-02-01T00:00:00Z"))
         .occurrences
@@ -493,7 +495,7 @@ async fn exception_on_an_earlier_page_joins_when_its_master_lands() {
         &exception("z-master", "confirmed", "2027-01-05T15:00:00"),
         Some("z-master"),
     );
-    h.put_at("b-filler", 1);
+    h.put_at("b-filler", 60);
     h.put("cal1", "z-master", "v1", &series("z-master"), None);
     h.connect_and_sync().await;
 
@@ -517,7 +519,7 @@ async fn exception_on_an_earlier_page_joins_when_its_master_lands() {
 /// `synced` false the series is created and deleted between two reads.
 async fn deleted_series_leaves_no_exception(master: &str, child: &str, filler: Option<&str>, synced: bool) {
     let h = H::new();
-    h.put_at("anchor", 1);
+    h.put_at("anchor", 60);
     let put_series = || {
         h.put("cal1", master, "v1", &series(master), None);
         h.put(
@@ -549,7 +551,7 @@ async fn deleted_series_leaves_no_exception(master: &str, child: &str, filler: O
         Some(master),
     );
     if let Some(f) = filler {
-        h.put_at(f, 2);
+        h.put_at(f, 61);
     }
     h.advance(h.config.poll_every_push + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
@@ -588,7 +590,7 @@ async fn cancelled_exception_of_a_series_never_read_is_removed() {
 #[tokio::test]
 async fn cancelled_exception_before_its_new_series_in_a_delta_stays() {
     let h = H::new();
-    h.put_at("anchor", 1);
+    h.put_at("anchor", 60);
     h.connect_and_sync().await;
 
     // Page size 2: `a_z` and `b` on page one, the new series `z` on page two.
@@ -599,7 +601,7 @@ async fn cancelled_exception_before_its_new_series_in_a_delta_stays() {
         &exception("z", "cancelled", "2027-01-05T09:00:00"),
         Some("z"),
     );
-    h.put_at("b", 2);
+    h.put_at("b", 61);
     h.put("cal1", "z", "v1", &series("z"), None);
     h.advance(h.config.poll_every_push + Duration::from_secs(1));
     h.engine.run_until_idle().await.unwrap();
@@ -644,7 +646,7 @@ async fn restored_series_keeps_its_exception(child: &str, filler: Option<&str>) 
     h.put("cal1", "z", "v3", &series("z"), None);
     moved("v3", "confirmed");
     if let Some(f) = filler {
-        h.put_at(f, 2);
+        h.put_at(f, 61);
     }
     poll();
     h.engine.run_until_idle().await.unwrap();
