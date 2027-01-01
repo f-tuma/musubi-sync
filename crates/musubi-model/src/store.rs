@@ -718,7 +718,9 @@ pub struct CollectionState {
     pub account: AccountId,
     /// Last discovered metadata.
     pub remote: RemoteCollection,
-    /// Stored resume position (mid-pass during a full read, otherwise the delta cursor).
+    /// Stored resume position: the delta cursor, or the position inside the
+    /// first full read of the collection. A later full read does not store its
+    /// position, so that deltas go on beside it.
     pub cursor: Option<Cursor>,
     /// Full read in progress: started by a page with `read: Some(id)`,
     /// `finish_full_read` not yet called.
@@ -726,7 +728,8 @@ pub struct CollectionState {
     /// The page with `last` of `active_read` has been written: all pages are
     /// in, only `finish_full_read` is pending (possibly held by the
     /// mass-deletion guard). After a restart the engine finishes the read if
-    /// this is set, and otherwise resumes it with `cursor` and `active_read`.
+    /// this is set, and otherwise resumes the first one with `cursor` and
+    /// `active_read` and begins a later one again.
     pub read_complete: bool,
     /// Last finished full read. A new read uses a larger id.
     pub last_read: Option<ReadId>,
