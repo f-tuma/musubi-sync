@@ -203,9 +203,11 @@ async fn strike(inner: &Inner, path_q: &str, fault: Option<Fault>) -> Result<Lat
         }
         Some(Fault::Delay(d)) => tokio::time::sleep(d).await,
         Some(Fault::Truncate(n)) => later.truncate = Some(n),
-        Some(f @ (Fault::ChangeBeforeMultiget | Fault::DeleteBeforeMultiget)) => {
-            later.before_multiget = Some(f)
-        }
+        Some(
+            f @ (Fault::ChangeBeforeMultiget
+            | Fault::DeleteBeforeMultiget
+            | Fault::AnswerMember { .. }),
+        ) => later.before_multiget = Some(f),
         Some(Fault::TimeoutAfterCommit) => later.lost = true,
         Some(Fault::StaleValidator { property, value }) => later.stale = Some((property, value)),
         Some(Fault::Rewrite { property, value }) => later.rewrite = Some((property, value)),

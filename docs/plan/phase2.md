@@ -340,7 +340,7 @@ Pravidla:
 
 - Stránkování: Radicale vrací celý výsledek najednou, iCloud může výsledek zkrátit **(neověřeno; T11 `507` neviděla)**. Zkrácení podle RFC 6578 kapitola 3.6 není stav HTTP: odpověď je `207 Multi-Status` a uvnitř ní je `D:response` pro adresu kolekce se stavem `507` (a případně `D:number-of-matches-within-limits`). Adaptér dělí výsledek na stránky `max_page_size`. Zkrácená odpověď znamená stránku, která není poslední, a pokračování s tokenem z téže odpovědi.
 - Rozpracované úplné čtení po pádu začne výpis znovu. Už uložené objekty se vrátí jako `stubs` se stejným validátorem, takže stojí jen výpis, ne nové stažení.
-- `multiget`: `C:calendar-multiget` nebo `CR:addressbook-multiget`; jedno volání `fetch` je jeden `multiget` o nejvýš `limits.max_batch` adresách (kapitola 3.4; kapitola 2.6 návrhu říká „v desítkách").
+- `multiget`: `C:calendar-multiget` nebo `CR:addressbook-multiget`; jedno volání `fetch` je jeden `multiget` o nejvýš `limits.max_batch` adresách (kapitola 3.4; kapitola 2.6 návrhu říká „v desítkách"). Za smazaný platí jen objekt s odpovědí `404` nebo `410`; jiný stav u jednoho hrefu je chyba volání a href bez odpovědi adaptér přečte přes `GET`. Radicale 3.9.0 na chybějící href odpovídá `404` (změřeno), iCloud změřený není.
 - Okno prvního dojmu je jen u kalendářů s `Event`. Úkoly a kontakty začínají rovnou `Full`.
 
 ### 5.3 Neplatný token a chyby

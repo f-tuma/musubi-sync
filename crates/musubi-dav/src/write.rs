@@ -33,9 +33,9 @@ use crate::state::State;
 use crate::sync::body_validator;
 
 /// Where a write goes.
-struct Target {
-    key: String,
-    url: Url,
+pub(crate) struct Target {
+    pub(crate) key: String,
+    pub(crate) url: Url,
 }
 
 /// Media type, file extension and `Content-Type` of a writable kind.
@@ -136,7 +136,7 @@ async fn send(
 }
 
 /// The object as the server holds it now; `None` when it is gone.
-async fn current(
+pub(crate) async fn current(
     s: &Session<'_>,
     t: &Target,
     kind: EntityKind,
