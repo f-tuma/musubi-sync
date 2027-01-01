@@ -62,7 +62,7 @@ struct Listing {
 }
 
 /// The most refs one [`Provider::fetch`] gets.
-fn fetch_batch(cx: &Cx) -> usize {
+pub(crate) fn fetch_batch(cx: &Cx) -> usize {
     let max = cx.provider.descriptor().limits.max_batch;
     max.unwrap_or(FETCH_BATCH).max(1) as usize
 }
@@ -939,6 +939,7 @@ impl<S: Storage + 'static> Engine<S> {
         }
         let background = lane == Lane::Background;
         self.run_checks(tenant, cx, &col).await?;
+        self.ask_withheld(tenant, cx, &col).await?;
         // A full-read-only collection skips the delta its provider would
         // refuse, until `DELTA_RETRY` has passed and a delta is tried again.
         let now = self.now();
@@ -1172,14 +1173,10 @@ impl<S: Storage + 'static> Engine<S> {
         }
         // An object `fetch` does not return was deleted since the listing:
         // absence removes it after a full read, the next delta otherwise. One
-        // the provider refuses is left for the next full read; where it
-        // refuses every one of several, it is the request it refuses.
+        // the provider withholds was listed: the read has seen it.
         let refs = asof::refs(col, direct.iter().cloned());
-        let (found, refused) = self.fetch_each(cx, id, refs).await?;
-        if refused.len() > 1 && refused.len() == direct.len() {
-            let e = format!("the provider refuses all {} changed objects", refused.len());
-            return Err(SyncError::Permanent(e.into()).into());
-        }
+        let (found, withheld) = self.fetch_each(cx, col, refs).await?;
+        self.keep(tenant, col, withheld, listing.read).await?;
         upserts.extend(found);
         let asof = AsOf::listing(listing.began, &known, direct, &removals);
         // A delta's exceptions, and the stored ones of the masters it removes.
@@ -1291,7 +1288,8 @@ impl<S: Storage + 'static> Engine<S> {
                 s.items_by_remote(id, &keys)
             })
             .await?;
-        self.verify(tenant, cx, col, unsure, None).await?;
+        self.verify(tenant, cx, col, unsure, Vec::new(), None)
+            .await?;
         let stored = self
             .read(tenant, move |s| {
                 ingest::stored_exceptions(&s.stray_exceptions(id)?)
@@ -1359,7 +1357,8 @@ impl<S: Storage + 'static> Engine<S> {
                 })
                 .await?;
             known.retain(|s| all || s.versions.is_some());
-            self.verify(tenant, cx, col, known, Some(r)).await?;
+            self.verify(tenant, cx, col, known, Vec::new(), Some(r))
+                .await?;
             more = keys.len() >= batch as usize;
             from = keys.last().cloned();
         }
@@ -1379,39 +1378,6 @@ impl<S: Storage + 'static> Engine<S> {
             out.extend(cx.provider.fetch(cx, chunk).await?);
         }
         Ok(out)
-    }
-
-    /// [`Engine::fetch`] where one object must not hold the others: a batch
-    /// that ends in a permanent error is read one by one. Returns what was
-    /// found, and the keys the provider refuses, which says nothing about
-    /// whether those objects exist. Any other error is of the whole call.
-    pub(crate) async fn fetch_each(
-        &self,
-        cx: &Cx,
-        id: CollectionId,
-        refs: Vec<RemoteRef>,
-    ) -> Result<(Vec<RemoteObject>, Vec<RemoteKey>), EngineError> {
-        let (mut out, mut refused) = (Vec::new(), Vec::new());
-        for chunk in refs.chunks(fetch_batch(cx)) {
-            match cx.provider.fetch(cx, chunk).await {
-                Err(SyncError::Permanent(_)) => {}
-                found => {
-                    out.extend(found?);
-                    continue;
-                }
-            }
-            for one in chunk {
-                match cx.provider.fetch(cx, std::slice::from_ref(one)).await {
-                    Err(SyncError::Permanent(e)) => {
-                        // No key: a DAV path may name the user.
-                        tracing::warn!(collection = %id, error = %e, "the provider refuses to give one item; it stays as it is stored");
-                        refused.push(one.key.clone());
-                    }
-                    found => out.extend(found?),
-                }
-            }
-        }
-        Ok((out, refused))
     }
 
     /// Records a successful sync, makes sure a push channel exists and
@@ -1457,6 +1423,8 @@ impl<S: Storage + 'static> Engine<S> {
                 permanent: false,
             }
         });
+        let (withheld, ask) = self.withheld(col.id);
+        let error = error.or(withheld);
         self.set_status(rec.tenant, col.id, move |s| {
             if full {
                 s.coverage = Coverage::Full;
@@ -1484,8 +1452,8 @@ impl<S: Storage + 'static> Engine<S> {
         let mut job = sync_job(rec.tenant, rec.id, col.id, Lane::Sync, now);
         let id = col.id;
         let check = self.read(rec.tenant, move |s| s.next_check(id)).await?;
-        let due = after(now, every);
-        job.due = check.map_or(due, |at| due.min(at.max(now)));
+        let asks = check.into_iter().chain(ask).map(|at| at.max(now));
+        job.due = asks.fold(after(now, every), Timestamp::min);
         self.enqueue(job).await
     }
 
